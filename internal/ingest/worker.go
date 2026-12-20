@@ -2261,6 +2261,14 @@ func (w *Worker) messageProjection(
 		if preserved := strings.TrimSpace(*existingSignalOutgoing.ReplyToRemoteID); preserved != "" {
 			replyToRemoteID = &preserved
 		}
+	} else if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionIncoming {
+		if existingIn, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); getErr == nil && existingIn.ReplyToRemoteID != nil {
+			if preserved := strings.TrimSpace(*existingIn.ReplyToRemoteID); preserved != "" {
+				replyToRemoteID = &preserved
+			}
+		} else if getErr != nil && !errors.Is(getErr, sqlite.ErrNotFound) {
+			return sqlite.MessageProjection{}, nil, getErr
+		}
 	}
 	attachments := make([]sqlite.MessageAttachment, 0, len(event.Attachments))
 	for index, attachment := range event.Attachments {

@@ -3016,9 +3016,6 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 			convo.Participants = participants
 		}
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
-		return err
-	}
 
 	replyToID := b.signalQuoteReplyID(conversationID, env.DataMessage.Quote, account)
 	if replyToID == messageID {
@@ -3044,6 +3041,9 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		placeholderID = placeholder.MessageID
 	}
 	if err := b.store.UpsertSignalMessageCompletingPlaceholder(msg, placeholderID, true); err != nil {
+		return err
+	}
+	if err := b.store.UpsertConversation(convo); err != nil {
 		return err
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3353,36 +3353,49 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor), account, true)
-	if err != nil {
-		return err
-	}
-	if targetMessage == nil {
-		return errSignalEditTargetNotFound
-	}
-	updated := *targetMessage
-	// Leave Reactions empty on edit upserts so ON CONFLICT preserves the live
-	// reactions column inside the transaction rather than resurrecting a
-	// reaction removed concurrently between lookup and upsert.
-	updated.Reactions = ""
-	updated.Body = dataMessage.displayBody()
-	updated.Edited = true
-	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
-	// A guess at the nearest message keeps its link: it can be the very message
-	// that the edit quotes. Also reject self-links (e.g. an earlier send whose
-	// confirmation time collided with a missing reply's sent timestamp).
-	if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
-		updated.ReplyToID = replyToID
-	}
-	if len(dataMessage.Attachments) > 0 {
-		updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
-		updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
-	}
-	// The next edit names the message by this time. A guess at the nearest
-	// message doesn't keep it: the message the edit names may not be stored yet.
-	err = b.store.UpsertSignalEdit(&updated, editedMS, match != signalTargetNearby)
-	if err != nil {
-		return err
+	resolvedAuthor := b.resolveContactAddress(targetAuthor)
+	for attempt := 0; attempt < 2; attempt++ {
+		targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, resolvedAuthor, account, true)
+		if err != nil {
+			return err
+		}
+		if targetMessage == nil {
+			return errSignalEditTargetNotFound
+		}
+		updated := *targetMessage
+		// Leave Reactions empty on edit upserts so ON CONFLICT preserves the live
+		// reactions column inside the transaction rather than resurrecting a
+		// reaction removed concurrently between lookup and upsert.
+		updated.Reactions = ""
+		updated.Body = dataMessage.displayBody()
+		updated.Edited = true
+		updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
+		// A guess at the nearest message keeps its link: it can be the very message
+		// that the edit quotes. Also reject self-links (e.g. an earlier send whose
+		// confirmation time collided with a missing reply's sent timestamp).
+		if replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account); replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
+			updated.ReplyToID = replyToID
+		}
+		if len(dataMessage.Attachments) > 0 {
+			updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
+			updated.MediaID = encodeSignalAttachmentRef(dataMessage.Attachments[0].ID)
+		}
+		// The next edit names the message by this time. A guess at the nearest
+		// message doesn't keep it: the message the edit names may not be stored yet.
+		// Require the selected target row to still exist inside the transaction so
+		// an edit racing placeholder completion never resurrects the deleted
+		// placeholder, and re-resolve once to apply onto the completed original.
+		err = b.store.UpdateExistingSignalEdit(&updated, editedMS, match != signalTargetNearby)
+		if errors.Is(err, db.ErrMessageNotFound) {
+			if attempt == 0 {
+				continue
+			}
+			return errSignalEditTargetNotFound
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)
@@ -3566,6 +3579,13 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 				return stored, false, nil
 			}
 			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+		},
+		func(prevStored string) (string, bool, error) {
+			if strings.TrimSpace(reaction.Emoji) != "" &&
+				!storedReactionsContainActorEmoji(prevStored, actorID, reaction.Emoji) {
+				return prevStored, false, nil
+			}
+			return updateStoredReactions(prevStored, actorID, "")
 		},
 	)
 	if err != nil {
@@ -4719,9 +4739,11 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 	}
 	// Check exact deterministic Desktop local row ("signal:local:<hash>") before
 	// falling through to the 15-second body+drift heuristic so exact owned local
-	// rows are matched deterministically (preserving valid replayed quotes).
-	// When the numeric slot had a cross-account/chat conflict, require a positive
-	// stored SenderNumber so senderless local rows are never overwritten.
+	// rows with matching content are matched deterministically (preserving valid
+	// replayed quotes without overwriting edited Desktop imports). When the
+	// numeric slot had a cross-account/chat conflict, require a positive stored
+	// SenderNumber so senderless local rows are never overwritten.
+	trimmedBody := strings.TrimSpace(body)
 	if timestamp > 0 {
 		localID := localOutgoingMessageID(conversationID, timestamp, "")
 		if exact, err := b.store.GetMessageByID(localID); err == nil && exact != nil &&
@@ -4729,7 +4751,11 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			!strings.HasPrefix(strings.TrimSpace(exact.SourceID), "received:") &&
 			(!numericConflict || strings.TrimSpace(exact.SenderNumber) != "") &&
 			b.signalMessageOwnedByAccountAtCapture(exact, account) {
-			return exact, true
+			exactBody := strings.TrimSpace(exact.Body)
+			if (trimmedBody != "" && exactBody == trimmedBody) ||
+				(numericConflict && (trimmedBody == "" || exactBody == "")) {
+				return exact, true
+			}
 		}
 	}
 	if numericConflict {
@@ -5427,6 +5453,8 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 	quoteConv := strings.TrimSpace(conversationID)
 	if quoteConv == "" {
 		quoteConv = target.ConversationID
+	} else if strings.TrimSpace(target.ConversationID) != "" && strings.TrimSpace(target.ConversationID) != quoteConv {
+		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
 	replyTarget := legacyReplyTarget(target)
 	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
@@ -5434,7 +5462,7 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""
 			replyTarget.SentAt = time.UnixMilli(numericTS)
-		} else if _, _, isFB := signalFallbackTimestamp(target.SourceID); isFB {
+		} else if _, _, isFB := signalFallbackTimestamp(target.SourceID); isFB && strings.TrimSpace(target.SenderNumber) != "" {
 			replyTarget.AuthorID = target.SenderNumber
 		} else if strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:local:") {
 			replyTarget.AuthorID = target.SenderNumber

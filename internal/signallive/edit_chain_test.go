@@ -455,4 +455,15 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 	if got, want := chainThread(t, b5), []string{"X", "Y"}; !slices.Equal(got, want) {
 		t.Errorf("after removing replayed nearby reaction = %q, want %q", got, want)
 	}
+
+	// Exact-target arrival + replayed reaction add must atomically move the
+	// guessed reaction off X onto exact target A and clear the redirect.
+	b6 := openChainBridge(t, t.TempDir())
+	chainStep{at: -2 * s, body: "X", mine: true}.receive(b6)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b6)
+	chainStep{at: 0, body: "A", mine: true}.receive(b6)
+	chainStep{at: 12 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b6)
+	if got, want := chainThread(t, b6), []string{"X", "A 👍1"}; !slices.Equal(got, want) {
+		t.Errorf("exact-target reaction replay left duplicate on guessed X: %q, want %q", got, want)
+	}
 }

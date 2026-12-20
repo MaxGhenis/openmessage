@@ -1720,5 +1720,48 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if keptPH, err := store.GetMessageByID("signal:missing-edit:other-acct"); err != nil || keptPH == nil {
 			t.Fatalf("senderless Desktop import consumed another account's identified placeholder: %+v, %v", keptPH, err)
 		}
+		if keptOrig, err := store.GetMessageByID(fmt.Sprintf("signal:%d", tBorrow)); err != nil || keptOrig == nil ||
+			keptOrig.Body != "previous account msg" || keptOrig.SenderNumber != otherAcct {
+			t.Fatalf("senderless Desktop import overwrote identified previous-account message: %+v, %v", keptOrig, err)
+		}
+
+		// Phone-only Desktop rescan (without self ServiceID mapping) must match
+		// an existing ACI-hashed composite fallback whose SenderNumber was
+		// normalized to me, rather than inserting a duplicate row.
+		const tPhoneRescan = ts + 70_000
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:%d", tPhoneRescan), ConversationID: thread, SenderNumber: otherAcct,
+			Body: "other account numeric occupant", TimestampMS: tPhoneRescan, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: fmt.Sprint(tPhoneRescan),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		aciFallbackSrc := fmt.Sprintf("%d:%s", tPhoneRescan, v2keys.SignalIncomingSourceID(thread, myACI, tPhoneRescan))
+		aciFallbackID := "signal:" + aciFallbackSrc
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: aciFallbackID, ConversationID: thread, SenderNumber: me,
+			Body: "existing aci fallback", TimestampMS: tPhoneRescan, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: aciFallbackSrc,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support5 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tPhoneRescan},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "phone-rescan-out", ConversationID: "peer", Type: "outgoing", Body: "existing aci fallback updated", SentAt: tPhoneRescan, ReceivedAt: tPhoneRescan},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support5, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("phone-only rescan ImportFromDB = %+v, %v", res, err)
+		}
+		if gotFB, err := store.GetMessageByID(aciFallbackID); err != nil || gotFB == nil || gotFB.Body != "existing aci fallback updated" {
+			t.Fatalf("existing ACI fallback after phone-only rescan = %+v, %v", gotFB, err)
+		}
+		phoneDupID := fmt.Sprintf("signal:%d:%s", tPhoneRescan, v2keys.SignalIncomingSourceID(thread, me, tPhoneRescan))
+		if dup, err := store.GetMessageByID(phoneDupID); err != nil || dup != nil {
+			t.Fatalf("phone-only rescan created duplicate composite fallback %q: %+v, %v", phoneDupID, dup, err)
+		}
 	})
 }

@@ -710,14 +710,50 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if _, err := b.SendTextRequest("signal:+15558887777", "wrong chat quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
 		t.Fatal("SendTextRequest(legacy fallback quote in wrong chat) succeeded, want error")
 	}
+	// Switching to oldMe: quoting chainMe's positively attributed & hash-verified
+	// composite fallback resolves as a displaced non-self quote naming chainMe,
+	// whereas an unattributed or mismatched-author fallback must be rejected.
 	b.mu.Lock()
 	b.account = oldMe
 	b.mu.Unlock()
-	if _, err := b.SendTextRequest(thread, "wrong account quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
-		t.Fatal("SendTextRequest(legacy fallback quote under wrong account) succeeded, want error")
+	capturedQuoteTS, capturedQuoteAuthor = 0, ""
+	if _, err := b.SendTextRequest(thread, "displaced verified fallback quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err != nil {
+		t.Fatalf("SendTextRequest(displaced verified fallback quote) = %v, want nil", err)
+	}
+	if capturedQuoteTS != chainStart || capturedQuoteAuthor != chainMe {
+		t.Fatalf("displaced verified fallback quote = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart, chainMe)
+	}
+	unattribSrc := fmt.Sprintf("%d:%s", chainStart+6_000, signalIncomingSourceID(thread, chainMe, chainStart+6_000, ""))
+	unattribID := "signal:" + unattribSrc
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: unattribID, ConversationID: thread, SenderNumber: "",
+		Body: "unattributed fallback", TimestampMS: chainStart + 6_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: unattribSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capturedQuoteTS = 0
+	if _, err := b.SendTextRequest(thread, "unattributed wrong account quote", ReplyTarget{RemoteID: unattribID}); err == nil {
+		t.Fatal("SendTextRequest(unattributed fallback under wrong account) succeeded, want error")
 	}
 	if capturedQuoteTS != 0 {
-		t.Fatalf("rejected legacy fallback quote dispatched RPC quoteTimestamp=%d", capturedQuoteTS)
+		t.Fatalf("rejected unattributed fallback quote dispatched RPC quoteTimestamp=%d", capturedQuoteTS)
+	}
+	mismatchSrc := fmt.Sprintf("%d:%s", chainStart+7_000, signalIncomingSourceID(thread, chainMe, chainStart+7_000, ""))
+	mismatchID := "signal:" + mismatchSrc
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: mismatchID, ConversationID: thread, SenderNumber: oldMe,
+		Body: "mismatched fallback", TimestampMS: chainStart + 7_000, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: mismatchSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capturedQuoteTS = 0
+	if _, err := b.SendTextRequest(thread, "mismatched author fallback quote", ReplyTarget{RemoteID: mismatchID}); err == nil {
+		t.Fatal("SendTextRequest(mismatched-author fallback) succeeded, want error")
+	}
+	if capturedQuoteTS != 0 {
+		t.Fatalf("rejected mismatched-author fallback quote dispatched RPC quoteTimestamp=%d", capturedQuoteTS)
 	}
 	b.mu.Lock()
 	b.account = chainMe
@@ -1268,6 +1304,52 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 	if genuine, err := b.store.IsSignalGenuineSend(liveRelocID); err != nil || !genuine {
 		t.Fatalf("IsSignalGenuineSend(%q) after live arrival = (%v, %v), want (true, nil)", liveRelocID, genuine, err)
+	}
+
+	// When relocation fails (occupied destination), handleDataMessage must abort
+	// without inflating conversation UnreadCount.
+	const failRelocTS = chainStart + 167_000
+	failRelocHash := signalIncomingSourceID(thread, chainTaylor, failRelocTS, "")
+	failRelocID := "signal:" + failRelocHash
+	failRelocDest := "signal:received:" + failRelocHash
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: failRelocID, ConversationID: thread, SenderNumber: chainTaylor,
+		Body: "rec colliding", TimestampMS: failRelocTS, Status: "received",
+		SourcePlatform: "signal", SourceID: "received:" + failRelocHash,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: failRelocDest, ConversationID: thread, SenderNumber: chainTaylor,
+		Body: "unrelated occupant", TimestampMS: failRelocTS, Status: "received",
+		SourcePlatform: "signal", SourceID: "unrelated-occupant-source",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	convoBeforeFail, err := b.store.GetConversation(thread)
+	if err != nil || convoBeforeFail == nil {
+		t.Fatalf("GetConversation before failed reloc = (%+v, %v)", convoBeforeFail, err)
+	}
+	failLine, err := json.Marshal(map[string]any{
+		"account": chainMe,
+		"envelope": map[string]any{
+			"source":     chainTaylor,
+			"sourceName": "Taylor",
+			"timestamp":  failRelocTS,
+			"dataMessage": map[string]any{
+				"timestamp": failRelocTS,
+				"message":   "should abort relocation",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.handleReceiveOutput(chainMe, append(failLine, '\n')); err == nil {
+		t.Fatal("handleReceiveOutput with occupied relocation destination = nil, want error")
+	}
+	if convoAfterFail, err := b.store.GetConversation(thread); err != nil || convoAfterFail == nil || convoAfterFail.UnreadCount != convoBeforeFail.UnreadCount {
+		t.Fatalf("UnreadCount inflated after failed relocation: got %+v (%v), want %d", convoAfterFail, err, convoBeforeFail.UnreadCount)
 	}
 
 	// Legacy signalQuoteSpec must preserve the recorded sender on a displaced

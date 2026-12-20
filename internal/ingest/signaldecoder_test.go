@@ -1010,6 +1010,42 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("senderless local row was overwritten: %+v", senderlessAfter)
 	}
 
+	// Active migrated incoming Signal message replayed without quote metadata
+	// must preserve its existing reply_to_remote_id.
+	const inReplayTS = int64(1_700_000_009_500)
+	inReplayRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, "+16505550100", inReplayTS)
+	inReplyParent := "1700000006000"
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "migrated-incoming-with-reply",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: inReplayRemoteID,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "migrated incoming reply",
+			ReplyToRemoteID: &inReplyParent,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    inReplayTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(migrated incoming reply): %v", err)
+	}
+	inReplayLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000009500,"dataMessage":{"timestamp":1700000009500,"message":"replayed incoming without quote"}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, inReplayLine)); err != nil {
+		t.Fatalf("AppendIngress(incoming replay without quote): %v", err)
+	}
+	waitSignalCondition(t, "Signal incoming replay preserves migrated reply_to_remote_id", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, inReplayRemoteID)
+		return err == nil && msg.Body == "replayed incoming without quote"
+	})
+	inAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, inReplayRemoteID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(incoming replay): %v", err)
+	}
+	if inAfter.ReplyToRemoteID == nil || *inAfter.ReplyToRemoteID != inReplyParent {
+		t.Fatalf("incoming replay erased migrated reply_to_remote_id: %+v, want %q", inAfter, inReplyParent)
+	}
+
 	// Freshly projected outgoing Signal sync transcripts (without migration
 	// fixtures) must persist account ownership so a second account's transcript
 	// at the same (conversation, timestamp) lands under its composite fallback

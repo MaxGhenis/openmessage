@@ -309,7 +309,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		importSender := strings.TrimSpace(msg.SenderNumber)
 		existing, _ := store.GetMessageByID(msg.MessageID)
 		sameAccount := existing != nil && existing.IsFromMe && msg.IsFromMe &&
-			signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+			signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, byServiceID, byE164)
 		existingReceived := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "received:")
 		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
 		durableGenuine, provErr := store.IsSignalGenuineSend(msg.MessageID)
@@ -368,7 +368,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 					canon.ConversationID == msg.ConversationID &&
 					canon.SourcePlatform == "signal" &&
 					canon.IsFromMe &&
-					signalDesktopSameAccount(canon.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+					signalDesktopCanUpdateStoredOutgoing(canon.SenderNumber, importSender, byServiceID, byE164) {
 					existing = canon
 					conflictingLocal = false
 					msg.MessageID = canon.MessageID
@@ -387,7 +387,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 							fb.ConversationID == msg.ConversationID &&
 							fb.SourcePlatform == "signal" &&
 							fb.IsFromMe &&
-							signalDesktopSameAccount(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+							signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, byServiceID, byE164) {
 							existing = fb
 							conflictingLocal = false
 							msg.MessageID = fb.MessageID
@@ -395,6 +395,19 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 							msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164)
 							break
 						}
+					}
+				}
+				// Phone-only Desktop rescans may lack the original ACI mapping
+				// used to hash an existing composite fallback whose SenderNumber
+				// was normalized to the account's phone number. Match a unique
+				// owned composite fallback rather than inserting a duplicate.
+				if (existing == nil || conflictingLocal) && importSender != "" {
+					if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, msg.ConversationID, importSender, msg.TimestampMS, byServiceID, byE164); fbCount == 1 && fb != nil {
+						existing = fb
+						conflictingLocal = false
+						msg.MessageID = fb.MessageID
+						msg.SourceID = fb.SourceID
+						msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164)
 					}
 				}
 			} else {
@@ -411,7 +424,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 						fb.ConversationID == msg.ConversationID &&
 						fb.SourcePlatform == "signal" &&
 						fb.IsFromMe &&
-						signalDesktopSameAccount(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+						signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, byServiceID, byE164) {
 						existing = fb
 						conflictingLocal = false
 						msg.MessageID = fb.MessageID
@@ -453,7 +466,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 			existing, _ = store.GetMessageByID(msg.MessageID)
 			if existing != nil && (!existing.IsFromMe ||
-				!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)) {
+				!signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, byServiceID, byE164)) {
 				result.MessagesDuplicate++
 				continue
 			}
@@ -492,9 +505,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+				continue
+			}
+			if upsertRes.Skipped {
+				result.MessagesImported--
+				result.MessagesDuplicate++
 				continue
 			}
 			msg.MessageID = upsertRes.FinalMessageID
@@ -512,9 +530,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, isGenuineRow, receivedCollisionID, mergedPlaceholderID, desktopReactions, desktopServerTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+				continue
+			}
+			if upsertRes.Skipped {
 				continue
 			}
 			msg.MessageID = upsertRes.FinalMessageID
@@ -1040,6 +1061,58 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 		return row.SentAt
 	}
 	return row.ReceivedAt
+}
+
+// signalDesktopCanUpdateStoredOutgoing reports whether a Desktop import row
+// with original sender importSender may match and update an existing stored
+// outgoing row. An identified stored row requires positive ownership from the
+// Desktop import itself so a senderless import never overwrites another
+// account's message.
+func signalDesktopCanUpdateStoredOutgoing(storedSender, importSender string, byServiceID, byE164 map[string]signalDesktopIdentity) bool {
+	storedSender = strings.TrimSpace(storedSender)
+	importSender = strings.TrimSpace(importSender)
+	if storedSender == "" {
+		return true
+	}
+	if importSender == "" {
+		return false
+	}
+	return signalDesktopSameAccount(storedSender, importSender, byServiceID, byE164)
+}
+
+func findUniqueOwnedSignalDesktopFallback(
+	store *db.Store,
+	conversationID, importSender string,
+	sentTimestampMS int64,
+	byServiceID, byE164 map[string]signalDesktopIdentity,
+) (*db.Message, int) {
+	importSender = strings.TrimSpace(importSender)
+	if store == nil || importSender == "" || sentTimestampMS <= 0 || strings.TrimSpace(conversationID) == "" {
+		return nil, 0
+	}
+	candidates, err := store.GetSignalCompositeFallbacksBySentTimestamp(conversationID, sentTimestampMS)
+	if err != nil {
+		return nil, 0
+	}
+	prefix := "signal:" + strconv.FormatInt(sentTimestampMS, 10) + ":"
+	var match *db.Message
+	for _, cand := range candidates {
+		if cand == nil || !cand.IsFromMe || cand.SourcePlatform != "signal" || !strings.HasPrefix(cand.MessageID, prefix) {
+			continue
+		}
+		if strings.TrimSpace(cand.SenderNumber) == "" ||
+			!signalDesktopSameAccount(cand.SenderNumber, importSender, byServiceID, byE164) {
+			continue
+		}
+		if match != nil {
+			return nil, 2
+		}
+		match = cand
+	}
+	if match == nil {
+		return nil, 0
+	}
+	return match, 1
 }
 
 // signalDesktopSameAccount reports whether two Signal sender identifiers are

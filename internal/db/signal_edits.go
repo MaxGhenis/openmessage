@@ -441,6 +441,7 @@ type SignalDesktopUpsertResult struct {
 	FinalSourceID  string
 	RelocatedTo    string
 	ClearedReplies []string
+	Skipped        bool
 }
 
 func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string, copyReplyTo bool, existingEditTimes string) (merged bool, applied bool, phEditTimes string, phReactionServerTS int64, phReactions string, err error) {
@@ -613,13 +614,14 @@ func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholder
 //     tx even if the row arrived concurrently before the transaction began.
 //   - Records genuine-send provenance when isGenuine, and clears replies pointing
 //     to a received-only row inside the same transaction.
-func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedCollisionID, placeholderID, desktopReactions string, desktopServerTS int64) (SignalDesktopUpsertResult, error) {
+func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, isGenuine bool, receivedCollisionID, placeholderID, desktopReactions string, desktopServerTS int64) (SignalDesktopUpsertResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
 	defer tx.Rollback()
 	copyMsg := *m
+	importSender = strings.TrimSpace(importSender)
 	receivedCollisionID = strings.TrimSpace(receivedCollisionID)
 	if !isGenuine && receivedCollisionID != "" && receivedCollisionID != copyMsg.MessageID {
 		var exSourceID, exBody, exMediaID string
@@ -654,17 +656,26 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	var exMentionsMe, exEdited bool
-	var exReactions, exEditTimes string
+	var exIsFromMe, exMentionsMe, exEdited bool
+	var exSenderNumber, exReactions, exEditTimes string
 	var exReactionServerTS int64
 	exErr := tx.QueryRow(
-		`SELECT mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		`SELECT is_from_me, sender_number, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
 		copyMsg.MessageID,
-	).Scan(&exMentionsMe, &exEdited, &exReactions, &exEditTimes, &exReactionServerTS)
+	).Scan(&exIsFromMe, &exSenderNumber, &exMentionsMe, &exEdited, &exReactions, &exEditTimes, &exReactionServerTS)
 	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
 		return SignalDesktopUpsertResult{}, exErr
 	}
 	existedInTx := exErr == nil
+	// Never let a senderless Desktop import overwrite an identified outgoing
+	// message that existed (or arrived concurrently before this transaction).
+	if existedInTx && copyMsg.IsFromMe && exIsFromMe && strings.TrimSpace(exSenderNumber) != "" && importSender == "" {
+		return SignalDesktopUpsertResult{
+			FinalMessageID: copyMsg.MessageID,
+			FinalSourceID:  copyMsg.SourceID,
+			Skipped:        true,
+		}, nil
+	}
 	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
@@ -684,7 +695,9 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 		// the caller classified this row as a fresh insert before tx began.
 		copyMsg.Reactions = ""
 	} else {
-		if phMerged && phReactions != "" && phReactionServerTS >= desktopServerTS {
+		if phMerged && phReactionServerTS > 0 && phReactionServerTS >= desktopServerTS {
+			// Honor placeholder's newer live reaction state even when empty
+			// (e.g. a live reaction was added and subsequently removed).
 			copyMsg.Reactions = phReactions
 		} else if strings.TrimSpace(desktopReactions) != "" {
 			copyMsg.Reactions = desktopReactions
@@ -698,17 +711,15 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 	if existedInTx {
 		curReactions := exReactions
 		curServerTS := exReactionServerTS
-		if strings.TrimSpace(curReactions) == "" && phMerged && phReactions != "" {
+		if phMerged && phReactionServerTS > curServerTS {
+			curServerTS = phReactionServerTS
 			curReactions = phReactions
-			if phReactionServerTS > curServerTS {
-				curServerTS = phReactionServerTS
-			}
 			if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, curReactions, curServerTS, copyMsg.MessageID); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
-		} else if phMerged && phReactionServerTS > curServerTS {
-			curServerTS = phReactionServerTS
-			if _, err := tx.Exec(`UPDATE messages SET signal_reaction_server_ts = ? WHERE message_id = ?`, curServerTS, copyMsg.MessageID); err != nil {
+		} else if strings.TrimSpace(curReactions) == "" && phMerged && phReactions != "" {
+			curReactions = phReactions
+			if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, curReactions, copyMsg.MessageID); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
@@ -780,13 +791,30 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, isGenuine bool, receivedC
 // edit that arrives late doesn't replace its text, and only adds its time, so
 // a later edit can still name it.
 func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) error {
+	return s.upsertSignalEditCore(m, editedMS, keepTime, false)
+}
+
+// UpdateExistingSignalEdit applies an edit transactionally only when m.MessageID
+// still exists in messages. If a concurrent placeholder completion deleted
+// m.MessageID before this transaction began, it returns ErrMessageNotFound
+// without recreating the deleted row.
+func (s *Store) UpdateExistingSignalEdit(m *Message, editedMS int64, keepTime bool) error {
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true)
+}
+
+func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requireExisting bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var stored string
-	if err := tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, m.MessageID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	err = tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, m.MessageID).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		if requireExisting {
+			return ErrMessageNotFound
+		}
+	} else if err != nil {
 		return err
 	}
 	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
@@ -914,6 +942,7 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	recordNearby bool,
 	clearRedirect bool,
 	change func(stored string) (string, bool, error),
+	removePrevious func(stored string) (string, bool, error),
 ) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -957,6 +986,32 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				return false, err
 			}
 		} else if clearRedirect {
+			var prevID string
+			prevErr := tx.QueryRow(`
+				SELECT message_id FROM signal_nearby_reaction_targets
+				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+				redirectConv, targetTS, targetAuthor, actorID,
+			).Scan(&prevID)
+			if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+				return false, prevErr
+			}
+			if prevErr == nil && prevID != "" && prevID != messageID && removePrevious != nil {
+				var prevStored string
+				if err := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, prevID).Scan(&prevStored); err == nil {
+					nextPrev, prevChanged, err := removePrevious(prevStored)
+					if err != nil {
+						return false, err
+					}
+					if prevChanged {
+						if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, prevID); err != nil {
+							return false, err
+						}
+						changed = true
+					}
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return false, err
+				}
+			}
 			if _, err := tx.Exec(`
 				DELETE FROM signal_nearby_reaction_targets
 				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
