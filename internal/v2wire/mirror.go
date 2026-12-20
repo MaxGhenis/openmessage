@@ -539,9 +539,10 @@ func checkGoogleLegacyRoster(
 	if expected == nil {
 		return googleRosterUnavailable, nil, nil
 	}
-	v2PeerKeys := make(map[string]struct{}, len(expected.PeerKeys))
-	for _, k := range expected.PeerKeys {
-		v2PeerKeys[k] = struct{}{}
+	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
+	v2PeerKeys := filterOutKeyMap(expected.PeerKeys, selfKeys)
+	if len(v2PeerKeys) == 0 {
+		return googleRosterUnavailable, expected, nil
 	}
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
 	switch compareLegacyPeerKeys(legacyPeerKeys, parseState, v2PeerKeys) {
@@ -675,10 +676,11 @@ func checkLegacyAgainstExpectedTarget(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
+	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
-	want := make(map[string]struct{}, len(expected.PeerKeys))
-	for _, k := range expected.PeerKeys {
-		want[k] = struct{}{}
+	want := filterOutKeyMap(expected.PeerKeys, selfKeys)
+	if len(want) == 0 {
+		return googleRosterUnavailable, nil
 	}
 	return compareLegacyPeerKeys(legacyPeerKeys, parseState, want), nil
 }
@@ -705,6 +707,7 @@ func AdoptedPendingRowFilter(
 		legacyConv       *db.Conversation
 		legacyPeerKeys   map[string]struct{}
 		legacyParseState legacyPeerParseState
+		filterSelfKeys   map[string]struct{}
 		hasV2Conv        bool
 		v2Conv           sqlite.Conversation
 		curV2Expected    *sqlite.ExpectedTarget
@@ -724,8 +727,9 @@ func AdoptedPendingRowFilter(
 				return nil, fmt.Errorf("load v2 google roster %q for pending filter: %w", v2ID, gerr)
 			}
 			curV2Expected = exp
+			filterSelfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
 			if hasLegacyConv {
-				legacyPeerKeys, legacyParseState = parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+				legacyPeerKeys, legacyParseState = parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, filterSelfKeys)
 			}
 		}
 	} else if verr != nil && !errors.Is(verr, sqlite.ErrNotFound) {
@@ -758,9 +762,9 @@ func AdoptedPendingRowFilter(
 			if legacyConv.IsGroup != (expected.Kind == sqlite.ConversationKindGroup) {
 				return false, nil
 			}
-			want := make(map[string]struct{}, len(expected.PeerKeys))
-			for _, k := range expected.PeerKeys {
-				want[k] = struct{}{}
+			want := filterOutKeyMap(expected.PeerKeys, filterSelfKeys)
+			if len(want) == 0 {
+				return false, nil
 			}
 			switch compareLegacyPeerKeys(legacyPeerKeys, legacyParseState, want) {
 			case googleRosterMatch, googleRosterUnavailable:
@@ -769,7 +773,7 @@ func AdoptedPendingRowFilter(
 				// Reject both verified mismatches and malformed/incomplete rosters.
 				return false, nil
 			}
-			if v2Conv.Kind != expected.Kind || curV2Expected == nil || !sameStringSet(curV2Expected.PeerKeys, expected.PeerKeys) {
+			if v2Conv.Kind != expected.Kind || curV2Expected == nil || !sameStringSet(filterOutKeys(curV2Expected.PeerKeys, filterSelfKeys), filterOutKeys(expected.PeerKeys, filterSelfKeys)) {
 				return false, nil
 			}
 		}
@@ -808,6 +812,48 @@ func expectedTargetsMatch(a, b *sqlite.ExpectedTarget) bool {
 		sameStringSet(a.PeerKeys, b.PeerKeys)
 }
 
+func mergeLegacySelfKeys(base map[string]struct{}, legacyConv *db.Conversation) map[string]struct{} {
+	merged := make(map[string]struct{}, len(base))
+	for k := range base {
+		merged[k] = struct{}{}
+	}
+	if legacyConv == nil || strings.TrimSpace(legacyConv.Participants) == "" {
+		return merged
+	}
+	var participants []struct {
+		Number string `json:"number"`
+		IsMe   bool   `json:"is_me"`
+	}
+	if err := json.Unmarshal([]byte(legacyConv.Participants), &participants); err == nil {
+		for _, p := range participants {
+			if p.IsMe && strings.TrimSpace(p.Number) != "" {
+				merged[googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), p.Number)] = struct{}{}
+			}
+		}
+	}
+	return merged
+}
+
+func filterOutKeys(keys []string, exclude map[string]struct{}) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, skip := exclude[k]; !skip {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func filterOutKeyMap(keys []string, exclude map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if _, skip := exclude[k]; !skip {
+			out[k] = struct{}{}
+		}
+	}
+	return out
+}
+
 func legacyConversationMatchesExpectedTarget(
 	v2 *sqlite.Store,
 	legacyConv *db.Conversation,
@@ -827,9 +873,10 @@ func legacyConversationMatchesExpectedTarget(
 	for _, id := range v2Self {
 		selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 	}
-	expectedPeerKeys := make(map[string]struct{}, len(expected.PeerKeys))
-	for _, k := range expected.PeerKeys {
-		expectedPeerKeys[k] = struct{}{}
+	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
+	expectedPeerKeys := filterOutKeyMap(expected.PeerKeys, selfKeys)
+	if len(expectedPeerKeys) == 0 {
+		return false, nil
 	}
 	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
 	return compareLegacyPeerKeys(legacyPeerKeys, parseState, expectedPeerKeys) == googleRosterMatch, nil
@@ -884,22 +931,9 @@ func verifyCallerExpectedGoogleTarget(
 			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
 		}
 	}
-	if legacyConv != nil && strings.TrimSpace(legacyConv.Participants) != "" {
-		var participants []struct {
-			Number string `json:"number"`
-			IsMe   bool   `json:"is_me"`
-		}
-		if err := json.Unmarshal([]byte(legacyConv.Participants), &participants); err == nil {
-			if selfKeys == nil {
-				selfKeys = make(map[string]struct{})
-			}
-			for _, p := range participants {
-				if p.IsMe && strings.TrimSpace(p.Number) != "" {
-					selfKeys[googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), p.Number)] = struct{}{}
-				}
-			}
-		}
-	}
+	selfKeys = mergeLegacySelfKeys(selfKeys, legacyConv)
+
+	rawWantKeys := make(map[string]struct{}, len(expectedPeers))
 	wantKeys := make(map[string]struct{}, len(expectedPeers))
 	wantKeyList := make([]string, 0, len(expectedPeers))
 	for _, rawPeer := range expectedPeers {
@@ -908,6 +942,7 @@ func verifyCallerExpectedGoogleTarget(
 			continue
 		}
 		key := googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), rawPeer)
+		rawWantKeys[key] = struct{}{}
 		if _, isSelf := selfKeys[key]; isSelf {
 			continue
 		}
@@ -916,19 +951,44 @@ func verifyCallerExpectedGoogleTarget(
 			wantKeyList = append(wantKeyList, key)
 		}
 	}
-	if len(wantKeys) == 0 {
+	if len(rawWantKeys) == 0 {
 		return fmt.Errorf(
 			"mirror conversation %q: caller expected_peers contained no verifiable peer identity: %w",
 			legacyConversationID,
 			sqlite.ErrConversationIdentityConflict,
 		)
 	}
-	if expectedTarget != nil && (len(expectedTarget.PeerKeys) == 0 || !sameStringSet(expectedTarget.PeerKeys, wantKeyList)) {
-		return fmt.Errorf(
-			"mirror conversation %q: adopted google v2 conversation peers do not match caller expected_peers: %w",
-			legacyConversationID,
-			sqlite.ErrConversationIdentityConflict,
-		)
+	// Note-to-self: every caller expected peer is a known self identity.
+	// Allow only threads with zero non-self peers (never authorize another person).
+	if len(wantKeys) == 0 {
+		if expectedTarget != nil && len(filterOutKeys(expectedTarget.PeerKeys, selfKeys)) > 0 {
+			return fmt.Errorf(
+				"mirror conversation %q: note-to-self send cannot target v2 conversation with non-self peers: %w",
+				legacyConversationID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+		if legacyConv != nil {
+			legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+			if parseState == legacyPeersIncomplete || len(legacyPeerKeys) > 0 {
+				return fmt.Errorf(
+					"mirror conversation %q: note-to-self send cannot target legacy conversation with non-self or unverifiable peers: %w",
+					legacyConversationID,
+					sqlite.ErrConversationIdentityConflict,
+				)
+			}
+		}
+		return nil
+	}
+	if expectedTarget != nil {
+		v2NonSelfKeys := filterOutKeys(expectedTarget.PeerKeys, selfKeys)
+		if len(v2NonSelfKeys) == 0 || !sameStringSet(v2NonSelfKeys, wantKeyList) {
+			return fmt.Errorf(
+				"mirror conversation %q: adopted google v2 conversation peers do not match caller expected_peers: %w",
+				legacyConversationID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
 	}
 	if legacyConv != nil {
 		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)

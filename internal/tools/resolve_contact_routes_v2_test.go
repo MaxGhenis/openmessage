@@ -1100,3 +1100,116 @@ func TestDaemonSendMessageRefusesSimultaneousGoogleRosterSwapBetweenEnsureAndSub
 		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestDaemonSendMessageNoteToSelfSucceedsOnLegacyPrimaryOutboxAndRejectsHijack(t *testing.T) {
+	h := newV2ToolHarness(t)
+	const (
+		selfLegacyID = "google-note-to-self-thread"
+		selfPhone    = "+15550000000"
+		ts           = int64(1_700_000_000_000)
+	)
+	seedV2Account(t, h.deps.V2Store, routeFixtureAccount, "google_messages")
+	selfIdentityID := v2keys.DeriveID("identity", routeFixtureAccount, "e164\x1f"+selfPhone)
+	if err := h.deps.V2Store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     selfIdentityID,
+		AccountID:      routeFixtureAccount,
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: selfPhone,
+		RawValue:       selfPhone,
+		DisplayName:    "Me",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    ts,
+		UpdatedAtMS:    ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.app.Store.UpsertConversation(&db.Conversation{
+		ConversationID: selfLegacyID,
+		Name:           "Me",
+		IsGroup:        false,
+		Participants:   `[{"name":"Me","number":"` + selfPhone + `","is_me":true}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	api := web.APIHandlerWithOptions(h.app.Store, nil, zerolog.Nop(), nil, web.APIOptions{
+		V2Primary: false,
+		V2: &web.V2Options{
+			Service:  h.deps.Service,
+			V2Store:  h.deps.V2Store,
+			Registry: h.deps.Registry,
+		},
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/", api)
+	mux.HandleFunc("POST /api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"conversation_id": selfLegacyID,
+			"name":            "Me",
+			"source_platform": "sms",
+			"is_group":        false,
+			"expected_peers":  []string{selfPhone},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	daemonClient := &localapi.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	handler := daemonSendMessageHandler(Options{Reads: h.app.Store, Daemon: daemonClient})
+
+	// Unchanged note-to-self thread must succeed through the real verifier + outbox.
+	okRes, err := handler(h.ctx, v2ToolCall(map[string]any{
+		"recipient":       selfPhone,
+		"platform":        "sms",
+		"message":         "remember milk",
+		"idempotency_key": "daemon-note-to-self-ok",
+	}))
+	if err != nil {
+		t.Fatalf("daemonSendMessageHandler(note-to-self) error = %v", err)
+	}
+	if okRes.IsError {
+		t.Fatalf("daemon send_message(note-to-self) failed: %s", resultText(t, okRes))
+	}
+	if reqs := h.sender.snapshotRequests(); len(reqs) != 1 || reqs[0].Conversation.RemoteID != selfLegacyID {
+		t.Fatalf("note-to-self dispatches = %#v, want 1 to %q", reqs, selfLegacyID)
+	}
+
+	// If the conversation now belongs to another person (Alice), a note-to-self
+	// submission must still be rejected with identity conflict and zero extra dispatches.
+	if err := h.app.Store.UpsertConversation(&db.Conversation{
+		ConversationID: selfLegacyID,
+		Name:           "Alice",
+		IsGroup:        false,
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  ts + 1_000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	badRes, err := handler(h.ctx, v2ToolCall(map[string]any{
+		"recipient":       selfPhone,
+		"platform":        "sms",
+		"message":         "must not reach Alice",
+		"idempotency_key": "daemon-note-to-self-hijacked",
+	}))
+	if err != nil {
+		t.Fatalf("daemonSendMessageHandler(hijacked note-to-self) error = %v", err)
+	}
+	if !badRes.IsError || !strings.Contains(resultText(t, badRes), sqlite.ErrConversationIdentityConflict.Error()) {
+		t.Fatalf("daemon send_message(hijacked note-to-self) = %q, want identity conflict %q", resultText(t, badRes), sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if reqs := h.sender.snapshotRequests(); len(reqs) != 1 {
+		t.Fatalf("dispatches after hijacked note-to-self = %#v, want still 1", reqs)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(h.deps.V2Store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), routeFixtureAccount, "daemon-note-to-self-hijacked"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey(hijacked) error = %v, want ErrNotFound", err)
+	}
+}

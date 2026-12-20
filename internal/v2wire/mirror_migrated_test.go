@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -1403,6 +1404,105 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 			ExpectedPeers:   []string{"+15550002222", "+15550000000"},
 		}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			t.Fatalf("SubmitText(mismatched peer + self) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
+	t.Run("legacy-only self identity allows adopted google send and dispatch", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const (
+			legacyID = "google-direct-legacy-only-self"
+			ts       = int64(1_900_000_000_000)
+		)
+		directV2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+		if err != nil {
+			t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+		}
+		// Owner identity is NOT marked IsSelf in v2; ONLY legacy marks it is_me: true.
+		ownerID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550009090")
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID:     ownerID,
+			AccountID:      googleAccountID,
+			Kind:           sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550009090",
+			RawValue:       "+15550009090",
+			DisplayName:    "Me",
+			IsSelf:         false,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    ts,
+			UpdatedAtMS:    ts,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(owner): %v", err)
+		}
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice",
+			IsGroup:        false,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Me","number":"+15550009090","is_me":true}]`,
+			LastMessageTS:  ts,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID:       directV2ID,
+			AccountID:            googleAccountID,
+			RemoteConversationID: legacyID,
+			Kind:                 sqlite.ConversationKindDirect,
+			Title:                "Alice",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          ts,
+			UpdatedAtMS:          ts,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(directV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: directV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: directV2ID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+
+		adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "gm-legacy-self-ok", AcceptedAt: time.Now()})
+		registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+		service := newSubmitTestService(t, v2, registry, nil)
+		deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+		isGroup := false
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "valid send when only legacy marks owner is_me",
+			IdempotencyKey:  "legacy-only-self-ok-key",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550001111", "+15550009090"},
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(legacy-only self) error = %v, want nil", err)
+		}
+		if sub.OutboxID == "" {
+			t.Fatal("expected non-empty outbox_id")
+		}
+		if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+			t.Fatalf("DispatchDue(legacy-only self): %v", err)
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(v2, time.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+		row, err := outboxRepo.FindByIdempotencyKey(context.Background(), googleAccountID, "legacy-only-self-ok-key")
+		if err != nil || row.State != sqlite.OutboxStateConfirmed {
+			t.Fatalf("FindByIdempotencyKey(legacy-only self) = (%+v, %v), want confirmed", row, err)
+		}
+		// Mismatched non-self peer must still be rejected.
+		if _, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "must reject mismatched peer",
+			IdempotencyKey:  "legacy-only-self-mismatch-key",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550002222", "+15550009090"},
+		}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("SubmitText(legacy-only self mismatch) error = %v, want ErrConversationIdentityConflict", err)
 		}
 	})
 
