@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -865,5 +866,121 @@ func TestStatusReportsV2DispatchHealth(t *testing.T) {
 	}
 	if _, present := legacyPayload["v2_dispatch"]; present {
 		t.Fatalf("status without the v2 send stack reports v2_dispatch: %#v", legacyPayload["v2_dispatch"])
+	}
+}
+
+func TestSubmitMediaRefusesSimultaneousGoogleRosterSwapAfterPreflight(t *testing.T) {
+	h := newA3Harness(t, true)
+	const legacyID = "google-http-media-swap-group"
+	groupV2ID := v2keys.DeriveID("conversation", "google-primary", legacyID)
+	const ts = int64(1_700_000_000_000)
+
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: ts, UpdatedAtMS: ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice and Carol",
+		IsGroup:        true,
+		Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID:       groupV2ID,
+		AccountID:            "google-primary",
+		RemoteConversationID: legacyID,
+		Kind:                 sqlite.ConversationKindGroup,
+		Title:                "Alice and Carol",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          ts,
+		UpdatedAtMS:          ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aliceID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550001111")
+	bobID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550002222")
+	carolID := v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550003333")
+	for _, id := range []sqlite.Identity{
+		{IdentityID: aliceID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+		{IdentityID: bobID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550002222", RawValue: "+15550002222", DisplayName: "Bob", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+		{IdentityID: carolID, AccountID: "google-primary", Kind: sqlite.IdentityKind("e164"), CanonicalValue: "+15550003333", RawValue: "+15550003333", DisplayName: "Carol", MetadataJSON: "{}", CreatedAtMS: ts, UpdatedAtMS: ts},
+	} {
+		if err := h.v2.UpsertIdentity(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.v2.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+		{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	afterMediaPreflightHook = func(convID string) {
+		if convID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice and Bob",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`,
+			LastMessageTS:  ts + 1_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("hook legacy.UpsertConversation(swap): %v", err)
+		}
+		if err := h.v2.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: "google-primary", ConversationID: groupV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Errorf("hook v2.ReplaceConversationParticipants(swap): %v", err)
+		}
+	}
+	t.Cleanup(func() { afterMediaPreflightHook = nil })
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("conversation_id", legacyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.WriteField("idempotency_key", "http-media-preflight-swap-key"); err != nil {
+		t.Fatal(err)
+	}
+	part, err := mw.CreateFormFile("file", "photo.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("\x89PNG\r\n\x1a\nfake")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := h.request(t, http.MethodPost, "/api/v1/outbox/media", mw.FormDataContentType(), body.Bytes())
+	assertA3Status(t, resp, http.StatusConflict)
+	if !bytes.Contains(resp.body, []byte(sqlite.ErrConversationIdentityConflict.Error())) {
+		t.Fatalf("HTTP 409 body = %s, want identity conflict %q", resp.body, sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if !swapped {
+		t.Fatal("afterMediaPreflightHook did not fire")
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), "google-primary", "http-media-preflight-swap-key"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
 	}
 }

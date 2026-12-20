@@ -35,14 +35,15 @@ type TextInput struct {
 }
 
 type MediaInput struct {
-	ConversationID string
-	Content        io.Reader
-	Filename       string
-	MIME           string
-	Caption        string
-	ReplyToID      string
-	IdempotencyKey string
-	NotBefore      time.Time
+	ConversationID            string
+	InitialLegacyConversation *db.Conversation
+	Content                   io.Reader
+	Filename                  string
+	MIME                      string
+	Caption                   string
+	ReplyToID                 string
+	IdempotencyKey            string
+	NotBefore                 time.Time
 }
 
 // SubmitText mirrors only the graph needed by the durable service, rejects
@@ -120,7 +121,7 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 	if err := validateSubmitDeps(ctx, deps); err != nil {
 		return messaging.Submission{}, err
 	}
-	initialAccountID, initialConv, initialErr := loadLegacyConversationForMirror(deps.Legacy, input.ConversationID)
+	initialAccountID, initialConv, initialErr := resolveInitialLegacyConversation(deps.Legacy, input.ConversationID, input.InitialLegacyConversation)
 	if sub, handled, replayErr := replayCommittedLegacyMediaWithAccount(ctx, deps, &input, initialAccountID); handled {
 		return sub, replayErr
 	}

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -897,5 +898,84 @@ func requirePlatformSendability(t *testing.T, match resolvedRouteMatch, whatsApp
 	}
 	if len(byPlatform) != 2 {
 		t.Fatalf("routes = %+v, want only WhatsApp and Signal", match.Routes)
+	}
+}
+
+func TestSendMediaToConversationRefusesSimultaneousGoogleRosterSwapAfterPreflight(t *testing.T) {
+	h := newV2ToolHarness(t)
+	const legacyID = "google-mcp-media-swap-group"
+	groupV2ID := v2keys.DeriveID("conversation", routeFixtureAccount, legacyID)
+	const ts = int64(1_700_000_000_000)
+
+	seedV2Account(t, h.deps.V2Store, routeFixtureAccount, "google_messages")
+	aliceID := seedV2Identity(t, h.deps.V2Store, routeFixtureAccount, "+15550001111", "Alice")
+	bobID := seedV2Identity(t, h.deps.V2Store, routeFixtureAccount, "+15550002222", "Bob")
+	carolID := seedV2Identity(t, h.deps.V2Store, routeFixtureAccount, "+15550003333", "Carol")
+	seedV2Thread(t, h.deps.V2Store, v2FixtureThread{
+		AccountID:      routeFixtureAccount,
+		ConversationID: groupV2ID,
+		RemoteID:       legacyID,
+		Kind:           sqlite.ConversationKindGroup,
+		Title:          "Alice and Carol",
+		LastMS:         ts,
+		Members:        []string{aliceID, carolID},
+	})
+	if err := h.app.Store.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice and Carol",
+		IsGroup:        true,
+		Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Carol","number":"+15550003333"}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	afterMCPMediaPreflightHook = func(convID string) {
+		if convID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := h.app.Store.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice and Bob",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`,
+			LastMessageTS:  ts + 1_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("hook legacy.UpsertConversation(swap): %v", err)
+		}
+		if err := h.deps.V2Store.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: routeFixtureAccount, ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: routeFixtureAccount, ConversationID: groupV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Errorf("hook v2.ReplaceConversationParticipants(swap): %v", err)
+		}
+	}
+	t.Cleanup(func() { afterMCPMediaPreflightHook = nil })
+
+	tools := routeTools(h.app, Options{V2: &h.deps})
+	sent := callRouteTool(t, h.ctx, tools, "send_media_to_conversation", map[string]any{
+		"conversation_id": legacyID,
+		"file_path":       writeRouteTestImage(t),
+		"idempotency_key": "mcp-media-preflight-swap-key",
+	})
+	if !sent.IsError || !strings.Contains(resultText(t, sent), sqlite.ErrConversationIdentityConflict.Error()) {
+		t.Fatalf("send_media_to_conversation(swap after preflight) = %q, want identity conflict %q", resultText(t, sent), sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if !swapped {
+		t.Fatal("afterMCPMediaPreflightHook did not fire")
+	}
+	if requests := h.media.snapshotRequests(); len(requests) != 0 {
+		t.Fatalf("media requests = %+v, want none", requests)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(h.deps.V2Store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), routeFixtureAccount, "mcp-media-preflight-swap-key"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
 	}
 }

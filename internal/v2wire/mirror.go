@@ -126,6 +126,33 @@ var (
 	afterGoogleRosterVerified      func(legacyConversationID, v2ConversationID string)
 )
 
+func resolveInitialLegacyConversation(
+	legacy *db.Store,
+	legacyConversationID string,
+	preloaded *db.Conversation,
+) (string, *db.Conversation, error) {
+	if preloaded != nil && strings.TrimSpace(preloaded.ConversationID) == strings.TrimSpace(legacyConversationID) {
+		if legacy == nil {
+			return "", nil, errors.New("route conversation: legacy store is nil")
+		}
+		trimmed := strings.TrimSpace(legacyConversationID)
+		if trimmed == "" {
+			return "", nil, errors.New("route conversation: conversation id is empty")
+		}
+		accountID, ok := accountForLegacyConversationMeta(trimmed, preloaded.SourcePlatform)
+		if !ok {
+			return "", nil, fmt.Errorf(
+				"%w: conversation %q uses platform %q",
+				ErrPlatformNotSendable,
+				trimmed,
+				preloaded.SourcePlatform,
+			)
+		}
+		return accountID, preloaded, nil
+	}
+	return loadLegacyConversationForMirror(legacy, legacyConversationID)
+}
+
 func loadLegacyConversationForMirror(
 	legacy *db.Store,
 	legacyConversationID string,

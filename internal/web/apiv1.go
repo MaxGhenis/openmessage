@@ -185,34 +185,40 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, submissionResponse(submission))
 }
 
-func (a *v1API) isWhatsAppConversation(conversationID string) bool {
+var afterMediaPreflightHook func(conversationID string)
+
+func (a *v1API) preflightMediaConversation(conversationID string) (bool, *db.Conversation) {
 	if strings.HasPrefix(conversationID, "whatsapp:") {
-		return true
+		return true, nil
+	}
+	var legacyConv *db.Conversation
+	if !a.primary && a.legacy != nil {
+		if conv, err := a.legacy.GetConversation(conversationID); err == nil && conv != nil {
+			legacyConv = conv
+		}
 	}
 	if a.v2 != nil && a.v2.V2Store != nil {
 		if conv, err := a.v2.V2Store.GetConversation(conversationID); err == nil {
 			if a.v2.Registry != nil {
 				if snap, ok := a.v2.Registry.Snapshot(conv.AccountID); ok {
-					return snap.Platform == bridge.PlatformWhatsApp
+					return snap.Platform == bridge.PlatformWhatsApp, legacyConv
 				}
 			}
 			if acct, err := a.v2.V2Store.GetAccount(conv.AccountID); err == nil {
 				if acct.BridgeKey == "whatsmeow" || acct.BridgeKey == "whatsapp" {
-					return true
+					return true, legacyConv
 				}
 			}
 			return conv.AccountID == "whatsapp" ||
 				conv.AccountID == "whatsapp-primary" ||
 				strings.HasPrefix(conv.AccountID, "whatsapp:") ||
-				strings.HasPrefix(conv.AccountID, "whatsapp-")
+				strings.HasPrefix(conv.AccountID, "whatsapp-"), legacyConv
 		}
 	}
-	if a.legacy != nil {
-		if conv, err := a.legacy.GetConversation(conversationID); err == nil && conv != nil {
-			return conv.SourcePlatform == "whatsapp"
-		}
+	if legacyConv != nil {
+		return legacyConv.SourcePlatform == "whatsapp", legacyConv
 	}
-	return false
+	return false, nil
 }
 
 func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +261,11 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	if a.isWhatsAppConversation(conversationID) {
+	isWhatsApp, legacyConv := a.preflightMediaConversation(conversationID)
+	if afterMediaPreflightHook != nil {
+		afterMediaPreflightHook(conversationID)
+	}
+	if isWhatsApp {
 		sniff := make([]byte, 64)
 		n, readErr := file.Read(sniff)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
@@ -273,14 +283,15 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	input := v2wire.MediaInput{
-		ConversationID: conversationID,
-		Content:        file,
-		Filename:       header.Filename,
-		MIME:           mimeType,
-		Caption:        strings.TrimSpace(r.FormValue("caption")),
-		ReplyToID:      strings.TrimSpace(r.FormValue("reply_to_id")),
-		IdempotencyKey: idempotencyKey,
-		NotBefore:      notBefore,
+		ConversationID:            conversationID,
+		InitialLegacyConversation: legacyConv,
+		Content:                   file,
+		Filename:                  header.Filename,
+		MIME:                      mimeType,
+		Caption:                   strings.TrimSpace(r.FormValue("caption")),
+		ReplyToID:                 strings.TrimSpace(r.FormValue("reply_to_id")),
+		IdempotencyKey:            idempotencyKey,
+		NotBefore:                 notBefore,
 	}
 	var submission messaging.Submission
 	if a.primary {
