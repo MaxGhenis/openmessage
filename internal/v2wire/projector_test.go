@@ -2342,6 +2342,16 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	}); err != nil {
 		t.Fatalf("ImportMessage(orig): %v", err)
 	}
+	if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID: "v2-wa-colliding-b", AccountID: whatsappAccountID, ConversationID: waV2ID,
+			RemoteMessageID: "remote-2", Direction: sqlite.MessageDirectionIncoming,
+			State: sqlite.MessageStateActive, Body: "second message",
+			OccurredAtMS: nowMS - 1000, CreatedAtMS: nowMS - 1000, UpdatedAtMS: nowMS - 1000,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(colliding-b): %v", err)
+	}
 
 	adapter := scripted.New(whatsappAccountID, bridge.PlatformWhatsApp)
 	adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "wa-reply-sent-1", AcceptedAt: time.Now()})
@@ -2374,6 +2384,37 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	if projected.ReplyToID != "whatsapp:original" {
 		t.Fatalf("projected ReplyToID = %q, want %q (not colliding whatsapp:remote-1)", projected.ReplyToID, "whatsapp:original")
 	}
+	// Assert authoritative wire quote stanza persisted by projection BEFORE any live echo arrives.
+	if stanzaA, foundA, err := legacy.GetWhatsAppReplyQuoteStanzaID("whatsapp:wa-reply-sent-1"); err != nil || !foundA || stanzaA != "remote-1" {
+		t.Fatalf("projected reply A GetWhatsAppReplyQuoteStanzaID = (%q, %v, %v), want (%q, true, nil)", stanzaA, foundA, err, "remote-1")
+	}
+
+	// Project a reply to colliding Parent B ("whatsapp:remote-1", SourceID "remote-2")
+	// WITHOUT injecting any echo: projection must persist local ReplyToID "whatsapp:remote-1"
+	// AND authoritative wire quote stanza "remote-2".
+	adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "wa-reply-to-b", AcceptedAt: time.Now()})
+	if _, err := SubmitText(context.Background(), Deps{
+		Legacy: legacy, V2: v2, Service: service, Registry: registry,
+	}, TextInput{
+		ConversationID: waLegacyID, Body: "replying to colliding parent B",
+		ReplyToID: "whatsapp:remote-1", IdempotencyKey: "wa-collision-reply-to-b",
+	}); err != nil {
+		t.Fatalf("SubmitText(colliding parent B): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(colliding parent B): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(colliding parent B): %v", err)
+	}
+	projectedB, err := legacy.GetMessageByID("whatsapp:wa-reply-to-b")
+	if err != nil || projectedB == nil || projectedB.ReplyToID != "whatsapp:remote-1" {
+		t.Fatalf("projected reply B = (%+v, %v), want ReplyToID=%q", projectedB, err, "whatsapp:remote-1")
+	}
+	if stanzaB, foundB, err := legacy.GetWhatsAppReplyQuoteStanzaID("whatsapp:wa-reply-to-b"); err != nil || !foundB || stanzaB != "remote-2" {
+		t.Fatalf("projected reply B GetWhatsAppReplyQuoteStanzaID = (%q, %v, %v), want (%q, true, nil)", stanzaB, foundB, err, "remote-2")
+	}
+
 	// Verify a subsequent live WhatsApp echo carrying "whatsapp:remote-1" preserves "whatsapp:original".
 	if err := legacy.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
 		MessageID: "whatsapp:wa-reply-sent-1", ConversationID: waLegacyID,
@@ -2426,6 +2467,9 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	projPrefixed, err := legacy.GetMessageByID("whatsapp:wa-reply-prefixed-1")
 	if err != nil || projPrefixed == nil || projPrefixed.ReplyToID != "whatsapp:wa-r5-lid" {
 		t.Fatalf("projected prefixed-source reply = (%+v, %v), want ReplyToID=%q", projPrefixed, err, "whatsapp:wa-r5-lid")
+	}
+	if stanzaP, foundP, err := legacy.GetWhatsAppReplyQuoteStanzaID("whatsapp:wa-reply-prefixed-1"); err != nil || !foundP || stanzaP != "wa-r5-explicit-source" {
+		t.Fatalf("projected prefixed-source reply GetWhatsAppReplyQuoteStanzaID = (%q, %v, %v), want (%q, true, nil)", stanzaP, foundP, err, "wa-r5-explicit-source")
 	}
 	if err := legacy.StoreWhatsAppEchoAndDeliveryEvidence(&db.Message{
 		MessageID: "whatsapp:wa-reply-prefixed-1", ConversationID: waLegacyID,

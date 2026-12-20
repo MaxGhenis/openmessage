@@ -114,6 +114,7 @@ type mirroredConversation struct {
 	remoteID       string
 	deviceID       string
 	adopted        bool
+	expectedTarget *sqlite.ExpectedTarget
 }
 
 // Package-internal test hooks for deterministic concurrent-ingest/rebind tests.
@@ -140,7 +141,7 @@ func mirrorConversation(
 	if err != nil {
 		return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
-	remoteID, adoptedID, err := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID)
+	remoteID, adoptedID, initialExpected, err := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID)
 	if err != nil {
 		return mirroredConversation{}, err
 	}
@@ -167,7 +168,7 @@ func mirrorConversation(
 		if beforeMirrorAdoptionReturn != nil {
 			beforeMirrorAdoptionReturn(accountID, legacyConversationID, adoptedID)
 		}
-		recheckedRemoteID, recheckedAdoptedID, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID)
+		recheckedRemoteID, recheckedAdoptedID, recheckedExpected, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID)
 		if rerr != nil {
 			return mirroredConversation{}, rerr
 		}
@@ -179,7 +180,22 @@ func mirrorConversation(
 				sqlite.ErrConversationIdentityConflict,
 			)
 		}
-		return mirroredConversation{accountID: accountID, conversationID: adoptedID, remoteID: remoteID, deviceID: deviceID, adopted: true}, nil
+		if accountID == googleAccountID && (initialExpected == nil || !expectedTargetsMatch(initialExpected, recheckedExpected)) {
+			return mirroredConversation{}, fmt.Errorf(
+				"mirror conversation %q: adopted google v2 conversation %q peer roster changed during bootstrap: %w",
+				legacyConversationID,
+				adoptedID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+		return mirroredConversation{
+			accountID:      accountID,
+			conversationID: adoptedID,
+			remoteID:       remoteID,
+			deviceID:       deviceID,
+			adopted:        true,
+			expectedTarget: recheckedExpected,
+		}, nil
 	}
 
 	kind := sqlite.ConversationKindDirect
@@ -203,8 +219,29 @@ func mirrorConversation(
 		UpdatedAtMS:          nowMS,
 	}); err != nil {
 		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-			if racedRemoteID, racedID, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
-				return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID, adopted: true}, nil
+			if racedRemoteID, racedID, racedExpected, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
+				if accountID == googleAccountID {
+					matched, merr := legacyConversationMatchesExpectedTarget(v2, conversation, racedExpected)
+					if merr != nil {
+						return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, merr)
+					}
+					if !matched {
+						return mirroredConversation{}, fmt.Errorf(
+							"mirror conversation %q: raced google v2 conversation %q peer roster does not match initial legacy roster: %w",
+							legacyConversationID,
+							racedID,
+							sqlite.ErrConversationIdentityConflict,
+						)
+					}
+				}
+				return mirroredConversation{
+					accountID:      accountID,
+					conversationID: racedID,
+					remoteID:       racedRemoteID,
+					deviceID:       deviceID,
+					adopted:        true,
+					expectedTarget: racedExpected,
+				}, nil
 			}
 			if owner, lookupErr := v2.GetConversationByRemote(accountID, remoteID); lookupErr == nil {
 				return mirroredConversation{}, naturalKeyOwnedElsewhere(legacyConversationID, owner.ConversationID, err)
@@ -218,8 +255,29 @@ func mirrorConversation(
 		return mirroredConversation{}, fmt.Errorf("load mirrored conversation %q: %w", legacyConversationID, err)
 	}
 	if mirrored.ConversationID != legacyConversationID {
-		if racedRemoteID, racedID, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
-			return mirroredConversation{accountID: accountID, conversationID: racedID, remoteID: racedRemoteID, deviceID: deviceID, adopted: true}, nil
+		if racedRemoteID, racedID, racedExpected, rerr := mirrorNaturalKey(legacy, v2, accountID, legacyConversationID); rerr == nil && racedID != "" {
+			if accountID == googleAccountID {
+				matched, merr := legacyConversationMatchesExpectedTarget(v2, conversation, racedExpected)
+				if merr != nil {
+					return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, merr)
+				}
+				if !matched {
+					return mirroredConversation{}, fmt.Errorf(
+						"mirror conversation %q: raced google v2 conversation %q peer roster does not match initial legacy roster: %w",
+						legacyConversationID,
+						racedID,
+						sqlite.ErrConversationIdentityConflict,
+					)
+				}
+			}
+			return mirroredConversation{
+				accountID:      accountID,
+				conversationID: racedID,
+				remoteID:       racedRemoteID,
+				deviceID:       deviceID,
+				adopted:        true,
+				expectedTarget: racedExpected,
+			}, nil
 		}
 		return mirroredConversation{}, naturalKeyOwnedElsewhere(
 			legacyConversationID,
@@ -655,6 +713,44 @@ func sameStringSet(a, b []string) bool {
 	return true
 }
 
+func expectedTargetsMatch(a, b *sqlite.ExpectedTarget) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Kind == b.Kind &&
+		a.RemoteConversationID == b.RemoteConversationID &&
+		a.ExactPeers == b.ExactPeers &&
+		sameStringSet(a.PeerIdentityIDs, b.PeerIdentityIDs) &&
+		sameStringSet(a.PeerKeys, b.PeerKeys)
+}
+
+func legacyConversationMatchesExpectedTarget(
+	v2 *sqlite.Store,
+	legacyConv *db.Conversation,
+	expected *sqlite.ExpectedTarget,
+) (bool, error) {
+	if v2 == nil || legacyConv == nil || expected == nil {
+		return false, nil
+	}
+	if legacyConv.IsGroup != (expected.Kind == sqlite.ConversationKindGroup) {
+		return false, nil
+	}
+	v2Self, err := v2.ListSelfIdentities(googleAccountID)
+	if err != nil {
+		return false, err
+	}
+	selfKeys := make(map[string]struct{}, len(v2Self))
+	for _, id := range v2Self {
+		selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+	}
+	expectedPeerKeys := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
+		expectedPeerKeys[k] = struct{}{}
+	}
+	legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+	return compareLegacyPeerKeys(legacyPeerKeys, parseState, expectedPeerKeys) == googleRosterMatch, nil
+}
+
 // NewLegacyReplyAliasResolver resolves provisional Google transport request IDs
 // to their exact reconciled canonical echo IDs from the legacy store so replies
 // queued before parent echo reconciliation dispatch with the permanent quote ID
@@ -715,7 +811,7 @@ func ResolveConversationIDForRead(
 		}
 		return "", err
 	}
-	_, adoptedID, err := mirrorNaturalKeyWithOptions(legacy, v2, accountID, conversationID, true)
+	_, adoptedID, _, err := mirrorNaturalKeyWithOptions(legacy, v2, accountID, conversationID, true)
 	if err != nil {
 		return "", err
 	}
@@ -725,11 +821,12 @@ func ResolveConversationIDForRead(
 	return adoptedID, nil
 }
 
-// mirrorNaturalKey returns either (remoteID, adoptedID, nil) to adopt one
-// unambiguous same-account owner or (remoteID, "", nil) to write under
+// mirrorNaturalKey returns either (remoteID, adoptedID, expectedTarget, nil) to
+// adopt one unambiguous same-account owner (retaining the verified Google
+// ExpectedTarget snapshot) or (remoteID, "", nil, nil) to write under
 // legacyConversationID. Ambiguous or mismatched ownership fails with
 // sqlite.ErrConversationIdentityConflict.
-func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConversationID string) (string, string, error) {
+func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConversationID string) (string, string, *sqlite.ExpectedTarget, error) {
 	return mirrorNaturalKeyWithOptions(legacy, v2, accountID, legacyConversationID, false)
 }
 
@@ -738,7 +835,7 @@ func mirrorNaturalKeyWithOptions(
 	v2 *sqlite.Store,
 	accountID, legacyConversationID string,
 	allowUnavailableGoogleRoster bool,
-) (string, string, error) {
+) (string, string, *sqlite.ExpectedTarget, error) {
 	normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyConversationID)
 	keys := []migration.Placement{{AccountID: accountID, RemoteConversationID: normalized}}
 	for _, placement := range migration.ConversationPlacements(legacyConversationID) {
@@ -754,7 +851,7 @@ func mirrorNaturalKeyWithOptions(
 			continue
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
+			return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 		}
 		if owner.ConversationID != legacyConversationID {
 			if _, seen := seenOther[owner.ConversationID]; !seen {
@@ -766,13 +863,13 @@ func mirrorNaturalKeyWithOptions(
 
 	existing, err := v2.GetConversation(legacyConversationID)
 	if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
-		return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
+		return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
 	hasExisting := err == nil
 
 	displaced, derr := v2.HasDisplacedConversation(accountID, legacyConversationID)
 	if derr != nil {
-		return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
+		return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
 	}
 
 	derivedID := v2keys.DeriveID("conversation", accountID, legacyConversationID)
@@ -784,43 +881,46 @@ func mirrorNaturalKeyWithOptions(
 			owner.ConversationID == derivedID {
 			resolved, rerr := resolveLegacyConversationID(legacy, owner)
 			if rerr != nil {
-				return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, rerr)
+				return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, rerr)
 			}
 			if resolved == legacyConversationID {
 				if legacy != nil {
 					if legacyConv, lerr := legacy.GetConversation(legacyConversationID); lerr == nil {
 						if routedAcct, ok := accountForLegacyConversationMeta(legacyConversationID, legacyConv.SourcePlatform); !ok || routedAcct != accountID {
-							return "", "", naturalKeyOwnedElsewhere(
+							return "", "", nil, naturalKeyOwnedElsewhere(
 								legacyConversationID,
 								owner.ConversationID,
 								sqlite.ErrConversationIdentityConflict,
 							)
 						}
 					} else if !errors.Is(lerr, sql.ErrNoRows) {
-						return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, lerr)
+						return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, lerr)
 					}
 				}
+				var expected *sqlite.ExpectedTarget
 				if accountID == googleAccountID {
-					rosterStatus, expected, gerr := checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
+					var rosterStatus googleRosterStatus
+					var gerr error
+					rosterStatus, expected, gerr = checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
 					if gerr != nil {
-						return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, gerr)
+						return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, gerr)
 					}
 					allowTemporaryUnavailable := allowUnavailableGoogleRoster &&
 						rosterStatus == googleRosterUnavailable &&
 						expected != nil &&
 						len(expected.PeerIdentityIDs) > 0
 					if rosterStatus != googleRosterMatch && !allowTemporaryUnavailable {
-						return "", "", naturalKeyOwnedElsewhere(
+						return "", "", nil, naturalKeyOwnedElsewhere(
 							legacyConversationID,
 							owner.ConversationID,
 							sqlite.ErrConversationIdentityConflict,
 						)
 					}
 				}
-				return owner.RemoteConversationID, owner.ConversationID, nil
+				return owner.RemoteConversationID, owner.ConversationID, expected, nil
 			}
 		}
-		return "", "", naturalKeyOwnedElsewhere(
+		return "", "", nil, naturalKeyOwnedElsewhere(
 			legacyConversationID,
 			owner.ConversationID,
 			sqlite.ErrConversationIdentityConflict,
@@ -829,25 +929,25 @@ func mirrorNaturalKeyWithOptions(
 
 	if !hasExisting {
 		if displaced {
-			return "", "", fmt.Errorf(
+			return "", "", nil, fmt.Errorf(
 				"mirror conversation %q: remote binding was displaced: %w",
 				legacyConversationID,
 				sqlite.ErrConversationIdentityConflict,
 			)
 		}
 		if derivedRow, derr := v2.GetConversation(derivedID); derr == nil && derivedRow.ConversationID != legacyConversationID {
-			return "", "", naturalKeyOwnedElsewhere(
+			return "", "", nil, naturalKeyOwnedElsewhere(
 				legacyConversationID,
 				derivedRow.ConversationID,
 				sqlite.ErrConversationIdentityConflict,
 			)
 		} else if derr != nil && !errors.Is(derr, sqlite.ErrNotFound) {
-			return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
+			return "", "", nil, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, derr)
 		}
-		return normalized, "", nil
+		return normalized, "", nil, nil
 	}
 	if displaced {
-		return "", "", fmt.Errorf(
+		return "", "", nil, fmt.Errorf(
 			"mirror conversation %q: v2 conversation %q binding was displaced: %w",
 			legacyConversationID,
 			existing.ConversationID,
@@ -856,11 +956,11 @@ func mirrorNaturalKeyWithOptions(
 	}
 	switch {
 	case existing.AccountID == accountID && existing.RemoteConversationID == normalized:
-		return normalized, "", nil
+		return normalized, "", nil, nil
 	case existing.AccountID == accountID && existing.RemoteConversationID == legacyConversationID:
-		return legacyConversationID, "", nil
+		return legacyConversationID, "", nil, nil
 	default:
-		return "", "", fmt.Errorf(
+		return "", "", nil, fmt.Errorf(
 			"mirror conversation %q: v2 conversation %q is keyed by (%q, %q): %w",
 			legacyConversationID,
 			existing.ConversationID,

@@ -1288,3 +1288,88 @@ func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
 		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
 	}
 }
+
+func TestTransformPreservesWhatsAppReplyQuoteStanzaAfterParentDeleteAndPreUpgradeDB(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+	const convID = "whatsapp:15551234567@s.whatsapp.net"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "whatsapp",
+	}))
+	for _, m := range []*legacydb.Message{
+		{
+			MessageID: "whatsapp:original", ConversationID: convID,
+			Body: "parent A", TimestampMS: fixtureBaseMS + 1_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
+		},
+		{
+			MessageID: "whatsapp:remote-1", ConversationID: convID,
+			Body: "colliding parent B", TimestampMS: fixtureBaseMS + 2_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+		},
+	} {
+		mustNoError(t, store.UpsertMessage(m))
+	}
+	mustNoError(t, store.StoreWhatsAppEchoAndDeliveryEvidence(&legacydb.Message{
+		MessageID: "whatsapp:wa-reply-to-b", ConversationID: convID,
+		Body: "reply to colliding parent B", TimestampMS: fixtureBaseMS + 3_000,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "wa-reply-to-b",
+	}))
+	gotReply, err := store.GetMessageByID("whatsapp:wa-reply-to-b")
+	mustNoError(t, err)
+	if gotReply == nil || gotReply.ReplyToID != "whatsapp:remote-1" {
+		t.Fatalf("legacy reply_to_id = %+v, want whatsapp:remote-1", gotReply)
+	}
+	// Delete parent B before migration: only whatsapp_reply_quote_stanzas retains
+	// the authoritative wire stanza "remote-2".
+	mustNoError(t, store.DeleteMessageByID("whatsapp:remote-1"))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	target := openReadOnlyTestDB(t, staged)
+	replyMsgID := v2keys.DeriveID("message", "whatsapp-primary", convID+"\x1fwa-reply-to-b")
+	var replyTo sql.NullString
+	mustNoError(t, target.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, replyMsgID).Scan(&replyTo))
+	if !replyTo.Valid || replyTo.String != "remote-2" {
+		t.Fatalf("migrated reply_to_remote_id = %+v, want %q (not colliding remote-1)", replyTo, "remote-2")
+	}
+
+	// Pre-upgrade legacy DB lacking whatsapp_reply_quote_stanzas must still migrate cleanly.
+	legacyDB, err := sql.Open("sqlite", sourcePath)
+	mustNoError(t, err)
+	_, err = legacyDB.Exec(`DROP TABLE whatsapp_reply_quote_stanzas`)
+	mustNoError(t, err)
+	mustNoError(t, legacyDB.Close())
+
+	stagedLegacy := filepath.Join(root, "legacy.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   stagedLegacy,
+		TempBlobPath:    filepath.Join(root, "legacy-blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical-legacy"),
+		TargetStorePath: filepath.Join(root, "canonical-legacy", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+	legacyTarget := openReadOnlyTestDB(t, stagedLegacy)
+	var legacyReplyTo sql.NullString
+	mustNoError(t, legacyTarget.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, replyMsgID).Scan(&legacyReplyTo))
+	if !legacyReplyTo.Valid || legacyReplyTo.String != "remote-1" {
+		t.Fatalf("pre-upgrade migrated reply_to_remote_id = %+v, want fallback %q", legacyReplyTo, "remote-1")
+	}
+}

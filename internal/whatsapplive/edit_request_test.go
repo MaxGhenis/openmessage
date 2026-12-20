@@ -2,6 +2,7 @@ package whatsapplive
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -206,7 +207,8 @@ func TestLegacyEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 }
 
 func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) {
-	store, err := db.New(filepath.Join(t.TempDir(), "wa-edit-reply.db"))
+	dbPath := filepath.Join(t.TempDir(), "wa-edit-reply.db")
+	store, err := db.New(dbPath)
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
 	}
@@ -332,4 +334,44 @@ func TestResolveWhatsAppReplyStanzaIDForProjectedAndEchoedReplies(t *testing.T) 
 			}
 		})
 	}
+
+	const mergedConvoID = "whatsapp:15550005555@s.whatsapp.net"
+	if err := store.MergeConversationIDs(convoID, mergedConvoID); err != nil {
+		t.Fatalf("MergeConversationIDs(): %v", err)
+	}
+	t.Run("merged conversation preserves colliding parent B quote stanza", func(t *testing.T) {
+		gotMessage = nil
+		if _, err := b.EditMessage(mergedConvoID, "whatsapp:reply-to-colliding-b", "edited after merge"); err != nil {
+			t.Fatalf("EditMessage(after merge): %v", err)
+		}
+		pm := gotMessage.GetEditedMessage().GetMessage().GetProtocolMessage()
+		if pm == nil || pm.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT {
+			t.Fatalf("unexpected edit protocol message: %+v", gotMessage)
+		}
+		if gotStanza := pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID(); gotStanza != "remote-2" {
+			t.Fatalf("EditMessage(after merge) outgoing StanzaID = %q, want %q", gotStanza, "remote-2")
+		}
+	})
+
+	t.Run("stanza lookup failure propagates error instead of falling back to reply_to_id", func(t *testing.T) {
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		if _, err := rawDB.Exec(`DROP TABLE whatsapp_reply_quote_stanzas`); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("DROP TABLE whatsapp_reply_quote_stanzas: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("rawDB.Close(): %v", err)
+		}
+
+		gotMessage = nil
+		if _, err := b.EditMessage(mergedConvoID, "whatsapp:reply-to-colliding-b", "edited with stanza lookup error"); err == nil {
+			t.Fatalf("EditMessage(dropped stanza table) succeeded (sent=%+v), want lookup error", gotMessage)
+		}
+		if gotMessage != nil {
+			t.Fatalf("EditMessage(dropped stanza table) dispatched wire edit %+v, want no send on lookup failure", gotMessage)
+		}
+	})
 }

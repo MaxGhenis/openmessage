@@ -468,13 +468,17 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 		return nil, fmt.Errorf("%s store is unavailable", params.Platform)
 	}
 
-	target, err := s.GetMessageByID(targetMessageID)
+	loadTarget := s.GetMessageByID
+	if params.Platform == "whatsapp" {
+		loadTarget = s.getMessageWithReplyQuoteStanzaByID
+	}
+	target, err := loadTarget(targetMessageID)
 	if err != nil {
 		return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
 	}
 	prefix := params.Platform + ":"
 	if target == nil && !strings.HasPrefix(targetMessageID, prefix) {
-		target, err = s.GetMessageByID(prefix + targetMessageID)
+		target, err = loadTarget(prefix + targetMessageID)
 		if err != nil {
 			return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
 		}
@@ -1029,6 +1033,42 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 		}
 		return nil, err
 	}
+	return m, nil
+}
+
+// getMessageWithReplyQuoteStanzaByID loads a message and its authoritative
+// WhatsApp reply quote stanza in a single read transaction so concurrent
+// conversation merges or deletes cannot split the two reads, and stanza lookup
+// errors propagate instead of falling back to reply_to_id.
+func (s *Store) getMessageWithReplyQuoteStanzaByID(messageID string) (*Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRow(`
+		SELECT `+messageColumns+`
+		FROM messages WHERE message_id = ?
+	`, messageID)
+	m, err := scanMessageRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var stanzaID string
+	err = tx.QueryRow(`
+		SELECT stanza_id
+		FROM whatsapp_reply_quote_stanzas
+		WHERE message_id = ?
+		LIMIT 1
+	`, m.MessageID).Scan(&stanzaID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", m.MessageID, err)
+	}
+	m.ReplyQuoteStanzaID = strings.TrimSpace(stanzaID)
 	return m, nil
 }
 
@@ -1755,26 +1795,26 @@ func upsertWhatsAppReplyQuoteStanzaTx(tx *sql.Tx, conversationID, messageID, sta
 }
 
 // GetWhatsAppReplyQuoteStanzaID returns the authoritative wire quote stanza ID
-// stored independently of the local reply_to_id navigation link, or "" when no
-// separate stanza record exists (such as pre-upgrade legacy rows).
-func (s *Store) GetWhatsAppReplyQuoteStanzaID(conversationID, messageID string) (string, error) {
-	if s == nil || s.db == nil || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(messageID) == "" {
-		return "", nil
+// stored independently of the local reply_to_id navigation link, keyed directly
+// by message_id so concurrent conversation merges cannot cause false misses.
+// found is false only when no separate stanza record exists (e.g. pre-upgrade rows).
+func (s *Store) GetWhatsAppReplyQuoteStanzaID(messageID string) (stanzaID string, found bool, err error) {
+	if s == nil || s.db == nil || strings.TrimSpace(messageID) == "" {
+		return "", false, nil
 	}
-	var stanzaID string
-	err := s.db.QueryRow(`
+	err = s.db.QueryRow(`
 		SELECT stanza_id
 		FROM whatsapp_reply_quote_stanzas
-		WHERE message_id = ? AND conversation_id = ?
+		WHERE message_id = ?
 		LIMIT 1
-	`, messageID, conversationID).Scan(&stanzaID)
+	`, messageID).Scan(&stanzaID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", false, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", messageID, err)
+		return "", false, fmt.Errorf("lookup whatsapp reply quote stanza for %q: %w", messageID, err)
 	}
-	return strings.TrimSpace(stanzaID), nil
+	return strings.TrimSpace(stanzaID), true, nil
 }
 
 func resolveWhatsAppReplyToIDTx(tx *sql.Tx, conversationID, messageID, candidateReplyID, stanzaID string) (string, error) {

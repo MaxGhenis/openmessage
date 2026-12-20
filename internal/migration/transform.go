@@ -769,7 +769,13 @@ func writeHistory(
 		}
 		var replyTo *string
 		if strings.TrimSpace(legacy.ReplyToID) != "" {
-			value := remoteByLegacyID[legacy.ReplyToID]
+			var value string
+			if conversation.Account.Platform == "whatsapp" {
+				value = strings.TrimSpace(dataset.whatsappReplyQuoteStanzas[legacy.ID])
+			}
+			if value == "" {
+				value = remoteByLegacyID[legacy.ReplyToID]
+			}
 			if value == "" {
 				value = stripPlatformPrefix(legacy.ReplyToID)
 			}

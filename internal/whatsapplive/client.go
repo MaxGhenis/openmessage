@@ -2376,7 +2376,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			return id, id != ""
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
-			replyToID := b.resolveWhatsAppReplyStanzaID(target.ConversationID, target.MessageID, target.ReplyToID)
+			replyToID := resolveWhatsAppEditReplyStanzaID(target)
 			_, err := b.sendEditRequest(target.ConversationID, remoteID, replyToID, body, "", false)
 			return err
 		},
@@ -6973,17 +6973,22 @@ func optionalProtoString(value string) *string {
 	return proto.String(value)
 }
 
-// resolveWhatsAppReplyStanzaID returns the authoritative WhatsApp wire quote
-// stanza ID for messageID. Post-upgrade projected and echoed replies persist
-// their exact wire stanza ID independently of local reply_to_id navigation links;
-// pre-upgrade rows fall back directly to stripping "whatsapp:" from reply_to_id.
-func (b *Bridge) resolveWhatsAppReplyStanzaID(conversationID, messageID, replyToID string) string {
-	if b != nil && b.store != nil && strings.TrimSpace(messageID) != "" {
-		if stanzaID, err := b.store.GetWhatsAppReplyQuoteStanzaID(conversationID, messageID); err == nil && stanzaID != "" {
-			return stanzaID
-		}
+// resolveWhatsAppEditReplyStanzaID returns the authoritative WhatsApp wire
+// quote stanza ID atomically loaded with target by EditPlatformMessage.
+// Historical fallback to target.ReplyToID is used only when no separate stanza
+// record existed in whatsapp_reply_quote_stanzas (pre-upgrade rows).
+func resolveWhatsAppEditReplyStanzaID(target *db.Message) string {
+	if target == nil {
+		return ""
 	}
-	return strings.TrimPrefix(strings.TrimSpace(replyToID), "whatsapp:")
+	replyToID := strings.TrimSpace(target.ReplyToID)
+	if replyToID == "" {
+		return ""
+	}
+	if stanzaID := strings.TrimPrefix(strings.TrimSpace(target.ReplyQuoteStanzaID), "whatsapp:"); stanzaID != "" {
+		return stanzaID
+	}
+	return strings.TrimPrefix(replyToID, "whatsapp:")
 }
 
 func outgoingReplyContext(replyToID string) *waE2E.ContextInfo {

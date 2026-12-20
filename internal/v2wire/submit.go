@@ -258,6 +258,14 @@ func verifyAdoptedSendTarget(legacy *db.Store, v2 *sqlite.Store, mirrored mirror
 			sqlite.ErrConversationIdentityConflict,
 		)
 	}
+	if mirrored.expectedTarget != nil && !expectedTargetsMatch(mirrored.expectedTarget, expected) {
+		return nil, fmt.Errorf(
+			"mirror conversation %q: adopted google v2 conversation %q peer roster changed during submission: %w",
+			legacyConversationID,
+			mirrored.conversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
+	}
 	return expected, nil
 }
 
