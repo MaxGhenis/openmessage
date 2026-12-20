@@ -1891,30 +1891,9 @@ func (w *Worker) resolveReactionTarget(
 	}
 	targetRemoteID := strings.TrimSpace(reaction.TargetRemoteMessageID)
 	resolveSignalOutgoingTarget := func(ts int64, tsStr, targetAuthor string, requireKnownOwner bool) (sqlite.Message, bool, error) {
-		authorCandidates := []string{}
-		targetAuthorIsSelf := false
-		if targetAuthor != "" {
-			authorCandidates = append(authorCandidates, targetAuthor)
-			if w.store != nil {
-				if key, kerr := v2keys.IdentityKey(accountID, "signal", targetAuthor); kerr == nil {
-					if ident, ierr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical); ierr == nil {
-						targetAuthorIsSelf = ident.IsSelf
-						var meta struct {
-							SignalAliases []string `json:"signal_aliases"`
-						}
-						if json.Unmarshal([]byte(ident.MetadataJSON), &meta) == nil {
-							for _, alias := range meta.SignalAliases {
-								alias = strings.TrimSpace(alias)
-								if alias != "" && !signallive.AddressesMatch(alias, targetAuthor) {
-									authorCandidates = append(authorCandidates, alias)
-								}
-							}
-						}
-					} else if !errors.Is(ierr, sqlite.ErrNotFound) {
-						return sqlite.Message{}, false, ierr
-					}
-				}
-			}
+		authorCandidates, targetAuthorIsSelf, aErr := w.signalSenderAliases(accountID, targetAuthor)
+		if aErr != nil {
+			return sqlite.Message{}, false, aErr
 		}
 		for _, candidateAuthor := range authorCandidates {
 			expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, candidateAuthor, ts)
@@ -2419,6 +2398,36 @@ func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (b
 	return identity.IsSelf, nil
 }
 
+func (w *Worker) signalSenderAliases(accountID, senderRaw string) ([]string, bool, error) {
+	sender := strings.TrimSpace(senderRaw)
+	if sender == "" {
+		return nil, false, nil
+	}
+	candidates := []string{sender}
+	isSelf := false
+	if w.store != nil {
+		if key, kerr := v2keys.IdentityKey(accountID, "signal", sender); kerr == nil {
+			if ident, ierr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical); ierr == nil {
+				isSelf = ident.IsSelf
+				var meta struct {
+					SignalAliases []string `json:"signal_aliases"`
+				}
+				if json.Unmarshal([]byte(ident.MetadataJSON), &meta) == nil {
+					for _, alias := range meta.SignalAliases {
+						alias = strings.TrimSpace(alias)
+						if alias != "" && !signallive.AddressesMatch(alias, sender) {
+							candidates = append(candidates, alias)
+						}
+					}
+				}
+			} else if !errors.Is(ierr, sqlite.ErrNotFound) {
+				return nil, false, ierr
+			}
+		}
+	}
+	return candidates, isSelf, nil
+}
+
 func (w *Worker) signalOutgoingRemoteID(
 	ctx context.Context,
 	accountID string,
@@ -2442,17 +2451,37 @@ func (w *Worker) signalOutgoingRemoteID(
 	fallbackOccupiedByOther := false
 	if sender != "" {
 		expectedFallbackID = remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
-		if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, expectedFallbackID); ferr == nil {
-			owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, sender)
-			if oerr != nil {
-				return "", nil, oerr
+		senderCandidates, _, aliasErr := w.signalSenderAliases(accountID, sender)
+		if aliasErr != nil {
+			return "", nil, aliasErr
+		}
+		var ownedFallbacks []sqlite.Message
+		seenFallback := map[string]bool{}
+		for _, candidate := range senderCandidates {
+			candidateFallbackID := remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, candidate, timestamp)
+			if seenFallback[candidateFallbackID] {
+				continue
 			}
-			if owned {
-				return fallback.RemoteMessageID, &fallback, nil
+			seenFallback[candidateFallbackID] = true
+			if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, candidateFallbackID); ferr == nil {
+				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, sender)
+				if oerr != nil {
+					return "", nil, oerr
+				}
+				if fallback.Direction == sqlite.MessageDirectionOutgoing && owned {
+					ownedFallbacks = append(ownedFallbacks, fallback)
+				} else if candidateFallbackID == expectedFallbackID {
+					fallbackOccupiedByOther = true
+				}
+			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+				return "", nil, ferr
 			}
-			fallbackOccupiedByOther = true
-		} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-			return "", nil, ferr
+		}
+		if len(ownedFallbacks) == 1 {
+			return ownedFallbacks[0].RemoteMessageID, &ownedFallbacks[0], nil
+		}
+		if len(ownedFallbacks) > 1 {
+			return "", nil, fmt.Errorf("ambiguous signal outgoing fallback rows for %s at %d", sender, timestamp)
 		}
 	}
 	displacedNumeric := false

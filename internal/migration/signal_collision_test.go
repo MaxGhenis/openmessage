@@ -731,7 +731,7 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		MessageID: "signal:1700000099000", ConversationID: thread, SenderName: "Me", SenderNumber: me,
 		Body: "desktop edited migrated", TimestampMS: mmTS + 4000, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: "1700000099000",
-	}, me, []string{me}, true, "", "", "", "", "", 0, true)
+	}, me, []string{me}, true, "", "", "", "", "", 0, mmTS+4500)
 	mustNoError(t, err)
 	// An ambiguous unified_contacts row containing multiple Signal phones and
 	// multiple Signal ACIs must NOT produce cross-product signal_aliases metadata.

@@ -1803,5 +1803,63 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotSurv, err := store.GetMessageByID(oldBodyHashedID); err != nil || gotSurv == nil || gotSurv.ReplyToID != aciFallbackID {
 			t.Fatalf("surviving pre-v0.2.9 row did not receive deferred quote repair: %+v, %v; want %q", gotSurv, err, aciFallbackID)
 		}
+
+		// A separate reply quoting a surviving pre-v0.2.9 body-hashed message
+		// (whose Desktop duplicate was skipped without a quote of its own) must
+		// resolve to the surviving legacy row in both import orders and across
+		// incremental rescans.
+		const tLegacyParent = ts + 90_000
+		legacyParentID := "signal:000000000000000000000000000000000000000b"
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: legacyParentID, ConversationID: thread, SenderNumber: taylor,
+			Body: "legacy parent body", TimestampMS: tLegacyParent,
+			Status: "received", SourcePlatform: "signal", SourceID: "000000000000000000000000000000000000000b",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Order 1: reply appears BEFORE the skipped parent in the same batch.
+		support7 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tLegacyParent + 2_000},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "reply-before-legacy", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "reply before skipped parent", SentAt: tLegacyParent + 1_000, ReceivedAt: tLegacyParent + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tLegacyParent, taylor),
+				},
+				{
+					ID: "skipped-legacy-parent", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "legacy parent body", SentAt: tLegacyParent, ReceivedAt: tLegacyParent,
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support7, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("legacy parent quote ImportFromDB = %+v, %v", res, err)
+		}
+		repBeforeID, _ := signalDesktopMessageIDs(thread, taylor, tLegacyParent+1_000, "", false)
+		if gotRep, err := store.GetMessageByID(repBeforeID); err != nil || gotRep == nil || gotRep.ReplyToID != legacyParentID {
+			t.Fatalf("reply before skipped legacy parent ReplyToID = %+v, %v; want %q", gotRep, err, legacyParentID)
+		}
+		// Order 2: incremental rescan containing only a later reply (parent not in batch).
+		support8 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tLegacyParent + 3_000},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "reply-incremental", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "incremental reply to legacy parent", SentAt: tLegacyParent + 2_000, ReceivedAt: tLegacyParent + 2_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tLegacyParent, taylor),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support8, MyAddress: me, SinceMS: tLegacyParent + 1_500}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("incremental legacy parent quote ImportFromDB = %+v, %v", res, err)
+		}
+		repIncID, _ := signalDesktopMessageIDs(thread, taylor, tLegacyParent+2_000, "", false)
+		if gotInc, err := store.GetMessageByID(repIncID); err != nil || gotInc == nil || gotInc.ReplyToID != legacyParentID {
+			t.Fatalf("incremental reply to legacy parent ReplyToID = %+v, %v; want %q", gotInc, err, legacyParentID)
+		}
 	})
 }

@@ -35,7 +35,7 @@ const signalDuplicateRanks = `
 	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
 		PARTITION BY conversation_id, sender_number, timestamp_ms
-		ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		ORDER BY (edited != 0 OR EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id)) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
 
 func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int64) bool {
@@ -185,7 +185,18 @@ func (s *Store) dedupeSignalMessages() error {
 			)`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`
+		UPDATE signal_nearby_reaction_targets
+		SET message_id = copy.kept_id
+		FROM (` + signalDuplicateRanks + `) AS copy
+		WHERE copy.rn > 1
+			AND signal_nearby_reaction_targets.message_id = copy.message_id`); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -211,15 +222,23 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 // SignalDuplicateSurvivor returns the surviving (message_id, source_id) that
 // would outrank m in dedupeSignalMessages, or ("", "", nil) if m would survive.
 func (s *Store) SignalDuplicateSurvivor(m *Message) (string, string, error) {
+	return s.SignalDuplicateSurvivorWithEdited(m, false)
+}
+
+// SignalDuplicateSurvivorWithEdited is SignalDuplicateSurvivor taking into
+// account whether m carries Signal Desktop edit provenance (stored in
+// signal_desktop_edited rather than messages.edited).
+func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool) (string, string, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
 		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
 		return "", "", nil
 	}
 	editedInt := 0
-	if m.Edited {
+	if m.Edited || desktopEdited {
 		editedInt = 1
 	}
+	const editedRankExpr = `(edited != 0 OR EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id))`
 	var survivorID, survivorSourceID string
 	err := s.db.QueryRow(`
 		SELECT message_id, source_id FROM messages
@@ -227,13 +246,13 @@ func (s *Store) SignalDuplicateSurvivor(m *Message) (string, string, error) {
 			AND message_id NOT LIKE 'signal:missing-edit:%'
 			AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 			AND message_id != ?
-			AND ((edited != 0) > ?
-				OR ((edited != 0) = ?
+			AND (`+editedRankExpr+` > ?
+				OR (`+editedRankExpr+` = ?
 					AND (length(reactions) > length(?)
 						OR (length(reactions) = length(?)
 							AND (length(body) > length(?)
 								OR (length(body) = length(?) AND message_id < ?))))))
-		ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		ORDER BY `+editedRankExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		LIMIT 1`,
 		m.ConversationID, m.SenderNumber, m.TimestampMS,
 		m.MessageID,

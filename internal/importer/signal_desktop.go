@@ -119,8 +119,8 @@ type signalDesktopMessageRow struct {
 	AttachmentEncrypted int64  `json:"attachment_encrypted"` // 1 when Desktop encrypted the file on disk (localKey set)
 	FileName            string `json:"file_name"`
 	Caption             string `json:"caption"`
-	MentionsMe          int64  `json:"mentions_me"`    // 0 or 1; 0 once the message is edited
-	DesktopEdited       int64  `json:"desktop_edited"` // 1 when editMessageTimestamp > 0 in Desktop
+	MentionsMe          int64  `json:"mentions_me"`     // 0 or 1; 0 once the message is edited
+	DesktopEditTS       int64  `json:"desktop_edit_ts"` // editMessageTimestamp when edited in Desktop, else 0
 }
 
 type signalDesktopIdentity struct {
@@ -283,10 +283,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	textBefore := map[string]string{}   // existing message ID -> its text before this import
-	replyBefore := map[string]string{}  // existing message ID -> its reply_to_id before this import
-	insertedIDs := map[string]bool{}    // message IDs newly inserted during this import batch
-	genuineSentIDs := map[string]bool{} // message IDs belonging to genuine (SentAt > 0) sends in this batch
+	textBefore := map[string]string{}        // existing message ID -> its text before this import
+	replyBefore := map[string]string{}       // existing message ID -> its reply_to_id before this import
+	insertedIDs := map[string]bool{}         // message IDs newly inserted during this import batch
+	genuineSentIDs := map[string]bool{}      // message IDs belonging to genuine (SentAt > 0) sends in this batch
+	skippedToSurvivor := map[string]string{} // skipped deterministic ID -> surviving pre-v0.2.9 ID in this batch
 	// Pre-scan the batch so genuine sends claim their primary IDs regardless of
 	// row ordering relative to colliding received-only rows at the same timestamp.
 	for _, row := range exported.Messages {
@@ -525,16 +526,17 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		desktopReactions := msg.Reactions
-		desktopEdited := row.DesktopEdited != 0
+		desktopEditTS := row.DesktopEditTS
 		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
-			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivor(msg)
+			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivorWithEdited(msg, desktopEditTS > 0)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
 			}
 			if survivorID != "" {
 				result.MessagesDuplicate++
+				skippedToSurvivor[msg.MessageID] = survivorID
 				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
 					if !insertedIDs[survivorID] {
 						if _, seen := replyBefore[survivorID]; !seen {
@@ -553,7 +555,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			result.MessagesImported++
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -578,7 +580,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				}
 			}
 			var err error
-			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEdited)
+			upsertRes, err = store.UpsertSignalDesktopMessage(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -623,7 +625,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// valid links or concurrent live updates to other columns.
 	myAddress := strings.TrimSpace(s.MyAddress)
 	for _, pending := range deferredReplies {
-		replyToID := signalDesktopReplyToID(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, myAddress)
+		replyToID := signalDesktopReplyToID(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, myAddress, skippedToSurvivor)
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
@@ -1192,7 +1194,7 @@ func signalDesktopSameAccount(a, b string, byServiceID, byE164 map[string]signal
 // quotes, or "" if no matching target is stored yet. Callers defer unresolved
 // replies until the rest of the batch is imported so speculative IDs never bind
 // to later received-only or cross-account rows.
-func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) string {
+func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string, skippedToSurvivor map[string]string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
 		return ""
@@ -1254,6 +1256,13 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		}
 		ids = append(ids, id, received)
 		ids = append(ids, altReceivedIDs...)
+	}
+	if len(skippedToSurvivor) > 0 {
+		for _, cand := range append([]string(nil), ids...) {
+			if surv := strings.TrimSpace(skippedToSurvivor[cand]); surv != "" {
+				ids = append(ids, surv)
+			}
+		}
 	}
 	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
 	if err != nil {

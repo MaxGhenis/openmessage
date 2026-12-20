@@ -3150,122 +3150,136 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
 
-	existingMsg, exactMatch := b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
-	messageID := localOutgoingMessageID(conversationID, timestamp, body)
-	sourceID := strings.TrimPrefix(messageID, "signal:")
-	if existingMsg == nil && timestamp > 0 {
-		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
-		sourceID = strconv.FormatInt(timestamp, 10)
-		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
-			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccountAtCapture(occupied, account)) {
-			fallbackHash := signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
-			sourceID = strconv.FormatInt(timestamp, 10) + ":" + fallbackHash
-			messageID = "signal:" + sourceID
+	var existingMsg *db.Message
+	var existing *db.Conversation
+	for attempt := 0; attempt < 2; attempt++ {
+		var exactMatch bool
+		existingMsg, exactMatch = b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
+		messageID := localOutgoingMessageID(conversationID, timestamp, body)
+		sourceID := strings.TrimPrefix(messageID, "signal:")
+		if existingMsg == nil && timestamp > 0 {
+			messageID = "signal:" + strconv.FormatInt(timestamp, 10)
+			sourceID = strconv.FormatInt(timestamp, 10)
+			if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
+				(occupied.ConversationID != conversationID ||
+					strings.HasPrefix(strings.TrimSpace(occupied.SourceID), "received:") ||
+					!b.signalMessageOwnedByAccountAtCapture(occupied, account)) {
+				fallbackHash := signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
+				sourceID = strconv.FormatInt(timestamp, 10) + ":" + fallbackHash
+				messageID = "signal:" + sourceID
+			}
 		}
-	}
-	messageTimestamp := timestamp
-	replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
-	if existingMsg != nil {
-		messageID = existingMsg.MessageID
-		sourceID = firstNonEmpty(strings.TrimSpace(existingMsg.SourceID), strings.TrimPrefix(messageID, "signal:"))
-		if existingMsg.TimestampMS > 0 {
-			messageTimestamp = existingMsg.TimestampMS
+		messageTimestamp := timestamp
+		replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
+		if existingMsg != nil {
+			messageID = existingMsg.MessageID
+			sourceID = firstNonEmpty(strings.TrimSpace(existingMsg.SourceID), strings.TrimPrefix(messageID, "signal:"))
+			if existingMsg.TimestampMS > 0 {
+				messageTimestamp = existingMsg.TimestampMS
+			}
+			if exactMatch {
+				// Deterministic matches keep any valid existing link, and can repair an
+				// initially empty or dangling link once the quoted target has arrived.
+				if existingReply := strings.TrimSpace(existingMsg.ReplyToID); existingReply != "" {
+					if valid, err := b.store.HasValidSignalReplyTarget(conversationID, messageID, existingReply); err == nil && valid {
+						replyToID = existingReply
+					}
+				}
+			} else {
+				// The match can be a guess by text, so the quote may be another send's.
+				replyToID = existingMsg.ReplyToID
+			}
 		}
-		if exactMatch {
-			// Deterministic matches keep any valid existing link, and can repair an
-			// initially empty or dangling link once the quoted target has arrived.
-			if existingReply := strings.TrimSpace(existingMsg.ReplyToID); existingReply != "" {
-				if valid, err := b.store.HasValidSignalReplyTarget(conversationID, messageID, existingReply); err == nil && valid {
-					replyToID = existingReply
+		if replyToID == messageID {
+			replyToID = ""
+		}
+
+		if attempt == 0 {
+			existing, _ = b.store.GetConversation(conversationID)
+			convo := &db.Conversation{
+				ConversationID: conversationID,
+				Name:           target,
+				IsGroup:        groupID != "",
+				LastMessageTS:  maxInt64(messageTimestamp, timestamp),
+				UnreadCount:    0,
+				SourcePlatform: "signal",
+				Participants:   "[]",
+			}
+			if existing != nil {
+				*convo = *existing
+				convo.LastMessageTS = maxInt64(existing.LastMessageTS, maxInt64(messageTimestamp, timestamp))
+				convo.IsGroup = groupID != ""
+				convo.SourcePlatform = "signal"
+			}
+			if convo.IsGroup {
+				if groupTitle != "" {
+					convo.Name = groupTitle
+				} else if convo.Name == "" {
+					convo.Name = "Signal Group"
+				}
+			} else {
+				if convo.Name == "" {
+					convo.Name = target
+				}
+				if participants, err := marshalParticipants([]participantJSON{{
+					Name:   firstNonEmpty(convo.Name, target),
+					Number: target,
+				}}); err == nil {
+					convo.Participants = participants
 				}
 			}
-		} else {
-			// The match can be a guess by text, so the quote may be another send's.
-			replyToID = existingMsg.ReplyToID
+			if err := b.store.UpsertConversationDelta(convo, 0); err != nil {
+				return err
+			}
 		}
-	}
-	if replyToID == messageID {
-		replyToID = ""
-	}
 
-	existing, _ := b.store.GetConversation(conversationID)
-	convo := &db.Conversation{
-		ConversationID: conversationID,
-		Name:           target,
-		IsGroup:        groupID != "",
-		LastMessageTS:  maxInt64(messageTimestamp, timestamp),
-		UnreadCount:    0,
-		SourcePlatform: "signal",
-		Participants:   "[]",
-	}
-	if existing != nil {
-		*convo = *existing
-		convo.LastMessageTS = maxInt64(existing.LastMessageTS, maxInt64(messageTimestamp, timestamp))
-		convo.IsGroup = groupID != ""
-		convo.SourcePlatform = "signal"
-	}
-	if convo.IsGroup {
-		if groupTitle != "" {
-			convo.Name = groupTitle
-		} else if convo.Name == "" {
-			convo.Name = "Signal Group"
+		senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
+		msg := &db.Message{
+			MessageID:      messageID,
+			ConversationID: conversationID,
+			SenderName:     senderName,
+			SenderNumber:   account,
+			Body:           body,
+			TimestampMS:    messageTimestamp,
+			Status:         "sent",
+			IsFromMe:       true,
+			ReplyToID:      replyToID,
+			SourcePlatform: "signal",
+			SourceID:       sourceID,
 		}
-	} else {
-		if convo.Name == "" {
-			convo.Name = target
+		b.setSignalAttachment(msg, existingMsg, sent.Attachments)
+		placeholderID := ""
+		if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
+			placeholderID = placeholder.MessageID
 		}
-		if participants, err := marshalParticipants([]participantJSON{{
-			Name:   firstNonEmpty(convo.Name, target),
-			Number: target,
-		}}); err == nil {
-			convo.Participants = participants
+		// An unedited sentMessage replay carries only the original send text, never
+		// a later Desktop edit. When matching an existing numeric, composite, or
+		// Desktop-edited outgoing row that already holds non-placeholder text and
+		// no live placeholder edit is being merged, keep the existing text instead
+		// of overwriting it with the replay.
+		if existingMsg != nil && placeholderID == "" {
+			_, isNum := signalTimestampID(existingMsg.SourceID)
+			_, _, isFB := signalFallbackTimestamp(existingMsg.SourceID)
+			desktopEdited, _ := b.store.IsSignalDesktopEdited(existingMsg.MessageID)
+			if (isNum || isFB || desktopEdited) &&
+				strings.TrimSpace(existingMsg.Body) != "" &&
+				!bridge.IsReadReceiptPlaceholderBody(existingMsg.Body) {
+				msg.Body = existingMsg.Body
+			}
 		}
-	}
-	if err := b.store.UpsertConversationDelta(convo, 0); err != nil {
-		return err
-	}
-
-	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
-	msg := &db.Message{
-		MessageID:      messageID,
-		ConversationID: conversationID,
-		SenderName:     senderName,
-		SenderNumber:   account,
-		Body:           body,
-		TimestampMS:    messageTimestamp,
-		Status:         "sent",
-		IsFromMe:       true,
-		ReplyToID:      replyToID,
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
-	}
-	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
-	placeholderID := ""
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		placeholderID = placeholder.MessageID
-	}
-	// An unedited sentMessage replay carries only the original send text, never
-	// a later Desktop edit. When matching an existing numeric or composite
-	// outgoing row that already holds non-placeholder text (such as an edited
-	// Desktop import without Edited=true) and no live placeholder edit is being
-	// merged, keep the existing text instead of overwriting it with the replay.
-	if existingMsg != nil && placeholderID == "" {
-		_, isNum := signalTimestampID(existingMsg.SourceID)
-		_, _, isFB := signalFallbackTimestamp(existingMsg.SourceID)
-		if (isNum || isFB) &&
-			strings.TrimSpace(existingMsg.Body) != "" &&
-			!bridge.IsReadReceiptPlaceholderBody(existingMsg.Body) {
-			msg.Body = existingMsg.Body
+		conflictFallbackID := ""
+		if timestamp > 0 {
+			if normAcct := normalizeSignalAddress(account); normAcct != "" {
+				conflictFallbackID = "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAcct, timestamp, "")
+			}
 		}
-	}
-	conflictFallbackID := ""
-	if timestamp > 0 {
-		if normAcct := normalizeSignalAddress(account); normAcct != "" {
-			conflictFallbackID = "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAcct, timestamp, "")
+		if err := b.store.UpsertSignalOutgoingMessage(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch); err != nil {
+			if errors.Is(err, db.ErrSignalOutgoingReceivedConflict) && attempt == 0 {
+				continue
+			}
+			return err
 		}
-	}
-	if err := b.store.UpsertSignalOutgoingMessage(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch); err != nil {
-		return err
+		break
 	}
 	if len(sent.Attachments) > 0 {
 		b.cleanupReplacedSignalAttachment(existingMsg)
@@ -4796,7 +4810,9 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 			(!numericConflict || strings.TrimSpace(exact.SenderNumber) != "") &&
 			b.signalMessageOwnedByAccountAtCapture(exact, account) {
 			exactBody := strings.TrimSpace(exact.Body)
-			if (trimmedBody != "" && exactBody == trimmedBody) ||
+			desktopEdited, _ := b.store.IsSignalDesktopEdited(exact.MessageID)
+			if desktopEdited ||
+				(trimmedBody != "" && exactBody == trimmedBody) ||
 				(numericConflict && (trimmedBody == "" || exactBody == "")) {
 				return exact, true
 			}

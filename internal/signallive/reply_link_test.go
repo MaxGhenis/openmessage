@@ -1687,3 +1687,86 @@ func TestSignalExactOutgoingSyncReplayRepairsEmptyReplyLink(t *testing.T) {
 		t.Fatalf("replayed reply ReplyToID = %q (%+v), want \"theirs\"", after.ReplyToID, quoted)
 	}
 }
+
+// A Desktop-edited outgoing row kept at its deterministic signal:local:<hash>
+// ID (shortened from "longer original" to "short") must be matched in place by
+// an unedited live sentMessage replay and survive reopening the store without
+// being overwritten or deleted by startup deduplication.
+func TestSignalDesktopEditedLocalRowSurvivesReplayAndReopen(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		at     = int64(70_000)
+		ts     = chainStart + at
+	)
+	dir := t.TempDir()
+	b := openChainBridge(t, dir)
+	localID := localOutgoingMessageID(thread, ts, "")
+	if _, err := b.store.UpsertSignalDesktopMessage(&db.Message{
+		MessageID:      localID,
+		ConversationID: thread,
+		SenderName:     "Me",
+		SenderNumber:   chainMe,
+		Body:           "short",
+		TimestampMS:    ts,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(localID, "signal:"),
+	}, chainMe, []string{chainMe}, true, "", "", "", "", "", 0, ts+500); err != nil {
+		t.Fatal(err)
+	}
+	// Replay the longer unedited original sentMessage.
+	chainStep{at: at, body: "longer original message before desktop edit", mine: true}.receive(b)
+
+	// Reopen the database to run startup deduplication.
+	if err := b.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = openChainBridge(t, dir)
+
+	gotLocal, err := b.store.GetMessageByID(localID)
+	if err != nil || gotLocal == nil || gotLocal.Body != "short" {
+		t.Fatalf("Desktop-edited local row after replay+reopen = %+v, %v; want body \"short\"", gotLocal, err)
+	}
+	if dupNum, err := b.store.GetMessageByID("signal:1700000070000"); err != nil || dupNum != nil {
+		t.Fatalf("replay created duplicate numeric row alongside Desktop-edited local row: %+v, %v", dupNum, err)
+	}
+}
+
+// Reclassifying a local outgoing row as received: must prevent live sync from
+// merging into it or carrying over its attachment or reply link.
+func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		at     = int64(80_000)
+		ts     = chainStart + at
+	)
+	b := openChainBridge(t, t.TempDir())
+	localID := localOutgoingMessageID(thread, ts, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID:      localID,
+		ConversationID: thread,
+		SenderName:     "Me",
+		SenderNumber:   chainMe,
+		Body:           "received-only local outgoing",
+		MediaID:        "signallocal:do-not-carry",
+		ReplyToID:      "signal:some-other-parent",
+		TimestampMS:    ts,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "received:" + strings.TrimPrefix(localID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: at, body: "received-only local outgoing", mine: true}.receive(b)
+
+	keptRec, err := b.store.GetMessageByID(localID)
+	if err != nil || keptRec == nil || !strings.HasPrefix(keptRec.SourceID, "received:") {
+		t.Fatalf("received-only local row was mutated: %+v, %v", keptRec, err)
+	}
+	genRow, err := b.store.GetMessageByID("signal:1700000080000")
+	if err != nil || genRow == nil || genRow.Body != "received-only local outgoing" || genRow.MediaID != "" || genRow.ReplyToID != "" {
+		t.Fatalf("genuine live send carried over received-only metadata or missed numeric slot: %+v, %v", genRow, err)
+	}
+}

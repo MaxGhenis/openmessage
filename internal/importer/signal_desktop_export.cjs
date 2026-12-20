@@ -251,7 +251,7 @@ function main() {
         COALESCE(m.sourceServiceId, '') AS source_service_id,
         -- An edit changes the text but not this column, so it says nothing after one.
         m.mentionsMe IS 1 AND CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.editMessageTimestamp') END IS NULL AS mentions_me,
-        CASE WHEN json_valid(m.json) AND typeof(json_extract(m.json, '$.editMessageTimestamp')) IN ('integer','real') AND CAST(json_extract(m.json, '$.editMessageTimestamp') AS INTEGER) > 0 THEN 1 ELSE 0 END AS desktop_edited,
+        CASE WHEN json_valid(m.json) AND typeof(json_extract(m.json, '$.editMessageTimestamp')) IN ('integer','real') AND CAST(json_extract(m.json, '$.editMessageTimestamp') AS INTEGER) > 0 THEN CAST(json_extract(m.json, '$.editMessageTimestamp') AS INTEGER) ELSE 0 END AS desktop_edit_ts,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.quote') END, '') AS TEXT) AS quote_json,
         CAST(COALESCE(CASE WHEN json_valid(m.json) THEN json_extract(m.json, '$.reactions') END, '') AS TEXT) AS reactions_json,
         COALESCE(a.contentType, '') AS content_type,
