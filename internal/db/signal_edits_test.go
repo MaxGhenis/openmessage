@@ -283,16 +283,19 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("self-link after repair = %+v, %v", got, err)
 	}
 
-	// Live UpsertMessage must atomically strip a ReplyToID pointing to a
-	// received: row (e.g. reclassified concurrently), a missing-edit row, or itself.
+	// Live UpsertSignalMessage and UpsertSignalEdit must atomically strip
+	// ReplyToID when the target was deleted between lookup and persistence, or
+	// points to a received: row, a missing-edit row, or itself.
 	for _, tc := range []struct {
-		id, replyTo string
+		id, replyTo, want string
 	}{
-		{"signal:live-rec-target", "signal:rec"},
-		{"signal:live-self", "signal:live-self"},
-		{"signal:live-missing-edit", "signal:missing-edit:xyz"},
+		{"signal:live-rec-target", "signal:rec", ""},
+		{"signal:live-self", "signal:live-self", ""},
+		{"signal:live-missing-edit", "signal:missing-edit:xyz", ""},
+		{"signal:live-deleted-target", "signal:deleted-between-lookup-and-write", ""},
+		{"signal:live-valid-target", "signal:target", "signal:target"},
 	} {
-		if err := store.UpsertMessage(&Message{
+		if err := store.UpsertSignalMessage(&Message{
 			MessageID: tc.id, ConversationID: "signal:+1", SenderNumber: "+1",
 			Body: "live", TimestampMS: 3_000, ReplyToID: tc.replyTo, SourcePlatform: "signal",
 		}); err != nil {
@@ -302,9 +305,19 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if err != nil || saved == nil {
 			t.Fatalf("%s = %+v, %v", tc.id, saved, err)
 		}
-		if saved.ReplyToID != "" {
-			t.Fatalf("UpsertMessage(%s) persisted invalid ReplyToID = %q, want empty", tc.id, saved.ReplyToID)
+		if saved.ReplyToID != tc.want {
+			t.Fatalf("UpsertSignalMessage(%s) ReplyToID = %q, want %q", tc.id, saved.ReplyToID, tc.want)
 		}
+	}
+	if err := store.UpsertSignalEdit(&Message{
+		MessageID: "signal:live-edit-deleted-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "edited", TimestampMS: 3_500, Edited: true, ReplyToID: "signal:deleted-between-lookup-and-write", SourcePlatform: "signal",
+	}, 3_600, true); err != nil {
+		t.Fatal(err)
+	}
+	editedSaved, err := store.GetMessageByID("signal:live-edit-deleted-target")
+	if err != nil || editedSaved == nil || editedSaved.ReplyToID != "" {
+		t.Fatalf("UpsertSignalEdit with deleted target = %+v, %v; want empty ReplyToID", editedSaved, err)
 	}
 }
 

@@ -2972,7 +2972,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, true)
 	}
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
 	}
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
@@ -3085,10 +3085,13 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
 
-	existingMsg := b.matchLocalOutgoingMessage(conversationID, body, timestamp)
+	existingMsg := b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
 	if existingMsg == nil && timestamp > 0 {
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
+		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil && !b.signalMessageOwnedByAccount(occupied, account) {
+			messageID = "signal:" + signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
+		}
 	}
 	messageTimestamp := timestamp
 	replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
@@ -3159,7 +3162,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil)
 	}
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.UpsertSignalMessage(msg); err != nil {
 		return err
 	}
 	if len(sent.Attachments) > 0 {
@@ -4212,7 +4215,26 @@ func signalMissingEditSourceID(conversationID, sender string, timestamp int64) s
 	return signalMissingEditSourcePrefix + hex.EncodeToString(sum[:])
 }
 
+func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool {
+	if m == nil {
+		return false
+	}
+	sender := strings.TrimSpace(m.SenderNumber)
+	account = strings.TrimSpace(account)
+	if sender == "" || account == "" {
+		return true
+	}
+	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account))
+}
+
 func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestamp int64) *db.Message {
+	if b == nil {
+		return nil
+	}
+	return b.matchLocalOutgoingMessageForAccount(conversationID, body, b.account, timestamp)
+}
+
+func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, account string, timestamp int64) *db.Message {
 	if b == nil || b.store == nil {
 		return nil
 	}
@@ -4225,7 +4247,8 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	// still finds its message and the photo kept for it.
 	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
 	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
-		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" {
+		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+		b.signalMessageOwnedByAccount(exact, account) {
 		return exact
 	}
 	body = strings.TrimSpace(body)
@@ -4240,6 +4263,9 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	bodyMismatchSample := ""
 	for _, msg := range msgs {
 		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
+			continue
+		}
+		if !b.signalMessageOwnedByAccount(msg, account) {
 			continue
 		}
 		if !strings.HasPrefix(msg.MessageID, "signal:local:") {

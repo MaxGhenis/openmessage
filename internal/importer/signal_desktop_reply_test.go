@@ -670,6 +670,120 @@ func TestSignalDesktopNewBatchDuplicateReplyDoesNotCountAsUpdated(t *testing.T) 
 	}
 }
 
+// A previous account's numeric signal:<T> row must not cause canonicalization
+// to suppress the current account's Desktop outgoing message, and ACI vs E.164
+// aliases of the SAME account must remain compatible for updates and replies.
+func TestSignalDesktopAccountOwnershipChecksCanonicalNumericAndSameAccountAliases(t *testing.T) {
+	const (
+		oldMe   = "+15559990000"
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		sent    = int64(1700000000000)
+		replied = sent + 60_000
+	)
+
+	t.Run("previous account numeric ID does not suppress current account Desktop import", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { store.Close() })
+
+		numericID := fmt.Sprintf("signal:%d", sent)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: numericID, ConversationID: thread, Body: "previous account numeric",
+			TimestampMS: sent, SenderNumber: oldMe, IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", sent),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "current account message", SentAt: sent},
+				{
+					ID: "reply", ConversationID: "peer", Type: "incoming", Body: "reply",
+					SentAt: replied, Source: taylor,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+				},
+			},
+		})
+		res, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+		if res.MessagesImported != 2 {
+			t.Fatalf("MessagesImported = %d, want 2 (current account outgoing + reply)", res.MessagesImported)
+		}
+
+		prev, err := store.GetMessageByID(numericID)
+		if err != nil || prev == nil || prev.SenderNumber != oldMe || prev.Body != "previous account numeric" {
+			t.Fatalf("previous account numeric row mutated: %+v, %v", prev, err)
+		}
+		desktopID, _ := signalDesktopMessageIDs(thread, me, sent, "", true)
+		mine, err := store.GetMessageByID(desktopID)
+		if err != nil || mine == nil || mine.Body != "current account message" {
+			t.Fatalf("current account Desktop row = %+v, %v", mine, err)
+		}
+		replyID, _ := signalDesktopMessageIDs(thread, taylor, replied, "", false)
+		reply, err := store.GetMessageByID(replyID)
+		if err != nil || reply == nil || reply.ReplyToID != desktopID {
+			t.Fatalf("reply = %+v, %v; want ReplyToID=%q", reply, err, desktopID)
+		}
+	})
+
+	t.Run("same account ACI and phone number aliases stay compatible on update", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { store.Close() })
+
+		desktopID, desktopSource := signalDesktopMessageIDs(thread, myACI, sent, "", true)
+		if err := store.UpsertArchivedMessage(&db.Message{
+			MessageID: desktopID, ConversationID: thread, Body: "before update",
+			TimestampMS: sent, SenderNumber: myACI, IsFromMe: true,
+			SourcePlatform: "signal", SourceID: desktopSource,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "after update", SentAt: sent},
+				{
+					ID: "reply", ConversationID: "peer", Type: "incoming", Body: "reply",
+					SentAt: replied, Source: taylor,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+				},
+			},
+		})
+		res, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+		updated, err := store.GetMessageByID(desktopID)
+		if err != nil || updated == nil || updated.Body != "after update" {
+			t.Fatalf("same-account alias row = %+v, %v; want updated body", updated, err)
+		}
+		replyID, _ := signalDesktopMessageIDs(thread, taylor, replied, "", false)
+		reply, err := store.GetMessageByID(replyID)
+		if err != nil || reply == nil || reply.ReplyToID != desktopID {
+			t.Fatalf("reply = %+v, %v; want ReplyToID=%q", reply, err, desktopID)
+		}
+	})
+}
+
 // A rescan replaces a dangling speculative reply_to_id hash once the quoted
 // target is stored, counts the repair in MessagesUpdated, and stays silent on
 // subsequent unchanged rescans.

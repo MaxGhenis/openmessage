@@ -432,3 +432,59 @@ func TestSignalMissingEditPlaceholderMergeRejectsSelfLink(t *testing.T) {
 		})
 	}
 }
+
+// A live outgoing sync for the current account must not match or overwrite a
+// previous account's edited numeric signal:<T> row, so quotes for the current
+// account resolve to the current account's message instead of the old one.
+func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *testing.T) {
+	const (
+		oldMe  = "+15559990000"
+		thread = "signal:" + chainTaylor
+		m      = int64(60_000)
+	)
+	b := openChainBridge(t, t.TempDir())
+	numericID := "signal:1700000000000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID:      numericID,
+		ConversationID: thread,
+		SenderNumber:   oldMe,
+		Body:           "previous account edited body",
+		TimestampMS:    chainStart,
+		Status:         "sent",
+		IsFromMe:       true,
+		Edited:         true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000000000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Current account (chainMe) syncs an outgoing send at chainStart, then a
+	// reply quotes chainMe at chainStart.
+	chainStep{body: "current account message", mine: true}.receive(b)
+	chainStep{at: m, body: "reply", quote: quoteOf(0, chainMe)}.receive(b)
+
+	prev, err := b.store.GetMessageByID(numericID)
+	if err != nil || prev == nil {
+		t.Fatalf("previous account row = %+v, %v", prev, err)
+	}
+	if prev.SenderNumber != oldMe || prev.Body != "previous account edited body" {
+		t.Fatalf("previous account row was hijacked: %+v", prev)
+	}
+
+	messages, err := b.store.GetMessagesByConversation(thread, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range messages {
+		if msg.Body != "reply" {
+			continue
+		}
+		quoted, err := b.store.GetMessageByID(msg.ReplyToID)
+		if err != nil || quoted == nil || quoted.Body != "current account message" || quoted.MessageID == numericID {
+			t.Fatalf("reply linked to %q (%+v), want current account message (not %q)", msg.ReplyToID, quoted, numericID)
+		}
+		return
+	}
+	t.Fatal("reply not stored")
+}

@@ -115,11 +115,13 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 		t2     = int64(1700000004000)
 	)
 	for _, tc := range []struct {
-		name         string
-		rows         []Message
-		replyTarget  string
-		wantRedirect string
-		wantSurvive  []string
+		name              string
+		rows              []Message
+		replyTarget       string
+		wantRedirect      string
+		wantSurvive       []string
+		wantDeleted       []string
+		wantSurvivorReply map[string]string
 	}{
 		{
 			name: "earlier confirmed send loses to newer send at same stored timestamp",
@@ -130,6 +132,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			replyTarget:  "signal:1700000000000",
 			wantRedirect: "",
 			wantSurvive:  []string{"signal:1700000004000"},
+			wantDeleted:  []string{"signal:1700000000000"},
 		},
 		{
 			name: "newer send loses to earlier confirmed send at same stored timestamp",
@@ -140,6 +143,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			replyTarget:  "signal:1700000004000",
 			wantRedirect: "",
 			wantSurvive:  []string{"signal:1700000000000"},
+			wantDeleted:  []string{"signal:1700000004000"},
 		},
 		{
 			name: "received-only row does not compete with or delete sent row at same timestamp",
@@ -160,6 +164,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			replyTarget:  "signal:local:same",
 			wantRedirect: "signal:1700000004000",
 			wantSurvive:  []string{"signal:1700000004000"},
+			wantDeleted:  []string{"signal:local:same"},
 		},
 		{
 			name: "surviving row pointing to its discarded duplicate clears link instead of self-linking",
@@ -167,9 +172,11 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				{MessageID: "signal:local:same", SourceID: "local:same", Body: "short", TimestampMS: t2, IsFromMe: true},
 				{MessageID: "signal:1700000004000", Body: "longer same send", TimestampMS: t2, IsFromMe: true, ReplyToID: "signal:local:same"},
 			},
-			replyTarget:  "signal:local:same",
-			wantRedirect: "signal:1700000004000",
-			wantSurvive:  []string{"signal:1700000004000"},
+			replyTarget:       "signal:local:same",
+			wantRedirect:      "signal:1700000004000",
+			wantSurvive:       []string{"signal:1700000004000"},
+			wantDeleted:       []string{"signal:local:same"},
+			wantSurvivorReply: map[string]string{"signal:1700000004000": ""},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,6 +227,14 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				}
 				if got.ReplyToID == got.MessageID {
 					t.Fatalf("surviving row %s self-linked after dedupe: ReplyToID=%q", id, got.ReplyToID)
+				}
+				if wantReply, ok := tc.wantSurvivorReply[id]; ok && got.ReplyToID != wantReply {
+					t.Fatalf("surviving row %s ReplyToID = %q, want %q", id, got.ReplyToID, wantReply)
+				}
+			}
+			for _, id := range tc.wantDeleted {
+				if got, err := store.GetMessageByID(id); err != nil || got != nil {
+					t.Fatalf("expected %s to be deleted by startup dedupe: got=%+v, err=%v", id, got, err)
 				}
 			}
 		})

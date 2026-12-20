@@ -172,6 +172,56 @@ func (s *Store) ClearSignalRepliesTo(messageID string) ([]string, error) {
 	return ids, nil
 }
 
+// validateSignalReplyTargetTx returns replyToID only if it currently points to
+// an existing, eligible Signal message in conversationID (not self, not
+// received:-only, not a missing-edit placeholder), or "" otherwise.
+func validateSignalReplyTargetTx(tx *sql.Tx, conversationID, messageID, replyToID string) (string, error) {
+	replyToID = strings.TrimSpace(replyToID)
+	if replyToID == "" || replyToID == strings.TrimSpace(messageID) || strings.HasPrefix(replyToID, "signal:missing-edit:") {
+		return "", nil
+	}
+	var targetSourceID, targetConvoID, targetPlatform string
+	err := tx.QueryRow(
+		`SELECT source_id, conversation_id, source_platform FROM messages WHERE message_id = ?`,
+		replyToID,
+	).Scan(&targetSourceID, &targetConvoID, &targetPlatform)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if targetPlatform != "signal" || targetConvoID != conversationID || strings.HasPrefix(strings.TrimSpace(targetSourceID), "received:") {
+		return "", nil
+	}
+	return replyToID, nil
+}
+
+// UpsertSignalMessage stores a live Signal message while atomically validating
+// that any ReplyToID still points to an existing, eligible target message in
+// the same conversation. If the target was deleted or marked received: between
+// quote lookup and persistence, ReplyToID is cleared so no dangling or invalid
+// link is written.
+func (s *Store) UpsertSignalMessage(m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	copyMsg := *m
+	if copyMsg.ReplyToID != "" {
+		validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+		if err != nil {
+			return err
+		}
+		copyMsg.ReplyToID = validReply
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if
 // keepTime, remembers that time. If the message already has a later edit, an
 // edit that arrives late doesn't replace its text, and only adds its time, so
@@ -187,7 +237,15 @@ func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) erro
 		return err
 	}
 	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
-		if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		copyMsg := *m
+		if copyMsg.ReplyToID != "" {
+			validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+			if err != nil {
+				return err
+			}
+			copyMsg.ReplyToID = validReply
+		}
+		if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
 			return err
 		}
 	}

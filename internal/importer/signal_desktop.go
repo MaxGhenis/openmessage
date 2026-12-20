@@ -293,7 +293,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
 				canon.ConversationID == msg.ConversationID &&
 				canon.SourcePlatform == "signal" &&
-				canon.IsFromMe {
+				canon.IsFromMe &&
+				signalDesktopSameAccount(canon.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
 				existing = canon
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
@@ -301,14 +302,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		// Outgoing Desktop IDs hash (conversationID, "me", timestamp) without the
 		// account, so a previous Signal account's outgoing row can occupy the same
-		// ID. Do not overwrite its sender or merge into it.
-		if existing != nil && existing.IsFromMe && msg.IsFromMe {
-			existingSender := strings.TrimSpace(existing.SenderNumber)
-			msgSender := strings.TrimSpace(msg.SenderNumber)
-			if existingSender != "" && msgSender != "" && !strings.EqualFold(existingSender, msgSender) {
-				result.MessagesDuplicate++
-				continue
-			}
+		// ID. Do not overwrite its sender or merge into it, while treating aliases
+		// (ACI vs phone number) of the same account as compatible.
+		if existing != nil && existing.IsFromMe && msg.IsFromMe &&
+			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+			result.MessagesDuplicate++
+			continue
 		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
@@ -810,6 +809,31 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 		return row.SentAt
 	}
 	return row.ReceivedAt
+}
+
+// signalDesktopSameAccount reports whether two Signal sender identifiers are
+// compatible with the same account (either empty, equal, or resolving to the
+// same canonical identity via the Desktop conversation map).
+func signalDesktopSameAccount(a, b string, byServiceID, byE164 map[string]signalDesktopIdentity) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" || strings.EqualFold(a, b) {
+		return true
+	}
+	idA := signalDesktopResolveIdentity(a, byServiceID, byE164)
+	idB := signalDesktopResolveIdentity(b, byServiceID, byE164)
+	if addrA := strings.TrimSpace(idA.Address); addrA != "" {
+		if strings.EqualFold(addrA, b) {
+			return true
+		}
+		if addrB := strings.TrimSpace(idB.Address); addrB != "" && strings.EqualFold(addrA, addrB) {
+			return true
+		}
+	}
+	if addrB := strings.TrimSpace(idB.Address); addrB != "" && strings.EqualFold(a, addrB) {
+		return true
+	}
+	return false
 }
 
 // signalDesktopReplyToID returns the ID of the stored message that a reply
