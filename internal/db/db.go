@@ -668,6 +668,12 @@ func (s *Store) migrate() error {
 		retired INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS conversation_id_aliases (
+		source_id TEXT PRIMARY KEY,
+		target_id TEXT NOT NULL,
+		merged_at_ms INTEGER NOT NULL DEFAULT 0
+	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err

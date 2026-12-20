@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -48,6 +49,7 @@ type Projector struct {
 type projectorCursor struct {
 	updatedAtMS   int64
 	processedRows map[projectorRowKey]struct{}
+	deferred      map[string]sqlite.PendingRow
 }
 
 type projectorRowKey struct {
@@ -284,11 +286,22 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 		return resolved, true, nil
 	}
 	if isDerivedAdopted {
-		// Adopted/migrated non-Google v2 conversation whose legacy conversation
-		// is absent (for example after WhatsApp MergeConversationIDs alias
-		// consolidation): never write an orphaned message under the opaque v2
-		// hash and do not pin the projector cursor indefinitely.
-		return "", false, nil
+		// Adopted/migrated non-Google v2 conversation whose original legacy
+		// conversation is absent: if MergeConversationIDs recorded a verified
+		// consolidation target that exists in legacy, project into that target;
+		// otherwise defer retryably so temporary absence never drops visibility
+		// or writes an orphan under the opaque v2 hash.
+		mergedTarget, merr := p.Legacy.ResolveMergedConversationID(conv.RemoteConversationID)
+		if merr != nil {
+			return "", false, merr
+		}
+		if mergedTarget != "" {
+			if mergedTarget == conv.ConversationID {
+				return "", false, nil
+			}
+			return mergedTarget, true, nil
+		}
+		return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
 	}
 	return v2ConversationID, true, nil
 }
@@ -364,6 +377,36 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 		earliestFailedMS int64
 		hasFailure       bool
 	)
+	// Retry previously deferred unverifiable-target confirmations independently
+	// of the main scan watermark so an unresolved roster or temporarily absent
+	// legacy thread never pins subsequent confirmations or grows processedRows.
+	if len(cursor.deferred) > 0 {
+		deferredRows := make([]sqlite.PendingRow, 0, len(cursor.deferred))
+		for _, row := range cursor.deferred {
+			deferredRows = append(deferredRows, row)
+		}
+		sort.Slice(deferredRows, func(i, j int) bool {
+			if deferredRows[i].UpdatedAtMS != deferredRows[j].UpdatedAtMS {
+				return deferredRows[i].UpdatedAtMS < deferredRows[j].UpdatedAtMS
+			}
+			return deferredRows[i].OutboxID < deferredRows[j].OutboxID
+		})
+		nowMS := int64(0)
+		if p.Now != nil {
+			nowMS = p.Now().UnixMilli()
+		}
+		for _, row := range deferredRows {
+			if nowMS > 0 && row.UpdatedAtMS > 0 && nowMS-row.UpdatedAtMS > projectorReplayWindow.Milliseconds() {
+				delete(cursor.deferred, row.OutboxID)
+				continue
+			}
+			if err := p.projectMessageRow(ctx, repository, row); err != nil {
+				batchErr = errors.Join(batchErr, err)
+				continue
+			}
+			delete(cursor.deferred, row.OutboxID)
+		}
+	}
 	for _, row := range rows {
 		if row.UpdatedAtMS > maxSeenMS {
 			maxSeenMS = row.UpdatedAtMS
@@ -381,6 +424,11 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 		case sqlite.OutboxKindText, sqlite.OutboxKindMedia:
 			if err := p.projectMessageRow(ctx, repository, row); err != nil {
 				batchErr = errors.Join(batchErr, err)
+				if errors.Is(err, errProjectionTargetUnverifiable) {
+					cursor.deferRow(row)
+					cursor.markProcessed(row)
+					continue
+				}
 				if !hasFailure || row.UpdatedAtMS < earliestFailedMS {
 					earliestFailedMS = row.UpdatedAtMS
 					hasFailure = true
@@ -610,6 +658,13 @@ func (c *projectorCursor) advanceTo(updatedAtMS int64) {
 			delete(c.processedRows, key)
 		}
 	}
+}
+
+func (c *projectorCursor) deferRow(row sqlite.PendingRow) {
+	if c.deferred == nil {
+		c.deferred = make(map[string]sqlite.PendingRow)
+	}
+	c.deferred[row.OutboxID] = row
 }
 
 func (c *projectorCursor) processedCountAt(updatedAtMS int64) int {
