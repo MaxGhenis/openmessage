@@ -873,6 +873,33 @@ func verifyCallerExpectedGoogleTarget(
 	if len(expectedPeers) == 0 {
 		return nil
 	}
+	var selfKeys map[string]struct{}
+	if v2 != nil {
+		v2Self, err := v2.ListSelfIdentities(googleAccountID)
+		if err != nil {
+			return fmt.Errorf("verify caller expected google target %q: %w", legacyConversationID, err)
+		}
+		selfKeys = make(map[string]struct{}, len(v2Self))
+		for _, id := range v2Self {
+			selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+		}
+	}
+	if legacyConv != nil && strings.TrimSpace(legacyConv.Participants) != "" {
+		var participants []struct {
+			Number string `json:"number"`
+			IsMe   bool   `json:"is_me"`
+		}
+		if err := json.Unmarshal([]byte(legacyConv.Participants), &participants); err == nil {
+			if selfKeys == nil {
+				selfKeys = make(map[string]struct{})
+			}
+			for _, p := range participants {
+				if p.IsMe && strings.TrimSpace(p.Number) != "" {
+					selfKeys[googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), p.Number)] = struct{}{}
+				}
+			}
+		}
+	}
 	wantKeys := make(map[string]struct{}, len(expectedPeers))
 	wantKeyList := make([]string, 0, len(expectedPeers))
 	for _, rawPeer := range expectedPeers {
@@ -881,6 +908,9 @@ func verifyCallerExpectedGoogleTarget(
 			continue
 		}
 		key := googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), rawPeer)
+		if _, isSelf := selfKeys[key]; isSelf {
+			continue
+		}
 		if _, seen := wantKeys[key]; !seen {
 			wantKeys[key] = struct{}{}
 			wantKeyList = append(wantKeyList, key)
@@ -901,17 +931,6 @@ func verifyCallerExpectedGoogleTarget(
 		)
 	}
 	if legacyConv != nil {
-		var selfKeys map[string]struct{}
-		if v2 != nil {
-			v2Self, err := v2.ListSelfIdentities(googleAccountID)
-			if err != nil {
-				return fmt.Errorf("verify caller expected google target %q: %w", legacyConversationID, err)
-			}
-			selfKeys = make(map[string]struct{}, len(v2Self))
-			for _, id := range v2Self {
-				selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
-			}
-		}
 		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
 		switch parseState {
 		case legacyPeersComplete:

@@ -1319,6 +1319,93 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("unchanged direct google thread accepts caller expected_peers containing unflagged known self number", func(t *testing.T) {
+		legacy, v2 := openMigratedTestStores(t)
+		const (
+			legacyID = "google-direct-with-unflagged-self"
+			ts       = int64(1_900_000_000_000)
+		)
+		directV2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+		alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+		if err != nil {
+			t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+		}
+		selfID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550000000")
+		if err := v2.UpsertIdentity(sqlite.Identity{
+			IdentityID:     selfID,
+			AccountID:      googleAccountID,
+			Kind:           sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550000000",
+			RawValue:       "+15550000000",
+			DisplayName:    "Me",
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    ts,
+			UpdatedAtMS:    ts,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(self): %v", err)
+		}
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice",
+			IsGroup:        false,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Me","number":"+15550000000"}]`,
+			LastMessageTS:  ts,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("legacy.UpsertConversation(): %v", err)
+		}
+		if err := v2.UpsertConversation(sqlite.Conversation{
+			ConversationID:       directV2ID,
+			AccountID:            googleAccountID,
+			RemoteConversationID: legacyID,
+			Kind:                 sqlite.ConversationKindDirect,
+			Title:                "Alice",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          ts,
+			UpdatedAtMS:          ts,
+		}); err != nil {
+			t.Fatalf("v2.UpsertConversation(): %v", err)
+		}
+		if err := v2.ReplaceConversationParticipants(directV2ID, []sqlite.ConversationParticipant{
+			{AccountID: googleAccountID, ConversationID: directV2ID, IdentityID: alice.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: googleAccountID, ConversationID: directV2ID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+		}); err != nil {
+			t.Fatalf("ReplaceConversationParticipants(): %v", err)
+		}
+
+		registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+			googleAccountID: {TextSend: true},
+		}}
+		deps := Deps{Legacy: legacy, V2: v2, Service: newSubmitTestService(t, v2, registry, nil), Registry: registry}
+		isGroup := false
+		// Simulate /api/new-conversation returning both Alice and an unflagged self number.
+		sub, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "valid direct send with unflagged self in expected_peers",
+			IdempotencyKey:  "direct-unflagged-self-ok-key",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550001111", "+15550000000"},
+		})
+		if err != nil {
+			t.Fatalf("SubmitText(unflagged self in expected_peers) error = %v, want nil", err)
+		}
+		if sub.OutboxID == "" {
+			t.Fatal("expected non-empty outbox_id")
+		}
+		// A genuinely different non-self peer must still be rejected.
+		if _, err := SubmitText(context.Background(), deps, TextInput{
+			ConversationID:  legacyID,
+			Body:            "must reject mismatched peer",
+			IdempotencyKey:  "direct-unflagged-self-mismatch-key",
+			ExpectedIsGroup: &isGroup,
+			ExpectedPeers:   []string{"+15550002222", "+15550000000"},
+		}); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			t.Fatalf("SubmitText(mismatched peer + self) error = %v, want ErrConversationIdentityConflict", err)
+		}
+	})
+
 	t.Run("mark-read refuses google thread whose legacy participants switched to another person", func(t *testing.T) {
 		legacy, v2 := openMigratedTestStores(t)
 		const legacyID = "google-migrated"
