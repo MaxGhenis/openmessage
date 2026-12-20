@@ -404,9 +404,9 @@ func (p *Projector) stepStartupRepair(
 		if !ok {
 			continue
 		}
+		retried++
 		curBare, err := p.Legacy.GetMessageByID(bare.MessageID)
 		if err != nil {
-			retried++
 			repairErr = errors.Join(repairErr, err)
 			state.order = append(state.order, id)
 			continue
@@ -415,7 +415,6 @@ func (p *Projector) stepStartupRepair(
 			delete(state.pending, id)
 			continue
 		}
-		retried++
 		repairedRow, err := p.repairBareCandidate(ctx, repository, bare)
 		if err != nil {
 			repairErr = errors.Join(repairErr, err)
@@ -525,13 +524,13 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 				delete(cursor.deferred, id)
 				continue
 			}
+			retried++
 			fresh, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, row.AccountID, row.TransportRequestID)
 			if errors.Is(err, sqlite.ErrNotFound) {
 				delete(cursor.deferred, id)
 				continue
 			}
 			if err != nil {
-				retried++
 				batchErr = errors.Join(batchErr, err)
 				cursor.deferredOrder = append(cursor.deferredOrder, id)
 				continue
@@ -544,7 +543,6 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 				row = fresh
 				cursor.deferred[id] = fresh
 			}
-			retried++
 			if err := p.projectMessageRow(ctx, repository, row); err != nil {
 				batchErr = errors.Join(batchErr, err)
 				cursor.deferredOrder = append(cursor.deferredOrder, id)

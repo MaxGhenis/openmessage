@@ -394,7 +394,7 @@ func checkGoogleLegacyRoster(
 	}
 	legacyPeerKeys, ok := parseLegacyGooglePeerKeys(conv.AccountID, legacyConv.Participants, selfKeys)
 	if !ok {
-		return googleRosterUnavailable, nil, nil
+		return googleRosterUnavailable, expected, nil
 	}
 	if len(legacyPeerKeys) != len(v2PeerKeys) {
 		return googleRosterMismatch, nil, nil
@@ -531,7 +531,7 @@ func ResolveConversationIDForRead(
 		// Preserve direct v2 conversation-ID filters or unknown IDs.
 		return conversationID, nil
 	}
-	_, adoptedID, err := mirrorNaturalKey(legacy, v2, accountID, conversationID)
+	_, adoptedID, err := mirrorNaturalKeyWithOptions(legacy, v2, accountID, conversationID, true)
 	if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 		return conversationID, nil
 	}
@@ -549,6 +549,15 @@ func ResolveConversationIDForRead(
 // legacyConversationID. Ambiguous or mismatched ownership fails with
 // sqlite.ErrConversationIdentityConflict.
 func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConversationID string) (string, string, error) {
+	return mirrorNaturalKeyWithOptions(legacy, v2, accountID, legacyConversationID, false)
+}
+
+func mirrorNaturalKeyWithOptions(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+	accountID, legacyConversationID string,
+	allowUnavailableGoogleRoster bool,
+) (string, string, error) {
 	normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyConversationID)
 	keys := []migration.Placement{{AccountID: accountID, RemoteConversationID: normalized}}
 	for _, placement := range migration.ConversationPlacements(legacyConversationID) {
@@ -611,11 +620,15 @@ func mirrorNaturalKey(legacy *db.Store, v2 *sqlite.Store, accountID, legacyConve
 					}
 				}
 				if accountID == googleAccountID {
-					rosterStatus, _, gerr := checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
+					rosterStatus, expected, gerr := checkGoogleLegacyRoster(legacy, v2, owner, legacyConversationID)
 					if gerr != nil {
 						return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, gerr)
 					}
-					if rosterStatus != googleRosterMatch {
+					allowTemporaryUnavailable := allowUnavailableGoogleRoster &&
+						rosterStatus == googleRosterUnavailable &&
+						expected != nil &&
+						len(expected.PeerIdentityIDs) > 0
+					if rosterStatus != googleRosterMatch && !allowTemporaryUnavailable {
 						return "", "", naturalKeyOwnedElsewhere(
 							legacyConversationID,
 							owner.ConversationID,

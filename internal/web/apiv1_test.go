@@ -512,6 +512,38 @@ func TestV1OutboxSendAdoptsMigratedThreadInsteadOfReturning409(t *testing.T) {
 	if len(pending) != 1 || pending[0].OutboxID != submission.OutboxID {
 		t.Fatalf("GET /api/v1/outbox?conversation_id=%s = %+v, want [%q]", migratedLegacyID, pending, submission.OutboxID)
 	}
+
+	// Temporary legacy roster loss (Participants: []) must NOT hide the already-queued
+	// pending send from /api/v1/outbox, while still rejecting new sends (409).
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Alice", Participants: `[]`,
+		LastMessageTS: 1_700_000_000_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingWhileEmptyResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, pendingWhileEmptyResp, http.StatusOK)
+	pendingWhileEmpty := decodeA3JSON[[]v1PendingResponse](t, pendingWhileEmptyResp.body)
+	if len(pendingWhileEmpty) != 1 || pendingWhileEmpty[0].OutboxID != submission.OutboxID {
+		t.Fatalf("GET /api/v1/outbox while roster empty = %+v, want [%q]", pendingWhileEmpty, submission.OutboxID)
+	}
+	assertA3Status(t, h.postTextToConversation(t, migratedLegacyID, "migrated-http-send-empty-after-enqueue", "must still refuse write"), http.StatusConflict)
+
+	// Replacement recipient (Bob) must still reject read adoption so Alice's pending
+	// send is never surfaced under Bob's reused legacy conversation_id.
+	if err := h.legacy.UpsertConversation(&db.Conversation{
+		ConversationID: migratedLegacyID, Name: "Migrated Bob",
+		Participants:  `[{"name":"Bob","number":"+15550009999"}]`,
+		LastMessageTS: 1_700_000_001_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingMismatchResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+migratedLegacyID, "", nil)
+	assertA3Status(t, pendingMismatchResp, http.StatusOK)
+	pendingMismatch := decodeA3JSON[[]v1PendingResponse](t, pendingMismatchResp.body)
+	if len(pendingMismatch) != 0 {
+		t.Fatalf("GET /api/v1/outbox after recipient replacement = %+v, want empty", pendingMismatch)
+	}
 }
 
 // TestMarkReadSkipsLegacyMirrorOnV2Primary pins that a v2-primary daemon does

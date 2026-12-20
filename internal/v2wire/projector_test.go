@@ -2126,17 +2126,42 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 		t.Fatalf("healthyLegacyID messages after scan 3 = (%+v, %v), want 1 unique message %q", healthyMsgs, err, healthyPlaceholderID)
 	}
 
-	// Verify deferred eviction under production Now: nil clock when an expired
-	// (>24h old) deferred entry is retried.
-	expiredRow := sqlite.PendingRow{
-		OutboxItem: sqlite.OutboxItem{
-			OutboxID:       "expired-deferred-row",
-			AccountID:      googleAccountID,
-			ConversationID: v2keys.DeriveID("conversation", googleAccountID, blockedLegacyID),
-			Kind:           sqlite.OutboxKindText,
-			State:          sqlite.OutboxConfirmed,
-			UpdatedAtMS:    time.Now().Add(-projectorReplayWindow - time.Minute).UnixMilli(),
-		},
+	// Verify deferred eviction under production Now: nil clock when a REAL
+	// persisted confirmed outbox row (>24h old) is deferred while its roster is
+	// present: if expiration were disabled, FindPendingRowByTransportRequestID
+	// would find the row and project it into legacy.
+	expiredClock := &projectorTestClock{now: time.Now().Add(-projectorReplayWindow - time.Minute)}
+	expiredAdapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+	expiredAdapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: "gm-expired-deferred-1",
+		AcceptedAt:      expiredClock.Now(),
+		EchoExpected:    true,
+	})
+	expiredRegistry := scriptedDispatchRegistry{adapter: expiredAdapter, caps: bridge.CapabilitySet{TextSend: true}}
+	expiredService, err := messaging.NewMessageService(v2, expiredRegistry, nil, expiredClock, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatalf("NewMessageService(expired): %v", err)
+	}
+	expiredSub, err := SubmitText(context.Background(), Deps{
+		Legacy: legacy, V2: v2, Service: expiredService, Registry: expiredRegistry,
+	}, TextInput{
+		ConversationID: blockedLegacyID,
+		Body:           "expired deferred send must evict without projecting",
+		IdempotencyKey: "expired-deferred-send-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(expired): %v", err)
+	}
+	if _, err := expiredService.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(expired): %v", err)
+	}
+	expiredItem, err := outbox.FindByID(context.Background(), expiredSub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(expired): %v", err)
+	}
+	expiredRow, err := outbox.FindPendingRowByTransportRequestID(context.Background(), googleAccountID, expiredItem.TransportRequestID)
+	if err != nil {
+		t.Fatalf("FindPendingRowByTransportRequestID(expired): %v", err)
 	}
 	cursor.deferRow(expiredRow)
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
@@ -2144,6 +2169,9 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 	}
 	if len(cursor.deferred) != 0 {
 		t.Fatalf("cursor.deferred after >24h expiration = %v, want empty under nil Now clock", cursor.deferred)
+	}
+	if got, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(expiredItem.TransportRequestID)); err != nil || got != nil {
+		t.Fatalf("expired deferred row was projected instead of evicted: (%+v, %v)", got, err)
 	}
 }
 
@@ -2482,8 +2510,8 @@ func TestProjectorEchoEnrichmentDuringDeferralProjectsFreshRowOnce(t *testing.T)
 			TransportRequestID: rows[idx].TransportRequestID,
 			ResultRemoteID:     threads[idx].enrichedID,
 		})
-		if err != nil || outcome != sqlite.ReconcileOutcomeReconciled {
-			t.Fatalf("ReconcileConfirm(%s) = (%q, %v), want reconciled", threads[idx].legacyID, outcome, err)
+		if err != nil || outcome != sqlite.ReconcileOutcomeEnriched {
+			t.Fatalf("ReconcileConfirm(%s) = (%q, %v), want %q", threads[idx].legacyID, outcome, err, sqlite.ReconcileOutcomeEnriched)
 		}
 		// Restore rosters for A and C while keeping B blocked.
 		th := threads[idx]
@@ -2729,6 +2757,25 @@ func TestProjectorStartupRepairRetainsOnlyUnresolvedCandidatesAndBoundsRetries(t
 		if upgraded, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(reqIDs[idx])); err != nil || upgraded == nil {
 			t.Fatalf("48h upgraded placeholder %s missing after startup repair: (%+v, %v)", reqIDs[idx], upgraded, err)
 		}
+	}
+
+	// Verify removed startup candidates also charge against projectorMaxDeferredPerScan
+	// (budget=2): 3 already-deleted candidates must take 2 scans (2 pruned, then 1).
+	removedState := startupRepairState{needsInitialScan: false}
+	for _, mid := range []string{"removed-bare-1", "removed-bare-2", "removed-bare-3"} {
+		removedState.enqueue(db.Message{MessageID: mid, ConversationID: threads[0].legacyID})
+	}
+	if err := projector.stepStartupRepair(context.Background(), &removedState, &cursor); err != nil {
+		t.Fatalf("removed-candidates scan 1 error = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(removedState.order, []string{"removed-bare-3"}) || len(removedState.pending) != 1 {
+		t.Fatalf("removed-candidates after scan 1 (budget=2) = %v (len=%d), want [removed-bare-3]", removedState.order, len(removedState.pending))
+	}
+	if err := projector.stepStartupRepair(context.Background(), &removedState, &cursor); err != nil {
+		t.Fatalf("removed-candidates scan 2 error = %v, want nil", err)
+	}
+	if len(removedState.order) != 0 || len(removedState.pending) != 0 {
+		t.Fatalf("removed-candidates after scan 2 = %v (len=%d), want empty", removedState.order, len(removedState.pending))
 	}
 }
 
