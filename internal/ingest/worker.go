@@ -1590,6 +1590,25 @@ func (w *Worker) historyMessage(
 			if err := w.messages.PreserveHistoricalSendStatus(ctx, existingMessageID, event.Status, event.OccurredAt.UnixMilli()); err != nil {
 				return sqlite.Message{}, false, err
 			}
+			if observer, ok := w.echoes.(interface {
+				ConfirmBoundUncertainEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
+			}); ok && strings.TrimSpace(event.RemoteMessageID) != "" {
+				if _, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
+					AccountID:            accountID,
+					RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
+					RemoteMessageID:      strings.TrimSpace(event.RemoteMessageID),
+					SeenAt:               w.now(),
+					OccurredAt:           event.OccurredAt,
+					Status:               event.Status,
+				}); err != nil {
+					w.counters.account(accountID).echoErrors.Add(1)
+					w.logger.Warn().
+						Str("account_id", accountID).
+						Str("remote_message_id", strings.TrimSpace(event.RemoteMessageID)).
+						Err(err).
+						Msg("ingest: bound uncertain historical confirm failed")
+				}
+			}
 		}
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.

@@ -3035,6 +3035,20 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				localRemoteMessageID.Valid &&
 				localRemoteMessageID.String == req.TransportRequestID &&
 				req.ResultRemoteID != req.TransportRequestID {
+				nowMS, err := r.nowMS("correlate outbox item")
+				if err != nil {
+					return "", err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE outbox
+					SET result_remote_id = ?,
+						heuristic_echo = ?,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ?
+					  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
+				`, req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID); err != nil {
+					return "", fmt.Errorf("correlate outbox item %q: %w", outboxID, err)
+				}
 				if err := r.repointLocalMessage(
 					ctx,
 					tx,
@@ -3057,7 +3071,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			kind == OutboxKindMedia &&
 			captionText(localBody) != "" &&
 			(bridgeKey == "google_messages" || bridgeKey == "google") {
-			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID)
+			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID, req.Heuristic)
 			if berr != nil {
 				return "", berr
 			}
@@ -3129,6 +3143,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
+				heuristic_echo = ?,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3136,7 +3151,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			WHERE outbox_id = ?
 			  AND state = 'confirmed'
 			  AND result_remote_id = transport_request_id
-		`, req.ResultRemoteID, nowMS, outboxID)
+		`, req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
 		}
@@ -3185,10 +3200,11 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
+				heuristic_echo = ?,
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state = 'dispatching'
-		`, req.ResultRemoteID, nowMS, outboxID); err != nil {
+		`, req.ResultRemoteID, boolToInt(req.Heuristic), nowMS, outboxID); err != nil {
 			return "", fmt.Errorf("correlate dispatching outbox item %q: %w", outboxID, err)
 		}
 		if err := r.repointLocalMessage(
@@ -3328,7 +3344,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 	result, err := r.store.db.ExecContext(ctx, `
 		UPDATE outbox
 		SET state = 'store_failed',
-			result_remote_id = ?,
+			result_remote_id = COALESCE(NULLIF(NULLIF(result_remote_id, ''), transport_request_id), ?),
 			error_detail = ?,
 			next_attempt_at_ms = NULL,
 			lease_owner = NULL,

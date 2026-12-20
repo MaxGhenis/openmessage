@@ -1,1 +1,2 @@
 ALTER TABLE outbox ADD COLUMN heuristic_echo INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN legacy_send_status_at_ms INTEGER NOT NULL DEFAULT 0;

@@ -1061,6 +1061,37 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 	}
 }
 
+// ConfirmBoundUncertainEcho promotes an already-bound uncertain outbox row to
+// confirmed when positive delivery evidence arrives for its bound remote ID.
+func (s *MessageService) ConfirmBoundUncertainEcho(
+	ctx context.Context,
+	echo UncorrelatedEcho,
+) (EchoOutcome, error) {
+	if ctx == nil {
+		return "", fmt.Errorf("confirm bound uncertain echo: context is nil")
+	}
+	outcome, err := s.outbox.ConfirmBoundUncertain(ctx, sqlite.UncorrelatedEchoRequest{
+		AccountID:            echo.AccountID,
+		RemoteConversationID: echo.RemoteConversationID,
+		RemoteMessageID:      echo.RemoteMessageID,
+		SeenAtMS:             echo.SeenAt.UnixMilli(),
+		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
+		Status:               echo.Status,
+	})
+	if err != nil {
+		return "", fmt.Errorf("confirm bound uncertain echo: %w", err)
+	}
+	switch outcome {
+	case sqlite.ReconcileOutcomeNotFound, sqlite.ReconcileOutcomeNoop:
+		return outcome, nil
+	case sqlite.ReconcileOutcomeReconciled, sqlite.ReconcileOutcomeEnriched:
+		s.signalChange()
+		return outcome, nil
+	default:
+		return "", fmt.Errorf("confirm bound uncertain echo: unexpected reconcile outcome %q", outcome)
+	}
+}
+
 // RepairUncorrelatedEchoDuplicates merges Google echo rows that projected
 // beside their sent message before echoes were correlated by content. See
 // sqlite.OutboxRepository.RepairUncorrelatedEchoDuplicates.

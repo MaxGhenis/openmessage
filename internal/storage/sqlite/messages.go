@@ -873,7 +873,11 @@ func (r *MessageRepository) upsertMessage(
 	if incomingTS < nowMS {
 		incomingTS = nowMS
 	}
-	mergedStatus := legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.updated_at_ms", "excluded.updated_at_ms")
+	evidenceTS := int64(0)
+	if message.LegacySendStatus != nil && strings.TrimSpace(*message.LegacySendStatus) != "" && message.UpdatedAtMS > 0 {
+		evidenceTS = message.UpdatedAtMS
+	}
+	mergedStatus := legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.legacy_send_status_at_ms", "excluded.legacy_send_status_at_ms")
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -885,26 +889,25 @@ func (r *MessageRepository) upsertMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			legacy_send_status_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
-			legacy_send_status = ` + mergedStatus + `,
+			legacy_send_status = `+mergedStatus+`,
+			legacy_send_status_at_ms = CASE
+				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL THEN excluded.legacy_send_status_at_ms
+				ELSE messages.legacy_send_status_at_ms
+			END,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
-			updated_at_ms = CASE
-				WHEN excluded.legacy_send_status IS NOT NULL
-				 AND (` + mergedStatus + `) IS messages.legacy_send_status
-				 AND excluded.legacy_send_status IS NOT messages.legacy_send_status
-				THEN messages.updated_at_ms
-				ELSE MAX(messages.updated_at_ms, excluded.updated_at_ms)
-			END
+			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
 		WHERE (messages.state != 'edited' OR excluded.state != 'active')
 		  AND (
 			messages.sender_identity_id IS NOT excluded.sender_identity_id
@@ -912,6 +915,7 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR (excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms > messages.legacy_send_status_at_ms)
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -925,6 +929,7 @@ func (r *MessageRepository) upsertMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		evidenceTS,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1340,22 +1345,26 @@ func (r *MessageRepository) PreserveHistoricalSendStatus(
 	if trimmed == "" || strings.TrimSpace(messageID) == "" {
 		return nil
 	}
-	if evidenceAtMS <= 0 {
-		var err error
-		evidenceAtMS, err = r.nowMS("preserve historical send status")
-		if err != nil {
-			return err
-		}
+	nowMS, err := r.nowMS("preserve historical send status")
+	if err != nil {
+		return err
 	}
-	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.updated_at_ms", "inc.incoming_ts")
-	_, err := r.store.db.ExecContext(ctx, `
+	if evidenceAtMS <= 0 {
+		evidenceAtMS = nowMS
+	}
+	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.legacy_send_status_at_ms", "inc.incoming_ts")
+	_, err = r.store.db.ExecContext(ctx, `
 		UPDATE messages
 		SET legacy_send_status = `+merged+`,
+			legacy_send_status_at_ms = CASE
+				WHEN (`+merged+`) IS inc.incoming_status THEN inc.incoming_ts
+				ELSE messages.legacy_send_status_at_ms
+			END,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
 		WHERE messages.message_id = ?
 		  AND messages.direction = 'outgoing'
 		  AND messages.legacy_send_status IS NOT (`+merged+`)
-	`, evidenceAtMS, trimmed, evidenceAtMS, messageID)
+	`, nowMS, trimmed, evidenceAtMS, messageID)
 	return err
 }

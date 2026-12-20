@@ -343,3 +343,143 @@ func TestUpsertMessageMonotonicLegacySendStatus(t *testing.T) {
 		t.Fatalf("conv B LegacySendStatus = %v, want %q untouched", gotB.LegacySendStatus, failed)
 	}
 }
+
+func TestEvidenceOrderingWithAdvancingClockAndHeuristicProvenance(t *testing.T) {
+	ctx := context.Background()
+	store := openIdentityGraphTestStore(t)
+
+	now := int64(5000)
+	clock := func() time.Time { return time.UnixMilli(now) }
+	msgs, err := NewMessageRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	outbox, err := NewOutboxRepository(store, clock)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO accounts (account_id, bridge_key, created_at_ms, updated_at_ms) VALUES ('acct', 'google_messages', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms) VALUES ('conv', 'acct', 'remote-conv', 'direct', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advancing clock: newer failure (evidence=2000, now=5000) must not be overwritten by older retry (evidence=1000, now=6000).
+	failed := "OUTGOING_FAILED"
+	retrying := "OUTGOING_AWAITING_RETRY"
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-adv-1",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "rem-adv-1",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "advancing clock",
+		LegacySendStatus: &failed,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      2000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(failed): %v", err)
+	}
+	now = 6000
+	if err := msgs.ImportMessage(ctx, MessageProjection{Message: Message{
+		MessageID:        "msg-adv-1",
+		ConversationID:   "conv",
+		AccountID:        "acct",
+		RemoteMessageID:  "rem-adv-1",
+		Direction:        MessageDirectionOutgoing,
+		Body:             "advancing clock",
+		LegacySendStatus: &retrying,
+		State:            MessageStateActive,
+		OccurredAtMS:     2000,
+		UpdatedAtMS:      1000,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(older retry): %v", err)
+	}
+	got, err := msgs.GetMessageByRemote(ctx, "acct", "conv", "rem-adv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LegacySendStatus == nil || *got.LegacySendStatus != failed {
+		t.Fatalf("LegacySendStatus = %v, want %q preserved over older retry with advancing clock", got.LegacySendStatus, failed)
+	}
+
+	// MarkStoreFailed preserves permanent result_remote_id bound during dispatching CorrelateOnly.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-disp-1', 'conv', 'acct', 'req-disp-1', 'outgoing', 'hello', 'active', 6000, 6000, 6000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, state, attempt_count, scheduled_for_ms, lease_owner, lease_token, lease_expires_at_ms, transport_called_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-disp-1', 'acct', 'conv', 'media', 'req-disp-1', 'idem-disp-1', 'hash-disp-1', 'send_media', 'msg-disp-1', 'dispatching', 1, 6000, 'worker-1', 'lease-1', 60000, 6000, 6000, 6000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-disp-1",
+		ResultRemoteID:     "perm-disp-1",
+		CorrelateOnly:      true,
+		Heuristic:          true,
+	})
+	if err != nil || outcome != ReconcileOutcomeEnriched {
+		t.Fatalf("ReconcileConfirm(dispatching CorrelateOnly) = (%q, %v), want (enriched, nil)", outcome, err)
+	}
+	if err := outbox.MarkStoreFailed(ctx, "ob-disp-1", "lease-1", "tmp-transport-1", "confirm failed"); err != nil {
+		t.Fatalf("MarkStoreFailed: %v", err)
+	}
+	var resRemoteID string
+	var heur int
+	if err := store.db.QueryRowContext(ctx, `SELECT result_remote_id, heuristic_echo FROM outbox WHERE outbox_id = 'ob-disp-1'`).Scan(&resRemoteID, &heur); err != nil {
+		t.Fatal(err)
+	}
+	if resRemoteID != "perm-disp-1" || heur != 1 {
+		t.Fatalf("got (result_remote_id=%q, heuristic_echo=%d), want (perm-disp-1, 1)", resRemoteID, heur)
+	}
+
+	// CorrelateOnly on OutboxUncertain persists heuristic_echo and ConfirmBoundUncertain preserves it.
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-unc-1', 'conv', 'acct', 'req-unc-1', 'outgoing', '', 'active', 6000, 6000, 6000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-unc-1', 'acct', 'conv', 'media', 'req-unc-1', 'idem-unc-1', 'hash-unc-1', 'send_media', 'msg-unc-1', 'uncertain', 1, 6000, 6000, 6000)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err = outbox.ReconcileConfirm(ctx, ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-unc-1",
+		ResultRemoteID:     "perm-unc-1",
+		CorrelateOnly:      true,
+		Heuristic:          true,
+	})
+	if err != nil || outcome != ReconcileOutcomeEnriched {
+		t.Fatalf("ReconcileConfirm(uncertain CorrelateOnly) = (%q, %v), want (enriched, nil)", outcome, err)
+	}
+	outcome, err = outbox.ConfirmBoundUncertain(ctx, UncorrelatedEchoRequest{
+		AccountID:            "acct",
+		RemoteConversationID: "remote-conv",
+		RemoteMessageID:      "perm-unc-1",
+		Status:               "OUTGOING_DELIVERED",
+		OccurredAtMS:         6500,
+		SeenAtMS:             6500,
+	})
+	if err != nil || outcome != ReconcileOutcomeReconciled {
+		t.Fatalf("ConfirmBoundUncertain = (%q, %v), want (reconciled, nil)", outcome, err)
+	}
+	var uncState string
+	if err := store.db.QueryRowContext(ctx, `SELECT state, result_remote_id, heuristic_echo FROM outbox WHERE outbox_id = 'ob-unc-1'`).Scan(&uncState, &resRemoteID, &heur); err != nil {
+		t.Fatal(err)
+	}
+	if uncState != "confirmed" || resRemoteID != "perm-unc-1" || heur != 1 {
+		t.Fatalf("got (state=%q, result_remote_id=%q, heuristic_echo=%d), want (confirmed, perm-unc-1, 1)", uncState, resRemoteID, heur)
+	}
+}
