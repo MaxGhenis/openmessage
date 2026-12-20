@@ -110,6 +110,47 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	}
 
 	nowMS := time.Now().UTC().UnixMilli()
+	// Materialize the connected Signal account's identity row if it does not
+	// exist yet so subsequent self reactions have a concrete owner to demote
+	// cleanly when switching away to another account later.
+	if activeKey, activeKeyErr := v2keys.IdentityKey(accountID, "signal", activeRaw); activeKeyErr == nil {
+		foundActive := false
+		for _, ident := range allIdentities {
+			if strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), activeKey.Canonical) {
+				foundActive = true
+				break
+			}
+		}
+		if !foundActive {
+			newIdent := Identity{
+				IdentityID:     v2keys.DeriveID("identity", accountID, activeKey.Kind+"\x1f"+activeKey.Canonical),
+				AccountID:      accountID,
+				Kind:           IdentityKind(activeKey.Kind),
+				CanonicalValue: activeKey.Canonical,
+				RawValue:       activeRaw,
+				DisplayName:    activeRaw,
+				IsSelf:         true,
+				MetadataJSON:   "{}",
+				CreatedAtMS:    nowMS,
+				UpdatedAtMS:    nowMS,
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO identities (
+					identity_id, account_id, kind, canonical_value, raw_value,
+					display_name, is_self, metadata_json, created_at_ms, updated_at_ms
+				) VALUES (?, ?, ?, ?, ?, ?, 1, '{}', ?, ?)
+				ON CONFLICT(account_id, kind, canonical_value) DO UPDATE SET
+					is_self = 1,
+					updated_at_ms = MAX(identities.updated_at_ms, identities.created_at_ms, excluded.updated_at_ms)`,
+				newIdent.IdentityID, newIdent.AccountID, newIdent.Kind, newIdent.CanonicalValue,
+				newIdent.RawValue, newIdent.DisplayName, newIdent.CreatedAtMS, newIdent.UpdatedAtMS,
+			); err != nil {
+				return fmt.Errorf("reconcile active signal self: materialize active identity %q: %w", activeKey.Canonical, err)
+			}
+			allIdentities = append(allIdentities, newIdent)
+		}
+	}
+
 	var demoted []Identity
 	var activeSelf []Identity
 	for _, ident := range allIdentities {
@@ -124,7 +165,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 		}
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE identities SET is_self = ?, updated_at_ms = ? WHERE identity_id = ?`,
+			`UPDATE identities SET is_self = ?, updated_at_ms = MAX(updated_at_ms, created_at_ms, ?) WHERE identity_id = ?`,
 			shouldBeSelf, nowMS, ident.IdentityID,
 		); err != nil {
 			return fmt.Errorf("reconcile active signal self: update identity %q: %w", ident.IdentityID, err)

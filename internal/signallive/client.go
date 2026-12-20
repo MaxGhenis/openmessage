@@ -637,10 +637,11 @@ type Attachment = signalAttachment
 // IngressLine is one captured Signal receive line plus what the bridge
 // learned about it while capturing it.
 type IngressLine struct {
-	Account             string
-	Line                []byte
-	ResolvedSource      string
-	ResolvedDestination string
+	Account                string
+	Line                   []byte
+	ResolvedSource         string
+	ResolvedDestination    string
+	ResolvedReactionTarget string
 	// AttachmentErrors maps an attachment id in Line to the failure signal-cli
 	// logged while downloading it during the receive call that printed Line.
 	// signal-cli prints and acknowledges the envelope after such a failure and
@@ -2603,10 +2604,16 @@ func (b *Bridge) processReceiveLineWithOptions(
 		}
 		return false, nil
 	}
-	resolvedSource := b.resolveContactAddressAtCapture(signalEnvelopeSource(&env))
+	resolvedSource := b.resolveEnvelopeActorAtCapture(&env)
 	resolvedDestination := ""
 	if env.SyncMessage != nil {
-		resolvedDestination = b.resolveContactAddressAtCapture(signalSentTarget(env.SyncMessage.SentMessage))
+		resolvedDestination = b.resolveSentTargetAtCapture(env.SyncMessage.SentMessage)
+	}
+	resolvedReactionTarget := ""
+	if env.DataMessage != nil && env.DataMessage.Reaction != nil {
+		resolvedReactionTarget = b.resolveReactionTargetAtCapture(env.DataMessage.Reaction)
+	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Reaction != nil {
+		resolvedReactionTarget = b.resolveReactionTargetAtCapture(env.SyncMessage.SentMessage.Reaction)
 	}
 	attachmentErrors := failures.forEnvelope(&env)
 	for attachmentID, cause := range attachmentErrors {
@@ -2617,11 +2624,12 @@ func (b *Bridge) processReceiveLineWithOptions(
 			Msg("signal-cli failed to download a Signal attachment while receiving it; it will not retry, so the attachment stays unavailable until restored by hand")
 	}
 	b.observeIngress(IngressLine{
-		Account:             payloadAccount,
-		Line:                line,
-		ResolvedSource:      resolvedSource,
-		ResolvedDestination: resolvedDestination,
-		AttachmentErrors:    attachmentErrors,
+		Account:                payloadAccount,
+		Line:                   line,
+		ResolvedSource:         resolvedSource,
+		ResolvedDestination:    resolvedDestination,
+		ResolvedReactionTarget: resolvedReactionTarget,
+		AttachmentErrors:       attachmentErrors,
 	})
 	if reason := signalEnvelopeRecoveryReason(&env); reason != "" {
 		if allowRecovery {
@@ -5194,7 +5202,7 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 		return true
 	}
 	if b.store != nil {
-		if pairs, err := b.store.ListSignalAccountAliases(); err == nil {
+		if pairs, err := b.store.SignalAccountAliasPairs(); err == nil {
 			for _, p := range pairs {
 				a, c := normalizeSignalAddress(p[0]), normalizeSignalAddress(p[1])
 				if addressesMatch(a, normPhone) && c != "" && !strings.HasPrefix(c, "+") {
@@ -5206,6 +5214,61 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 		}
 	}
 	return len(acis) > 1
+}
+
+func (b *Bridge) resolveEnvelopeActorAtCapture(env *signalEnvelope) string {
+	if env == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(env.SourceNumber)
+	aci := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(env.SourceServiceID),
+		strings.TrimSpace(env.SourceUUID),
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return b.resolveContactAddressAtCapture(signalEnvelopeSource(env))
+}
+
+func (b *Bridge) resolveSentTargetAtCapture(sent *signalSentMessage) string {
+	if sent == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(sent.DestinationNumber),
+		strings.TrimSpace(sent.DestinationE164),
+	))
+	aci := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(sent.DestinationServiceID),
+		strings.TrimSpace(sent.DestinationUUID),
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return b.resolveContactAddressAtCapture(signalSentTarget(sent))
+}
+
+func (b *Bridge) resolveReactionTargetAtCapture(reaction *signalReaction) string {
+	if reaction == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(firstNonEmpty(
+		reaction.Target.AuthorNumber,
+		reaction.TargetAuthorNumber,
+	))
+	aci := normalizeSignalAddress(firstNonEmpty(
+		reaction.Target.AuthorACI,
+		reaction.Target.AuthorServiceID,
+		reaction.Target.AuthorUUID,
+		reaction.TargetAuthorACI,
+		reaction.TargetAuthorServiceID,
+		reaction.TargetAuthorUUID,
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return ""
 }
 
 func (b *Bridge) resolveEnvelopeActor(env *signalEnvelope) string {

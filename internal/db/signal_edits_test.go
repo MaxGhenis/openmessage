@@ -2072,6 +2072,88 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if gotRep, err := store.GetMessageByID("signal:reply-to-24900"); err != nil || gotRep == nil || gotRep.ReplyToID != "" {
 			t.Fatalf("DeleteMessageByID left stale Signal reply_to_id pointing to deleted numeric target: %+v, %v", gotRep, err)
 		}
+		// 10) Rejected older Desktop snapshot (300 <= live 500 on T) must NOT
+		// prematurely relocate/clear a newer parked reaction (R at 400 on X).
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:rej-x-24920", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "X with parked R", TimestampMS: 24_920, SourcePlatform: "signal", SourceID: "rej-x-24920",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:rej-x-24920", 400, "signal:+1", 24_930, "+1", "+29", "🔥", true, false, false,
+			func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+29"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:rej-t-24930", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "T arrived live", TimestampMS: 24_930, SourcePlatform: "signal", SourceID: "rej-t-24930",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:rej-t-24930", 500, "signal:+1", 24_930, "+1", "+30", "❤️", false, true, true,
+			func(string) (string, bool, error) {
+				return `[{"emoji":"❤️","count":1,"actors":["+30"]}]`, true, nil
+			}, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:rej-t-24930", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "T arrived live", TimestampMS: 24_930, SourcePlatform: "signal", SourceID: "rej-t-24930",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+29"]}]`, 300, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gotRejX, err := store.GetMessageByID("signal:rej-x-24920"); err != nil || gotRejX == nil || !strings.Contains(gotRejX.Reactions, "🔥") {
+			t.Fatalf("rejected older Desktop snapshot prematurely cleared parked R on X: %+v, %v", gotRejX, err)
+		}
+		// 11) Desktop snapshot with desktopServerTS=0 must still honor newer
+		// removal tombstones (last_server_ts > 0) and NOT resurrect removed reactions.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:ts0-x-24940", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "X for ts0 tombstone", TimestampMS: 24_940, SourcePlatform: "signal", SourceID: "ts0-x-24940",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:ts0-x-24940", 400, "signal:+1", 24_950, "+1", "+31", "👍", false, false, false,
+			func(stored string) (string, bool, error) { return stored, false, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:ts0-t-24950", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "T from ts0 Desktop export", TimestampMS: 24_950, SourcePlatform: "signal", SourceID: "ts0-t-24950",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+31"]}]`, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gotTS0, err := store.GetMessageByID("signal:ts0-t-24950"); err != nil || gotTS0 == nil || gotTS0.Reactions != "" {
+			t.Fatalf("desktopServerTS=0 snapshot resurrected removed reaction on T: %+v, %v", gotTS0, err)
+		}
+		// 12) SetSignalReplyToIfUnresolvedForSourceAndAuthor rejects committing
+		// a reply link when the numeric target was concurrently reassigned to B.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:24960", ConversationID: "signal:+1", SenderNumber: "+15552220000",
+			Body: "B reused numeric ID", TimestampMS: 24_960, IsFromMe: true, SourcePlatform: "signal", SourceID: "24960",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:reply-24960", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "reply quoting A", TimestampMS: 24_970, SourcePlatform: "signal", SourceID: "reply-24960",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if updated, err := store.SetSignalReplyToIfUnresolvedForSourceAndAuthor(
+			"signal:reply-24960", "reply-24960", "signal:24960", []string{"+15551110000"}, false,
+		); err != nil || updated {
+			t.Fatalf("SetSignalReplyToIfUnresolvedForSourceAndAuthor(reassigned owner) = (%v, %v), want (false, nil)", updated, err)
+		}
+		if gotRep2, err := store.GetMessageByID("signal:reply-24960"); err != nil || gotRep2 == nil || gotRep2.ReplyToID != "" {
+			t.Fatalf("reassigned numeric ID hijacked reply link: %+v, %v", gotRep2, err)
+		}
 	})
 
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns

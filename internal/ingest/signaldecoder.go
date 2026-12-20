@@ -22,10 +22,11 @@ const (
 )
 
 type signalJSONRPCFrame struct {
-	Account             string          `json:"account"`
-	Line                json.RawMessage `json:"line"`
-	ResolvedSource      string          `json:"resolved_source"`
-	ResolvedDestination string          `json:"resolved_destination"`
+	Account                string          `json:"account"`
+	Line                   json.RawMessage `json:"line"`
+	ResolvedSource         string          `json:"resolved_source"`
+	ResolvedDestination    string          `json:"resolved_destination"`
+	ResolvedReactionTarget string          `json:"resolved_reaction_target,omitempty"`
 	// AttachmentErrors maps an attachment id in Line to the download failure
 	// signal-cli logged for it while printing Line. Absent from frames whose
 	// attachments all downloaded and from every frame captured before it
@@ -90,6 +91,33 @@ func BuildSignalIngressWithAttachmentErrors(
 	attachmentErrors map[string]string,
 	receivedAt time.Time,
 ) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
+	return BuildSignalIngressWithMetadata(
+		accountID,
+		generation,
+		signalAccount,
+		line,
+		resolvedSource,
+		resolvedDestination,
+		"",
+		attachmentErrors,
+		receivedAt,
+	)
+}
+
+// BuildSignalIngressWithMetadata extends BuildSignalIngressWithAttachmentErrors
+// with optional ambiguity-preserving reaction target resolution captured at
+// receive time.
+func BuildSignalIngressWithMetadata(
+	accountID string,
+	generation bridge.Generation,
+	signalAccount string,
+	line []byte,
+	resolvedSource string,
+	resolvedDestination string,
+	resolvedReactionTarget string,
+	attachmentErrors map[string]string,
+	receivedAt time.Time,
+) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
 	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(signalAccount, line)
 	if err != nil {
 		return nil, nil, fmt.Errorf("classify Signal ingress: %w", err)
@@ -124,6 +152,7 @@ func BuildSignalIngressWithAttachmentErrors(
 		line,
 		resolvedSource,
 		resolvedDestination,
+		resolvedReactionTarget,
 		attachmentErrors,
 	)
 	if err != nil {
@@ -132,7 +161,7 @@ func BuildSignalIngressWithAttachmentErrors(
 	return &bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    signalDedupeKey(line),
+		DedupeKey:    signalDedupeKeyForSource(line, resolvedSource),
 		Codec:        SignalJSONRPCCodec,
 		CodecVersion: SignalJSONRPCCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -151,6 +180,7 @@ func marshalSignalJSONRPCFrame(
 	line []byte,
 	resolvedSource string,
 	resolvedDestination string,
+	resolvedReactionTarget string,
 	attachmentErrors map[string]string,
 ) ([]byte, error) {
 	if !json.Valid(line) {
@@ -177,6 +207,14 @@ func marshalSignalJSONRPCFrame(
 	payload = append(payload, encodedSource...)
 	payload = append(payload, `,"resolved_destination":`...)
 	payload = append(payload, encodedDestination...)
+	if trimmedTarget := strings.TrimSpace(resolvedReactionTarget); trimmedTarget != "" {
+		encodedTarget, err := json.Marshal(trimmedTarget)
+		if err != nil {
+			return nil, fmt.Errorf("encode Signal ingress resolved reaction target: %w", err)
+		}
+		payload = append(payload, `,"resolved_reaction_target":`...)
+		payload = append(payload, encodedTarget...)
+	}
 	if len(attachmentErrors) > 0 {
 		// Only frames that carry failures change shape; every other frame
 		// stays byte-identical to the frames captured before this field.
@@ -192,6 +230,10 @@ func marshalSignalJSONRPCFrame(
 }
 
 func signalDedupeKey(line []byte) string {
+	return signalDedupeKeyForSource(line, "")
+}
+
+func signalDedupeKeyForSource(line []byte, resolvedSource string) string {
 	var probe struct {
 		Envelope signallive.Envelope `json:"envelope"`
 		Result   *struct {
@@ -204,9 +246,12 @@ func signalDedupeKey(line []byte) string {
 			envelope = probe.Result.Envelope
 		}
 		if source := strings.TrimSpace(signallive.EnvelopeSource(&envelope)); source != "" && envelope.Timestamp != 0 {
-			// Dedupe deliberately uses the raw envelope address. Contact resolution
-			// can drift between live delivery and WAL recovery; the raw key absorbs
-			// an exact replay before that drift can mint a divergent projection.
+			// When capture preserved an explicit ACI to disambiguate a shared
+			// phone number, key dedupe by that ACI so simultaneous messages from
+			// two ACIs sharing the same phone never collapse.
+			if rs := strings.TrimSpace(resolvedSource); rs != "" && strings.HasPrefix(source, "+") && !strings.HasPrefix(rs, "+") {
+				source = rs
+			}
 			return "env:" + source + ":" + strconv.FormatInt(envelope.Timestamp, 10)
 		}
 	}
@@ -270,7 +315,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.DataMessage != nil {
-		event, err := decodeSignalData(account, &env, source, frame.AttachmentErrors)
+		event, err := decodeSignalData(account, &env, source, frame.ResolvedReactionTarget, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -279,7 +324,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
-		event, err := decodeSignalSent(account, &env, destination, frame.AttachmentErrors)
+		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedReactionTarget, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -294,6 +339,7 @@ func decodeSignalData(
 	account string,
 	env *signallive.Envelope,
 	source string,
+	resolvedReactionTarget string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	message := env.DataMessage
@@ -311,7 +357,7 @@ func decodeSignalData(
 		if occurredAt == 0 {
 			occurredAt = message.Timestamp
 		}
-		return decodeSignalReaction(account, conversationID, source, strings.TrimSpace(env.SourceName), message.Reaction, occurredAt, false), nil
+		return decodeSignalReaction(account, conversationID, source, strings.TrimSpace(env.SourceName), message.Reaction, resolvedReactionTarget, occurredAt, false), nil
 	}
 	if signallive.AddressesMatch(source, account) {
 		return nil, nil
@@ -389,6 +435,7 @@ func decodeSignalSent(
 	account string,
 	env *signallive.Envelope,
 	target string,
+	resolvedReactionTarget string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	sent := env.SyncMessage.SentMessage
@@ -412,7 +459,7 @@ func decodeSignalSent(
 		if occurredAt == 0 {
 			occurredAt = sent.Timestamp
 		}
-		return decodeSignalReaction(account, conversationID, account, "", sent.Reaction, occurredAt, true), nil
+		return decodeSignalReaction(account, conversationID, account, "", sent.Reaction, resolvedReactionTarget, occurredAt, true), nil
 	}
 	timestamp := sent.Timestamp
 	if timestamp == 0 {
@@ -445,6 +492,7 @@ func decodeSignalReaction(
 	actor string,
 	actorName string,
 	reaction *signallive.Reaction,
+	resolvedReactionTarget string,
 	timestamp int64,
 	actorIsSelf bool,
 ) *bridge.Event {
@@ -452,7 +500,7 @@ func decodeSignalReaction(
 	if targetTimestamp <= 0 {
 		return nil
 	}
-	targetAuthor := strings.TrimSpace(signallive.ReactionTargetAuthor(reaction, account))
+	targetAuthor := resolvedSignalAddress(resolvedReactionTarget, signallive.ReactionTargetAuthor(reaction, account))
 	targetRemoteID := v2keys.SignalIncomingSourceID(conversationID, targetAuthor, targetTimestamp)
 	reactionTargetAuthor := ""
 	var reactionTargetTS int64

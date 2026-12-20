@@ -207,7 +207,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// ambiguous Desktop entries, so ambiguous mappings are neither persisted
 	// nor reconstructed during deferred quote resolution.
 	persistedAliases, _ := store.SignalAccountAliasPairs()
-	uniqueAliases := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases)
+	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases)
 	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
 		for _, c := range exported.Conversations {
 			e164 := strings.TrimSpace(c.E164)
@@ -242,7 +242,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	aliasIdx := newSignalDesktopAliasIndex(byServiceID, byE164, uniqueAliases)
+	aliasIdx := newSignalDesktopAliasIndex(byServiceID, byE164, uniqueAliases, ambiguousPhones)
 
 	referenced := map[string]struct{}{}
 	latestByConversation := map[string]int64{}
@@ -657,11 +657,13 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// valid links or concurrent live updates to other columns.
 	myAddress := strings.TrimSpace(s.MyAddress)
 	for _, pending := range deferredReplies {
-		replyToID := signalDesktopReplyToIDWithAliases(store, pending.conversationID, pending.quoteJSON, aliasIdx, myAddress, skippedToSurvivor)
+		replyToID, expectedAuthors, allowSenderlessSelf := signalDesktopReplyTargetWithAliases(store, pending.conversationID, pending.quoteJSON, aliasIdx, myAddress, skippedToSurvivor)
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
-		if _, err := store.SetSignalReplyToIfUnresolvedForSource(pending.messageID, pending.expectedSourceID, replyToID); err != nil {
+		if _, err := store.SetSignalReplyToIfUnresolvedForSourceAndAuthor(
+			pending.messageID, pending.expectedSourceID, replyToID, expectedAuthors, allowSenderlessSelf,
+		); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
 		}
 	}
@@ -845,7 +847,14 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	senderName := myName
 	senderAddress := myAddress
 	if !isOutgoing {
-		rawSender := firstNonEmpty(strings.TrimSpace(row.Source), strings.TrimSpace(row.SourceServiceID))
+		rowPhone := strings.TrimSpace(row.Source)
+		rowACI := strings.TrimSpace(row.SourceServiceID)
+		rawSender := firstNonEmpty(rowPhone, rowACI)
+		if rowACI != "" && rowPhone != "" && aliasIdx != nil &&
+			!strings.EqualFold(aliasIdx.unique[strings.ToLower(rowACI)], rowPhone) &&
+			aliasIdx.ambiguousPhones[strings.ToLower(rowPhone)] {
+			rawSender = rowACI
+		}
 		if rawSender == "" && !strings.EqualFold(strings.TrimSpace(rawConvo.Type), "group") {
 			rawSender = signalDesktopBestAddress(rawConvo)
 		}
@@ -1079,9 +1088,10 @@ type signalDesktopAliasIndex struct {
 	byServiceIDLower map[string]signalDesktopIdentity
 	byE164           map[string]signalDesktopIdentity
 	unique           map[string]string
+	ambiguousPhones  map[string]bool
 }
 
-func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string) *signalDesktopAliasIndex {
+func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string, ambiguousPhones map[string]bool) *signalDesktopAliasIndex {
 	lower := make(map[string]signalDesktopIdentity, len(byServiceID))
 	for sid, ident := range byServiceID {
 		key := strings.ToLower(strings.TrimSpace(sid))
@@ -1093,6 +1103,7 @@ func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIden
 		byServiceIDLower: lower,
 		byE164:           byE164,
 		unique:           unique,
+		ambiguousPhones:  ambiguousPhones,
 	}
 }
 
@@ -1116,7 +1127,7 @@ func signalDesktopPreferPhoneSender(existingSender, incomingSender string, alias
 // signal_account_aliases. If any address connects to multiple distinct peers
 // (e.g. two ACIs resolving to the same phone number), none of the ambiguous
 // endpoints are expanded.
-func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIdentity, persisted [][2]string) map[string]string {
+func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIdentity, persisted [][2]string) (map[string]string, map[string]bool) {
 	edges := map[string]map[string]string{}
 	addEdge := func(a, b string) {
 		aTrim, bTrim := strings.TrimSpace(a), strings.TrimSpace(b)
@@ -1143,7 +1154,11 @@ func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIde
 		addEdge(pair[0], pair[1])
 	}
 	unique := make(map[string]string, len(edges))
+	ambiguousPhones := map[string]bool{}
 	for k, peers := range edges {
+		if len(peers) > 1 && strings.HasPrefix(k, "+") {
+			ambiguousPhones[k] = true
+		}
 		if len(peers) != 1 {
 			continue
 		}
@@ -1155,7 +1170,7 @@ func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIde
 			unique[k] = peerVal
 		}
 	}
-	return unique
+	return unique, ambiguousPhones
 }
 
 func signalDesktopAccountAliases(addr string, aliasIdx *signalDesktopAliasIndex) []string {
@@ -1287,22 +1302,27 @@ func signalDesktopSameAccount(a, b string, aliasIdx *signalDesktopAliasIndex) bo
 }
 
 func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSON string, aliasIdx *signalDesktopAliasIndex, myAddress string, skippedToSurvivor map[string]string) string {
+	id, _, _ := signalDesktopReplyTargetWithAliases(store, conversationID, quoteJSON, aliasIdx, myAddress, skippedToSurvivor)
+	return id
+}
+
+func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJSON string, aliasIdx *signalDesktopAliasIndex, myAddress string, skippedToSurvivor map[string]string) (string, []string, bool) {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
-		return ""
+		return "", nil, false
 	}
 	var quote signalDesktopQuote
 	if err := json.Unmarshal([]byte(quoteJSON), &quote); err != nil {
-		return ""
+		return "", nil, false
 	}
 	if quote.ID == 0 {
-		return ""
+		return "", nil, false
 	}
 	quoteACI := strings.TrimSpace(quote.AuthorAci)
 	quoteAuthor := strings.TrimSpace(quote.Author)
 	rawAuthor := firstNonEmpty(quoteACI, quoteAuthor)
 	if rawAuthor == "" {
-		return ""
+		return "", nil, false
 	}
 	var unique map[string]string
 	if aliasIdx != nil {
@@ -1418,9 +1438,9 @@ func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSO
 	}
 	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
 	if err != nil {
-		return ""
+		return "", nil, false
 	}
-	return stored
+	return stored, authors, mine
 }
 
 func signalDesktopStoredReactions(reactionsJSON string, aliasIdx *signalDesktopAliasIndex) (string, error) {

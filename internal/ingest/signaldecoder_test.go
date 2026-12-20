@@ -1297,6 +1297,29 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if restoredACI, gErr := harness.store.GetIdentity(selfACIID); gErr != nil || !restoredACI.IsSelf {
 		t.Fatalf("reconnecting to +15551230000 did not restore verified ACI alias IsSelf=true: %+v, %v", restoredACI, gErr)
 	}
+
+	// Pinning connected account +15551230000 via SetActiveSignalAccount must
+	// prevent a stale replay from old account +15552220000 from demoting
+	// +15551230000 or promoting +15552220000.
+	harness.worker.SetActiveSignalAccount(signalDecoderAccountID, "+15551230000")
+	staleReplay := []byte(`{"account":"+15552220000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000015100,"dataMessage":{"timestamp":1700000015100,"message":"stale frame from old account"}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, staleReplay)); err != nil {
+		t.Fatalf("AppendIngress(staleReplay): %v", err)
+	}
+	staleRemoteID := v2keys.SignalIncomingSourceID(remoteConversationID, "+16505550100", 1_700_000_015_100)
+	waitSignalCondition(t, "stale replay frame processed", func() bool {
+		_, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, staleRemoteID)
+		return err == nil
+	})
+	if stillSelf, gErr := harness.store.GetIdentity(resolvedSelfIdentityID); gErr != nil || !stillSelf.IsSelf {
+		t.Fatalf("stale replay demoted pinned connected account +15551230000: %+v, %v", stillSelf, gErr)
+	}
+	if oldBIdent, gErr := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), "+15552220000"); gErr != nil || oldBIdent.IsSelf {
+		t.Fatalf("stale replay promoted old account +15552220000: %+v, %v", oldBIdent, gErr)
+	}
+	// Reset connected pin so subsequent legacy multi-account test sections
+	// exercising revPhone (+15557778888) continue freely.
+	harness.worker.SetActiveSignalAccount(signalDecoderAccountID, "")
 	if mmAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, mmFallbackID); err != nil || mmAfter.Body != "mismatched oldMe fallback" {
 		t.Fatalf("mismatched composite row was overwritten by replay: %+v, %v", mmAfter, err)
 	}

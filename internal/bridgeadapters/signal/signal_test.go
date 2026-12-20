@@ -2290,10 +2290,13 @@ func TestSignalAdapterNotifiesActiveAccountBeforeReady(t *testing.T) {
 		now:       func() time.Time { return signalAdapterTestEpoch },
 	}
 	var gotAccountID, gotConnected string
-	adapter.SetActiveAccountObserver(func(accountID, connectedAccount string) {
+	if err := adapter.SetActiveAccountObserver(func(accountID, connectedAccount string) error {
 		gotAccountID = accountID
 		gotConnected = connectedAccount
-	})
+		return nil
+	}); err != nil {
+		t.Fatalf("SetActiveAccountObserver(): %v", err)
+	}
 
 	run, err := adapter.Start(context.Background(), bridge.StartRequest{
 		AccountID:  "signal-primary",
@@ -2320,6 +2323,40 @@ func TestSignalAdapterNotifiesActiveAccountBeforeReady(t *testing.T) {
 	}
 	if gotAccountID != "signal-primary" || gotConnected != "+15552220000" {
 		t.Fatalf("active account observer before Ready() = (%q, %q), want (%q, %q)", gotAccountID, gotConnected, "signal-primary", "+15552220000")
+	}
+
+	// If active-account reconciliation fails on connect, Ready() must NOT close
+	// and the generation must exit with a transient failure.
+	failPoller := newFakePoller()
+	failAdapter := &Adapter{
+		accountID: "signal-primary",
+		poller:    failPoller,
+		now:       func() time.Time { return signalAdapterTestEpoch },
+	}
+	_ = failAdapter.SetActiveAccountObserver(func(string, string) error {
+		return errors.New("reconcile boom")
+	})
+	failRun, err := failAdapter.Start(context.Background(), bridge.StartRequest{
+		AccountID:  "signal-primary",
+		Generation: 2,
+	}, &recordingSink{})
+	if err != nil {
+		t.Fatalf("Start(fail): %v", err)
+	}
+	failPollerRun := receiveValue(t, failPoller.started, "fail poller start")
+	failPoller.mu.Lock()
+	failPoller.status = signallive.StatusSnapshot{
+		Connected: true,
+		Account:   "+15552220000",
+	}
+	failPoller.mu.Unlock()
+	failPollerRun.readyOnce.Do(func() { close(failPollerRun.ready) })
+	doneErr := receiveValue(t, failRun.Done(), "fail run done")
+	assertOpError(t, doneErr, bridge.FailureTransient, "signal_self_reconcile_failed")
+	select {
+	case <-failRun.Ready():
+		t.Fatal("failRun.Ready() closed despite reconciliation error")
+	default:
 	}
 }
 

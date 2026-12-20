@@ -67,16 +67,17 @@ type Adapter struct {
 	mu              sync.Mutex
 	current         *run
 	starting        bool
-	onActiveAccount func(accountID, connectedAccount string)
+	onActiveAccount func(accountID, connectedAccount string) error
 }
 
 // SetActiveAccountObserver registers a callback invoked synchronously whenever
 // the Signal poller reports a connected account (before Ready() closes) so v2
 // self-identity and reaction ownership are reconciled before immediate
-// post-connect dispatch.
-func (a *Adapter) SetActiveAccountObserver(observer func(accountID, connectedAccount string)) {
+// post-connect dispatch. Returning a non-nil error prevents Ready() from
+// closing and retires the generation as transient.
+func (a *Adapter) SetActiveAccountObserver(observer func(accountID, connectedAccount string) error) error {
 	if a == nil {
-		return
+		return nil
 	}
 	a.mu.Lock()
 	a.onActiveAccount = observer
@@ -85,26 +86,28 @@ func (a *Adapter) SetActiveAccountObserver(observer func(accountID, connectedAcc
 	a.mu.Unlock()
 	if observer != nil && poller != nil {
 		if status := poller.Status(); status.Connected && strings.TrimSpace(status.Account) != "" {
-			observer(accountID, strings.TrimSpace(status.Account))
+			return observer(accountID, strings.TrimSpace(status.Account))
 		}
 	}
+	return nil
 }
 
-func (a *Adapter) notifyActiveAccount(connectedAccount string) {
+func (a *Adapter) notifyActiveAccount(connectedAccount string) error {
 	if a == nil {
-		return
+		return nil
 	}
 	connectedAccount = strings.TrimSpace(connectedAccount)
 	if connectedAccount == "" {
-		return
+		return nil
 	}
 	a.mu.Lock()
 	observer := a.onActiveAccount
 	accountID := a.accountID
 	a.mu.Unlock()
 	if observer != nil {
-		observer(accountID, connectedAccount)
+		return observer(accountID, connectedAccount)
 	}
+	return nil
 }
 
 func New(accountID string, live *signallive.Bridge) *Adapter {
@@ -736,13 +739,14 @@ func (a *Adapter) Start(
 	unregisterIngress = func() {}
 	if durableIngress {
 		unregisterIngress = a.poller.ObserveIngressLine(func(captured signallive.IngressLine) {
-			record, ephemeral, err := ingest.BuildSignalIngressWithAttachmentErrors(
+			record, ephemeral, err := ingest.BuildSignalIngressWithMetadata(
 				req.AccountID,
 				req.Generation,
 				captured.Account,
 				captured.Line,
 				captured.ResolvedSource,
 				captured.ResolvedDestination,
+				captured.ResolvedReactionTarget,
 				captured.AttachmentErrors,
 				time.Now(),
 			)
@@ -785,7 +789,15 @@ func (a *Adapter) Start(
 	select {
 	case <-pollerReady:
 		if status := a.poller.Status(); strings.TrimSpace(status.Account) != "" {
-			a.notifyActiveAccount(status.Account)
+			if rErr := a.notifyActiveAccount(status.Account); rErr != nil {
+				_ = pollerRun.Stop(context.Background())
+				return nil, bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "connect",
+					Fingerprint: "signal_self_reconcile_failed",
+					Cause:       rErr,
+				}
+			}
 		}
 		close(readyCh)
 		pollerReady = nil
@@ -1048,7 +1060,16 @@ func (r *run) coordinate(ctx context.Context) {
 		case <-pollerReady:
 			pollerReady = nil
 			if status := r.adapter.poller.Status(); strings.TrimSpace(status.Account) != "" {
-				r.adapter.notifyActiveAccount(status.Account)
+				if rErr := r.adapter.notifyActiveAccount(status.Account); rErr != nil {
+					terminal.err = bridge.OpError{
+						Class:       bridge.FailureTransient,
+						Operation:   "connect",
+						Fingerprint: "signal_self_reconcile_failed",
+						Cause:       rErr,
+					}
+					selected = true
+					continue
+				}
 			}
 			close(r.ready)
 		case activity, ok := <-activities:

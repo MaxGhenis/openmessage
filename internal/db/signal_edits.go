@@ -220,13 +220,35 @@ func (s *Store) SetSignalReplyToIfUnresolved(messageID, replyToID string) (bool,
 // concurrent live arrival relocated a received-only incoming row) while
 // verifying that the target row still carries expectedSourceID.
 func (s *Store) SetSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID string) (bool, error) {
+	return s.setSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID, nil, false, false)
+}
+
+// SetSignalReplyToIfUnresolvedForSourceAndAuthor behaves like
+// SetSignalReplyToIfUnresolvedForSource while also verifying inside the
+// transaction that replyToID still belongs to one of expectedAuthors (or is a
+// senderless outgoing self row when allowSenderlessSelf is true), preventing a
+// deleted-and-reassigned numeric ID from silently hijacking the reply link.
+func (s *Store) SetSignalReplyToIfUnresolvedForSourceAndAuthor(
+	messageID, expectedSourceID, replyToID string,
+	expectedAuthors []string,
+	allowSenderlessSelf bool,
+) (bool, error) {
+	return s.setSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID, expectedAuthors, allowSenderlessSelf, true)
+}
+
+func (s *Store) setSignalReplyToIfUnresolvedForSource(
+	messageID, expectedSourceID, replyToID string,
+	expectedAuthors []string,
+	allowSenderlessSelf bool,
+	checkAuthor bool,
+) (bool, error) {
 	messageID = strings.TrimSpace(messageID)
 	expectedSourceID = strings.TrimSpace(expectedSourceID)
 	replyToID = strings.TrimSpace(replyToID)
 	if messageID == "" || replyToID == "" {
 		return false, nil
 	}
-	if expectedSourceID == "" {
+	if expectedSourceID == "" && !checkAuthor {
 		return s.SetSignalReplyToIfUnresolved(messageID, replyToID)
 	}
 	tx, err := s.db.Begin()
@@ -236,19 +258,29 @@ func (s *Store) SetSignalReplyToIfUnresolvedForSource(messageID, expectedSourceI
 	defer tx.Rollback()
 
 	targetMsgID := messageID
-	var curSourceID string
-	err = tx.QueryRow(`SELECT source_id FROM messages WHERE message_id = ?`, messageID).Scan(&curSourceID)
+	var curSourceID, msgConv string
+	err = tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, messageID).Scan(&curSourceID, &msgConv)
 	if errors.Is(err, sql.ErrNoRows) {
 		if strings.HasPrefix(expectedSourceID, "received:") {
 			targetMsgID = "signal:" + expectedSourceID
+			if err := tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv); errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			} else if err != nil {
+				return false, err
+			}
 		} else {
 			return false, nil
 		}
 	} else if err != nil {
 		return false, err
-	} else if strings.TrimSpace(curSourceID) != expectedSourceID {
+	} else if expectedSourceID != "" && strings.TrimSpace(curSourceID) != expectedSourceID {
 		if strings.HasPrefix(expectedSourceID, "received:") {
 			targetMsgID = "signal:" + expectedSourceID
+			if err := tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv); errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			} else if err != nil {
+				return false, err
+			}
 		} else {
 			return false, nil
 		}
@@ -256,7 +288,41 @@ func (s *Store) SetSignalReplyToIfUnresolvedForSource(messageID, expectedSourceI
 	if targetMsgID == replyToID {
 		return false, nil
 	}
-	res, err := tx.Exec(`
+	if checkAuthor {
+		var tgtConv, tgtPlatform, tgtSourceID, tgtSender string
+		var tgtIsFromMe bool
+		if qErr := tx.QueryRow(
+			`SELECT conversation_id, source_platform, source_id, sender_number, is_from_me FROM messages WHERE message_id = ?`,
+			replyToID,
+		).Scan(&tgtConv, &tgtPlatform, &tgtSourceID, &tgtSender, &tgtIsFromMe); errors.Is(qErr, sql.ErrNoRows) {
+			return false, nil
+		} else if qErr != nil {
+			return false, qErr
+		}
+		if tgtPlatform != "signal" || tgtConv != msgConv || strings.HasPrefix(strings.TrimSpace(tgtSourceID), "received:") || strings.HasPrefix(replyToID, "signal:missing-edit:") {
+			return false, nil
+		}
+		tgtSender = strings.TrimSpace(tgtSender)
+		if tgtSender == "" {
+			if !allowSenderlessSelf || !tgtIsFromMe {
+				return false, nil
+			}
+		} else {
+			matched := false
+			for _, cand := range expectedAuthors {
+				if trimmed := strings.TrimSpace(cand); trimmed != "" && strings.EqualFold(trimmed, tgtSender) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, nil
+			}
+		}
+	}
+	var res sql.Result
+	if expectedSourceID != "" {
+		res, err = tx.Exec(`
 		UPDATE messages
 		SET reply_to_id = ?
 		WHERE message_id = ?
@@ -283,8 +349,38 @@ func (s *Store) SetSignalReplyToIfUnresolvedForSource(messageID, expectedSourceI
 					AND trim(target.source_id) NOT LIKE 'received:%'
 					AND target.message_id NOT LIKE 'signal:missing-edit:%'
 			)`,
-		replyToID, targetMsgID, expectedSourceID, replyToID, replyToID,
-	)
+			replyToID, targetMsgID, expectedSourceID, replyToID, replyToID,
+		)
+	} else {
+		res, err = tx.Exec(`
+		UPDATE messages
+		SET reply_to_id = ?
+		WHERE message_id = ?
+			AND source_platform = 'signal'
+			AND reply_to_id != ?
+			AND (
+				reply_to_id = ''
+				OR NOT EXISTS (
+					SELECT 1 FROM messages AS cur
+					WHERE cur.message_id = messages.reply_to_id
+						AND cur.message_id != messages.message_id
+						AND cur.source_platform = 'signal'
+						AND cur.conversation_id = messages.conversation_id
+						AND trim(cur.source_id) NOT LIKE 'received:%'
+						AND cur.message_id NOT LIKE 'signal:missing-edit:%'
+				)
+			)
+			AND EXISTS (
+				SELECT 1 FROM messages AS target
+				WHERE target.message_id = ?
+					AND target.source_platform = 'signal'
+					AND target.conversation_id = messages.conversation_id
+					AND trim(target.source_id) NOT LIKE 'received:%'
+					AND target.message_id NOT LIKE 'signal:missing-edit:%'
+			)`,
+			replyToID, targetMsgID, replyToID, replyToID,
+		)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1204,7 +1300,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		copyMsg.ReplyToID = validReply
 	}
 	effectiveDesktopReactions := desktopReactions
-	if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > 0 {
+	if strings.TrimSpace(desktopReactions) != "" {
 		filteredDesktop, fErr := filterDesktopReactionsByNewerRecordsTx(
 			tx, copyMsg.MessageID, copyMsg.ConversationID, copyMsg.TimestampMS, copyMsg.SenderNumber, copyMsg.SourceID,
 			desktopReactions, desktopServerTS,
@@ -1241,7 +1337,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			return SignalDesktopUpsertResult{}, err
 		}
 		// Re-filter after placeholder reaction target rows move onto copyMsg.MessageID.
-		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > 0 {
+		if strings.TrimSpace(desktopReactions) != "" {
 			filteredDesktop, fErr := filterDesktopReactionsByNewerRecordsTx(
 				tx, copyMsg.MessageID, copyMsg.ConversationID, copyMsg.TimestampMS, copyMsg.SenderNumber, copyMsg.SourceID,
 				desktopReactions, desktopServerTS,
@@ -2251,8 +2347,11 @@ func filterDesktopReactionsByNewerRecordsTx(
 	msgSender, msgSourceID, desktopReactions string,
 	desktopServerTS int64,
 ) (string, error) {
-	if desktopServerTS <= 0 || strings.TrimSpace(desktopReactions) == "" {
+	if strings.TrimSpace(desktopReactions) == "" {
 		return desktopReactions, nil
+	}
+	if desktopServerTS < 0 {
+		desktopServerTS = 0
 	}
 	isReceivedOnly := strings.HasPrefix(strings.TrimSpace(msgSourceID), "received:")
 	if authTS, ok := signalAuthoritativeSendTSFromID(messageID); ok && authTS > 0 {
@@ -2332,43 +2431,6 @@ func filterDesktopReactionsByNewerRecordsTx(
 				return "", rErr
 			}
 			filtered = next
-			// If this newer active reaction was a guessed redirect parked on a
-			// nearby message before Desktop imported messageID, relocate the
-			// redirect onto messageID (preserving its newer emoji and timestamp)
-			// and clear it from the original nearby message so later removals
-			// clear messageID without leaving a duplicate on the nearby row.
-			if r.msgID != messageID && r.isExact == 0 && !isReceivedOnly {
-				if _, uErr := tx.Exec(`
-					UPDATE signal_nearby_reaction_targets
-					SET message_id = ?, is_exact = 1
-					WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
-					messageID, msgConv, r.targetTS, r.author, r.actorID,
-				); uErr != nil {
-					return "", uErr
-				}
-				var prevStored string
-				if qErr := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, r.msgID).Scan(&prevStored); qErr == nil {
-					nextPrev, prevChanged, rmErr := signalRemoveStoredReactionActor(prevStored, r.actorID, r.emoji)
-					if rmErr != nil {
-						return "", rmErr
-					}
-					if prevChanged {
-						nextPrev, prevChanged, rmErr = applySurvivingReactionRestoreTx(
-							tx, r.msgID, msgConv, r.targetTS, r.author, r.actorID, r.emoji, prevStored, nextPrev, prevChanged,
-						)
-						if rmErr != nil {
-							return "", rmErr
-						}
-					}
-					if prevChanged {
-						if _, pErr := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextPrev, r.msgID); pErr != nil {
-							return "", pErr
-						}
-					}
-				} else if !errors.Is(qErr, sql.ErrNoRows) {
-					return "", qErr
-				}
-			}
 		}
 	}
 	return filtered, nil
@@ -2525,9 +2587,6 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 			return err
 		}
 		for _, r := range parked {
-			if r.lastTS > desktopServerTS {
-				continue
-			}
 			compatible, cErr := signalReactionAuthorCompatibleTx(tx, r.author, msgSender)
 			if cErr != nil {
 				return cErr
@@ -2566,6 +2625,27 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 				return nil
 			}
 			key := strings.ToLower(strings.TrimSpace(r.actorID))
+			if r.lastTS > desktopServerTS {
+				// Only relocate a newer active parked guessed redirect AFTER the
+				// Desktop snapshot (already merged with r.emoji by
+				// filterDesktopReactionsByNewerRecordsTx) has been accepted on
+				// messageID, preserving r's newer emoji and timestamp.
+				if r.removed == 0 {
+					if _, err := tx.Exec(`
+						UPDATE signal_nearby_reaction_targets
+						SET message_id = ?, is_exact = 1
+						WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+						messageID, r.convID, r.targetTS, r.author, r.actorID,
+					); err != nil {
+						return err
+					}
+					if err := clearParkedOrigin(); err != nil {
+						return err
+					}
+					hasExactForActor[key] = true
+				}
+				continue
+			}
 			if newEmoji, active := desktopByActor[key]; active {
 				if _, err := tx.Exec(`
 					UPDATE signal_nearby_reaction_targets

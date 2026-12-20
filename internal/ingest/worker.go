@@ -122,6 +122,10 @@ type Worker struct {
 	changeMu sync.Mutex
 	changed  chan struct{}
 
+	signalActiveMu         sync.Mutex
+	signalConnectedAccount map[string]string
+	signalMaxGeneration    map[string]bridge.Generation
+
 	// retryEvery is how often Run looks for frames left unprocessed.
 	retryEvery time.Duration
 
@@ -662,6 +666,55 @@ func validateDecodedEvent(event bridge.Event) error {
 	return nil
 }
 
+// SetActiveSignalAccount pins the authoritative connected Signal account for
+// accountID so replaying an older account's durable ingress frame never undoes
+// connection-time self-identity reconciliation.
+func (w *Worker) SetActiveSignalAccount(accountID, connectedAccount string) {
+	if w == nil {
+		return
+	}
+	accountID = strings.TrimSpace(accountID)
+	connectedAccount = strings.TrimSpace(connectedAccount)
+	if accountID == "" {
+		return
+	}
+	w.signalActiveMu.Lock()
+	if connectedAccount == "" {
+		delete(w.signalConnectedAccount, accountID)
+	} else {
+		if w.signalConnectedAccount == nil {
+			w.signalConnectedAccount = map[string]string{}
+		}
+		w.signalConnectedAccount[accountID] = connectedAccount
+	}
+	w.signalActiveMu.Unlock()
+}
+
+func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, generation bridge.Generation) bool {
+	if w == nil {
+		return false
+	}
+	candidateAccount = strings.TrimSpace(candidateAccount)
+	if candidateAccount == "" {
+		return false
+	}
+	w.signalActiveMu.Lock()
+	defer w.signalActiveMu.Unlock()
+	if connected := strings.TrimSpace(w.signalConnectedAccount[accountID]); connected != "" {
+		return signallive.AddressesMatch(candidateAccount, connected)
+	}
+	if generation > 0 {
+		if w.signalMaxGeneration == nil {
+			w.signalMaxGeneration = map[string]bridge.Generation{}
+		}
+		if prev := w.signalMaxGeneration[accountID]; generation < prev {
+			return false
+		}
+		w.signalMaxGeneration[accountID] = generation
+	}
+	return true
+}
+
 func (w *Worker) applyEvents(
 	ctx context.Context,
 	platform bridge.Platform,
@@ -673,7 +726,8 @@ func (w *Worker) applyEvents(
 ) (bool, error) {
 	accountID := record.AccountID
 	if !history && platform == bridge.PlatformSignal && len(record.Payload) > 0 {
-		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" {
+		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" &&
+			w.canReconcileSignalSelf(accountID, capturedAccount, record.Generation) {
 			if err := w.reconcileActiveSignalSelf(accountID, capturedAccount); err != nil {
 				return false, err
 			}
@@ -2277,7 +2331,8 @@ func (w *Worker) messageProjection(
 				// IsSelf=true on the active account (and demote any unrelated
 				// previously active Signal account) so edits, reactions, and
 				// replies reflect the currently connected account.
-				if !history && platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && event.Sender.IsSelf && identityRaw(event.Sender) != "" {
+				if !history && platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && event.Sender.IsSelf && identityRaw(event.Sender) != "" &&
+					w.canReconcileSignalSelf(accountID, identityRaw(event.Sender), 0) {
 					ownIdentity, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, false)
 					if ownErr != nil {
 						return sqlite.MessageProjection{}, nil, ownErr
@@ -2307,7 +2362,7 @@ func (w *Worker) messageProjection(
 			if ownID != "" {
 				senderIdentityID = &ownID
 			}
-			if !history && event.Sender.IsSelf {
+			if !history && event.Sender.IsSelf && w.canReconcileSignalSelf(accountID, identityRaw(event.Sender), 0) {
 				if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownID); rErr != nil {
 					return sqlite.MessageProjection{}, nil, rErr
 				}

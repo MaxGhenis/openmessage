@@ -2369,6 +2369,19 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 			t.Fatalf("processReceiveLine(combined ambiguous phone+ACI) = %v", err)
 		}
 	}
+	// Verify durable ingress capture preserved explicit ACI on combined
+	// phone+ACI payloads for both actor (ResolvedSource) and reaction target
+	// (ResolvedReactionTarget).
+	var foundCombCapture bool
+	for _, capLine := range capturedLines {
+		if capLine.ResolvedSource == conflictACIA && capLine.ResolvedReactionTarget == conflictACIA {
+			foundCombCapture = true
+			break
+		}
+	}
+	if !foundCombCapture {
+		t.Fatalf("durable ingress capture did not preserve explicit ACI on combined phone+ACI reaction: %+v", capturedLines)
+	}
 	combReplyID := "signal:" + signalIncomingSourceID(grpConv, conflictACIB, combGrpTS+1_000, "")
 	if gotReply, err := b.store.GetMessageByID(combReplyID); err != nil || gotReply == nil || gotReply.ReplyToID != combAMsgID {
 		t.Fatalf("combined phone+ACI quote linked to %+v, want ReplyToID=%q (not P=%q), err=%v", gotReply, combAMsgID, combPMsgID, err)

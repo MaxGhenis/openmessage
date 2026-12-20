@@ -139,4 +139,53 @@ func TestReconcileActiveSignalSelfMigratesReactionsAndAliases(t *testing.T) {
 	if len(active) != 1 || active[0].Emoji != "🔥" || active[0].ReactorIsSelf || active[0].ReactorCanonical != acctB {
 		t.Fatalf("active reactions after A reconnect + remove = %+v, want only B's 🔥 (non-self)", active)
 	}
+
+	// Brand-new account C connects WITHOUT any pre-existing identity row,
+	// reacts via SelfReactorKey with NULL reactor_identity_id, and then A
+	// reconnects: C's materialized identity must preserve C's reaction when A
+	// returns and A's reaction must NOT be lost!
+	seedReactionGraph(t, store, "signal-msg-2")
+	const acctC = "+15553330000"
+	if _, err := repository.ApplyReaction(context.Background(), ReactionApply{
+		AccountID:         "account-a",
+		ConversationID:    "conversation-a",
+		MessageID:         "signal-msg-2",
+		ReactorKey:        SelfReactorKey,
+		ReactorIdentityID: &identAID,
+		ReactorIsSelf:     true,
+		ReactorLabel:      SelfReactorLabel,
+		Emoji:             "🎉",
+		Action:            bridge.ReactionAdd,
+		OccurredAtMS:      reactionTestTimeMS + 400,
+		SourceSeqMS:       reactionTestTimeMS + 400,
+	}); err != nil {
+		t.Fatalf("ApplyReaction(A on msg-2): %v", err)
+	}
+	if err := store.ReconcileActiveSignalSelf("account-a", acctC); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(new C): %v", err)
+	}
+	if _, err := repository.ApplyReaction(context.Background(), ReactionApply{
+		AccountID:      "account-a",
+		ConversationID: "conversation-a",
+		MessageID:      "signal-msg-2",
+		ReactorKey:     SelfReactorKey,
+		ReactorIsSelf:  true,
+		ReactorLabel:   SelfReactorLabel,
+		Emoji:          "🚀",
+		Action:         bridge.ReactionAdd,
+		OccurredAtMS:   reactionTestTimeMS + 500,
+		SourceSeqMS:    reactionTestTimeMS + 500,
+	}); err != nil {
+		t.Fatalf("ApplyReaction(new C on msg-2): %v", err)
+	}
+	if err := store.ReconcileActiveSignalSelf("account-a", acctA); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(back to A): %v", err)
+	}
+	byMsg2, err := repository.ReactionsForMessages(context.Background(), []string{"signal-msg-2"})
+	if err != nil {
+		t.Fatalf("ReactionsForMessages(msg-2): %v", err)
+	}
+	if len(byMsg2["signal-msg-2"]) != 2 {
+		t.Fatalf("reactions on msg-2 after A -> new C -> A = %+v, want both A (🎉) and C (🚀)", byMsg2["signal-msg-2"])
+	}
 }

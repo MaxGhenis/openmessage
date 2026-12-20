@@ -54,7 +54,8 @@ type v2Stack struct {
 	// period when positive; tests shorten it.
 	notifierFallbackInterval time.Duration
 
-	registerMu sync.Mutex
+	registerMu           sync.Mutex
+	signalActiveAccounts map[string]string
 }
 
 func v2SendEnabled() bool {
@@ -207,11 +208,26 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 		return fmt.Errorf("register v2 adapter %q after preflight: %w", accountID, err)
 	}
 	if observable, ok := adapter.(interface {
-		SetActiveAccountObserver(func(accountID, connectedAccount string))
+		SetActiveAccountObserver(func(accountID, connectedAccount string) error) error
 	}); ok && platform == bridge.PlatformSignal {
-		observable.SetActiveAccountObserver(func(acctID, connectedAccount string) {
-			_ = s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount)
-		})
+		if err := observable.SetActiveAccountObserver(func(acctID, connectedAccount string) error {
+			if err := s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount); err != nil {
+				return err
+			}
+			s.registerMu.Lock()
+			w := s.worker
+			if s.signalActiveAccounts == nil {
+				s.signalActiveAccounts = map[string]string{}
+			}
+			s.signalActiveAccounts[acctID] = connectedAccount
+			s.registerMu.Unlock()
+			if w != nil {
+				w.SetActiveSignalAccount(acctID, connectedAccount)
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("register v2 adapter %q: reconcile active Signal self: %w", accountID, err)
+		}
 	}
 	return nil
 }
@@ -341,7 +357,12 @@ func newV2Stack(deps v2StackDeps) (_ *v2Stack, resultErr error) {
 	stack.Sink = sink
 	stack.Counters = counters
 	stack.outbox = outbox
+	stack.registerMu.Lock()
 	stack.worker = worker
+	for acctID, connected := range stack.signalActiveAccounts {
+		worker.SetActiveSignalAccount(acctID, connected)
+	}
+	stack.registerMu.Unlock()
 	return stack, nil
 }
 
