@@ -2455,6 +2455,49 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 		t.Fatalf("incGroupConv message count after replay = %d, want 4 (no duplicate on replay)", len(incMsgs))
 	}
 
+	// Direct-message replay after incremental phone/ACI ambiguity across
+	// restart: original DM from (dmPhone, dmACIA) was stored in signal:dmPhone;
+	// after (dmPhone, dmACIB) establishes ambiguity and restart occurs,
+	// replaying the original (dmPhone, dmACIA) envelope must update the
+	// existing row in signal:dmPhone rather than creating a duplicate row in
+	// signal:dmACIA.
+	const dmPhone = "+15558882345"
+	const dmACIA = "dddddddd-1111-4444-8888-111111111111"
+	const dmACIB = "eeeeeeee-2222-4444-8888-222222222222"
+	const dmTS = chainStart + 250_000
+	dmLineA := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"dm first from A"}}}`,
+		dmPhone, dmACIA, dmTS, dmTS)
+	dmLineB := fmt.Sprintf(`{"envelope":{"sourceNumber":%q,"sourceUuid":%q,"timestamp":%d,"dataMessage":{"timestamp":%d,"message":"dm second from B"}}}`,
+		dmPhone, dmACIB, dmTS+1_000, dmTS+1_000)
+	if _, err := b.processReceiveLine(chainMe, []byte(dmLineA), false); err != nil {
+		t.Fatalf("processReceiveLine(dmLineA): %v", err)
+	}
+	if _, err := b.processReceiveLine(chainMe, []byte(dmLineB), false); err != nil {
+		t.Fatalf("processReceiveLine(dmLineB): %v", err)
+	}
+	restartedDM := &Bridge{
+		store:   b.store,
+		logger:  zerolog.Nop(),
+		account: chainMe,
+	}
+	if _, err := restartedDM.processReceiveLine(chainMe, []byte(dmLineA), false); err != nil {
+		t.Fatalf("restartedDM.processReceiveLine(dmLineA replay): %v", err)
+	}
+	dmPhoneMsgs, err := b.store.GetMessagesByConversation("signal:"+dmPhone, 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(signal:%s): %v", dmPhone, err)
+	}
+	if len(dmPhoneMsgs) != 1 {
+		t.Fatalf("direct chat signal:%s message count after replay = %d, want 1", dmPhone, len(dmPhoneMsgs))
+	}
+	dmACIMsgs, err := b.store.GetMessagesByConversation("signal:"+dmACIA, 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(signal:%s): %v", dmACIA, err)
+	}
+	if len(dmACIMsgs) != 0 {
+		t.Fatalf("direct-message replay duplicated row into signal:%s: %+v", dmACIA, dmACIMsgs)
+	}
+
 	// ACI-only reaction target resolution at capture must match incoming author
 	// resolution: unambiguous 1:1 ACI resolves to phone; ambiguous ACI returns "".
 	const rxACI = "cccccccc-3333-4444-8888-333333333333"

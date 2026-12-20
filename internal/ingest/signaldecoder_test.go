@@ -1406,7 +1406,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	replayedID, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
 		InboxID:      "upgraded-replay-a",
 		AccountID:    signalDecoderAccountID,
-		Generation:   2,
+		Generation:   1,
 		DedupeKey:    recUpgA.DedupeKey,
 		Codec:        SignalJSONRPCCodec,
 		CodecVersion: int64(SignalJSONRPCCodecVersion),
@@ -1415,14 +1415,14 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if err != nil || replayedID != "legacy-upg-a" {
 		t.Fatalf("AppendInbox(upgraded replay A) = (%q, %v), want dedupe to legacy-upg-a", replayedID, err)
 	}
-	recUpgB, _, err := BuildSignalIngress(signalDecoderAccountID, 2, signalSelf, upgLineB, upgACIB, "", signalDecoderReceivedAt)
+	recUpgB, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, upgLineB, upgACIB, "", signalDecoderReceivedAt)
 	if err != nil {
 		t.Fatalf("BuildSignalIngress(upgLineB): %v", err)
 	}
 	distinctID, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
 		InboxID:      "upgraded-distinct-b",
 		AccountID:    signalDecoderAccountID,
-		Generation:   2,
+		Generation:   1,
 		DedupeKey:    recUpgB.DedupeKey,
 		Codec:        SignalJSONRPCCodec,
 		CodecVersion: int64(SignalJSONRPCCodecVersion),
@@ -1443,7 +1443,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	const walReactTS = int64(1_700_000_015_470)
 	seedSignalConversation(t, harness.store, walGroupConvID, walGroupRemote)
 	walTargetRemoteID := v2keys.SignalIncomingSourceID(walGroupRemote, "+16505550100", walMsgTS)
-	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
 		Message: sqlite.Message{
 			MessageID:       "wal-group-target",
 			ConversationID:  walGroupConvID,
@@ -1477,7 +1477,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("Sync(after legacy wal react): %v", err)
 	}
 	assertSingleActiveReaction(t, harness.reactions, "wal-group-target", "❤️", upgPhone, false)
-	recWalReplay, _, err := BuildSignalIngress(signalDecoderAccountID, 2, signalSelf, walReactLine, upgACIA, "", signalDecoderReceivedAt)
+	recWalReplay, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, walReactLine, upgACIA, "", signalDecoderReceivedAt)
 	if err != nil {
 		t.Fatalf("BuildSignalIngress(walReact replay): %v", err)
 	}
@@ -1496,7 +1496,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	// incoming group message stored under that phone (not orphan).
 	const aciOnlyTargetTS = int64(1_700_000_015_480)
 	aciOnlyTargetRemote := v2keys.SignalIncomingSourceID(walGroupRemote, "+16505550100", aciOnlyTargetTS)
-	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
 		Message: sqlite.Message{
 			MessageID:       "wal-aci-target-msg",
 			ConversationID:  walGroupConvID,
@@ -1511,7 +1511,7 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		t.Fatalf("ImportMessage(wal-aci-target-msg): %v", err)
 	}
 	aciOnlyReactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","timestamp":1700000015485,"dataMessage":{"timestamp":1700000015485,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"🎯","target":{"timestamp":1700000015480,"authorUuid":"7a81fd95-20f1-4437-86e2-d5c93ba18851"}}}}}`)
-	recACIOnlyReact, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 2, signalSelf, aciOnlyReactLine, "", "", "+16505550100", nil, signalDecoderReceivedAt)
+	recACIOnlyReact, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 1, signalSelf, aciOnlyReactLine, "", "", "+16505550100", nil, signalDecoderReceivedAt)
 	if err != nil {
 		t.Fatalf("BuildSignalIngressWithMetadata(aci-only): %v", err)
 	}
@@ -1523,10 +1523,64 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	assertSingleActiveReaction(t, harness.reactions, "wal-aci-target-msg", "🎯", upgPhone, false)
 
+	// Incremental ambiguity v2 reaction targeting: incoming group message
+	// originally ingested from (P, A) with ResolvedSource=P (stored under phone
+	// hash) must still be reachable by an ACI-specific reaction targeting A
+	// after ambiguity develops, while a reaction targeting B must orphan.
+	const incV2MsgTS = int64(1_700_000_015_486)
+	incV2MsgLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559997777","sourceUuid":"cccccccc-1111-2222-3333-444444444444","timestamp":1700000015486,"dataMessage":{"timestamp":1700000015486,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"message":"from A before ambiguity"}}}`)
+	recIncV2Msg, _, err := BuildSignalIngress(signalDecoderAccountID, 1, signalSelf, incV2MsgLine, upgPhone, "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(incV2Msg): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recIncV2Msg); err != nil {
+		t.Fatalf("AppendIngress(incV2Msg): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(incV2Msg): %v", err)
+	}
+	incV2Msg, err := harness.messages.GetMessageByRemote(
+		context.Background(),
+		signalDecoderAccountID,
+		walGroupConvID,
+		v2keys.SignalIncomingSourceID(walGroupRemote, upgPhone, incV2MsgTS),
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(incV2Msg): %v", err)
+	}
+	incV2ReactALine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","timestamp":1700000015487,"dataMessage":{"timestamp":1700000015487,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"👏","target":{"timestamp":1700000015486,"authorNumber":"+15559997777","authorUuid":"cccccccc-1111-2222-3333-444444444444"}}}}}`)
+	recIncV2ReactA, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 1, signalSelf, incV2ReactALine, "", "", upgACIA, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithMetadata(incV2ReactA): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recIncV2ReactA); err != nil {
+		t.Fatalf("AppendIngress(incV2ReactA): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(incV2ReactA): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, incV2Msg.MessageID, "👏", "+16505550100", false)
+	beforeIncBOrphans := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	incV2ReactBLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","timestamp":1700000015488,"dataMessage":{"timestamp":1700000015488,"groupInfo":{"groupId":"d2FsLXJlcGxheS1ncm91cA=="},"reaction":{"emoji":"🚫","target":{"timestamp":1700000015486,"authorNumber":"+15559997777","authorUuid":"dddddddd-1111-2222-3333-444444444444"}}}}}`)
+	recIncV2ReactB, _, err := BuildSignalIngressWithMetadata(signalDecoderAccountID, 1, signalSelf, incV2ReactBLine, "", "", upgACIB, nil, signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngressWithMetadata(incV2ReactB): %v", err)
+	}
+	if err := harness.sink.AppendIngress(context.Background(), *recIncV2ReactB); err != nil {
+		t.Fatalf("AppendIngress(incV2ReactB): %v", err)
+	}
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(incV2ReactB): %v", err)
+	}
+	if got := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned; got != beforeIncBOrphans+1 {
+		t.Fatalf("B-specific reaction on A's phone-keyed message did not orphan: got %d, want %d", got, beforeIncBOrphans+1)
+	}
+	assertSingleActiveReaction(t, harness.reactions, incV2Msg.MessageID, "👏", "+16505550100", false)
+
 	// Stale outgoing sync from displaced account A must NOT overwrite a
 	// senderless outgoing outbox row owned by currently connected account B.
 	const senderlessOutTS = int64(1_700_000_015_490)
-	if _, err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
 		Message: sqlite.Message{
 			MessageID:       "b-senderless-outbox-row",
 			ConversationID:  conversationID,
@@ -1789,6 +1843,75 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	assertSingleActiveReaction(t, harness.reactions, fbRow.MessageID, "⭐", "+16505550100", false)
 	assertNoActiveReactions(t, harness.reactions, "migrated-senderless-incoming-19000")
+}
+
+func TestSignalStartupRecoveryDoesNotPromoteStaleAccountOverSenderlessRow(t *testing.T) {
+	const (
+		remoteConversationID = "signal:+16505550100"
+		conversationID       = "signal-startup-recovery-conv"
+		targetTS             = int64(1_700_000_030_000)
+		acctA                = "+15551110000"
+		acctB                = "+15552220000"
+	)
+	harness := newSignalWorkerHarness(t, "startup-recovery.sqlite3")
+	seedSignalConversation(t, harness.store, conversationID, remoteConversationID)
+	// Account B is the established active self account with a senderless
+	// outgoing outbox row at targetTS; an unprocessed old-account A sync sits
+	// in inbox from before restart.
+	if err := harness.store.ReconcileActiveSignalSelf(signalDecoderAccountID, acctB); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(B): %v", err)
+	}
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "startup-b-senderless",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: strconv.FormatInt(targetTS, 10),
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "From B before restart",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    targetTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(startup-b-senderless): %v", err)
+	}
+	staleALine := []byte(`{"account":"+15551110000","envelope":{"sourceNumber":"+15551110000","timestamp":1700000030000,"syncMessage":{"sentMessage":{"timestamp":1700000030000,"destinationNumber":"+16505550100","message":"Stale A from before restart"}}}}`)
+	recStaleA, _, err := BuildSignalIngress(signalDecoderAccountID, 1, acctA, staleALine, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(staleALine): %v", err)
+	}
+	if _, err := harness.messages.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      "startup-unprocessed-stale-a",
+		AccountID:    signalDecoderAccountID,
+		Generation:   1,
+		DedupeKey:    recStaleA.DedupeKey,
+		Codec:        SignalJSONRPCCodec,
+		CodecVersion: int64(SignalJSONRPCCodecVersion),
+		Payload:      recStaleA.Payload,
+	}); err != nil {
+		t.Fatalf("AppendInbox(startup-unprocessed-stale-a): %v", err)
+	}
+	// Start Worker WITHOUT pinning SetActiveSignalAccount yet (simulating
+	// startup drain racing ahead of Signal adapter connection).
+	harness.start(t)
+	if err := harness.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(): %v", err)
+	}
+	bIdent, err := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), acctB)
+	if err != nil || !bIdent.IsSelf {
+		t.Fatalf("account B lost IsSelf during startup drain: %+v, %v", bIdent, err)
+	}
+	if aIdent, aErr := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), acctA); aErr == nil && aIdent.IsSelf {
+		t.Fatalf("stale account A self-promoted during startup drain: %+v", aIdent)
+	}
+	bRow, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, strconv.FormatInt(targetTS, 10))
+	if err != nil || bRow.Body != "From B before restart" || bRow.SenderIdentityID != nil {
+		t.Fatalf("B senderless row overwritten during startup drain: %+v, %v", bRow, err)
+	}
+	wantAFB := strconv.FormatInt(targetTS, 10) + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, acctA, targetTS)
+	if aFB, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantAFB); err != nil || aFB.Body != "Stale A from before restart" {
+		t.Fatalf("stale A sync did not route to composite fallback %q: %+v, %v", wantAFB, aFB, err)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

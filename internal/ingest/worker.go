@@ -122,12 +122,14 @@ type Worker struct {
 	changeMu sync.Mutex
 	changed  chan struct{}
 
-	signalSwitchMu          sync.Mutex
-	currentSignalGen        bridge.Generation
-	signalActiveMu          sync.Mutex
-	signalConnectedAccount  map[string]string
-	signalReconciledAccount map[string]string
-	signalMaxGeneration     map[string]bridge.Generation
+	signalSwitchMu            sync.Mutex
+	currentSignalGen          bridge.Generation
+	currentSignalInboxID      string
+	currentSignalReceivedAtMS int64
+	signalActiveMu            sync.Mutex
+	signalConnectedAccount    map[string]string
+	signalStartupRecoveryIDs  map[string]bool
+	signalMaxGeneration       map[string]bridge.Generation
 
 	// retryEvery is how often Run looks for frames left unprocessed.
 	retryEvery time.Duration
@@ -249,6 +251,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	retry := time.NewTicker(w.retryEvery)
 	defer retry.Stop()
 
+	// Snapshot any unprocessed Signal inbox rows already persisted before this
+	// worker started so startup recovery never lets a pre-existing stale frame
+	// self-promote over an established active Signal account before the live
+	// Signal adapter connects.
+	w.captureStartupSignalRecoveryIDs(ctx)
 	w.drain(ctx)
 	for {
 		select {
@@ -273,13 +280,24 @@ func (w *Worker) Run(ctx context.Context) error {
 			// dedupe-equivalent frame to exercise stale-replay classification.
 			if item.replay {
 				rec := item.record
+				skipReplay := false
 				if rec.Codec == SignalJSONRPCCodec && w.messages != nil {
 					// Reuse the original durable inbox payload on deduplicated
 					// Signal replays (including legacy env:P:T -> env:P:A:T
 					// upgrades) so drifted contact/ambiguity resolution on the
 					// replayed envelope cannot re-attribute an already-stored
-					// reaction or message under a second key.
-					if stored, err := w.messages.GetInboxRecord(ctx, item.inboxID); err == nil {
+					// reaction or message under a second key. If the durable
+					// lookup fails, fail closed and skip the replay rather than
+					// decoding the newly captured payload.
+					stored, err := w.messages.GetInboxRecord(ctx, item.inboxID)
+					if err != nil {
+						w.logger.Warn().
+							Err(err).
+							Str("account_id", rec.AccountID).
+							Str("inbox_id", item.inboxID).
+							Msg("Skipping Signal replay after durable inbox lookup failure")
+						skipReplay = true
+					} else {
 						rec.Payload = stored.Payload
 						rec.DedupeKey = stored.DedupeKey
 						rec.Generation = bridge.Generation(stored.Generation)
@@ -288,7 +306,9 @@ func (w *Worker) Run(ctx context.Context) error {
 						rec.ReceivedAt = time.UnixMilli(stored.ReceivedAtMS).UTC()
 					}
 				}
-				w.handleRecord(ctx, item.inboxID, rec)
+				if !skipReplay {
+					w.handleRecord(ctx, item.inboxID, rec)
+				}
 			}
 			w.drain(ctx)
 		}
@@ -700,38 +720,32 @@ func (w *Worker) SetActiveSignalAccount(accountID, connectedAccount string) {
 	w.signalActiveMu.Lock()
 	if connectedAccount == "" {
 		delete(w.signalConnectedAccount, accountID)
-		delete(w.signalReconciledAccount, accountID)
 	} else {
 		if w.signalConnectedAccount == nil {
 			w.signalConnectedAccount = map[string]string{}
 		}
 		w.signalConnectedAccount[accountID] = connectedAccount
-		if prev := w.signalReconciledAccount[accountID]; prev != "" && !signallive.AddressesMatch(prev, connectedAccount) {
-			delete(w.signalReconciledAccount, accountID)
-		}
 	}
 	w.signalActiveMu.Unlock()
 }
 
-func (w *Worker) isSignalAccountReconciled(accountID, candidateAccount string) bool {
-	if w == nil || strings.TrimSpace(candidateAccount) == "" {
-		return false
+func (w *Worker) captureStartupSignalRecoveryIDs(ctx context.Context) {
+	if w == nil || w.messages == nil {
+		return
 	}
-	w.signalActiveMu.Lock()
-	defer w.signalActiveMu.Unlock()
-	prev := strings.TrimSpace(w.signalReconciledAccount[accountID])
-	return prev != "" && signallive.AddressesMatch(prev, candidateAccount)
-}
-
-func (w *Worker) markSignalAccountReconciled(accountID, activeAccount string) {
-	if w == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(activeAccount) == "" {
+	records, err := w.messages.Unprocessed(ctx)
+	if err != nil || len(records) == 0 {
 		return
 	}
 	w.signalActiveMu.Lock()
-	if w.signalReconciledAccount == nil {
-		w.signalReconciledAccount = map[string]string{}
+	if w.signalStartupRecoveryIDs == nil {
+		w.signalStartupRecoveryIDs = map[string]bool{}
 	}
-	w.signalReconciledAccount[accountID] = strings.TrimSpace(activeAccount)
+	for _, rec := range records {
+		if rec.Codec == SignalJSONRPCCodec && strings.TrimSpace(rec.InboxID) != "" {
+			w.signalStartupRecoveryIDs[rec.InboxID] = true
+		}
+	}
 	w.signalActiveMu.Unlock()
 }
 
@@ -751,7 +765,6 @@ func (w *Worker) ReconcileActiveSignalAccount(accountID, connectedAccount string
 		}
 	}
 	w.SetActiveSignalAccount(accountID, connectedAccount)
-	w.markSignalAccountReconciled(accountID, connectedAccount)
 	return nil
 }
 
@@ -764,21 +777,63 @@ func (w *Worker) canReconcileSignalSelf(accountID, candidateAccount string, gene
 		return false
 	}
 	w.signalActiveMu.Lock()
-	defer w.signalActiveMu.Unlock()
 	if generation == 0 {
 		generation = w.currentSignalGen
 	}
-	if connected := strings.TrimSpace(w.signalConnectedAccount[accountID]); connected != "" {
+	inboxID := w.currentSignalInboxID
+	receivedAtMS := w.currentSignalReceivedAtMS
+	isStartupRecovery := inboxID != "" && w.signalStartupRecoveryIDs[inboxID]
+	connected := strings.TrimSpace(w.signalConnectedAccount[accountID])
+	prevGen := w.signalMaxGeneration[accountID]
+	w.signalActiveMu.Unlock()
+
+	if connected != "" {
 		return signallive.AddressesMatch(candidateAccount, connected)
 	}
+	if generation > 0 && generation < prevGen {
+		return false
+	}
+	if isStartupRecovery {
+		if w.store != nil {
+			// Pre-startup unprocessed Signal frames drained before the Signal
+			// adapter connects must never demote an already-established active
+			// self account or self-promote an old account over it.
+			selfIdents, err := w.store.ListSelfIdentities(accountID)
+			if err != nil {
+				return false
+			}
+			if len(selfIdents) > 0 {
+				matchesActiveSelf := false
+				for _, ident := range selfIdents {
+					if signallive.AddressesMatch(ident.CanonicalValue, candidateAccount) ||
+						signalIdentityMetadataHasAlias(ident.MetadataJSON, candidateAccount) {
+						matchesActiveSelf = true
+						break
+					}
+				}
+				if !matchesActiveSelf {
+					return false
+				}
+			}
+		}
+		if w.messages != nil && (generation > 0 || receivedAtMS > 0) {
+			newer, err := w.messages.HasNewerProcessedSignalInbox(context.Background(), accountID, int64(generation), receivedAtMS)
+			if err != nil || newer {
+				return false
+			}
+		}
+	}
 	if generation > 0 {
+		w.signalActiveMu.Lock()
 		if w.signalMaxGeneration == nil {
 			w.signalMaxGeneration = map[string]bridge.Generation{}
 		}
-		if prev := w.signalMaxGeneration[accountID]; generation < prev {
+		if generation < w.signalMaxGeneration[accountID] {
+			w.signalActiveMu.Unlock()
 			return false
 		}
 		w.signalMaxGeneration[accountID] = generation
+		w.signalActiveMu.Unlock()
 	}
 	return true
 }
@@ -796,10 +851,18 @@ func (w *Worker) applyEvents(
 		w.signalSwitchMu.Lock()
 		w.signalActiveMu.Lock()
 		w.currentSignalGen = record.Generation
+		w.currentSignalInboxID = inboxID
+		if !record.ReceivedAt.IsZero() {
+			w.currentSignalReceivedAtMS = record.ReceivedAt.UnixMilli()
+		} else {
+			w.currentSignalReceivedAtMS = 0
+		}
 		w.signalActiveMu.Unlock()
 		defer func() {
 			w.signalActiveMu.Lock()
 			w.currentSignalGen = 0
+			w.currentSignalInboxID = ""
+			w.currentSignalReceivedAtMS = 0
 			w.signalActiveMu.Unlock()
 			w.signalSwitchMu.Unlock()
 		}()
@@ -807,12 +870,10 @@ func (w *Worker) applyEvents(
 	accountID := record.AccountID
 	if !history && platform == bridge.PlatformSignal && len(record.Payload) > 0 {
 		if capturedAccount := signalCapturedAccountFromPayload(record.Payload); capturedAccount != "" &&
-			w.canReconcileSignalSelf(accountID, capturedAccount, record.Generation) &&
-			!w.isSignalAccountReconciled(accountID, capturedAccount) {
+			w.canReconcileSignalSelf(accountID, capturedAccount, record.Generation) {
 			if err := w.reconcileActiveSignalSelf(accountID, capturedAccount); err != nil {
 				return false, err
 			}
-			w.markSignalAccountReconciled(accountID, capturedAccount)
 		}
 	}
 	changed := false
@@ -2199,7 +2260,21 @@ func (w *Worker) resolveReactionTarget(
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		if platform == bridge.PlatformSignal && reaction.TargetTimestampMS > 0 && strings.TrimSpace(reaction.TargetAuthor) != "" {
-			return resolveSignalOutgoingTarget(reaction.TargetTimestampMS, strconv.FormatInt(reaction.TargetTimestampMS, 10), strings.TrimSpace(reaction.TargetAuthor), true)
+			targetAuthor := strings.TrimSpace(reaction.TargetAuthor)
+			if !strings.HasPrefix(targetAuthor, "+") && w.messages != nil {
+				if incomingTarget, found, incErr := w.messages.FindSignalIncomingTargetByAuthorACI(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					targetAuthor,
+					reaction.TargetTimestampMS,
+				); incErr != nil {
+					return sqlite.Message{}, false, incErr
+				} else if found {
+					return incomingTarget, true, nil
+				}
+			}
+			return resolveSignalOutgoingTarget(reaction.TargetTimestampMS, strconv.FormatInt(reaction.TargetTimestampMS, 10), targetAuthor, true)
 		}
 		return sqlite.Message{}, false, nil
 	}
@@ -2451,17 +2526,8 @@ func (w *Worker) messageProjection(
 					if ownErr != nil {
 						return sqlite.MessageProjection{}, nil, ownErr
 					}
-					needsReconcile := !w.isSignalAccountReconciled(accountID, identityRaw(event.Sender))
-					if !needsReconcile {
-						if existingIdent, gErr := w.store.GetIdentity(preservedSender); gErr == nil && !existingIdent.IsSelf {
-							needsReconcile = true
-						}
-					}
-					if needsReconcile {
-						if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownIdentity.IdentityID, preservedSender); rErr != nil {
-							return sqlite.MessageProjection{}, nil, rErr
-						}
-						w.markSignalAccountReconciled(accountID, identityRaw(event.Sender))
+					if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownIdentity.IdentityID, preservedSender); rErr != nil {
+						return sqlite.MessageProjection{}, nil, rErr
 					}
 				}
 			}
@@ -2484,11 +2550,10 @@ func (w *Worker) messageProjection(
 			if ownID != "" {
 				senderIdentityID = &ownID
 			}
-			if allowPromote && !w.isSignalAccountReconciled(accountID, identityRaw(event.Sender)) {
+			if allowPromote {
 				if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownID); rErr != nil {
 					return sqlite.MessageProjection{}, nil, rErr
 				}
-				w.markSignalAccountReconciled(accountID, identityRaw(event.Sender))
 			}
 		}
 		if !history && conversation.Kind == sqlite.ConversationKindDirect {

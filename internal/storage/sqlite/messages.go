@@ -265,6 +265,201 @@ func (r *MessageRepository) GetInboxRecord(ctx context.Context, inboxID string) 
 	return rec, nil
 }
 
+// HasNewerProcessedSignalInbox reports whether a processed Signal inbox frame
+// for accountID already exists at a strictly higher generation or later
+// received_at_ms timestamp than the candidate frame.
+func (r *MessageRepository) HasNewerProcessedSignalInbox(
+	ctx context.Context,
+	accountID string,
+	generation int64,
+	receivedAtMS int64,
+) (bool, error) {
+	var exists bool
+	err := r.store.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM inbox
+			WHERE account_id = ?
+				AND codec = 'signal.jsonrpc'
+				AND processed_at_ms IS NOT NULL
+				AND (
+					(? > 0 AND generation > ?)
+					OR (? > 0 AND received_at_ms > ?)
+				)
+		)
+	`, accountID, generation, generation, receivedAtMS, receivedAtMS).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check newer processed signal inbox: %w", err)
+	}
+	return exists, nil
+}
+
+// FindSignalIncomingTargetByAuthorACI locates a unique incoming Signal message
+// in conversationID at occurredAtMS that was originally stored under an E.164
+// sender identity (before phone ambiguity arose) when durable inbox provenance
+// proves the original envelope carried authorACI.
+func (r *MessageRepository) FindSignalIncomingTargetByAuthorACI(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	authorACI string,
+	occurredAtMS int64,
+) (Message, bool, error) {
+	authorACI = strings.TrimSpace(authorACI)
+	if authorACI == "" || strings.HasPrefix(authorACI, "+") || occurredAtMS <= 0 {
+		return Message{}, false, nil
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT
+			m.message_id,
+			m.conversation_id,
+			m.account_id,
+			m.remote_message_id,
+			m.sender_identity_id,
+			m.direction,
+			m.body,
+			m.reply_to_remote_id,
+			m.legacy_send_status,
+			m.state,
+			m.occurred_at_ms,
+			m.created_at_ms,
+			m.updated_at_ms,
+			i.canonical_value
+		FROM messages AS m
+		JOIN identities AS i
+			ON i.identity_id = m.sender_identity_id
+			AND i.account_id = m.account_id
+		WHERE m.account_id = ?
+			AND m.conversation_id = ?
+			AND m.occurred_at_ms = ?
+			AND m.direction = 'incoming'
+			AND i.kind = 'e164'
+		ORDER BY m.message_id ASC
+	`, accountID, conversationID, occurredAtMS)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("find signal incoming target by author ACI: %w", err)
+	}
+	type candidate struct {
+		msg   Message
+		phone string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var (
+			msg             Message
+			senderID        sql.NullString
+			direction       string
+			replyToRemoteID sql.NullString
+			legacyStatus    sql.NullString
+			state           string
+			phone           string
+		)
+		if err := rows.Scan(
+			&msg.MessageID,
+			&msg.ConversationID,
+			&msg.AccountID,
+			&msg.RemoteMessageID,
+			&senderID,
+			&direction,
+			&msg.Body,
+			&replyToRemoteID,
+			&legacyStatus,
+			&state,
+			&msg.OccurredAtMS,
+			&msg.CreatedAtMS,
+			&msg.UpdatedAtMS,
+			&phone,
+		); err != nil {
+			rows.Close()
+			return Message{}, false, fmt.Errorf("scan signal incoming target candidate: %w", err)
+		}
+		msg.Direction = MessageDirection(direction)
+		msg.State = MessageState(state)
+		if senderID.Valid {
+			v := senderID.String
+			msg.SenderIdentityID = &v
+		}
+		if replyToRemoteID.Valid {
+			v := replyToRemoteID.String
+			msg.ReplyToRemoteID = &v
+		}
+		if legacyStatus.Valid {
+			v := legacyStatus.String
+			msg.LegacySendStatus = &v
+		}
+		candidates = append(candidates, candidate{msg: msg, phone: strings.TrimSpace(phone)})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Message{}, false, fmt.Errorf("iterate signal incoming target candidates: %w", err)
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return Message{}, false, nil
+	}
+
+	aciSpellings := []string{authorACI}
+	if lower := strings.ToLower(authorACI); lower != authorACI {
+		aciSpellings = append(aciSpellings, lower)
+	}
+	if upper := strings.ToUpper(authorACI); upper != authorACI {
+		aciSpellings = append(aciSpellings, upper)
+	}
+
+	var matched *Message
+	for i := range candidates {
+		cand := &candidates[i]
+		if cand.phone == "" {
+			continue
+		}
+		proven := false
+		for _, aciVal := range aciSpellings {
+			combinedKey := fmt.Sprintf("env:%s:%s:%d", cand.phone, aciVal, occurredAtMS)
+			var existingID string
+			qErr := r.store.db.QueryRowContext(
+				ctx,
+				inboxByDedupeKeyQuery,
+				accountID,
+				combinedKey,
+			).Scan(&existingID)
+			if qErr == nil && existingID != "" {
+				proven = true
+				break
+			}
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return Message{}, false, fmt.Errorf("probe combined signal inbox provenance: %w", qErr)
+			}
+		}
+		if !proven {
+			legacyKey := fmt.Sprintf("env:%s:%d", cand.phone, occurredAtMS)
+			var legacyPayload []byte
+			qErr := r.store.db.QueryRowContext(
+				ctx,
+				`SELECT payload FROM inbox WHERE account_id = ? AND dedupe_key = ? AND dedupe_key <> ''`,
+				accountID,
+				legacyKey,
+			).Scan(&legacyPayload)
+			if qErr == nil && storedSignalPayloadMatchesACI(legacyPayload, authorACI) {
+				proven = true
+			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return Message{}, false, fmt.Errorf("probe legacy signal inbox provenance: %w", qErr)
+			}
+		}
+		if !proven {
+			continue
+		}
+		if matched != nil {
+			// Ambiguous: more than one candidate matched; fail closed.
+			return Message{}, false, nil
+		}
+		matched = &cand.msg
+	}
+	if matched == nil {
+		return Message{}, false, nil
+	}
+	return *matched, true, nil
+}
+
 // Unprocessed returns durable frames in receipt order. Multiple workers may
 // observe the same row; ProjectMessage provides the idempotent serialization
 // boundary.

@@ -272,11 +272,34 @@ func TestConfirmReactionPreservesNewAccountSelfAfterSignalSwitch(t *testing.T) {
 	if demotedA.State != "removed" || demotedA.ReactorIsSelf {
 		t.Fatalf("demoted A reaction row = %+v, want removed non-self row", demotedA)
 	}
+
+	// EnforceActorOwnership with empty ActorIdentityID (e.g. dispatch ran
+	// before any self identity materialized) must also refuse to overwrite B's
+	// active 'self' reaction once B has materialized is_self=1.
+	outboxID2, leaseToken2 := f.called("🔥", bridge.ReactionRemove)
+	f.clock.Set(confirmReactionTimeMS + 700)
+	if _, err := f.outbox.ConfirmReaction(context.Background(), ReactionConfirmation{
+		OutboxID:              outboxID2,
+		LeaseToken:            leaseToken2,
+		OccurredAt:            time.UnixMilli(confirmReactionTimeMS + 650),
+		EnforceActorOwnership: true,
+	}); err != nil {
+		t.Fatalf("ConfirmReaction(empty actor with EnforceActorOwnership): %v", err)
+	}
+	byMsgAfter, err := f.reactions.ReactionsForMessages(context.Background(), []string{f.targetID})
+	if err != nil {
+		t.Fatalf("ReactionsForMessages() after empty-actor confirm: %v", err)
+	}
+	activeAfter := byMsgAfter[f.targetID]
+	if len(activeAfter) != 1 || activeAfter[0].Emoji != "🔥" || !activeAfter[0].ReactorIsSelf {
+		t.Fatalf("active reactions after empty-actor confirm = %+v, want B's 🔥 still active as self", activeAfter)
+	}
 }
 
 func TestSignalReceivePathQueryPlanUsesInboxDedupeIndex(t *testing.T) {
 	clock := newMessageTestClock(reactionTestTimeMS)
 	store, _ := openReactionTestRepository(t, clock.Now)
+	seedReactionGraph(t, store, "signal-qp-msg-1")
 	rows, err := store.db.Query(`
 		EXPLAIN QUERY PLAN
 		SELECT inbox_id, payload

@@ -3009,10 +3009,20 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	}
 	if existingMsg == nil && explicitACI != "" && timestamp > 0 {
 		// If this message originally arrived when its phone was unambiguous
-		// (stored under the phone hash) and is replayed after another ACI
-		// made the phone ambiguous, reuse the original stored message ID so
+		// (stored under the phone hash — and for direct chats, under the phone
+		// conversation ID) and is replayed after another ACI made the phone
+		// ambiguous, reuse the original stored conversation and message ID so
 		// replays update in place instead of creating a duplicate row.
-		if byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, explicitACI, timestamp); aciErr == nil && byACI != nil {
+		byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, explicitACI, timestamp)
+		if aciErr == nil && byACI == nil && groupID == "" {
+			if rawPhone := normalizeSignalAddress(env.SourceNumber); rawPhone != "" {
+				if phoneConv := signalConversationID(rawPhone, ""); phoneConv != "" && phoneConv != conversationID {
+					byACI, aciErr = b.store.FindSignalMessageByAuthorACI(phoneConv, explicitACI, timestamp)
+				}
+			}
+		}
+		if aciErr == nil && byACI != nil {
+			conversationID = byACI.ConversationID
 			existingMsg = byACI
 			messageID = byACI.MessageID
 			sourceID = byACI.SourceID

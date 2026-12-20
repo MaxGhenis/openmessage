@@ -397,11 +397,12 @@ type Confirmation struct {
 // for a reaction. OccurredAt is when the transport accepted it, and orders the
 // reaction against other mutations of the same reactor.
 type ReactionConfirmation struct {
-	OutboxID        string
-	LeaseToken      string
-	ResultRemoteID  string
-	OccurredAt      time.Time
-	ActorIdentityID string
+	OutboxID              string
+	LeaseToken            string
+	ResultRemoteID        string
+	OccurredAt            time.Time
+	ActorIdentityID       string
+	EnforceActorOwnership bool
 }
 
 // ReconcileRequest identifies one accepted transport request and its
@@ -2812,6 +2813,7 @@ func (r *OutboxRepository) ConfirmReaction(
 		)
 	}
 	reaction.Action = bridge.ReactionAction(action)
+	skipReactionApply := false
 	if actorID := strings.TrimSpace(confirmation.ActorIdentityID); actorID != "" {
 		var isSelf bool
 		var displayName, canonicalValue string
@@ -2850,8 +2852,29 @@ func (r *OutboxRepository) ConfirmReaction(
 			reaction.ReactorIsSelf = false
 			reaction.ReactorLabel = label
 		}
+	} else if confirmation.EnforceActorOwnership {
+		// Dispatch ran without a materialized self identity. If an active self
+		// identity now exists for this account (e.g. another Signal account
+		// connected and reconciled before confirmation committed), refuse to
+		// write to 'self' so the new account's reaction cannot be overwritten.
+		var hasActiveSelf bool
+		if selfErr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM identities
+				WHERE account_id = ? AND is_self = 1
+			)
+		`, reaction.AccountID).Scan(&hasActiveSelf); selfErr != nil {
+			return false, fmt.Errorf(
+				"confirm reaction outbox item %q: check active self identities: %w",
+				confirmation.OutboxID,
+				selfErr,
+			)
+		}
+		if hasActiveSelf {
+			skipReactionApply = true
+		}
 	}
-	if !snapshotSeqMS.Valid || snapshotSeqMS.Int64 < calledAtMS.Int64 {
+	if !skipReactionApply && (!snapshotSeqMS.Valid || snapshotSeqMS.Int64 < calledAtMS.Int64) {
 		applied, err = applyReaction(ctx, tx, reaction, nowMS)
 		if err != nil {
 			return false, fmt.Errorf("confirm reaction outbox item %q: %w", confirmation.OutboxID, err)
