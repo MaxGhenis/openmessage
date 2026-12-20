@@ -1419,7 +1419,7 @@ test('preserves pending pause, handles same-instance SSE reconnects, ignores sta
   // (h) Rejected Pause (409) when rev+2 On SSE arrives before 409 preserves local pause throughout the interval (no receipt sent) and shows warning.
   const pageH = await context.newPage();
   const capturedH = await captureReadReceiptRequests(pageH);
-  const hNow = Date.now();
+  const hNow = Date.now() + 75000;
   await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `Pending pause guard ${hNow}`,
@@ -1564,8 +1564,9 @@ test('preserves pending pause, handles same-instance SSE reconnects, ignores sta
 test('ignores stale 500s, handles queued Enable across same-instance SSE reconnect, and shows mobile sidebar feedback', async ({ context, request }) => {
   // (k) Delayed SQLite 500 at rev N does not override a newer Enable at rev N+1.
   const pageK = await context.newPage();
+  await pageK.bringToFront();
   const capturedK = await captureReadReceiptRequests(pageK);
-  const kNow = Date.now();
+  const kNow = Date.now() + 80000;
   await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `Delayed 500 guard ${kNow}`,
@@ -1611,14 +1612,25 @@ test('ignores stale 500s, handles queued Enable across same-instance SSE reconne
   });
   await pageK.locator('#read-receipts-btn').click();
   await kPauseStartedPromise;
-  // Advance server to kFailRev (Off) then kFailRev + 1 (On) before the delayed 500 arrives.
+  // Advance server to kFailRev (Off) then kFailRev + 1 (On) and confirm browser applied kFailRev + 1 before the delayed 500 arrives.
   await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
   await request.post('/api/settings', { data: { read_receipts: { global_default: true } } });
+  await expect.poll(async () => pageK.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    globalDefault: true,
+    revision: kFailRev + 1,
+  });
+  await expect(pageK.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   releaseK500();
+  await expect.poll(async () => pageK.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    pendingPauseSeq: 0,
+    pausedInTab: false,
+    failedPauseInTab: false,
+    globalDefault: true,
+    revision: kFailRev + 1,
+  });
   await expect(pageK.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
-  const kCountBefore = capturedK.length;
   const kMsg2Now = kNow + 10;
-  await postSyntheticMessage(request, {
+  const kMsg2 = await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `Delayed 500 still sends ${kMsg2Now}`,
     sender_name: 'Lisa Rodriguez',
@@ -1627,7 +1639,7 @@ test('ignores stale 500s, handles queued Enable across same-instance SSE reconne
   });
   await expect(pageK.locator('#messages-area')).toContainText(`Delayed 500 still sends ${kMsg2Now}`);
   await pageK.locator('#messages-area').evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  await expect.poll(() => capturedK.length).toBeGreaterThan(kCountBefore);
+  await expect.poll(() => askedMessageIDs(capturedK)).toContain(kMsg2.v2_message_id);
   await pageK.unroute('**/api/settings');
   await pageK.close();
 
@@ -1708,6 +1720,381 @@ test('ignores stale 500s, handles queued Enable across same-instance SSE reconne
   await mobilePage.close();
 });
 
+test('preserves pending pause across server restarts, reconciles stale 200s, handles transport errors, and recovers explicit Enable across reconnect', async ({ context, request }) => {
+  // (n1) Server restart (instance B, rev 3, On) during pending Pause with delayed 2nd status (status-first ordering): must not leak receipt.
+  const pageN1 = await context.newPage();
+  await pageN1.bringToFront();
+  const capturedN1 = await captureReadReceiptRequests(pageN1);
+  await pageN1.goto('/');
+  await setLocalReadReceipts(pageN1, true);
+  await openConversation(pageN1, 'Lisa Rodriguez');
+  let releaseN1409;
+  const n1409Gate = new Promise((r) => { releaseN1409 = r; });
+  let n1PauseStarted;
+  const n1PauseStartedPromise = new Promise((r) => { n1PauseStarted = r; });
+  await pageN1.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      n1PauseStarted();
+      await n1409Gate;
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'conflict',
+          read_receipts: { global_default: true, revision: 3, instance_id: 'restart-inst-B-n1' },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  let n1ArmStatus = false;
+  let n1StatusCount = 0;
+  let n1FirstStatusDone;
+  const n1FirstStatusDonePromise = new Promise((r) => { n1FirstStatusDone = r; });
+  let releaseN1SecondStatus;
+  const n1SecondStatusGate = new Promise((r) => { releaseN1SecondStatus = r; });
+  await pageN1.route('**/api/status', async (route) => {
+    if (!n1ArmStatus) {
+      await route.continue();
+      return;
+    }
+    const callNum = ++n1StatusCount;
+    if (callNum >= 2) {
+      await n1SecondStatusGate;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        connected: true,
+        read_receipts: { global_default: true, revision: 3, instance_id: 'restart-inst-B-n1' },
+      }),
+    });
+    if (callNum === 1) {
+      n1FirstStatusDone();
+    }
+  });
+  await pageN1.locator('#read-receipts-btn').click();
+  await n1PauseStartedPromise;
+  const n1Now = Date.now() + 81000;
+  const n1Msg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Restart pending pause N1 ${n1Now}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: n1Now,
+  });
+  await expect(pageN1.locator('#messages-area')).toContainText(`Restart pending pause N1 ${n1Now}`);
+  n1ArmStatus = true;
+  await pageN1.evaluate(() => {
+    window.__openMessageTestHooks.reconnectEventStream();
+  });
+  await n1FirstStatusDonePromise;
+  await pageN1.waitForTimeout(160);
+  await expect(pageN1.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect(askedMessageIDs(capturedN1)).not.toContain(n1Msg.v2_message_id);
+  releaseN1409();
+  await expect(pageN1.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
+  await expect(pageN1.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect(askedMessageIDs(capturedN1)).not.toContain(n1Msg.v2_message_id);
+  releaseN1SecondStatus();
+  await pageN1.waitForTimeout(160);
+  await expect(pageN1.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(pageN1.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
+  expect(askedMessageIDs(capturedN1)).not.toContain(n1Msg.v2_message_id);
+  await pageN1.unroute('**/api/status');
+  await pageN1.unroute('**/api/settings');
+  await pageN1.close();
+
+  // (n2) Server restart during pending Pause (conflict-first ordering before delayed reconnect statuses): must not leak receipt.
+  const pageN2 = await context.newPage();
+  await pageN2.bringToFront();
+  const capturedN2 = await captureReadReceiptRequests(pageN2);
+  await pageN2.goto('/');
+  await setLocalReadReceipts(pageN2, true);
+  await openConversation(pageN2, 'Lisa Rodriguez');
+  let releaseN2409;
+  const n2409Gate = new Promise((r) => { releaseN2409 = r; });
+  let n2PauseStarted;
+  const n2PauseStartedPromise = new Promise((r) => { n2PauseStarted = r; });
+  await pageN2.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      n2PauseStarted();
+      await n2409Gate;
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'conflict',
+          read_receipts: { global_default: true, revision: 3, instance_id: 'restart-inst-B-n2' },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  let n2ArmStatus = false;
+  let n2StatusCount = 0;
+  let n2FirstStatusStarted;
+  const n2FirstStatusStartedPromise = new Promise((r) => { n2FirstStatusStarted = r; });
+  let releaseN2FirstStatus;
+  const n2FirstStatusGate = new Promise((r) => { releaseN2FirstStatus = r; });
+  let releaseN2SecondStatus;
+  const n2SecondStatusGate = new Promise((r) => { releaseN2SecondStatus = r; });
+  await pageN2.route('**/api/status', async (route) => {
+    if (!n2ArmStatus) {
+      await route.continue();
+      return;
+    }
+    const callNum = ++n2StatusCount;
+    if (callNum === 1) {
+      n2FirstStatusStarted();
+      await n2FirstStatusGate;
+    } else {
+      await n2SecondStatusGate;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        connected: true,
+        read_receipts: { global_default: true, revision: 3, instance_id: 'restart-inst-B-n2' },
+      }),
+    });
+  });
+  await pageN2.locator('#read-receipts-btn').click();
+  await n2PauseStartedPromise;
+  const n2Now = Date.now() + 82000;
+  const n2Msg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Restart pending pause N2 ${n2Now}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: n2Now,
+  });
+  await expect(pageN2.locator('#messages-area')).toContainText(`Restart pending pause N2 ${n2Now}`);
+  n2ArmStatus = true;
+  await pageN2.evaluate(() => {
+    window.__openMessageTestHooks.reconnectEventStream();
+  });
+  await n2FirstStatusStartedPromise;
+  releaseN2409();
+  await expect(pageN2.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
+  await expect(pageN2.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect(askedMessageIDs(capturedN2)).not.toContain(n2Msg.v2_message_id);
+  releaseN2FirstStatus();
+  await pageN2.waitForTimeout(160);
+  releaseN2SecondStatus();
+  await pageN2.waitForTimeout(160);
+  await expect(pageN2.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  expect(askedMessageIDs(capturedN2)).not.toContain(n2Msg.v2_message_id);
+  await pageN2.unroute('**/api/status');
+  await pageN2.unroute('**/api/settings');
+  await pageN2.close();
+
+  // (o) Delayed successful Pause (rev N+1 Off) arriving after SSE delivered rev N+2 On converges to On.
+  const pageO = await context.newPage();
+  await pageO.bringToFront();
+  const capturedO = await captureReadReceiptRequests(pageO);
+  await pageO.goto('/');
+  await setLocalReadReceipts(pageO, true);
+  await openConversation(pageO, 'Lisa Rodriguez');
+  const oSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+  const oPauseRev = Number(oSnap.revision || 1) + 1;
+  let releaseOPause;
+  const oPauseGate = new Promise((r) => { releaseOPause = r; });
+  let oPauseStarted;
+  const oPauseStartedPromise = new Promise((r) => { oPauseStarted = r; });
+  await pageO.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      const mutId = body?.read_receipts?.mutation_id || '';
+      oPauseStarted();
+      await oPauseGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          read_receipts: { global_default: false, revision: oPauseRev, instance_id: oSnap.instance_id, last_mutation_id: mutId },
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await pageO.locator('#read-receipts-btn').click();
+  await oPauseStartedPromise;
+  await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
+  await request.post('/api/settings', { data: { read_receipts: { global_default: true } } });
+  await expect.poll(async () => pageO.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    globalDefault: true,
+    revision: oPauseRev + 1,
+  });
+  releaseOPause();
+  await expect.poll(async () => pageO.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    pendingPauseSeq: 0,
+    pausedInTab: false,
+    failedPauseInTab: false,
+    globalDefault: true,
+    revision: oPauseRev + 1,
+  });
+  await expect(pageO.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  const oNow = Date.now() + 83000;
+  const oMsg = await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body: `Stale 200 pause still sends ${oNow}`,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+    timestamp_ms: oNow,
+  });
+  await expect(pageO.locator('#messages-area')).toContainText(`Stale 200 pause still sends ${oNow}`);
+  await expect.poll(() => askedMessageIDs(capturedO)).toContain(oMsg.v2_message_id);
+  await pageO.unroute('**/api/settings');
+  await pageO.close();
+
+  // (p) Explicit Enable after failed SQLite Pause recovers across SSE reconnect to restarted server (rev 1 On) in both status-first and conflict-first orderings.
+  for (const variant of [
+    { name: 'status-first', inst: 'restarted-enable-p1', statusFirst: true },
+    { name: 'conflict-first', inst: 'restarted-enable-p2', statusFirst: false },
+  ]) {
+    const pageP = await context.newPage();
+    await pageP.goto('/');
+    await setLocalReadReceipts(pageP, true);
+    const pSnap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const pFailRev = Number(pSnap.revision || 1) + 1;
+    let releaseP409;
+    const p409Gate = new Promise((r) => { releaseP409 = r; });
+    let pEnableStarted;
+    const pEnableStartedPromise = new Promise((r) => { pEnableStarted = r; });
+    await pageP.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body?.read_receipts?.global_default === false) {
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'persist failed',
+              read_receipts: { global_default: false, revision: pFailRev, instance_id: pSnap.instance_id, temporary_pause: true },
+            }),
+          });
+          return;
+        }
+        pEnableStarted();
+        await p409Gate;
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'conflict',
+            read_receipts: { global_default: true, revision: 1, instance_id: variant.inst },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    let pArmStatus = false;
+    let pStatusStarted;
+    const pStatusStartedPromise = new Promise((r) => { pStatusStarted = r; });
+    let releasePStatus;
+    const pStatusGate = new Promise((r) => { releasePStatus = r; });
+    await pageP.route('**/api/status', async (route) => {
+      if (!pArmStatus) {
+        await route.continue();
+        return;
+      }
+      pStatusStarted();
+      if (!variant.statusFirst) {
+        await pStatusGate;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          connected: true,
+          read_receipts: { global_default: true, revision: 1, instance_id: variant.inst },
+        }),
+      });
+    });
+    await pageP.locator('#read-receipts-btn').click(); // Failed Pause
+    await expect(pageP.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await pageP.locator('#read-receipts-btn').click(); // Explicit Enable
+    await pEnableStartedPromise;
+    pArmStatus = true;
+    await pageP.evaluate(() => {
+      window.__openMessageTestHooks.reconnectEventStream();
+    });
+    await pStatusStartedPromise;
+    if (variant.statusFirst) {
+      await expect.poll(async () => pageP.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+        instanceId: variant.inst,
+        revision: 1,
+        failedPauseInTab: true,
+      });
+      releaseP409();
+    } else {
+      releaseP409();
+      await expect(pageP.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+      releasePStatus();
+    }
+    await expect(pageP.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(async () => pageP.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: variant.inst,
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    await pageP.unroute('**/api/status');
+    await pageP.unroute('**/api/settings');
+    await pageP.close();
+  }
+
+  // (q) Transport/network failure on Pause across SSE reconnect finalizes pending pause, shows warning, and recovers on later cross-tab Off -> On.
+  const pageQ = await context.newPage();
+  await pageQ.goto('/');
+  await setLocalReadReceipts(pageQ, true);
+  await openConversation(pageQ, 'Lisa Rodriguez');
+  let releaseQFail;
+  const qFailGate = new Promise((r) => { releaseQFail = r; });
+  let qPauseStarted;
+  const qPauseStartedPromise = new Promise((r) => { qPauseStarted = r; });
+  await pageQ.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      qPauseStarted();
+      await qFailGate;
+      await route.abort('failed');
+      return;
+    }
+    await route.continue();
+  });
+  await pageQ.locator('#read-receipts-btn').click();
+  await qPauseStartedPromise;
+  const qReconnectStatus = pageQ.waitForResponse((res) => res.url().includes('/api/status') && res.status() === 200);
+  await pageQ.evaluate(() => {
+    window.__openMessageTestHooks.reconnectEventStream();
+  });
+  await qReconnectStatus;
+  releaseQFail();
+  await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    pendingPauseSeq: 0,
+    pausedInTab: true,
+    failedPauseInTab: true,
+  });
+  await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(pageQ.locator('#thread-feedback')).toContainText('Unable to save read-receipt pause; read receipts paused in this tab.');
+  await pageQ.unroute('**/api/settings');
+  await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
+  await request.post('/api/settings', { data: { read_receipts: { global_default: true } } });
+  await expect(pageQ.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => pageQ.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+    pausedInTab: false,
+    failedPauseInTab: false,
+  });
+  await pageQ.close();
+});
+
 test('keeps all five 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
   // 1. Desktop sidebar is 390px wide with all five 44px action buttons visible: none may clip.
   const sidebarLayout = await page.evaluate(() => {
@@ -1749,7 +2136,7 @@ test('keeps all five 44px sidebar header buttons unclipped at 390px width and ga
 
   // 2. Pinch-zoomed visualViewport excluding the received bubble blocks receipts until panned back.
   const captured = await captureReadReceiptRequests(page);
-  const baseTS = Date.now() + 70000;
+  const baseTS = Date.now() + 90000;
   const vvMsg = await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `VisualViewport zoom check ${baseTS}`,
