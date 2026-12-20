@@ -13221,7 +13221,7 @@ html[data-theme="light"] .theme-icon-moon {
           const stored = storedQueuedSends().find(candidate => candidate && candidate.id === item.id);
           const liveItem = findQueuedSend(item.id);
           if (!liveItem || !queuedSendCanFlush(liveItem)) return;
-          if (stored && String(stored.status || '').trim() !== 'pending') return;
+          if (stored && String(stored.status || '').trim() === 'failed') return;
           const googleGenerationAtSend = googleConnectionGeneration();
           const nowMS = Date.now();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: nowMS, lease_at: nowMS, last_error: '' });
