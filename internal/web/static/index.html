@@ -8999,7 +8999,7 @@ html[data-theme="light"] .theme-icon-moon {
         if (sep <= 0) return false;
         const tsPart = value.slice(0, sep);
         const hashPart = value.slice(sep + 1);
-        return isSignalTimestamp(tsPart) && /^[0-9a-f]{40}$/.test(hashPart) && (!msgID.startsWith('signal:') || msgTS === hashPart);
+        return isSignalTimestamp(tsPart) && /^[0-9a-f]{40}$/.test(hashPart) && (!msgID.startsWith('signal:') || msgTS === value);
       };
       if (!isSignalTimestamp(msgTS) && !isSignalTimestamp(sourceID) && !isSignalFallbackSource(sourceID)) {
         return false;

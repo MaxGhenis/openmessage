@@ -1931,13 +1931,20 @@ func (w *Worker) resolveReactionTarget(
 				conversation.ConversationID,
 				alias,
 			)
+			if err == nil {
+				owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
+				if aerr != nil {
+					return sqlite.Message{}, false, aerr
+				}
+				if owned {
+					return target, true, nil
+				}
+				return sqlite.Message{}, false, nil
+			}
 			if errors.Is(err, sqlite.ErrNotFound) {
 				return sqlite.Message{}, false, nil
 			}
-			if err != nil {
-				return sqlite.Message{}, false, err
-			}
-			return target, true, nil
+			return sqlite.Message{}, false, err
 		}
 	}
 	target, err := w.messages.GetMessageByRemote(
@@ -2335,7 +2342,14 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	if aliased, aerr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); aerr == nil {
-		return alias, &aliased, nil
+		owned, derr := w.signalRowOwnedBySender(aliased.SenderIdentityID, sender)
+		if derr != nil {
+			return "", nil, derr
+		}
+		if owned {
+			return alias, &aliased, nil
+		}
+		displacedNumeric = true
 	} else if !errors.Is(aerr, sqlite.ErrNotFound) {
 		return "", nil, aerr
 	}

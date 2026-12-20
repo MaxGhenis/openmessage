@@ -141,6 +141,25 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				t.Fatal(err)
 			}
 
+			receivedOnlyID := "signal:" + v2keys.SignalIncomingSourceID(thread, me, sent)
+			if tc.includeNewOutgoing {
+				// Pre-seed an incoming received-only row sharing the plain
+				// signal:<hash> ID to verify outgoing fallbacks use a disjoint
+				// namespace and never overwrite it.
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      receivedOnlyID,
+					ConversationID: thread,
+					Body:           "incoming received-only row",
+					TimestampMS:    sent,
+					SenderNumber:   me,
+					IsFromMe:       false,
+					SourcePlatform: "signal",
+					SourceID:       "received:" + v2keys.SignalIncomingSourceID(thread, me, sent),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			rows := []signalDesktopMessageRow{
 				{
 					ID:             "reply",
@@ -181,14 +200,19 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				t.Fatalf("previous account row was overwritten: %+v", prev)
 			}
 
-			wantFallbackID := "signal:" + v2keys.SignalIncomingSourceID(thread, me, sent)
+			wantFallbackSourceID := fmt.Sprintf("%d:%s", sent, v2keys.SignalIncomingSourceID(thread, me, sent))
+			wantFallbackID := "signal:" + wantFallbackSourceID
 			if tc.includeNewOutgoing {
 				current, err := store.GetMessageByID(wantFallbackID)
 				if err != nil || current == nil {
 					t.Fatalf("current account fallback row %q = %+v, %v; want preserved message", wantFallbackID, current, err)
 				}
-				if current.SenderNumber != me || current.Body != "current account message" || current.SourceID != fmt.Sprintf("%d:%s", sent, v2keys.SignalIncomingSourceID(thread, me, sent)) {
-					t.Fatalf("current account fallback row = %+v, want sender=%q body=%q composite source_id", current, me, "current account message")
+				if current.SenderNumber != me || current.Body != "current account message" || current.SourceID != wantFallbackSourceID {
+					t.Fatalf("current account fallback row = %+v, want sender=%q body=%q source_id=%q", current, me, "current account message", wantFallbackSourceID)
+				}
+				receivedRow, err := store.GetMessageByID(receivedOnlyID)
+				if err != nil || receivedRow == nil || receivedRow.IsFromMe || receivedRow.Body != "incoming received-only row" || !strings.HasPrefix(receivedRow.SourceID, "received:") {
+					t.Fatalf("incoming received-only row was overwritten: %+v, %v", receivedRow, err)
 				}
 			}
 

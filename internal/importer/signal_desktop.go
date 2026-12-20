@@ -304,26 +304,29 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		// account, so a previous Signal account's outgoing row can occupy the same
 		// ID. Do not overwrite its sender or merge into it; instead store this
 		// account's distinct message under an account-specific collision fallback
-		// ID while treating aliases (ACI vs phone number) of the same account as
-		// compatible.
+		// ID in a namespace disjoint from incoming "signal:<hash>" rows while
+		// treating aliases (ACI vs phone number) of the same account as compatible.
 		if existing != nil && existing.IsFromMe && msg.IsFromMe &&
 			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
-			fallbackAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
+			rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
+			resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
+			fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr)
 			if fallbackAddr == "" {
 				result.MessagesDuplicate++
 				continue
 			}
 			fallbackHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
 			if row.SentAt > 0 {
-				msg.MessageID = "signal:" + fallbackHash
-				msg.SourceID = strconv.FormatInt(msg.TimestampMS, 10) + ":" + fallbackHash
+				sourceID := strconv.FormatInt(msg.TimestampMS, 10) + ":" + fallbackHash
+				msg.MessageID = "signal:" + sourceID
+				msg.SourceID = sourceID
 			} else {
 				msg.MessageID = "signal:received:" + fallbackHash
 				msg.SourceID = "received:" + fallbackHash
 			}
 			existing, _ = store.GetMessageByID(msg.MessageID)
-			if existing != nil && existing.IsFromMe &&
-				!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+			if existing != nil && (!existing.IsFromMe ||
+				!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)) {
 				result.MessagesDuplicate++
 				continue
 			}
@@ -888,10 +891,19 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		myResolved := strings.TrimSpace(signalDesktopResolveIdentity(myAddress, byServiceID, byE164).Address)
 		authors = append(authors, strings.TrimSpace(myAddress), myResolved)
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
-		ids = []string{"signal:" + strconv.FormatInt(quote.ID, 10), id, received}
-		if myAddr := strings.TrimSpace(myAddress); myAddr != "" && !strings.EqualFold(myAddr, author) {
-			altReceived, _ := signalDesktopMessageIDs(conversationID, myAddr, quote.ID, "", false)
-			ids = append(ids, altReceived)
+		tsStr := strconv.FormatInt(quote.ID, 10)
+		ids = []string{
+			"signal:" + tsStr,
+			id,
+			"signal:" + tsStr + ":" + v2keys.SignalIncomingSourceID(conversationID, author, quote.ID),
+			received,
+		}
+		for _, candidate := range []string{strings.TrimSpace(myAddress), myResolved} {
+			if candidate == "" || strings.EqualFold(candidate, author) {
+				continue
+			}
+			altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
+			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID), altReceived)
 		}
 	}
 	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)

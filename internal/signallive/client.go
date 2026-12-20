@@ -1329,19 +1329,22 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 				targetTS, ok = signalTimestampID(target.SourceID)
 			}
 			if !ok {
-				// Outgoing collision fallbacks store MessageID="signal:<hash>"
-				// and SourceID="<ts>:<hash>" to satisfy idx_messages_source
-				// uniqueness while keeping the send timestamp editable.
+				// Outgoing collision fallbacks store MessageID="signal:<ts>:<hash>"
+				// and SourceID="<ts>:<hash>" in a namespace disjoint from incoming
+				// "signal:<hash>" rows while keeping the send timestamp editable.
 				if rawTS, suffix, hasSep := strings.Cut(strings.TrimSpace(target.SourceID), ":"); hasSep &&
-					isLowerHexSHA1(suffix) && suffix == strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:") {
+					isLowerHexSHA1(suffix) {
 					composite := rawTS + ":" + suffix
-					if account != "" {
-						_, ok = signalEditableTimestampForAccount(target.ConversationID, account, composite)
-					} else {
-						_, _, ok = signalFallbackTimestamp(composite)
-					}
-					if ok {
-						return composite, true
+					msgSuffix := strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:")
+					if msgSuffix == composite {
+						if account != "" {
+							_, ok = signalEditableTimestampForAccount(target.ConversationID, account, composite)
+						} else {
+							_, _, ok = signalFallbackTimestamp(composite)
+						}
+						if ok {
+							return composite, true
+						}
 					}
 				}
 			}
@@ -3129,8 +3132,8 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		if occupied, err := b.store.GetMessageByID(messageID); err == nil && occupied != nil &&
 			(occupied.ConversationID != conversationID || !b.signalMessageOwnedByAccount(occupied, account)) {
 			fallbackHash := signalIncomingSourceID(conversationID, normalizeSignalAddress(account), timestamp, "")
-			messageID = "signal:" + fallbackHash
 			sourceID = strconv.FormatInt(timestamp, 10) + ":" + fallbackHash
+			messageID = "signal:" + sourceID
 		}
 	}
 	messageTimestamp := timestamp
@@ -3142,10 +3145,12 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			messageTimestamp = existingMsg.TimestampMS
 		}
 		if exactMatch {
-			// Deterministic matches keep any existing link, and can repair an
-			// initially empty link once the quoted target has arrived.
-			if strings.TrimSpace(existingMsg.ReplyToID) != "" {
-				replyToID = existingMsg.ReplyToID
+			// Deterministic matches keep any valid existing link, and can repair an
+			// initially empty or dangling link once the quoted target has arrived.
+			if existingReply := strings.TrimSpace(existingMsg.ReplyToID); existingReply != "" {
+				if valid, err := b.store.HasValidSignalReplyTarget(conversationID, messageID, existingReply); err == nil && valid {
+					replyToID = existingReply
+				}
 			}
 		} else {
 			// The match can be a guess by text, so the quote may be another send's.
@@ -4359,7 +4364,7 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 		return exact, true
 	}
 	if normAccount := normalizeSignalAddress(account); normAccount != "" && timestamp > 0 {
-		fallbackID := "signal:" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
+		fallbackID := "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAccount, timestamp, "")
 		if exact, err := b.store.GetMessageByID(fallbackID); err == nil && exact != nil &&
 			exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
 			b.signalMessageOwnedByAccount(exact, account) {
@@ -4444,7 +4449,14 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 		mine = mine || addressesMatch(author, account)
 	}
 	if mine {
-		ids = append(ids, "signal:"+strconv.FormatInt(quote.SentAtMS, 10), localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
+		tsStr := strconv.FormatInt(quote.SentAtMS, 10)
+		ids = append(ids, "signal:"+tsStr, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
+		for _, author := range append(authors, normalizeSignalAddress(account)) {
+			if author == "" {
+				continue
+			}
+			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+		}
 	}
 	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
 	if err != nil {
@@ -5038,7 +5050,14 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 	if quoteConv == "" {
 		quoteConv = target.ConversationID
 	}
-	return resolveQuoteSpec(quoteConv, legacyReplyTarget(target), account, b.resolveContactAddress)
+	replyTarget := legacyReplyTarget(target)
+	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
+		if _, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
+			replyTarget.AuthorID = target.SenderNumber
+			replyTarget.RemoteID = ""
+		}
+	}
+	return resolveQuoteSpec(quoteConv, replyTarget, account, b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {

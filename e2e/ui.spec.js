@@ -16363,10 +16363,12 @@ test('allows editing Signal collision-fallback messages while excluding local an
   const now = Date.now();
   const hashA = '0123456789abcdef0123456789abcdef01234567';
   const hashB = 'fedcba9876543210fedcba9876543210fedcba98';
+  const legacyFallbackID = `signal:${now - 4000}:${hashA}`;
+  const mismatchedFallbackID = `signal:${now - 2000}:${hashB}`;
   const messages = [
     {
       ...syntheticOutgoingMessage({
-        id: `signal:${hashA}`, conversationID, timestampMS: now - 4000, status: 'sent', body: 'legacy fallback', platform: 'signal',
+        id: legacyFallbackID, conversationID, timestampMS: now - 4000, status: 'sent', body: 'legacy fallback', platform: 'signal',
       }),
       source_id: `${now - 4000}:${hashA}`,
     },
@@ -16378,7 +16380,7 @@ test('allows editing Signal collision-fallback messages while excluding local an
     },
     {
       ...syntheticOutgoingMessage({
-        id: `signal:${hashB}`, conversationID, timestampMS: now - 2000, status: 'sent', body: 'mismatched hash', platform: 'signal',
+        id: mismatchedFallbackID, conversationID, timestampMS: now - 2000, status: 'sent', body: 'mismatched hash', platform: 'signal',
       }),
       source_id: `${now - 2000}:${hashA}`,
     },
@@ -16393,13 +16395,13 @@ test('allows editing Signal collision-fallback messages while excluding local an
   await openConversation(page, 'Taylor Price');
 
   const row = id => page.locator(`#messages-area .msg.sent[data-msg-id="${id}"]`);
-  for (const id of [`signal:${hashA}`, 'msg_v2_signal_fallback']) {
+  for (const id of [legacyFallbackID, 'msg_v2_signal_fallback']) {
     await expect(row(id)).toBeVisible();
     await row(id).hover();
     await expect(row(id).locator('.action-edit')).toBeVisible();
     await expect(row(id).locator('.action-edit')).toBeEnabled();
   }
-  for (const id of [`signal:${hashB}`, `signal:local:${hashA}`]) {
+  for (const id of [mismatchedFallbackID, `signal:local:${hashA}`]) {
     await expect(row(id)).toBeVisible();
     await row(id).hover();
     await expect(row(id).locator('.action-edit')).toBeHidden();

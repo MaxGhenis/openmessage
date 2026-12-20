@@ -820,6 +820,42 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if displacedAfter.SenderIdentityID == nil || *displacedAfter.SenderIdentityID != displacedIdentityID {
 		t.Fatalf("displaced row lost sender_identity_id after oldMe replay: %+v", displacedAfter)
 	}
+
+	// A displaced previous-account local:<hash> row must never be overwritten
+	// by the current account's replay at the same timestamp.
+	const aliasTS = int64(1_700_000_007_000)
+	localAlias := v2keys.SignalLocalAlias(remoteConversationID, aliasTS)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-displaced-local",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  localAlias,
+			SenderIdentityID: &displacedSender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "oldMe desktop local row",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     aliasTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(displaced local): %v", err)
+	}
+	newAliasSync := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000007000,"syncMessage":{"sentMessage":{"timestamp":1700000007000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"current account at alias ts"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, newAliasSync, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(alias collision sync): %v", err)
+	}
+	wantNewFallback := "1700000007000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", aliasTS)
+	waitSignalCondition(t, "Signal current account creates fallback instead of overwriting displaced local alias", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantNewFallback)
+		return err == nil && msg.Body == "current account at alias ts"
+	})
+	oldLocalAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, localAlias)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(displaced local): %v", err)
+	}
+	if oldLocalAfter.Body != "oldMe desktop local row" || oldLocalAfter.SenderIdentityID == nil || *oldLocalAfter.SenderIdentityID != displacedIdentityID {
+		t.Fatalf("displaced local alias was overwritten: %+v", oldLocalAfter)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

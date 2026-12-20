@@ -1162,22 +1162,32 @@ func isPositiveDecimalTimestamp(raw string) bool {
 
 func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
 	fallbackSendersByTS := map[string]map[string]struct{}{}
+	localSendersByTS := map[string]map[string]struct{}{}
 	for _, m := range messages {
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
 		}
-		rawTS, suffix, ok := strings.Cut(strings.TrimSpace(m.SourceID), ":")
-		if !ok || !isPositiveDecimalTimestamp(rawTS) || !v2keys.IsSignalIncomingSourceID(suffix) {
+		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
+		if sender == "" {
 			continue
 		}
-		if sender := strings.ToLower(strings.TrimSpace(m.SenderNumber)); sender != "" {
+		sourceID := strings.TrimSpace(m.SourceID)
+		if rawTS, suffix, ok := strings.Cut(sourceID, ":"); ok && isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
 			if fallbackSendersByTS[rawTS] == nil {
 				fallbackSendersByTS[rawTS] = map[string]struct{}{}
 			}
 			fallbackSendersByTS[rawTS][sender] = struct{}{}
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(sourceID, "local:"); ok && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
+			tsStr := strconv.FormatInt(m.TimestampMS, 10)
+			if localSendersByTS[tsStr] == nil {
+				localSendersByTS[tsStr] = map[string]struct{}{}
+			}
+			localSendersByTS[tsStr][sender] = struct{}{}
 		}
 	}
-	if len(fallbackSendersByTS) == 0 {
+	if len(fallbackSendersByTS) == 0 && len(localSendersByTS) == 0 {
 		return nil, nil
 	}
 	displacedSenders := map[string]struct{}{}
@@ -1186,22 +1196,42 @@ func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
 		}
-		numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
-		if m.SourceID != "" && !strings.Contains(m.SourceID, ":") {
-			numericTS = strings.TrimSpace(m.SourceID)
-		}
-		if !isPositiveDecimalTimestamp(numericTS) {
-			continue
-		}
-		owners, ok := fallbackSendersByTS[numericTS]
-		if !ok {
-			continue
-		}
 		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
 		if sender == "" {
 			continue
 		}
-		if _, ownsAtTS := owners[sender]; !ownsAtTS {
+		sourceID := strings.TrimSpace(m.SourceID)
+		if suffix, ok := strings.CutPrefix(sourceID, "local:"); ok && v2keys.IsSignalIncomingSourceID(suffix) && m.TimestampMS > 0 {
+			tsStr := strconv.FormatInt(m.TimestampMS, 10)
+			if owners, hasFallback := fallbackSendersByTS[tsStr]; hasFallback {
+				if _, ownsAtTS := owners[sender]; !ownsAtTS {
+					displacedSenders[sender] = struct{}{}
+					displacedMsgIDs[m.ID] = struct{}{}
+				}
+			}
+			continue
+		}
+		numericTS := strings.TrimPrefix(strings.TrimSpace(m.ID), "signal:")
+		if sourceID != "" && !strings.Contains(sourceID, ":") {
+			numericTS = sourceID
+		}
+		if !isPositiveDecimalTimestamp(numericTS) {
+			continue
+		}
+		displaced := false
+		if owners, hasFallback := fallbackSendersByTS[numericTS]; hasFallback {
+			if _, ownsAtTS := owners[sender]; !ownsAtTS {
+				displaced = true
+			}
+		}
+		if !displaced {
+			if localOwners, hasLocal := localSendersByTS[numericTS]; hasLocal {
+				if _, ownsAtTS := localOwners[sender]; !ownsAtTS {
+					displaced = true
+				}
+			}
+		}
+		if displaced {
 			displacedSenders[sender] = struct{}{}
 			displacedMsgIDs[m.ID] = struct{}{}
 		}

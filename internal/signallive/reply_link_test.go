@@ -460,10 +460,35 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		t.Fatal(err)
 	}
 
+	// Also seed an incoming received-only row at plain "signal:<hash>" to prove
+	// the live outgoing fallback uses a disjoint "signal:<ts>:<hash>" namespace
+	// and never overwrites it.
+	receivedOnlyHash := signalIncomingSourceID(thread, chainMe, chainStart, "")
+	receivedOnlyID := "signal:" + receivedOnlyHash
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID:      receivedOnlyID,
+		ConversationID: thread,
+		SenderNumber:   chainMe,
+		Body:           "incoming received-only message",
+		TimestampMS:    chainStart,
+		Status:         "received",
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "received:" + receivedOnlyHash,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Current account (chainMe) syncs an outgoing send at chainStart, then a
 	// reply quotes chainMe at chainStart.
 	chainStep{body: "current account message", mine: true}.receive(b)
 	chainStep{at: m, body: "reply", quote: quoteOf(0, chainMe)}.receive(b)
+
+	if receivedAfter, err := b.store.GetMessageByID(receivedOnlyID); err != nil || receivedAfter == nil ||
+		receivedAfter.IsFromMe || receivedAfter.Body != "incoming received-only message" ||
+		!strings.HasPrefix(receivedAfter.SourceID, "received:") {
+		t.Fatalf("incoming received-only row was overwritten by live fallback: %+v, %v", receivedAfter, err)
+	}
 
 	prev, err := b.store.GetMessageByID(numericID)
 	if err != nil || prev == nil {
@@ -602,7 +627,9 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 
 	// Legacy store quote lookup (SentAt zero, resolved via signalQuoteSpec)
-	// must also enforce fallback ownership on (conversationID, account).
+	// must also enforce fallback ownership on (conversationID, account), and
+	// quoting the previous account's displaced numeric row must retain oldMe as
+	// quoteAuthor rather than naming chainMe.
 	var capturedQuoteTS int64
 	var capturedQuoteAuthor string
 	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
@@ -614,13 +641,20 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 				capturedQuoteAuthor = author
 			}
 		}
-		return json.RawMessage(`{"timestamp":1700000010000,"results":[{"type":"SUCCESS"}]}`), nil
+		return json.RawMessage(`{"timestamp":1700000010000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
 	})
 	if _, err := b.SendTextRequest(thread, "replying to fallback", ReplyTarget{RemoteID: currentMsg.MessageID}); err != nil {
 		t.Fatalf("SendTextRequest(legacy fallback quote) = %v, want nil", err)
 	}
 	if capturedQuoteTS != chainStart || capturedQuoteAuthor != chainMe {
 		t.Fatalf("legacy fallback quote params = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart, chainMe)
+	}
+	capturedQuoteTS, capturedQuoteAuthor = 0, ""
+	if _, err := b.SendTextRequest(thread, "replying to displaced numeric", ReplyTarget{RemoteID: numericID}); err != nil {
+		t.Fatalf("SendTextRequest(displaced numeric quote) = %v, want nil", err)
+	}
+	if capturedQuoteTS != chainStart || capturedQuoteAuthor != oldMe {
+		t.Fatalf("displaced numeric quote params = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart, oldMe)
 	}
 	capturedQuoteTS = 0
 	if _, err := b.SendTextRequest("signal:+15558887777", "wrong chat quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
@@ -638,6 +672,39 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	b.mu.Lock()
 	b.account = chainMe
 	b.mu.Unlock()
+
+	// Exact live replay must repair a dangling legacy ReplyToID when the quoted
+	// target is now present in the conversation.
+	const parentTS = chainStart + 10_000
+	const childTS = chainStart + 20_000
+	parentID := "signal:1700000010000"
+	childID := "signal:1700000020000"
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: parentID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "real parent", TimestampMS: parentTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000010000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: childID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "child with dangling link", TimestampMS: childTS, Status: "sent",
+		IsFromMe: true, ReplyToID: "signal:deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+		SourcePlatform: "signal", SourceID: "1700000020000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replayStep := chainStep{at: 20_000, body: "child with dangling link", mine: true, quote: quoteOf(10_000, chainMe)}
+	if err := b.processReceiveLine(chainEnvelope(t, replayStep)); err != nil {
+		t.Fatalf("processReceiveLine(dangling repair): %v", err)
+	}
+	repaired, err := b.store.GetMessageByID(childID)
+	if err != nil || repaired == nil {
+		t.Fatalf("repaired child row = %+v, %v", repaired, err)
+	}
+	if repaired.ReplyToID != parentID {
+		t.Fatalf("exact live replay did not repair dangling ReplyToID: got %q, want %q", repaired.ReplyToID, parentID)
+	}
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must
