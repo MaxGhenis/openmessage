@@ -136,11 +136,13 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		ConversationID string `json:"conversation_id"`
-		Body           string `json:"body"`
-		ReplyToID      string `json:"reply_to_id,omitempty"`
-		IdempotencyKey string `json:"idempotency_key"`
-		NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
+		ConversationID  string   `json:"conversation_id"`
+		Body            string   `json:"body"`
+		ReplyToID       string   `json:"reply_to_id,omitempty"`
+		IdempotencyKey  string   `json:"idempotency_key"`
+		NotBeforeMS     *int64   `json:"not_before_ms,omitempty"`
+		ExpectedIsGroup *bool    `json:"expected_is_group,omitempty"`
+		ExpectedPeers   []string `json:"expected_peers,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -166,11 +168,13 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 	}
 
 	input := v2wire.TextInput{
-		ConversationID: conversationID,
-		Body:           request.Body,
-		ReplyToID:      strings.TrimSpace(request.ReplyToID),
-		IdempotencyKey: idempotencyKey,
-		NotBefore:      notBefore,
+		ConversationID:  conversationID,
+		Body:            request.Body,
+		ReplyToID:       strings.TrimSpace(request.ReplyToID),
+		IdempotencyKey:  idempotencyKey,
+		NotBefore:       notBefore,
+		ExpectedIsGroup: request.ExpectedIsGroup,
+		ExpectedPeers:   request.ExpectedPeers,
 	}
 	var submission messaging.Submission
 	if a.primary {

@@ -979,3 +979,124 @@ func TestSendMediaToConversationRefusesSimultaneousGoogleRosterSwapAfterPrefligh
 		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestDaemonSendMessageRefusesSimultaneousGoogleRosterSwapBetweenEnsureAndSubmit(t *testing.T) {
+	h := newV2ToolHarness(t)
+	const (
+		legacyID = "google-daemon-direct-to-group-swap"
+		ts       = int64(1_700_000_000_000)
+	)
+	threadV2ID := v2keys.DeriveID("conversation", routeFixtureAccount, legacyID)
+
+	seedV2Account(t, h.deps.V2Store, routeFixtureAccount, "google_messages")
+	aliceID := seedV2Identity(t, h.deps.V2Store, routeFixtureAccount, "+15550001111", "Alice")
+	bobID := seedV2Identity(t, h.deps.V2Store, routeFixtureAccount, "+15550002222", "Bob")
+	seedV2Thread(t, h.deps.V2Store, v2FixtureThread{
+		AccountID:      routeFixtureAccount,
+		ConversationID: threadV2ID,
+		RemoteID:       legacyID,
+		Kind:           sqlite.ConversationKindDirect,
+		Title:          "Alice",
+		LastMS:         ts,
+		Members:        []string{aliceID},
+	})
+	if err := h.app.Store.UpsertConversation(&db.Conversation{
+		ConversationID: legacyID,
+		Name:           "Alice",
+		IsGroup:        false,
+		Participants:   `[{"name":"Alice","number":"+15550001111"}]`,
+		LastMessageTS:  ts,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	api := web.APIHandlerWithOptions(h.app.Store, nil, zerolog.Nop(), nil, web.APIOptions{
+		V2Primary: false,
+		V2: &web.V2Options{
+			Service:  h.deps.Service,
+			V2Store:  h.deps.V2Store,
+			Registry: h.deps.Registry,
+		},
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/", api)
+	mux.HandleFunc("POST /api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"conversation_id": legacyID,
+			"name":            "Alice",
+			"source_platform": "sms",
+			"is_group":        false,
+			"expected_peers":  []string{"+15550001111"},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	swapped := false
+	afterDaemonEnsureConversationHook = func(convID string) {
+		if convID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := h.app.Store.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice and Bob",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`,
+			LastMessageTS:  ts + 1_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("hook legacy.UpsertConversation(swap): %v", err)
+		}
+		if err := h.deps.V2Store.UpsertConversation(sqlite.Conversation{
+			ConversationID:       threadV2ID,
+			AccountID:            routeFixtureAccount,
+			RemoteConversationID: legacyID,
+			Kind:                 sqlite.ConversationKindGroup,
+			Title:                "Alice and Bob",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          ts,
+			UpdatedAtMS:          ts + 1_000,
+		}); err != nil {
+			t.Errorf("hook v2.UpsertConversation(swap): %v", err)
+		}
+		if err := h.deps.V2Store.ReplaceConversationParticipants(threadV2ID, []sqlite.ConversationParticipant{
+			{AccountID: routeFixtureAccount, ConversationID: threadV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: routeFixtureAccount, ConversationID: threadV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Errorf("hook v2.ReplaceConversationParticipants(swap): %v", err)
+		}
+	}
+	t.Cleanup(func() { afterDaemonEnsureConversationHook = nil })
+
+	daemonClient := &localapi.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	handler := daemonSendMessageHandler(Options{Reads: h.app.Store, Daemon: daemonClient})
+	result, err := handler(h.ctx, v2ToolCall(map[string]any{
+		"recipient":       "+15550001111",
+		"platform":        "sms",
+		"message":         "must not reach Bob after daemon ensure swap",
+		"idempotency_key": "daemon-sms-ensure-swap-key",
+	}))
+	if err != nil {
+		t.Fatalf("daemonSendMessageHandler() error = %v", err)
+	}
+	if !result.IsError || !strings.Contains(resultText(t, result), sqlite.ErrConversationIdentityConflict.Error()) {
+		t.Fatalf("daemon send_message(swap after ensure) = %q, want identity conflict %q", resultText(t, result), sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if !swapped {
+		t.Fatal("afterDaemonEnsureConversationHook did not fire")
+	}
+	if requests := h.sender.snapshotRequests(); len(requests) != 0 {
+		t.Fatalf("text dispatch requests = %#v, want none", requests)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(h.deps.V2Store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), routeFixtureAccount, "daemon-sms-ensure-swap-key"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
+	}
+}

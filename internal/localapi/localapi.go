@@ -243,11 +243,13 @@ func (c *Client) baseURLIsLoopback() bool {
 
 // TextSubmission is a durable text send routed at POST /api/v1/outbox/messages.
 type TextSubmission struct {
-	ConversationID string `json:"conversation_id"`
-	Body           string `json:"body"`
-	ReplyToID      string `json:"reply_to_id,omitempty"`
-	IdempotencyKey string `json:"idempotency_key"`
-	NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
+	ConversationID  string   `json:"conversation_id"`
+	Body            string   `json:"body"`
+	ReplyToID       string   `json:"reply_to_id,omitempty"`
+	IdempotencyKey  string   `json:"idempotency_key"`
+	NotBeforeMS     *int64   `json:"not_before_ms,omitempty"`
+	ExpectedIsGroup *bool    `json:"expected_is_group,omitempty"`
+	ExpectedPeers   []string `json:"expected_peers,omitempty"`
 }
 
 // MediaSubmission is a durable media send routed at POST /api/v1/outbox/media.
@@ -487,9 +489,11 @@ const ensureConversationTimeout = 55 * time.Second
 
 // ConversationTarget mirrors the daemon's /api/new-conversation response.
 type ConversationTarget struct {
-	ConversationID string `json:"conversation_id"`
-	Name           string `json:"name"`
-	SourcePlatform string `json:"source_platform,omitempty"`
+	ConversationID string   `json:"conversation_id"`
+	Name           string   `json:"name"`
+	SourcePlatform string   `json:"source_platform,omitempty"`
+	IsGroup        *bool    `json:"is_group,omitempty"`
+	ExpectedPeers  []string `json:"expected_peers,omitempty"`
 }
 
 // EnsureConversation resolves or creates a conversation on the running daemon

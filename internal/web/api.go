@@ -3054,11 +3054,32 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			publishConversations()
 		}
 
-		writeJSON(w, map[string]any{
+		var expectedPeers []string
+		seenExpected := make(map[string]struct{}, len(seedParticipants))
+		for _, p := range seedParticipants {
+			if p.IsSelf {
+				continue
+			}
+			raw := strings.TrimSpace(p.Raw)
+			if raw == "" {
+				continue
+			}
+			if _, ok := seenExpected[raw]; !ok {
+				seenExpected[raw] = struct{}{}
+				expectedPeers = append(expectedPeers, raw)
+			}
+		}
+
+		respPayload := map[string]any{
 			"conversation_id": convoID,
 			"name":            displayName,
 			"source_platform": "sms",
-		})
+			"is_group":        conv.GetIsGroupChat(),
+		}
+		if len(expectedPeers) > 0 {
+			respPayload["expected_peers"] = expectedPeers
+		}
+		writeJSON(w, respPayload)
 	})
 
 	mux.HandleFunc("/api/mark-read", func(w http.ResponseWriter, r *http.Request) {

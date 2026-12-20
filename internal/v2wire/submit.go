@@ -33,6 +33,8 @@ type TextInput struct {
 	ReplyToID                 string
 	IdempotencyKey            string
 	NotBefore                 time.Time
+	ExpectedIsGroup           *bool
+	ExpectedPeers             []string
 }
 
 type MediaInput struct {
@@ -61,6 +63,11 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 	if initialErr != nil {
 		return messaging.Submission{}, initialErr
 	}
+	if initialAccountID == googleAccountID {
+		if err := verifyCallerExpectedGoogleTarget(deps.V2, input.ConversationID, initialConv, nil, input.ExpectedIsGroup, input.ExpectedPeers); err != nil {
+			return messaging.Submission{}, err
+		}
+	}
 	if afterSubmitReplayCheck != nil {
 		afterSubmitReplayCheck(initialAccountID, strings.TrimSpace(input.ConversationID))
 	}
@@ -77,6 +84,14 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 			return sub, replayErr
 		}
 		return messaging.Submission{}, err
+	}
+	if mirrored.accountID == googleAccountID {
+		if err := verifyCallerExpectedGoogleTarget(deps.V2, input.ConversationID, initialConv, expectedTarget, input.ExpectedIsGroup, input.ExpectedPeers); err != nil {
+			if sub, handled, replayErr := replayCommittedLegacyTextWithAccount(ctx, deps, input, initialAccountID); handled {
+				return sub, replayErr
+			}
+			return messaging.Submission{}, err
+		}
 	}
 	accountID, conversationID := mirrored.accountID, mirrored.conversationID
 	if !deps.Registry.Capabilities(accountID).TextSend {

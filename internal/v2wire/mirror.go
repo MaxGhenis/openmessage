@@ -835,6 +835,104 @@ func legacyConversationMatchesExpectedTarget(
 	return compareLegacyPeerKeys(legacyPeerKeys, parseState, expectedPeerKeys) == googleRosterMatch, nil
 }
 
+// verifyCallerExpectedGoogleTarget verifies optional caller-supplied Google
+// recipient expectations (such as a direct-vs-group kind and peer list captured
+// during /api/new-conversation before POST /api/v1/outbox/messages) against
+// both the legacy conversation and any adopted v2 ExpectedTarget snapshot.
+func verifyCallerExpectedGoogleTarget(
+	v2 *sqlite.Store,
+	legacyConversationID string,
+	legacyConv *db.Conversation,
+	expectedTarget *sqlite.ExpectedTarget,
+	expectedIsGroup *bool,
+	expectedPeers []string,
+) error {
+	if expectedIsGroup == nil && len(expectedPeers) == 0 {
+		return nil
+	}
+	if expectedIsGroup != nil {
+		if legacyConv != nil && legacyConv.IsGroup != *expectedIsGroup {
+			return fmt.Errorf(
+				"mirror conversation %q: caller expected is_group=%t but legacy thread has is_group=%t: %w",
+				legacyConversationID,
+				*expectedIsGroup,
+				legacyConv.IsGroup,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+		if expectedTarget != nil && (expectedTarget.Kind == sqlite.ConversationKindGroup) != *expectedIsGroup {
+			return fmt.Errorf(
+				"mirror conversation %q: caller expected is_group=%t but v2 thread kind is %q: %w",
+				legacyConversationID,
+				*expectedIsGroup,
+				expectedTarget.Kind,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+	}
+	if len(expectedPeers) == 0 {
+		return nil
+	}
+	wantKeys := make(map[string]struct{}, len(expectedPeers))
+	wantKeyList := make([]string, 0, len(expectedPeers))
+	for _, rawPeer := range expectedPeers {
+		rawPeer = strings.TrimSpace(rawPeer)
+		if rawPeer == "" {
+			continue
+		}
+		key := googleIdentityCanonicalKey(googleAccountID, sqlite.IdentityKind("e164"), rawPeer)
+		if _, seen := wantKeys[key]; !seen {
+			wantKeys[key] = struct{}{}
+			wantKeyList = append(wantKeyList, key)
+		}
+	}
+	if len(wantKeys) == 0 {
+		return fmt.Errorf(
+			"mirror conversation %q: caller expected_peers contained no verifiable peer identity: %w",
+			legacyConversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
+	}
+	if expectedTarget != nil && (len(expectedTarget.PeerKeys) == 0 || !sameStringSet(expectedTarget.PeerKeys, wantKeyList)) {
+		return fmt.Errorf(
+			"mirror conversation %q: adopted google v2 conversation peers do not match caller expected_peers: %w",
+			legacyConversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
+	}
+	if legacyConv != nil {
+		var selfKeys map[string]struct{}
+		if v2 != nil {
+			v2Self, err := v2.ListSelfIdentities(googleAccountID)
+			if err != nil {
+				return fmt.Errorf("verify caller expected google target %q: %w", legacyConversationID, err)
+			}
+			selfKeys = make(map[string]struct{}, len(v2Self))
+			for _, id := range v2Self {
+				selfKeys[googleIdentityCanonicalKey(googleAccountID, id.Kind, id.CanonicalValue)] = struct{}{}
+			}
+		}
+		legacyPeerKeys, parseState := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+		switch parseState {
+		case legacyPeersComplete:
+			if compareLegacyPeerKeys(legacyPeerKeys, parseState, wantKeys) != googleRosterMatch {
+				return fmt.Errorf(
+					"mirror conversation %q: legacy conversation peers do not match caller expected_peers: %w",
+					legacyConversationID,
+					sqlite.ErrConversationIdentityConflict,
+				)
+			}
+		case legacyPeersIncomplete:
+			return fmt.Errorf(
+				"mirror conversation %q: legacy conversation has unverifiable peer roster for caller expected_peers: %w",
+				legacyConversationID,
+				sqlite.ErrConversationIdentityConflict,
+			)
+		}
+	}
+	return nil
+}
+
 // NewLegacyReplyAliasResolver resolves provisional Google transport request IDs
 // to their exact reconciled canonical echo IDs from the legacy store so replies
 // queued before parent echo reconciliation dispatch with the permanent quote ID
