@@ -554,6 +554,13 @@ func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string
 	if ph.SourcePlatform != "signal" || !strings.HasPrefix(ph.MessageID, "signal:missing-edit:") || ph.ConversationID != target.ConversationID {
 		return false, false, "", 0, "", nil
 	}
+	targetTS := target.TimestampMS
+	if authTS, ok := signalAuthoritativeSendTSFromID(target.MessageID); ok && authTS > 0 {
+		targetTS = authTS
+	}
+	if ph.TimestampMS > 0 && targetTS > 0 && targetTS != ph.TimestampMS {
+		return false, false, "", 0, "", nil
+	}
 	exTimes := parseSignalEditTimes(existingEditTimes)
 	phTimes := parseSignalEditTimes(phEditTimes)
 	var baseMaxEditTS int64
@@ -1728,15 +1735,20 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 		}
 	}
 
-	var stored, msgConv, msgSender string
+	var stored, msgConv, msgPlatform, msgSender string
 	var msgTS, storedServerTS int64
-	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, conversation_id, timestamp_ms, sender_number FROM messages WHERE message_id = ?`, messageID).
-		Scan(&stored, &storedServerTS, &msgConv, &msgTS, &msgSender)
+	err = tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, conversation_id, source_platform, timestamp_ms, sender_number FROM messages WHERE message_id = ?`, messageID).
+		Scan(&stored, &storedServerTS, &msgConv, &msgPlatform, &msgTS, &msgSender)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if strings.TrimSpace(redirectConv) != "" && (msgConv != redirectConv || msgPlatform != "signal") {
+		// Target message was concurrently reassigned to another conversation or
+		// platform; fail closed instead of updating a foreign row.
+		return false, nil
 	}
 	// If a guessed nearby reaction is about to overwrite a Desktop-only (or
 	// pre-existing) exact reaction on messageID that has no durable ownership
@@ -2240,10 +2252,66 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 			}
 		}
 	}
+	// Also reconcile any active guessed redirects targeting this message's exact
+	// logical key (conversation_id, msgTS) that were parked on a nearby message
+	// before Desktop imported messageID, so subsequent removals target messageID.
+	if msgConv != "" && msgTS > 0 {
+		lRows, lErr := tx.Query(`
+			SELECT conversation_id, target_timestamp, target_author, actor_id, removed, last_server_ts, is_exact
+			FROM signal_nearby_reaction_targets
+			WHERE conversation_id = ? AND target_timestamp = ? AND message_id != ? AND removed = 0`,
+			msgConv, msgTS, messageID,
+		)
+		if lErr != nil {
+			return lErr
+		}
+		var parked []targetRow
+		for lRows.Next() {
+			var r targetRow
+			if err := lRows.Scan(&r.convID, &r.targetTS, &r.author, &r.actorID, &r.removed, &r.lastTS, &r.isExact); err != nil {
+				lRows.Close()
+				return err
+			}
+			parked = append(parked, r)
+		}
+		if err := lRows.Close(); err != nil {
+			return err
+		}
+		if err := lRows.Err(); err != nil {
+			return err
+		}
+		for _, r := range parked {
+			if r.lastTS > desktopServerTS {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(r.actorID))
+			if newEmoji, active := desktopByActor[key]; active {
+				if _, err := tx.Exec(`
+					UPDATE signal_nearby_reaction_targets
+					SET message_id = ?, emoji = ?, removed = 0, is_exact = 1, last_server_ts = ?
+					WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+					messageID, newEmoji, desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
+				); err != nil {
+					return err
+				}
+				hasExactForActor[key] = true
+			} else {
+				if _, err := tx.Exec(`
+					UPDATE signal_nearby_reaction_targets
+					SET removed = 1, last_server_ts = ?
+					WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+					desktopServerTS, r.convID, r.targetTS, r.author, r.actorID,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	// If Desktop reports an exact reaction on messageID for an actor currently
 	// represented ONLY by active guessed redirect(s), establish an independent
-	// exact ownership record so later removing or relocating the guessed
-	// redirect preserves Desktop's reaction on messageID.
+	// exact ownership record (without overwriting any newer record on conflict)
+	// so later removing or relocating the guessed redirect preserves Desktop's
+	// reaction on messageID.
 	if msgConv != "" && msgTS > 0 {
 		msgAuthor := strings.ToLower(strings.TrimSpace(msgSender))
 		for actorKey, newEmoji := range desktopByActor {
@@ -2259,7 +2327,8 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 					emoji = excluded.emoji,
 					removed = 0,
 					is_exact = 1,
-					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)`,
+					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)
+				WHERE signal_nearby_reaction_targets.last_server_ts <= excluded.last_server_ts`,
 				msgConv, msgTS, msgAuthor, actorKey, messageID, newEmoji, desktopServerTS,
 			); err != nil {
 				return err

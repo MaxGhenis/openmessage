@@ -3142,21 +3142,22 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if groupTitle == "" && groupID != "" {
 		groupTitle = b.groupName(groupID)
 	}
-	target := b.resolveContactAddress(signalSentTarget(sent))
+	target := b.resolveUnambiguousContactAddress(signalSentTarget(sent))
 	if target == "" && groupID == "" {
 		return nil
 	}
 
 	conversationID := signalConversationID(target, groupID)
 	if sent.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveContactAddress(account), account, env.ServerReceivedTimestamp)
+		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveUnambiguousContactAddress(account), account, env.ServerReceivedTimestamp)
 	}
 
 	timestamp := sent.Timestamp
 	if timestamp == 0 {
 		timestamp = env.Timestamp
 	}
-	body := sent.displayBody()
+	origBody := sent.displayBody()
+	body := origBody
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
 	}
@@ -3165,7 +3166,14 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	var existing *db.Conversation
 	for attempt := 0; attempt < 2; attempt++ {
 		var exactMatch bool
-		existingMsg, exactMatch = b.matchLocalOutgoingMessageForAccount(conversationID, body, account, timestamp)
+		existingMsg, exactMatch = b.matchLocalOutgoingMessageForAccount(conversationID, origBody, account, timestamp)
+		if existingMsg != nil && !exactMatch {
+			if ph := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); ph != nil {
+				// Never let a fuzzy body+drift match on a separate message at
+				// T+delta consume an explicit missing-edit placeholder for T.
+				existingMsg = nil
+			}
+		}
 		messageID := localOutgoingMessageID(conversationID, timestamp, body)
 		sourceID := strings.TrimPrefix(messageID, "signal:")
 		if existingMsg == nil && timestamp > 0 {
@@ -3260,8 +3268,10 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		}
 		b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 		placeholderID := ""
-		if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
-			placeholderID = placeholder.MessageID
+		if existingMsg == nil || exactMatch {
+			if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
+				placeholderID = placeholder.MessageID
+			}
 		}
 		// An unedited sentMessage replay carries only the original send text, never
 		// a later Desktop edit. When matching an existing numeric, composite, or
@@ -3324,7 +3334,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if groupTitle == "" && groupID != "" {
 		groupTitle = b.groupName(groupID)
 	}
-	target := b.resolveContactAddress(signalSentTarget(sent))
+	target := b.resolveUnambiguousContactAddress(signalSentTarget(sent))
 	if target == "" && groupID == "" {
 		return nil
 	}
@@ -3506,7 +3516,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	var senderAliases []string
 	if args.IsFromMe {
 		senderAliases = b.accountAliases(args.Account)
-	} else if resolved := b.resolveContactAddress(args.SenderNumber); resolved != "" {
+	} else if resolved := b.resolveUnambiguousContactAddress(args.SenderNumber); resolved != "" {
 		senderAliases = []string{resolved}
 	}
 	existingTargetID, err := b.store.UpsertSignalMissingEditPlaceholder(msg, args.EditedMS, args.EditedMS > 0, senderAliases)

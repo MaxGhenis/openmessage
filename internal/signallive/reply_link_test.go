@@ -2225,4 +2225,41 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if len(capturedLines) != 1 || capturedLines[0].ResolvedSource != "" {
 		t.Fatalf("captured IngressLine.ResolvedSource for ambiguous ACI = %+v, want empty ResolvedSource", capturedLines)
 	}
+	// Verify placeholder recovery preserved P's message untouched AND created
+	// a separate placeholder for A instead of looping on target-not-found.
+	if gotGrpPAfter, err := b.store.GetMessageByID(grpPMsgID); err != nil || gotGrpPAfter == nil || gotGrpPAfter.Body != "P original in group" {
+		t.Fatalf("recovery edit overwrote P-owned message: %+v, %v", gotGrpPAfter, err)
+	}
+
+	// Fuzzy body+drift sync match at T+2s must NOT consume an explicit
+	// missing-edit placeholder belonging to T.
+	b.mu.Lock()
+	b.account = chainMe
+	b.contactByACI = map[string]string{}
+	b.mu.Unlock()
+	const phSyncOff = int64(200_000)
+	const phSyncTS = chainStart + phSyncOff
+	phID := fmt.Sprintf("signal:missing-edit:%d", phSyncTS)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: phID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "OK", TimestampMS: phSyncTS, Status: "sent", IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(phID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	otherDeskID := localOutgoingMessageID(thread, phSyncTS+2_000, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: otherDeskID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "OK", TimestampMS: phSyncTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(otherDeskID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: phSyncOff, body: "original before edit", mine: true}.receive(b)
+	if gotOther, err := b.store.GetMessageByID(otherDeskID); err != nil || gotOther == nil || gotOther.Edited {
+		t.Fatalf("separate Desktop message at T+2s consumed T's placeholder: %+v, %v", gotOther, err)
+	}
+	if gotT, err := b.store.GetMessageByID(fmt.Sprintf("signal:%d", phSyncTS)); err != nil || gotT == nil || gotT.Body != "OK" || !gotT.Edited {
+		t.Fatalf("T did not complete its own placeholder: %+v, %v", gotT, err)
+	}
 }

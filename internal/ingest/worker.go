@@ -1759,6 +1759,46 @@ func (w *Worker) resolveIdentityFor(
 	return w.store.GetIdentityByCanonical(accountID, kind, key.Canonical)
 }
 
+func (w *Worker) reconcileActiveSignalSelf(accountID, activeRaw string, keepIdentityIDs ...string) error {
+	activeRaw = strings.TrimSpace(activeRaw)
+	if activeRaw == "" {
+		return nil
+	}
+	keepIDs := map[string]bool{}
+	for _, id := range keepIdentityIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			keepIDs[trimmed] = true
+		}
+	}
+	keepCanon := map[string]bool{}
+	if aliases, _, err := w.signalSenderAliases(accountID, activeRaw); err == nil {
+		for _, a := range aliases {
+			if key, kErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), a); kErr == nil {
+				keepCanon[strings.ToLower(key.Canonical)] = true
+			}
+		}
+	}
+	if key, kErr := v2keys.IdentityKey(accountID, string(bridge.PlatformSignal), activeRaw); kErr == nil {
+		keepCanon[strings.ToLower(key.Canonical)] = true
+	}
+	selfIdentities, err := w.store.ListSelfIdentities(accountID)
+	if err != nil {
+		return err
+	}
+	nowMS := time.Now().UTC().UnixMilli()
+	for _, ident := range selfIdentities {
+		if keepIDs[ident.IdentityID] || keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))] {
+			continue
+		}
+		ident.IsSelf = false
+		ident.UpdatedAtMS = nowMS
+		if err := w.store.UpsertIdentity(ident); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func identityRaw(reference bridge.IdentityRef) string {
 	raw := strings.TrimSpace(reference.Raw)
 	if raw == "" {
@@ -2241,10 +2281,12 @@ func (w *Worker) messageProjection(
 				// If a verified live outgoing transcript for the currently
 				// connected account matches a previously displaced outgoing row
 				// (e.g. after switching back post-migration), reconcile
-				// IsSelf=true on the active account's identity so EditMessageV2
-				// accepts edits on it.
-				if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && event.Sender.IsSelf && identityRaw(event.Sender) != "" {
-					if _, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, false); ownErr != nil {
+				// IsSelf=true on the active account (and demote any unrelated
+				// previously active Signal account) so edits, reactions, and
+				// replies reflect the currently connected account.
+				if !history && platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing && event.Sender.IsSelf && identityRaw(event.Sender) != "" {
+					ownIdentity, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, false)
+					if ownErr != nil {
 						return sqlite.MessageProjection{}, nil, ownErr
 					}
 					if existingIdent, gErr := w.store.GetIdentity(preservedSender); gErr == nil && !existingIdent.IsSelf {
@@ -2253,6 +2295,9 @@ func (w *Worker) messageProjection(
 						if uErr := w.store.UpsertIdentity(existingIdent); uErr != nil {
 							return sqlite.MessageProjection{}, nil, uErr
 						}
+					}
+					if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownIdentity.IdentityID, preservedSender); rErr != nil {
+						return sqlite.MessageProjection{}, nil, rErr
 					}
 				}
 			}
@@ -2268,6 +2313,11 @@ func (w *Worker) messageProjection(
 			ownID := strings.TrimSpace(ownIdentity.IdentityID)
 			if ownID != "" {
 				senderIdentityID = &ownID
+			}
+			if !history && event.Sender.IsSelf {
+				if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownID); rErr != nil {
+					return sqlite.MessageProjection{}, nil, rErr
+				}
 			}
 		}
 		if !history && conversation.Kind == sqlite.ConversationKindDirect {

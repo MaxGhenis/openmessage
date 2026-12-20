@@ -209,10 +209,12 @@ func TestSignalDecoderGoldenEnvelopes(t *testing.T) {
 						"+15557654321",
 						targetTimestamp,
 					),
-					Actor:      bridge.IdentityRef{Raw: "+15551234567", Name: "Taylor"},
-					Emoji:      "👍",
-					Action:     bridge.ReactionRemove,
-					OccurredAt: time.UnixMilli(reactionTimestamp),
+					TargetAuthor:      "+15557654321",
+					TargetTimestampMS: targetTimestamp,
+					Actor:             bridge.IdentityRef{Raw: "+15551234567", Name: "Taylor"},
+					Emoji:             "👍",
+					Action:            bridge.ReactionRemove,
+					OccurredAt:        time.UnixMilli(reactionTimestamp),
 				},
 			}},
 		},
@@ -838,6 +840,49 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == 3
 	})
 	assertSingleActiveReaction(t, harness.reactions, displacedMessageID, "🔥", "+16505550100", false)
+
+	// Switching back to account B (+15551230000) via a verified live outgoing
+	// transcript must demote account A (+15559990000) back to IsSelf=false so
+	// (a) A's historical messages are dispatched as DisplacedOutgoing rather
+	// than Outgoing=true, and (b) a peer reaction naming A cannot match B's
+	// senderless outgoing numeric row.
+	switchBackBSync := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006800,"syncMessage":{"sentMessage":{"timestamp":1700000006800,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"back to account B"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, switchBackBSync, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(switchBackB): %v", err)
+	}
+	waitSignalCondition(t, "Signal switch back to account B", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000006800")
+		return err == nil && msg.Body == "back to account B"
+	})
+	demotedOldMe, err := harness.store.GetIdentity(displacedIdentityID)
+	if err != nil || demotedOldMe.IsSelf {
+		t.Fatalf("oldMe identity after switching back to B = (%+v, %v), want IsSelf=false", demotedOldMe, err)
+	}
+	// Seed a senderless outgoing numeric row owned by B at 1700000006900; a
+	// peer reaction naming A (+15559990000) while B is active must NOT attach
+	// to B's senderless row.
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "b-senderless-numeric",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: "1700000006900",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "B senderless numeric",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    1_700_000_006_900,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(b-senderless-numeric): %v", err)
+	}
+	beforeOrphanCount := harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned
+	wrongOwnerReact := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006950,"dataMessage":{"timestamp":1700000006950,"reaction":{"emoji":"😮","target":{"timestamp":1700000006900,"authorNumber":"+15559990000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, wrongOwnerReact)); err != nil {
+		t.Fatalf("AppendIngress(wrongOwnerReact): %v", err)
+	}
+	waitSignalCondition(t, "Signal non-current E.164 reaction orphaned instead of hitting B senderless row", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == beforeOrphanCount+1
+	})
 
 	// A displaced previous-account local:<hash> row must never be overwritten
 	// by the current account's replay at the same timestamp.

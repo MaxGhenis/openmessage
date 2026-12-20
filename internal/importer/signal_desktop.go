@@ -242,6 +242,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	aliasIdx := newSignalDesktopAliasIndex(byServiceID, byE164, uniqueAliases)
+
 	referenced := map[string]struct{}{}
 	latestByConversation := map[string]int64{}
 	for _, row := range exported.Messages {
@@ -262,7 +264,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	result := &ImportResult{}
 	for rawConvoID := range referenced {
 		rawConvo := byConversation[rawConvoID]
-		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestByConversation[rawConvoID], byServiceID, byE164)
+		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestByConversation[rawConvoID], aliasIdx)
 		if !ok {
 			continue
 		}
@@ -328,7 +330,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		if preview, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164); err == nil && preview != nil {
+		if preview, err := s.openMessageMessage(supportDir, rawConvo, row, aliasIdx); err == nil && preview != nil {
 			genuineSentIDs[preview.MessageID] = true
 		}
 	}
@@ -337,7 +339,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		msg, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+		msg, err := s.openMessageMessage(supportDir, rawConvo, row, aliasIdx)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -351,7 +353,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		importSender := strings.TrimSpace(msg.SenderNumber)
 		existing, _ := store.GetMessageByID(msg.MessageID)
 		sameAccount := existing != nil && existing.IsFromMe && msg.IsFromMe &&
-			signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, byServiceID, byE164)
+			signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, aliasIdx)
 		existingReceived := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "received:")
 		incomingReceived := row.SentAt <= 0 || strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
 		durableGenuine, provErr := store.IsSignalGenuineSend(msg.MessageID)
@@ -401,7 +403,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		conflictingLocal := msg.IsFromMe && ((existing != nil && existing.IsFromMe && !sameAccount) || sameAccountReceivedCollision)
 		if existing != nil && !conflictingLocal && existing.IsFromMe && msg.IsFromMe {
-			msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+			msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, aliasIdx)
 		}
 		if (existing == nil || conflictingLocal) && msg.IsFromMe && msg.TimestampMS > 0 {
 			if row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
@@ -410,16 +412,16 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 					canon.ConversationID == msg.ConversationID &&
 					canon.SourcePlatform == "signal" &&
 					canon.IsFromMe &&
-					signalDesktopCanUpdateStoredOutgoing(canon.SenderNumber, importSender, byServiceID, byE164) {
+					signalDesktopCanUpdateStoredOutgoing(canon.SenderNumber, importSender, aliasIdx) {
 					existing = canon
 					conflictingLocal = false
 					msg.MessageID = canon.MessageID
 					msg.SourceID = canon.SourceID
-					msg.SenderNumber = signalDesktopPreferPhoneSender(canon.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+					msg.SenderNumber = signalDesktopPreferPhoneSender(canon.SenderNumber, msg.SenderNumber, aliasIdx)
 				}
 				if existing == nil || conflictingLocal {
 					rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-					aliases := signalDesktopAccountAliases(rawAddr, byServiceID, byE164)
+					aliases := signalDesktopAccountAliases(rawAddr, aliasIdx)
 					if sameAccountReceivedCollision && len(aliases) == 0 {
 						aliases = []string{"me"}
 					}
@@ -429,12 +431,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 							fb.ConversationID == msg.ConversationID &&
 							fb.SourcePlatform == "signal" &&
 							fb.IsFromMe &&
-							signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, byServiceID, byE164) {
+							signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, aliasIdx) {
 							existing = fb
 							conflictingLocal = false
 							msg.MessageID = fb.MessageID
 							msg.SourceID = fb.SourceID
-							msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+							msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, aliasIdx)
 							break
 						}
 					}
@@ -444,19 +446,19 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				// was normalized to the account's phone number. Match a unique
 				// owned composite fallback rather than inserting a duplicate.
 				if (existing == nil || conflictingLocal) && importSender != "" {
-					if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, msg.ConversationID, importSender, msg.TimestampMS, byServiceID, byE164); fbCount == 1 && fb != nil {
+					if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, msg.ConversationID, importSender, msg.TimestampMS, aliasIdx); fbCount == 1 && fb != nil {
 						existing = fb
 						conflictingLocal = false
 						msg.MessageID = fb.MessageID
 						msg.SourceID = fb.SourceID
-						msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+						msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, aliasIdx)
 					}
 				}
 			} else {
 				// Received-only outgoing collision fallback: search across all
 				// verified aliases before creating a new received:sent:<hash> row.
 				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-				aliases := signalDesktopAccountAliases(rawAddr, byServiceID, byE164)
+				aliases := signalDesktopAccountAliases(rawAddr, aliasIdx)
 				if sameAccountReceivedCollision && len(aliases) == 0 {
 					aliases = []string{"me"}
 				}
@@ -466,12 +468,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 						fb.ConversationID == msg.ConversationID &&
 						fb.SourcePlatform == "signal" &&
 						fb.IsFromMe &&
-						signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, byServiceID, byE164) {
+						signalDesktopCanUpdateStoredOutgoing(fb.SenderNumber, importSender, aliasIdx) {
 						existing = fb
 						conflictingLocal = false
 						msg.MessageID = fb.MessageID
 						msg.SourceID = fb.SourceID
-						msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+						msg.SenderNumber = signalDesktopPreferPhoneSender(fb.SenderNumber, msg.SenderNumber, aliasIdx)
 						break
 					}
 				}
@@ -483,7 +485,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		// store this distinct message under a disjoint collision fallback ID.
 		if conflictingLocal {
 			rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-			resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
+			resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, aliasIdx).Address)
 			fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr)
 			hashSeed := fallbackAddr
 			if hashSeed == "" {
@@ -508,12 +510,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 			existing, _ = store.GetMessageByID(msg.MessageID)
 			if existing != nil && (!existing.IsFromMe ||
-				!signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, byServiceID, byE164)) {
+				!signalDesktopCanUpdateStoredOutgoing(existing.SenderNumber, importSender, aliasIdx)) {
 				result.MessagesDuplicate++
 				continue
 			}
 			if existing != nil {
-				msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+				msg.SenderNumber = signalDesktopPreferPhoneSender(existing.SenderNumber, msg.SenderNumber, aliasIdx)
 			}
 		}
 		isGenuineRow := row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:")
@@ -521,7 +523,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !isGenuineRow && msg.TimestampMS > 0 {
 			if msg.IsFromMe {
 				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
+				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, aliasIdx).Address)
 				seed := firstNonEmpty(resolvedAddr, rawAddr, "me")
 				receivedCollisionID = "signal:received:sent:" + v2keys.SignalIncomingSourceID(msg.ConversationID, seed, msg.TimestampMS)
 			} else if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
@@ -530,7 +532,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		var mergedPlaceholderID string
 		if isGenuineRow && msg.TimestampMS > 0 {
-			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, importSender, byServiceID, byE164); placeholder != nil && placeholder.MessageID != msg.MessageID {
+			if placeholder := findSignalDesktopMissingEditPlaceholder(store, msg, importSender, aliasIdx); placeholder != nil && placeholder.MessageID != msg.MessageID {
 				mergedPlaceholderID = placeholder.MessageID
 			}
 		}
@@ -542,8 +544,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				receivedOutgoingFallbackID = "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, "me", msg.TimestampMS)
 			}
 			if importSender != "" {
-				allowedSenderAliases = signalDesktopAccountAliases(importSender, byServiceID, byE164)
-				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(importSender, byServiceID, byE164).Address)
+				allowedSenderAliases = signalDesktopAccountAliases(importSender, aliasIdx)
+				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(importSender, aliasIdx).Address)
 				fbSeed := firstNonEmpty(resolvedAddr, importSender)
 				if fbSeed != "" {
 					fbHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fbSeed, msg.TimestampMS)
@@ -655,7 +657,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// valid links or concurrent live updates to other columns.
 	myAddress := strings.TrimSpace(s.MyAddress)
 	for _, pending := range deferredReplies {
-		replyToID := signalDesktopReplyToIDWithAliases(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, uniqueAliases, myAddress, skippedToSurvivor)
+		replyToID := signalDesktopReplyToIDWithAliases(store, pending.conversationID, pending.quoteJSON, aliasIdx, myAddress, skippedToSurvivor)
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
@@ -758,7 +760,7 @@ func signalDesktopHelperStderr(err error) string {
 	return ": " + stderr
 }
 
-func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, byServiceID, byE164 map[string]signalDesktopIdentity) (string, *db.Conversation, bool) {
+func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, aliasIdx *signalDesktopAliasIndex) (string, *db.Conversation, bool) {
 	openID := signalDesktopConversationID(raw)
 	if openID == "" {
 		return "", nil, false
@@ -767,7 +769,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	if strings.EqualFold(strings.TrimSpace(raw.Type), "group") {
 		participants := make([]map[string]string, 0)
 		for _, memberID := range strings.Fields(raw.Members) {
-			identity := signalDesktopResolveIdentity(memberID, byServiceID, byE164)
+			identity := signalDesktopResolveIdentity(memberID, aliasIdx)
 			address := strings.TrimSpace(identity.Address)
 			if address == "" {
 				address = strings.TrimSpace(memberID)
@@ -812,7 +814,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	}, true
 }
 
-func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
+func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, aliasIdx *signalDesktopAliasIndex) (*db.Message, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
 		return nil, nil
@@ -847,12 +849,12 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		if rawSender == "" && !strings.EqualFold(strings.TrimSpace(rawConvo.Type), "group") {
 			rawSender = signalDesktopBestAddress(rawConvo)
 		}
-		identity := signalDesktopResolveIdentity(rawSender, byServiceID, byE164)
+		identity := signalDesktopResolveIdentity(rawSender, aliasIdx)
 		senderAddress = firstNonEmpty(identity.Address, rawSender)
 		senderName = firstNonEmpty(identity.Name, signalDesktopDisplayName(rawConvo), senderAddress)
 	}
 
-	reactionsJSON, err := signalDesktopStoredReactions(row.ReactionsJSON, byServiceID, byE164)
+	reactionsJSON, err := signalDesktopStoredReactions(row.ReactionsJSON, aliasIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1071,12 +1073,35 @@ func signalDesktopDisplayName(raw signalDesktopConversationRow) string {
 	return signalDesktopBestAddress(raw)
 }
 
+// signalDesktopAliasIndex holds precomputed O(1) contact and unambiguous 1:1
+// alias lookups built once per ImportFromDB pass.
+type signalDesktopAliasIndex struct {
+	byServiceIDLower map[string]signalDesktopIdentity
+	byE164           map[string]signalDesktopIdentity
+	unique           map[string]string
+}
+
+func newSignalDesktopAliasIndex(byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string) *signalDesktopAliasIndex {
+	lower := make(map[string]signalDesktopIdentity, len(byServiceID))
+	for sid, ident := range byServiceID {
+		key := strings.ToLower(strings.TrimSpace(sid))
+		if key != "" {
+			lower[key] = ident
+		}
+	}
+	return &signalDesktopAliasIndex{
+		byServiceIDLower: lower,
+		byE164:           byE164,
+		unique:           unique,
+	}
+}
+
 // signalDesktopPreferPhoneSender preserves an existing canonical E.164 phone
 // number while upgrading a stored ACI to its resolved E.164 phone number once
 // available.
-func signalDesktopPreferPhoneSender(existingSender, incomingSender string, byServiceID, byE164 map[string]signalDesktopIdentity) string {
-	existingResolved := strings.TrimSpace(signalDesktopResolveIdentity(existingSender, byServiceID, byE164).Address)
-	incomingResolved := strings.TrimSpace(signalDesktopResolveIdentity(incomingSender, byServiceID, byE164).Address)
+func signalDesktopPreferPhoneSender(existingSender, incomingSender string, aliasIdx *signalDesktopAliasIndex) string {
+	existingResolved := strings.TrimSpace(signalDesktopResolveIdentity(existingSender, aliasIdx).Address)
+	incomingResolved := strings.TrimSpace(signalDesktopResolveIdentity(incomingSender, aliasIdx).Address)
 	if strings.HasPrefix(existingResolved, "+") {
 		return existingResolved
 	}
@@ -1133,13 +1158,15 @@ func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIde
 	return unique
 }
 
-func signalDesktopAccountAliases(addr string, byServiceID, byE164 map[string]signalDesktopIdentity) []string {
+func signalDesktopAccountAliases(addr string, aliasIdx *signalDesktopAliasIndex) []string {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return nil
 	}
-	unique := signalDesktopUniqueAliasMap(byServiceID, byE164, nil)
-	peer := strings.TrimSpace(unique[strings.ToLower(addr)])
+	peer := ""
+	if aliasIdx != nil {
+		peer = strings.TrimSpace(aliasIdx.unique[strings.ToLower(addr)])
+	}
 	seen := map[string]bool{}
 	var out []string
 	add := func(v string) {
@@ -1164,34 +1191,23 @@ func signalDesktopAccountAliases(addr string, byServiceID, byE164 map[string]sig
 	return out
 }
 
-func signalDesktopResolveIdentity(value string, byServiceID, byE164 map[string]signalDesktopIdentity) signalDesktopIdentity {
+func signalDesktopResolveIdentity(value string, aliasIdx *signalDesktopAliasIndex) signalDesktopIdentity {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return signalDesktopIdentity{}
 	}
-	if identity, ok := byE164[value]; ok {
-		return identity
-	}
-	if identity, ok := byServiceID[value]; ok {
-		if identAddr := strings.TrimSpace(identity.Address); identAddr != "" && !strings.EqualFold(identAddr, value) {
-			unique := signalDesktopUniqueAliasMap(byServiceID, byE164, nil)
-			if !strings.EqualFold(unique[strings.ToLower(value)], identAddr) {
-				return signalDesktopIdentity{Address: value, Name: identity.Name}
+	if aliasIdx != nil {
+		if identity, ok := aliasIdx.byE164[value]; ok {
+			return identity
+		}
+		if identity, ok := aliasIdx.byServiceIDLower[strings.ToLower(value)]; ok {
+			if identAddr := strings.TrimSpace(identity.Address); identAddr != "" && !strings.EqualFold(identAddr, value) {
+				if !strings.EqualFold(aliasIdx.unique[strings.ToLower(value)], identAddr) {
+					return signalDesktopIdentity{Address: value, Name: identity.Name}
+				}
 			}
+			return identity
 		}
-		return identity
-	}
-	for sid, identity := range byServiceID {
-		if !strings.EqualFold(strings.TrimSpace(sid), value) {
-			continue
-		}
-		if identAddr := strings.TrimSpace(identity.Address); identAddr != "" && !strings.EqualFold(identAddr, value) {
-			unique := signalDesktopUniqueAliasMap(byServiceID, byE164, nil)
-			if !strings.EqualFold(unique[strings.ToLower(value)], identAddr) {
-				return signalDesktopIdentity{Address: value, Name: identity.Name}
-			}
-		}
-		return identity
 	}
 	return signalDesktopIdentity{Address: value, Name: value}
 }
@@ -1208,7 +1224,7 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 // outgoing row. An identified stored row requires positive ownership from the
 // Desktop import itself so a senderless import never overwrites another
 // account's message.
-func signalDesktopCanUpdateStoredOutgoing(storedSender, importSender string, byServiceID, byE164 map[string]signalDesktopIdentity) bool {
+func signalDesktopCanUpdateStoredOutgoing(storedSender, importSender string, aliasIdx *signalDesktopAliasIndex) bool {
 	storedSender = strings.TrimSpace(storedSender)
 	importSender = strings.TrimSpace(importSender)
 	if storedSender == "" {
@@ -1217,14 +1233,14 @@ func signalDesktopCanUpdateStoredOutgoing(storedSender, importSender string, byS
 	if importSender == "" {
 		return false
 	}
-	return signalDesktopSameAccount(storedSender, importSender, byServiceID, byE164)
+	return signalDesktopSameAccount(storedSender, importSender, aliasIdx)
 }
 
 func findUniqueOwnedSignalDesktopFallback(
 	store *db.Store,
 	conversationID, importSender string,
 	sentTimestampMS int64,
-	byServiceID, byE164 map[string]signalDesktopIdentity,
+	aliasIdx *signalDesktopAliasIndex,
 ) (*db.Message, int) {
 	importSender = strings.TrimSpace(importSender)
 	if store == nil || importSender == "" || sentTimestampMS <= 0 || strings.TrimSpace(conversationID) == "" {
@@ -1241,7 +1257,7 @@ func findUniqueOwnedSignalDesktopFallback(
 			continue
 		}
 		if strings.TrimSpace(cand.SenderNumber) == "" ||
-			!signalDesktopSameAccount(cand.SenderNumber, importSender, byServiceID, byE164) {
+			!signalDesktopSameAccount(cand.SenderNumber, importSender, aliasIdx) {
 			continue
 		}
 		if match != nil {
@@ -1258,30 +1274,19 @@ func findUniqueOwnedSignalDesktopFallback(
 // signalDesktopSameAccount reports whether two Signal sender identifiers are
 // compatible with the same account (either empty, equal, or connected by an
 // unambiguous bidirectional 1:1 alias).
-func signalDesktopSameAccount(a, b string, byServiceID, byE164 map[string]signalDesktopIdentity) bool {
+func signalDesktopSameAccount(a, b string, aliasIdx *signalDesktopAliasIndex) bool {
 	a = strings.TrimSpace(a)
 	b = strings.TrimSpace(b)
 	if a == "" || b == "" || strings.EqualFold(a, b) {
 		return true
 	}
-	unique := signalDesktopUniqueAliasMap(byServiceID, byE164, nil)
-	return strings.EqualFold(unique[strings.ToLower(a)], b)
-}
-
-// signalDesktopReplyToID returns the ID of the stored message that a reply
-// quotes, or "" if no matching target is stored yet. Callers defer unresolved
-// replies until the rest of the batch is imported so speculative IDs never bind
-// to later received-only or cross-account rows.
-func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string, skippedToSurvivor map[string]string) string {
-	var persisted [][2]string
-	if store != nil {
-		persisted, _ = store.SignalAccountAliasPairs()
+	if aliasIdx == nil {
+		return false
 	}
-	unique := signalDesktopUniqueAliasMap(byServiceID, byE164, persisted)
-	return signalDesktopReplyToIDWithAliases(store, conversationID, quoteJSON, byServiceID, byE164, unique, myAddress, skippedToSurvivor)
+	return strings.EqualFold(aliasIdx.unique[strings.ToLower(a)], b)
 }
 
-func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, unique map[string]string, myAddress string, skippedToSurvivor map[string]string) string {
+func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSON string, aliasIdx *signalDesktopAliasIndex, myAddress string, skippedToSurvivor map[string]string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
 		return ""
@@ -1298,6 +1303,10 @@ func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSO
 	rawAuthor := firstNonEmpty(quoteACI, quoteAuthor)
 	if rawAuthor == "" {
 		return ""
+	}
+	var unique map[string]string
+	if aliasIdx != nil {
+		unique = aliasIdx.unique
 	}
 	expandUnique := func(addr string) []string {
 		addr = strings.TrimSpace(addr)
@@ -1368,7 +1377,7 @@ func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSO
 			addCandidate(candidate)
 		}
 		if ownerAddr := firstNonEmpty(myAddress, author); ownerAddr != "" {
-			if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, conversationID, ownerAddr, quote.ID, byServiceID, byE164); fbCount == 1 && fb != nil {
+			if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, conversationID, ownerAddr, quote.ID, aliasIdx); fbCount == 1 && fb != nil {
 				ids = append(ids, fb.MessageID)
 			}
 		}
@@ -1414,7 +1423,7 @@ func signalDesktopReplyToIDWithAliases(store *db.Store, conversationID, quoteJSO
 	return stored
 }
 
-func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[string]signalDesktopIdentity) (string, error) {
+func signalDesktopStoredReactions(reactionsJSON string, aliasIdx *signalDesktopAliasIndex) (string, error) {
 	reactionsJSON = strings.TrimSpace(reactionsJSON)
 	if reactionsJSON == "" || reactionsJSON == "null" {
 		return "", nil
@@ -1438,7 +1447,7 @@ func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[
 			byEmoji[emoji] = entry
 		}
 		entry.Count++
-		actor := signalDesktopResolveIdentity(item.FromID, byServiceID, byE164).Address
+		actor := signalDesktopResolveIdentity(item.FromID, aliasIdx).Address
 		if actor == "" {
 			actor = strings.TrimSpace(item.FromID)
 		}
@@ -1527,8 +1536,7 @@ func findSignalDesktopMissingEditPlaceholder(
 	store *db.Store,
 	msg *db.Message,
 	importSender string,
-	byServiceID map[string]signalDesktopIdentity,
-	byE164 map[string]signalDesktopIdentity,
+	aliasIdx *signalDesktopAliasIndex,
 ) *db.Message {
 	if store == nil || msg == nil || msg.TimestampMS <= 0 || strings.TrimSpace(msg.ConversationID) == "" {
 		return nil
@@ -1551,7 +1559,7 @@ func findSignalDesktopMissingEditPlaceholder(
 			// Require positive ownership from the Desktop import's own sender
 			// (never a sender borrowed from an existing stored row) before
 			// consuming an identified placeholder.
-			if importSender == "" || !signalDesktopSameAccount(candSender, importSender, byServiceID, byE164) {
+			if importSender == "" || !signalDesktopSameAccount(candSender, importSender, aliasIdx) {
 				continue
 			}
 		}

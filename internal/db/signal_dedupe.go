@@ -219,13 +219,14 @@ func (s *Store) dedupeSignalMessages() error {
 	type dupMerge struct {
 		msgID          string
 		keptID         string
+		timestampMS    int64
 		editTimes      string
 		reactions      string
 		reactionServTS int64
 		desktopServTS  int64
 	}
 	mergeRows, err := tx.Query(`
-		SELECT message_id, kept_id, signal_edit_times, reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts
+		SELECT message_id, kept_id, timestamp_ms, signal_edit_times, reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts
 		FROM _signal_dedupe_ranks
 		WHERE rn > 1`)
 	if err != nil {
@@ -235,7 +236,7 @@ func (s *Store) dedupeSignalMessages() error {
 	var keptOrder []string
 	for mergeRows.Next() {
 		var dm dupMerge
-		if err := mergeRows.Scan(&dm.msgID, &dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS, &dm.desktopServTS); err != nil {
+		if err := mergeRows.Scan(&dm.msgID, &dm.keptID, &dm.timestampMS, &dm.editTimes, &dm.reactions, &dm.reactionServTS, &dm.desktopServTS); err != nil {
 			mergeRows.Close()
 			return err
 		}
@@ -260,23 +261,33 @@ func (s *Store) dedupeSignalMessages() error {
 			}
 		}
 		var keptReactions string
-		var keptServTS, keptDesktopTS int64
-		if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`, keptID).Scan(&keptReactions, &keptServTS, &keptDesktopTS); err != nil {
+		var keptTS, keptServTS, keptDesktopTS int64
+		if err := tx.QueryRow(`SELECT timestamp_ms, reactions, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`, keptID).Scan(&keptTS, &keptReactions, &keptServTS, &keptDesktopTS); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
 			return err
 		}
+		keptSendTS := keptTS
+		if authTS, ok := signalAuthoritativeSendTSFromID(keptID); ok && authTS > 0 {
+			keptSendTS = authTS
+		}
 		sources := make([]signalReactionCopy, 0, len(dups)+1)
 		sources = append(sources, signalReactionCopy{
 			messageID: keptID,
+			sendTS:    keptSendTS,
 			reactions: keptReactions,
 			serverTS:  keptServTS,
 			desktopTS: keptDesktopTS,
 		})
 		for _, dm := range dups {
+			dupSendTS := dm.timestampMS
+			if authTS, ok := signalAuthoritativeSendTSFromID(dm.msgID); ok && authTS > 0 {
+				dupSendTS = authTS
+			}
 			sources = append(sources, signalReactionCopy{
 				messageID: dm.msgID,
+				sendTS:    dupSendTS,
 				reactions: dm.reactions,
 				serverTS:  dm.reactionServTS,
 				desktopTS: dm.desktopServTS,
@@ -410,6 +421,7 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int6
 
 type signalReactionCopy struct {
 	messageID string
+	sendTS    int64
 	reactions string
 	serverTS  int64
 	desktopTS int64
@@ -442,22 +454,26 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	}
 	tombstones := map[string]actorMeta{}
 	for _, c := range copies {
-		rows, err := tx.Query(`SELECT actor_id, emoji, removed, last_server_ts, is_exact FROM signal_nearby_reaction_targets WHERE message_id = ?`, c.messageID)
+		rows, err := tx.Query(`SELECT actor_id, emoji, removed, last_server_ts, is_exact, target_timestamp FROM signal_nearby_reaction_targets WHERE message_id = ?`, c.messageID)
 		if err != nil {
 			return "", 0, 0, err
 		}
 		for rows.Next() {
 			var actorID, emoji string
 			var removed, isExact int
-			var lastTS int64
-			if err := rows.Scan(&actorID, &emoji, &removed, &lastTS, &isExact); err != nil {
+			var lastTS, targetTS int64
+			if err := rows.Scan(&actorID, &emoji, &removed, &lastTS, &isExact, &targetTS); err != nil {
 				rows.Close()
 				return "", 0, 0, err
 			}
-			// A retired guessed redirect/tombstone (is_exact=0, removed=1)
+			// A retired guessed redirect/tombstone (not marked exact AND whose
+			// target_timestamp disagrees with the message's own send timestamp)
 			// belongs to some other missing target message and must never
 			// suppress an independent Desktop or live reaction on this message.
-			if removed != 0 && isExact == 0 {
+			// Pre-upgrade exact removals where is_exact defaulted to 0 still
+			// match target_timestamp == c.sendTS and remain honored.
+			isExactTarget := isExact != 0 || (c.sendTS > 0 && targetTS == c.sendTS)
+			if removed != 0 && !isExactTarget {
 				continue
 			}
 			key := strings.ToLower(strings.TrimSpace(actorID))

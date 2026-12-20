@@ -163,7 +163,7 @@ func (s *MessageService) replyRefForLease(
 		return nil, "load_reply_target_attachment", err
 	}
 	sentAt := time.UnixMilli(target.OccurredAtMS)
-	if target.Direction == sqlite.MessageDirectionOutgoing && !isSelf {
+	if target.Direction == sqlite.MessageDirectionOutgoing {
 		trimmedRemote := strings.TrimSpace(resolvedRemoteID)
 		if numericTS, parseErr := strconv.ParseInt(trimmedRemote, 10, 64); parseErr == nil &&
 			numericTS > 0 && strconv.FormatInt(numericTS, 10) == trimmedRemote {
