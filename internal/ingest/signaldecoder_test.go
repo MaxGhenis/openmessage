@@ -976,6 +976,18 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}); err != nil {
 		t.Fatalf("ImportMessage(senderless local): %v", err)
 	}
+	// Inbound reaction before fallback exists must orphan rather than attach to
+	// either the conflicting ACI numeric row or the senderless local alias.
+	senderlessReact := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000009100,"dataMessage":{"timestamp":1700000009100,"reaction":{"emoji":"😮","target":{"timestamp":1700000009000,"authorNumber":"+15559990000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, senderlessReact)); err != nil {
+		t.Fatalf("AppendIngress(senderless collision reaction): %v", err)
+	}
+	waitSignalCondition(t, "Signal inbound reaction orphans instead of hitting senderless local alias", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsOrphaned == 1
+	})
+	assertNoActiveReactions(t, harness.reactions, "migrated-old-aci-numeric-2")
+	assertNoActiveReactions(t, harness.reactions, "migrated-senderless-local")
+
 	senderlessOldSync := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+15559990000","timestamp":1700000009000,"syncMessage":{"sentMessage":{"timestamp":1700000009000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"oldMe phone replay 2"}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, senderlessOldSync, "", "+16505550100")); err != nil {
 		t.Fatalf("AppendIngress(senderless collision sync): %v", err)

@@ -4376,9 +4376,21 @@ func (b *Bridge) matchLocalOutgoingMessageForAccount(conversationID, body, accou
 	}
 	if numericConflict {
 		// Another account or conversation already owns the numeric timestamp
-		// slot and no account-specific fallback exists yet. Skip the 15-second
-		// body+drift heuristic so a replay (e.g. "[Photo]") never overwrites an
-		// unrelated senderless local row instead of creating its own fallback.
+		// slot and no account-specific fallback exists yet. Still match an
+		// exact deterministic Desktop local row when its stored SenderNumber
+		// positively proves ownership by this account (preserving e.g. a
+		// usable signallocal: photo reference), but skip the 15-second
+		// body+drift heuristic so senderless local rows are never overwritten.
+		if timestamp > 0 {
+			localID := localOutgoingMessageID(conversationID, timestamp, "")
+			if exact, err := b.store.GetMessageByID(localID); err == nil && exact != nil &&
+				exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" &&
+				!strings.HasPrefix(strings.TrimSpace(exact.SourceID), "received:") &&
+				strings.TrimSpace(exact.SenderNumber) != "" &&
+				b.signalMessageOwnedByAccount(exact, account) {
+				return exact, true
+			}
+		}
 		return nil, false
 	}
 	body = strings.TrimSpace(body)

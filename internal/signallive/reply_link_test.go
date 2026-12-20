@@ -792,6 +792,70 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if replyToFB == nil || replyToFB.ReplyToID != wantPhotoFallbackID {
 		t.Fatalf("quote picked %+v, want ReplyToID=%q (not senderless local %q)", replyToFB, wantPhotoFallbackID, senderlessLocalAtPhoto)
 	}
+
+	// Before the current account's fallback arrives, a senderless local alias
+	// must NOT capture a quote when another account owns the numeric row.
+	const preFallbackTS = chainStart + 40_000
+	preFallbackNumericID := "signal:1700000040000"
+	preFallbackLocalID := localOutgoingMessageID(thread, preFallbackTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: preFallbackNumericID, ConversationID: thread, SenderNumber: oldMe,
+		Body: "oldMe numeric before fallback", TimestampMS: preFallbackTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000040000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: preFallbackLocalID, ConversationID: thread, SenderNumber: "",
+		Body: "senderless local before fallback", TimestampMS: preFallbackTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(preFallbackLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 45_000, body: "early reply before fallback", mine: true, quote: quoteOf(40_000, chainMe)}.receive(b)
+	earlyReply, err := b.store.GetMessageByID("signal:1700000045000")
+	if err != nil || earlyReply == nil {
+		t.Fatalf("earlyReply = %+v, %v", earlyReply, err)
+	}
+	if earlyReply.ReplyToID != "" {
+		t.Fatalf("earlyReply linked to %q before fallback arrived, want empty", earlyReply.ReplyToID)
+	}
+	// Once chainMe's fallback arrives and the reply replays, it links to the verified fallback.
+	chainStep{at: 40_000, body: "chainMe late fallback", mine: true}.receive(b)
+	chainStep{at: 45_000, body: "early reply before fallback", mine: true, quote: quoteOf(40_000, chainMe)}.receive(b)
+	wantLateFB := "signal:1700000040000:" + signalIncomingSourceID(thread, chainMe, preFallbackTS, "")
+	if repairedEarly, err := b.store.GetMessageByID("signal:1700000045000"); err != nil || repairedEarly == nil || repairedEarly.ReplyToID != wantLateFB {
+		t.Fatalf("repairedEarly = %+v, %v; want ReplyToID=%q", repairedEarly, err, wantLateFB)
+	}
+
+	// When another chat owns the numeric slot, live sync must still match an
+	// exact deterministic Desktop local row with positive account ownership
+	// (preserving its usable signallocal: photo reference).
+	const ownedPhotoTS = chainStart + 50_000
+	otherChatPhotoID := "signal:1700000050000"
+	ownedLocalPhotoID := localOutgoingMessageID(thread, ownedPhotoTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: otherChatPhotoID, ConversationID: "signal:+15558887777", SenderNumber: chainMe,
+		Body: "[Photo]", TimestampMS: ownedPhotoTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000050000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: ownedLocalPhotoID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "[Photo]", MediaID: "signallocal:keep-desktop-photo", TimestampMS: ownedPhotoTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(ownedLocalPhotoID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 50_000, body: "[Photo]", mine: true}.receive(b)
+	if keptOwned, err := b.store.GetMessageByID(ownedLocalPhotoID); err != nil || keptOwned == nil || keptOwned.MediaID != "signallocal:keep-desktop-photo" {
+		t.Fatalf("verified Desktop local photo was not preserved: %+v, %v", keptOwned, err)
+	}
+	unwantedPhotoFB := "signal:1700000050000:" + signalIncomingSourceID(thread, chainMe, ownedPhotoTS, "")
+	if dupFB, err := b.store.GetMessageByID(unwantedPhotoFB); err != nil || dupFB != nil {
+		t.Fatalf("unexpected duplicate composite fallback %q alongside verified Desktop local row: %+v, %v", unwantedPhotoFB, dupFB, err)
+	}
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must

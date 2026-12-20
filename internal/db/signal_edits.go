@@ -36,6 +36,16 @@ func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*
 // sent at timeMS, and authors are the author's number and account ID. If mine,
 // the author is this account, whose sends can be stored without a sender.
 func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []string, mine bool, timeMS int64) (string, error) {
+	numericOtherAccount := false
+	if mine && timeMS > 0 {
+		if numRow, err := s.GetMessageByID("signal:" + strconv.FormatInt(timeMS, 10)); err == nil &&
+			numRow != nil && numRow.ConversationID == conversationID {
+			numSender := strings.TrimSpace(numRow.SenderNumber)
+			if numSender != "" && !slices.ContainsFunc(authors, func(author string) bool { return strings.EqualFold(author, numSender) }) {
+				numericOtherAccount = true
+			}
+		}
+	}
 	quoted := func(m *Message) bool {
 		if m == nil || m.ConversationID != conversationID {
 			return false
@@ -48,6 +58,9 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		}
 		sender := strings.TrimSpace(m.SenderNumber)
 		if sender == "" {
+			if numericOtherAccount {
+				return false
+			}
 			return mine && m.IsFromMe
 		}
 		return slices.ContainsFunc(authors, func(author string) bool { return strings.EqualFold(author, sender) })

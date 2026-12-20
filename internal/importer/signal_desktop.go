@@ -290,6 +290,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		existing, _ := store.GetMessageByID(msg.MessageID)
 		conflictingLocal := existing != nil && existing.IsFromMe && msg.IsFromMe &&
 			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164)
+		if existing != nil && !conflictingLocal && existing.IsFromMe && msg.IsFromMe &&
+			strings.TrimSpace(existing.SenderNumber) != "" {
+			msg.SenderNumber = existing.SenderNumber
+		}
 		if (existing == nil || conflictingLocal) && msg.IsFromMe && msg.TimestampMS > 0 && row.SentAt > 0 && !strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
 			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
 			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
@@ -307,9 +311,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 			if existing == nil || conflictingLocal {
 				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
-				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
-				if fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr); fallbackAddr != "" {
-					fbID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
+				for _, aliasAddr := range signalDesktopAccountAliases(rawAddr, byServiceID, byE164) {
+					fbID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, aliasAddr, msg.TimestampMS)
 					if fb, _ := store.GetMessageByID(fbID); fb != nil &&
 						fb.ConversationID == msg.ConversationID &&
 						fb.SourcePlatform == "signal" &&
@@ -322,6 +325,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 						if strings.TrimSpace(fb.SenderNumber) != "" {
 							msg.SenderNumber = fb.SenderNumber
 						}
+						break
 					}
 				}
 			}
@@ -842,6 +846,42 @@ func signalDesktopDisplayName(raw signalDesktopConversationRow) string {
 	return signalDesktopBestAddress(raw)
 }
 
+func signalDesktopAccountAliases(addr string, byServiceID, byE164 map[string]signalDesktopIdentity) []string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil
+	}
+	resolved := strings.TrimSpace(signalDesktopResolveIdentity(addr, byServiceID, byE164).Address)
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		key := strings.ToLower(v)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+	add(resolved)
+	add(addr)
+	var serviceIDs []string
+	for sid, ident := range byServiceID {
+		identAddr := strings.TrimSpace(ident.Address)
+		if (resolved != "" && strings.EqualFold(identAddr, resolved)) || strings.EqualFold(identAddr, addr) {
+			serviceIDs = append(serviceIDs, strings.TrimSpace(sid))
+		}
+	}
+	sort.Strings(serviceIDs)
+	for _, sid := range serviceIDs {
+		add(sid)
+	}
+	return out
+}
+
 func signalDesktopResolveIdentity(value string, byServiceID, byE164 map[string]signalDesktopIdentity) signalDesktopIdentity {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -924,18 +964,28 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		authors = append(authors, strings.TrimSpace(myAddress), myResolved)
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
 		tsStr := strconv.FormatInt(quote.ID, 10)
-		ids = []string{
-			"signal:" + tsStr,
-			"signal:" + tsStr + ":" + v2keys.SignalIncomingSourceID(conversationID, author, quote.ID),
-		}
+		ids = []string{"signal:" + tsStr}
+		seenFB := map[string]bool{}
 		var altReceivedIDs []string
-		for _, candidate := range []string{strings.TrimSpace(myAddress), myResolved} {
-			if candidate == "" || strings.EqualFold(candidate, author) {
-				continue
+		addCandidate := func(candidate string) {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				return
 			}
+			key := strings.ToLower(candidate)
+			if seenFB[key] {
+				return
+			}
+			seenFB[key] = true
+			authors = append(authors, candidate)
 			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
-			altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
-			altReceivedIDs = append(altReceivedIDs, altReceived)
+			if !strings.EqualFold(candidate, author) {
+				altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
+				altReceivedIDs = append(altReceivedIDs, altReceived)
+			}
+		}
+		for _, candidate := range append([]string{author, quote.AuthorAci, quote.Author}, signalDesktopAccountAliases(myAddress, byServiceID, byE164)...) {
+			addCandidate(candidate)
 		}
 		ids = append(ids, id, received)
 		ids = append(ids, altReceivedIDs...)

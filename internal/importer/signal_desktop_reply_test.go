@@ -400,6 +400,91 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				if err != nil || repairedNumeric == nil || repairedNumeric.ReplyToID != wantFallbackID || repairedNumeric.SenderNumber != me {
 					t.Fatalf("numeric row after reverse collision rescan = %+v, %v; want ReplyToID=%q SenderNumber=%q", repairedNumeric, err, wantFallbackID, me)
 				}
+
+				// Direct local rescan using MyAddress=myACI must preserve the
+				// row's existing canonical E.164 SenderNumber.
+				const directLocalTS = sent + 110_000
+				directLocalID, directLocalSource := signalDesktopMessageIDs(thread, me, directLocalTS, "", true)
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID: directLocalID, ConversationID: thread, Body: "direct local",
+					TimestampMS: directLocalTS, SenderNumber: me, IsFromMe: true,
+					SourcePlatform: "signal", SourceID: directLocalSource,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				directDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: directLocalTS},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: []signalDesktopMessageRow{{
+						ID: "direct-local-rescan", ConversationID: "peer", Type: "outgoing",
+						Body: "direct local updated", SentAt: directLocalTS,
+					}},
+				})
+				directRes, err := (&SignalDesktop{SupportDir: directDir, MyAddress: myACI, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(directRes.Errors) != 0 {
+					t.Fatalf("ImportFromDB(direct local ACI rescan) = %+v, %v", directRes, err)
+				}
+				if gotDirect, err := store.GetMessageByID(directLocalID); err != nil || gotDirect == nil || gotDirect.SenderNumber != me {
+					t.Fatalf("direct local rescan overwrote canonical sender: %+v, %v; want %q", gotDirect, err, me)
+				}
+
+				// Pre-existing ACI-hashed composite fallback must be found on
+				// rescan and quote resolution after learning the phone number
+				// (without creating a duplicate E.164-hashed fallback).
+				const aciFBTS = sent + 130_000
+				aciHash := v2keys.SignalIncomingSourceID(thread, myACI, aciFBTS)
+				aciFBSource := fmt.Sprintf("%d:%s", aciFBTS, aciHash)
+				aciFBID := "signal:" + aciFBSource
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID: fmt.Sprintf("signal:%d", aciFBTS), ConversationID: thread, Body: "oldMe at aciFBTS",
+					TimestampMS: aciFBTS, SenderNumber: oldMe, IsFromMe: true,
+					SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", aciFBTS),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID: aciFBID, ConversationID: thread, Body: "aci fallback msg",
+					TimestampMS: aciFBTS, SenderNumber: myACI, IsFromMe: true,
+					SourcePlatform: "signal", SourceID: aciFBSource,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				aciDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: aciFBTS + 1000},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: []signalDesktopMessageRow{
+						{ID: "aci-fb-rescan", ConversationID: "peer", Type: "outgoing", Body: "aci fallback msg", SentAt: aciFBTS},
+						{ID: "reply-to-aci-fb", ConversationID: "peer", Type: "incoming", Body: "replying to aci fb", SentAt: aciFBTS + 1000, Source: taylor, QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, aciFBTS, me)},
+					},
+				})
+				aciRes, err := (&SignalDesktop{SupportDir: aciDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(aciRes.Errors) != 0 {
+					t.Fatalf("ImportFromDB(ACI fallback phone rescan) = %+v, %v", aciRes, err)
+				}
+				phoneDupFB := fmt.Sprintf("signal:%d:%s", aciFBTS, v2keys.SignalIncomingSourceID(thread, me, aciFBTS))
+				if dup, err := store.GetMessageByID(phoneDupFB); err != nil || dup != nil {
+					t.Fatalf("duplicate phone-hashed fallback %q created alongside ACI fallback %q: %+v, %v", phoneDupFB, aciFBID, dup, err)
+				}
+				msgsAfterACI, err := store.GetMessagesByConversation(thread, 50)
+				if err != nil {
+					t.Fatal(err)
+				}
+				foundACIReply := false
+				for _, m := range msgsAfterACI {
+					if m.Body == "replying to aci fb" {
+						foundACIReply = true
+						if m.ReplyToID != aciFBID {
+							t.Fatalf("reply to ACI fallback linked to %q, want %q", m.ReplyToID, aciFBID)
+						}
+					}
+				}
+				if !foundACIReply {
+					t.Fatal("reply to ACI fallback not stored")
+				}
 			}
 		})
 	}
