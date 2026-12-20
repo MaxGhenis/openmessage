@@ -1205,18 +1205,30 @@ func TestRound19ReviewFixes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := outbox.MarkUncertain(ctx, "ob-r19-1", "", "transient", "timeout", "timed out"); err != nil {
-		// MarkUncertain requires a lease; transition via state update for unit test.
-		if _, uErr := store.db.ExecContext(ctx, `UPDATE outbox SET state = 'uncertain' WHERE outbox_id = 'ob-r19-1'`); uErr != nil {
-			t.Fatal(uErr)
-		}
+	if _, err := outbox.LeaseDue(ctx, LeaseRequest{Owner: "worker-1", Now: now, Duration: time.Minute, Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	leased, err := outbox.FindByID(ctx, "ob-r19-1")
+	if err != nil || leased.LeaseToken == nil {
+		t.Fatalf("FindByID leased = (%+v, %v)", leased, err)
+	}
+	if err := outbox.MarkTransportCalled(ctx, Attempt{
+		OutboxID:     "ob-r19-1",
+		LeaseToken:   *leased.LeaseToken,
+		AttemptToken: "att-r19-1",
+		StartedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.MarkUncertain(ctx, "ob-r19-1", *leased.LeaseToken, "transient", "timeout", "timed out"); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := outbox.ReconcileConfirm(ctx, ReconcileRequest{
 		AccountID:          "acct",
 		TransportRequestID: "req-r19-1",
 		ResultRemoteID:     "phone-A",
 		Heuristic:          true,
-		Evidence:           "OUTGOING_DELIVERED",
+		Evidence:           "delivered",
 	}); err != nil {
 		t.Fatalf("ReconcileConfirm(heuristic A): %v", err)
 	}
@@ -1231,7 +1243,7 @@ func TestRound19ReviewFixes(t *testing.T) {
 		TransportRequestID: "req-r19-1",
 		ResultRemoteID:     "exact-B",
 		Heuristic:          false,
-		Evidence:           "OUTGOING_DELIVERED",
+		Evidence:           "delivered",
 	}); err != nil {
 		t.Fatalf("ReconcileConfirm(authoritative B): %v", err)
 	}
@@ -1280,12 +1292,16 @@ func TestRound19ReviewFixes(t *testing.T) {
 		t.Fatalf("legacy_send_status_at_ms = (%d, %v), want 2000", ts, err)
 	}
 
-	// 4. P2 #8: Exact echo confirming same heuristic ID clears heuristic_echo=0.
+	// 4. P0 #2 + P2 #8: Exact echo confirming same heuristic ID merges parked dependencies and clears heuristic_echo=0.
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-same-parked', 'conv', 'acct', '__displaced__:msg-same-id:same-A', 'outgoing', 'hi', 'active', 20000, 20000, 20000);
+		INSERT INTO reactions (message_id, reactor_key, account_id, conversation_id, reactor_is_self, reactor_label, emoji, state, occurred_at_ms, source_seq_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-same-parked', 'self', 'acct', 'conv', 1, 'Me', '❤️', 'active', 20100, 20100, 20100, 20100);
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
 		VALUES ('msg-same-id', 'conv', 'acct', 'same-A', 'outgoing', 'hi', 'active', 20000, 20000, 20000);
-		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
-		VALUES ('ob-same-id', 'acct', 'conv', 'text', 'req-same-id', 'idem-same-id', 'hash-si', 'send_text', 'msg-same-id', 'same-A', 1, 'confirmed', 1, 20000, 20000, 20000);
+		INSERT INTO outbox (outbox_id, account_id, conversation_id, kind, transport_request_id, idempotency_key, payload_hash, operation, local_message_id, result_remote_id, heuristic_echo, displaced_echo_json, state, attempt_count, scheduled_for_ms, created_at_ms, updated_at_ms)
+		VALUES ('ob-same-id', 'acct', 'conv', 'text', 'req-same-id', 'idem-same-id', 'hash-si', 'send_text', 'msg-same-id', 'same-A', 1, '{"parked_message_id":"msg-same-parked","remote_message_id":"same-A"}', 'confirmed', 1, 20000, 20000, 20000);
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -1294,11 +1310,16 @@ func TestRound19ReviewFixes(t *testing.T) {
 		TransportRequestID: "req-same-id",
 		ResultRemoteID:     "same-A",
 		Heuristic:          false,
+		Evidence:           "delivered",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var sameHeur int
 	if err := store.db.QueryRowContext(ctx, `SELECT heuristic_echo FROM outbox WHERE outbox_id = 'ob-same-id'`).Scan(&sameHeur); err != nil || sameHeur != 0 {
 		t.Fatalf("same-ID authoritative upgrade heuristic_echo = (%d, %v), want 0", sameHeur, err)
+	}
+	var mergedEmoji string
+	if err := store.db.QueryRowContext(ctx, `SELECT emoji FROM reactions WHERE message_id = 'msg-same-id'`).Scan(&mergedEmoji); err != nil || mergedEmoji != "❤️" {
+		t.Fatalf("same-ID authoritative upgrade merged reaction = (%q, %v), want ❤️", mergedEmoji, err)
 	}
 }

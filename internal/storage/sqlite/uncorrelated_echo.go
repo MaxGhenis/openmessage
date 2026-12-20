@@ -77,8 +77,10 @@ type UncorrelatedEchoRequest struct {
 	RemoteConversationID string
 	RemoteMessageID      string
 	Body                 string
+	ReplyToRemoteID      string
 	Media                bool
 	MIME                 string
+	Attachments          []DisplacedAttachmentSnapshot
 	SeenAtMS             int64
 	OccurredAtMS         int64
 	Status               string
@@ -234,8 +236,10 @@ type echoCandidate struct {
 	occurredAtMS int64
 	// class is the kind of media the echo's attachment is (mediaClass);
 	// empty when unknown, and for a text echo.
-	class  string
-	status string
+	class           string
+	status          string
+	replyToRemoteID string
+	attachments     []DisplacedAttachmentSnapshot
 }
 
 // stampFitsSeen reports whether a message's phone stamp is close enough to
@@ -451,6 +455,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		  AND e.created_at_ms BETWEEN ? AND ?
 		  AND e.occurred_at_ms BETWEEN e.created_at_ms - ? AND e.created_at_ms + ?
 		  AND e.direction = 'outgoing'
+		  AND e.remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		  AND `+echoPredicate+`
 		  AND NOT EXISTS (
 		      SELECT 1 FROM outbox AS o WHERE o.local_message_id = e.message_id
@@ -486,6 +491,8 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 			if incoming.status != "" {
 				echo.status = incoming.status
 			}
+			echo.replyToRemoteID = incoming.replyToRemoteID
+			echo.attachments = incoming.attachments
 		}
 		echoes = append(echoes, echo)
 	}
@@ -588,9 +595,6 @@ func (r *OutboxRepository) applyEchoPairTx(
 	pair echoPair,
 ) (bool, error) {
 	if pair.intent.captionOf == "" {
-		if pair.intent.awaitsCaption() {
-			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, true, bridge.ClassifySendEvidence(pair.echo.status))
-		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
 			confirmedAtMS = pair.echo.seenAtMS
@@ -611,6 +615,16 @@ func (r *OutboxRepository) applyEchoPairTx(
 				State:                string(MessageStateActive),
 				OccurredAtMS:         occurredAtMS,
 			}
+			if pair.echo.replyToRemoteID != "" {
+				rt := pair.echo.replyToRemoteID
+				displaced.ReplyToRemoteID = &rt
+			}
+			if len(pair.echo.attachments) > 0 {
+				displaced.Attachments = pair.echo.attachments
+			}
+		}
+		if pair.intent.awaitsCaption() {
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, true, bridge.ClassifySendEvidence(pair.echo.status), displaced)
 		}
 		outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 			AccountID:          accountID,
@@ -673,25 +687,37 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	remoteID string,
 	heuristic bool,
 	evidence string,
+	displacedHint *DisplacedEchoSnapshot,
 ) (bool, error) {
 	nowMS, err := r.nowMS("bind uncertain media send")
 	if err != nil {
 		return false, err
 	}
+	var existingHeur int
+	var prevRemoteID sql.NullString
+	_ = tx.QueryRowContext(ctx, `
+		SELECT heuristic_echo, result_remote_id FROM outbox
+		WHERE account_id = ? AND transport_request_id = ? AND kind = 'media' AND state = 'uncertain'
+	`, accountID, transportRequestID).Scan(&existingHeur, &prevRemoteID)
+	priorRemoteID := transportRequestID
+	if prevRemoteID.Valid && prevRemoteID.String != "" {
+		priorRemoteID = prevRemoteID.String
+	}
+
 	var outboxID string
 	var localMessageID sql.NullString
 	err = tx.QueryRowContext(ctx, `
 		UPDATE outbox
 		SET result_remote_id = ?,
-			heuristic_echo = ?,
+			heuristic_echo = CASE WHEN ? = 0 THEN 0 ELSE MAX(heuristic_echo, ?) END,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE account_id = ?
 		  AND transport_request_id = ?
 		  AND kind = 'media'
 		  AND state = 'uncertain'
-		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
+		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id OR (heuristic_echo = 1 AND ? = 0))
 		RETURNING outbox_id, local_message_id
-	`, remoteID, boolToInt(heuristic), nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
+	`, remoteID, boolToInt(heuristic), boolToInt(heuristic), nowMS, accountID, transportRequestID, boolToInt(heuristic)).Scan(&outboxID, &localMessageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -699,7 +725,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 		return false, fmt.Errorf("bind uncertain media send %q to its image's echo %q: %w", transportRequestID, remoteID, err)
 	}
 	if localMessageID.Valid {
-		if err := r.repointLocalMessageWithDisplaced(ctx, tx, accountID, localMessageID.String, transportRequestID, remoteID, heuristic, false, nil); err != nil {
+		if err := r.repointLocalMessageWithDisplaced(ctx, tx, accountID, localMessageID.String, priorRemoteID, remoteID, heuristic, existingHeur != 0, evidence, displacedHint); err != nil {
 			return false, fmt.Errorf("bind uncertain media send %q: outbox item %q: %w", transportRequestID, outboxID, err)
 		}
 		if evidence == bridge.SendEvidenceDelivered {
@@ -845,28 +871,76 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	defer tx.Rollback()
 
 	var (
-		outboxID  string
-		state     OutboxState
-		errorCode string
-		claimed   sql.NullString
-		messageID string
-		body      string
+		outboxID         string
+		state            OutboxState
+		errorCode        string
+		claimed          sql.NullString
+		captionHeuristic int
+		messageID        string
+		body             string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT o.outbox_id, o.state, COALESCE(o.error_code, ''), o.caption_remote_id, m.message_id, m.body
+		SELECT o.outbox_id, o.state, COALESCE(o.error_code, ''), o.caption_remote_id, o.caption_heuristic, m.message_id, m.body
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ? AND o.transport_request_id = ? AND o.kind = 'media'
-	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &errorCode, &claimed, &messageID, &body)
+	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &errorCode, &claimed, &captionHeuristic, &messageID, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("reconcile caption echo: read media send: %w", err)
 	}
-	if claimed.Valid || (state == OutboxUncertain &&
-		(errorCode == "send_media_caption_not_sent" || errorCode == "transport_timeout_caption_not_sent")) {
+	if state == OutboxUncertain &&
+		(errorCode == "send_media_caption_not_sent" || errorCode == "transport_timeout_caption_not_sent") {
 		return ReconcileOutcomeNoop, nil
+	}
+	if claimed.Valid {
+		if captionHeuristic == 0 || req.CorrelateOnly {
+			return ReconcileOutcomeNoop, nil
+		}
+		nowMS, err := r.nowMS("upgrade heuristic caption echo")
+		if err != nil {
+			return "", err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET caption_remote_id = ?,
+				caption_heuristic = 0,
+				caption_failed = 0,
+				unresolved_caption = 0,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+		`, req.ResultRemoteID, nowMS, outboxID); err != nil {
+			return "", fmt.Errorf("reconcile caption echo: upgrade heuristic caption: %w", err)
+		}
+		var imgStatus sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT legacy_send_status FROM messages WHERE message_id = ?`, messageID).Scan(&imgStatus); err == nil &&
+			imgStatus.Valid && bridge.ClassifySendEvidence(imgStatus.String) == bridge.SendEvidenceDelivered {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE outbox
+				SET state = 'confirmed',
+					error_class = NULL,
+					error_code = NULL,
+					error_detail = NULL,
+					next_attempt_at_ms = NULL,
+					confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE outbox_id = ?
+				  AND kind = 'media'
+				  AND state = 'uncertain'
+				  AND caption_failed = 0
+				  AND result_remote_id IS NOT NULL
+				  AND result_remote_id <> ''
+				  AND result_remote_id <> transport_request_id
+			`, nowMS, nowMS, outboxID); err != nil {
+				return "", fmt.Errorf("reconcile caption echo: confirm upgraded media send: %w", err)
+			}
+		}
+		if err := commitReconcile(tx, ReconcileOutcomeEnriched, req.TransportRequestID); err != nil {
+			return "", err
+		}
+		return ReconcileOutcomeEnriched, nil
 	}
 	switch state {
 	case OutboxConfirmed, OutboxUncertain, OutboxStoreFailed:
@@ -1073,6 +1147,8 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		occurredAtMS:    req.OccurredAtMS,
 		class:           mediaClass(req.MIME),
 		status:          req.Status,
+		replyToRemoteID: req.ReplyToRemoteID,
+		attachments:     req.Attachments,
 	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reconcile uncorrelated echo: %w", err)

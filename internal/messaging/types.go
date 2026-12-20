@@ -129,17 +129,27 @@ type TransportEcho struct {
 // UncorrelatedEcho is an outgoing message frame that names no transport
 // request, such as a Google echo whose TmpID is empty. SeenAt is when this
 // machine received the frame.
+type EchoAttachment struct {
+	Ordinal   int
+	RemoteID  string
+	Filename  string
+	MIME      string
+	SizeBytes int64
+}
+
 type UncorrelatedEcho struct {
 	AccountID            string
 	RemoteConversationID string
 	RemoteMessageID      string
 	Body                 string
+	ReplyToRemoteID      string
 	// Media is whether the frame carries an attachment, and MIME is that
 	// attachment's type (empty when it names none): a send is never paired
 	// with an echo whose attachment is of another kind.
-	Media  bool
-	MIME   string
-	SeenAt time.Time
+	Media       bool
+	MIME        string
+	Attachments []EchoAttachment
+	SeenAt      time.Time
 	// OccurredAt is the phone's stamp on the message.
 	OccurredAt time.Time
 	Status     string

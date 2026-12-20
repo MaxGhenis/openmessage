@@ -415,7 +415,8 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		}
 		status := db.OutgoingSendStatusSent
 		idempotencyKey := delivery.IdempotencyKey
-		if delivery.HeuristicEcho || delivery.CaptionFailed || delivery.UnresolvedCaption {
+		if delivery.HeuristicEcho || delivery.CaptionFailed || delivery.UnresolvedCaption ||
+			(delivery.State == sqlite.OutboxConfirmed && strings.TrimSpace(delivery.ResultRemoteID) != "" && message.RemoteMessageID != delivery.ResultRemoteID) {
 			idempotencyKey = ""
 		}
 		if message.LegacySendStatus != nil {

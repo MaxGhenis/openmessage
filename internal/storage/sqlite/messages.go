@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -314,6 +315,7 @@ const (
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
+		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		  AND (occurred_at_ms, message_id) < (?, ?)
 		ORDER BY occurred_at_ms DESC, message_id DESC
 		LIMIT ?
@@ -322,6 +324,7 @@ const (
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
+		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		  AND (occurred_at_ms, message_id) > (?, ?)
 		ORDER BY occurred_at_ms ASC, message_id ASC
 		LIMIT ?
@@ -344,6 +347,7 @@ func (r *MessageRepository) ListMessagesByConversation(
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
+		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		ORDER BY occurred_at_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -352,7 +356,9 @@ func (r *MessageRepository) ListMessagesByConversation(
 		query = `
 			SELECT ` + messageColumns + `
 			FROM messages
-			WHERE conversation_id = ? AND occurred_at_ms < ?
+			WHERE conversation_id = ?
+			  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
+			  AND occurred_at_ms < ?
 			ORDER BY occurred_at_ms DESC, message_id DESC
 			LIMIT ?
 		`
@@ -388,7 +394,9 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND occurred_at_ms > ?
+		WHERE conversation_id = ?
+		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
+		  AND occurred_at_ms > ?
 		ORDER BY occurred_at_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -816,10 +824,29 @@ func (r *MessageRepository) ProjectMessage(
 			message.ConversationID,
 			message.RemoteMessageID,
 		))
-		if afterErr != nil || !naturalKeyExists ||
-			!sameProjectedMessage(existing, after) ||
-			existing.Body != message.Body ||
-			!optionalStringEqual(existing.ReplyToRemoteID, message.ReplyToRemoteID) {
+		contentMatch := existing.Body == message.Body && optionalStringEqual(existing.ReplyToRemoteID, message.ReplyToRemoteID)
+		if !contentMatch && naturalKeyExists {
+			var displacedRaw sql.NullString
+			if dErr := tx.QueryRowContext(ctx, `
+				SELECT displaced_echo_json FROM outbox
+				WHERE local_message_id = ? AND heuristic_echo = 1 AND displaced_echo_json IS NOT NULL
+				LIMIT 1
+			`, existing.MessageID).Scan(&displacedRaw); dErr == nil && displacedRaw.Valid && displacedRaw.String != "" {
+				var disp DisplacedEchoSnapshot
+				if json.Unmarshal([]byte(displacedRaw.String), &disp) == nil {
+					if disp.ParkedMessageID != "" {
+						if parked, pErr := scanMessage(tx.QueryRowContext(ctx, `
+							SELECT `+messageColumns+` FROM messages WHERE message_id = ?
+						`, disp.ParkedMessageID)); pErr == nil {
+							contentMatch = parked.Body == message.Body && optionalStringEqual(parked.ReplyToRemoteID, message.ReplyToRemoteID)
+						}
+					} else if disp.RemoteMessageID == message.RemoteMessageID {
+						contentMatch = disp.Body == message.Body && optionalStringEqual(disp.ReplyToRemoteID, message.ReplyToRemoteID)
+					}
+				}
+			}
+		}
+		if afterErr != nil || !naturalKeyExists || !sameProjectedMessage(existing, after) || !contentMatch {
 			return fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,

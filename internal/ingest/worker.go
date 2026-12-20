@@ -2053,13 +2053,24 @@ func (w *Worker) observeUncorrelatedEcho(
 	if media {
 		mime = event.Attachments[0].MIME
 	}
+	var attachments []messaging.EchoAttachment
+	for i, att := range event.Attachments {
+		attachments = append(attachments, messaging.EchoAttachment{
+			RemoteID: att.RemoteID,
+			Filename: att.Filename,
+			MIME:     att.MIME,
+			Ordinal:  i,
+		})
+	}
 	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
 		Body:                 event.Body,
+		ReplyToRemoteID:      strings.TrimSpace(event.ReplyToRemoteID),
 		Media:                media,
 		MIME:                 mime,
+		Attachments:          attachments,
 		SeenAt:               w.echoSeenAt(receivedAt),
 		OccurredAt:           event.OccurredAt,
 		Status:               event.Status,

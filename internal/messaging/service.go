@@ -888,7 +888,7 @@ func (s *MessageService) SendAgain(
 	resendBody := message.Body
 	resendReplyTo := message.ReplyToRemoteID
 	if payload, hasPayload, pErr := s.outbox.GetResendPayload(ctx, item.OutboxID); pErr != nil {
-		return Submission{}, fmt.Errorf("send again: read prior resend payload: %w", pErr)
+		return Submission{}, mapEnqueueError("send again: read prior resend payload", pErr)
 	} else if hasPayload {
 		resendBody = payload.Body
 		resendReplyTo = payload.ReplyToRemoteID
@@ -1052,13 +1052,26 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 	if ctx == nil {
 		return "", fmt.Errorf("observe uncorrelated echo: context is nil")
 	}
+	var attachments []sqlite.DisplacedAttachmentSnapshot
+	for _, a := range echo.Attachments {
+		attachments = append(attachments, sqlite.DisplacedAttachmentSnapshot{
+			Ordinal:   a.Ordinal,
+			RemoteID:  a.RemoteID,
+			Filename:  a.Filename,
+			MIME:      a.MIME,
+			State:     "remote",
+			RemoteRef: []byte{},
+		})
+	}
 	outcome, err := s.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
 		AccountID:            echo.AccountID,
 		RemoteConversationID: echo.RemoteConversationID,
 		RemoteMessageID:      echo.RemoteMessageID,
 		Body:                 echo.Body,
+		ReplyToRemoteID:      echo.ReplyToRemoteID,
 		Media:                echo.Media,
 		MIME:                 echo.MIME,
+		Attachments:          attachments,
 		SeenAtMS:             echo.SeenAt.UnixMilli(),
 		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
 		Status:               echo.Status,

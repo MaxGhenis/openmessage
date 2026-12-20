@@ -30,11 +30,21 @@ WHERE kind = 'media'
       AND (trim(COALESCE(m.body, '')) <> '' OR trim(COALESCE(m.reply_to_remote_id, '')) <> '')
   );
 UPDATE outbox
-SET resend_payload_json = (
-  SELECT json_object('body', COALESCE(m.body, ''), 'reply_to_remote_id', m.reply_to_remote_id)
-  FROM messages AS m
-  WHERE m.message_id = outbox.local_message_id
-)
+SET resend_payload_json = CASE
+  WHEN kind = 'media' AND caption_remote_id IS NOT NULL THEN (
+    SELECT json_object('body', COALESCE(c.body, ''), 'reply_to_remote_id', c.reply_to_remote_id)
+    FROM messages AS c
+    WHERE c.account_id = outbox.account_id
+      AND c.conversation_id = outbox.conversation_id
+      AND c.remote_message_id = outbox.caption_remote_id
+    LIMIT 1
+  )
+  ELSE (
+    SELECT json_object('body', COALESCE(m.body, ''), 'reply_to_remote_id', m.reply_to_remote_id)
+    FROM messages AS m
+    WHERE m.message_id = outbox.local_message_id
+  )
+END
 WHERE kind IN ('text', 'media')
   AND local_message_id IS NOT NULL;
 ALTER TABLE messages ADD COLUMN legacy_send_status_at_ms INTEGER NOT NULL DEFAULT 0;
