@@ -1772,14 +1772,25 @@ func TestProjectorDoesNotProjectReverseSpacedSignalIntoNormalizedLegacyThread(t 
 	}
 }
 
-func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterResolution(t *testing.T) {
+func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationConsolidatedAfterResolution(t *testing.T) {
 	legacy, v2 := openMigratedTestStores(t)
 	const waLegacyID = "whatsapp:15550002222@s.whatsapp.net"
+	const waCanonicalID = "whatsapp:15550002222-canonical@s.whatsapp.net"
 	waV2ID := v2keys.DeriveID("conversation", whatsappAccountID, waLegacyID)
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: waCanonicalID,
+		Name:           "Canonical WhatsApp",
+		Participants:   `[{"name":"Peer","number":"+15550002222"}]`,
+		LastMessageTS:  1_700_000_000_000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(canonical): %v", err)
+	}
 
 	adapter := scripted.New(whatsappAccountID, bridge.PlatformWhatsApp)
 	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: "whatsapp:wa-concurrent-delete-1",
+		RemoteMessageID: "whatsapp:wa-concurrent-consolidate-1",
 		AcceptedAt:      time.Now(),
 	})
 	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
@@ -1788,8 +1799,8 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterR
 
 	sub, err := SubmitText(context.Background(), deps, TextInput{
 		ConversationID: waLegacyID,
-		Body:           "must retry when legacy whatsapp row disappears",
-		IdempotencyKey: "wa-concurrent-delete-proj-key",
+		Body:           "must not orphan when legacy whatsapp row consolidates",
+		IdempotencyKey: "wa-concurrent-consolidate-proj-key",
 	})
 	if err != nil {
 		t.Fatalf("SubmitText(): %v", err)
@@ -1802,14 +1813,14 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterR
 		t.Fatalf("delivery after DispatchDue = (%+v, %v), want confirmed", delivery, err)
 	}
 
-	deleted := false
+	consolidated := false
 	afterResolveLegacyConversationID = func(v2ConvID, legacyConvID string) {
-		if v2ConvID != waV2ID || legacyConvID != waLegacyID || deleted {
+		if v2ConvID != waV2ID || legacyConvID != waLegacyID || consolidated {
 			return
 		}
-		deleted = true
-		if err := legacy.DeleteConversation(waLegacyID); err != nil {
-			t.Errorf("legacy.DeleteConversation(%q): %v", waLegacyID, err)
+		consolidated = true
+		if err := legacy.MergeConversationIDs(waLegacyID, waCanonicalID); err != nil {
+			t.Errorf("legacy.MergeConversationIDs(%q, %q): %v", waLegacyID, waCanonicalID, err)
 		}
 	}
 	t.Cleanup(func() { afterResolveLegacyConversationID = nil })
@@ -1828,25 +1839,27 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterR
 		t.Fatalf("outbox.FindByID(): %v", err)
 	}
 	cursor := newProjectorCursor(0)
+
+	// Scan 1: MergeConversationIDs deleted waLegacyID mid-resolution; the guard
+	// fails retryably without writing under waLegacyID or waV2ID.
 	err = projector.projectConfirmedSince(context.Background(), &cursor)
 	if !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("projectConfirmedSince(deleted whatsapp, scan 1) error = %v, want errProjectionTargetUnverifiable", err)
+		t.Fatalf("projectConfirmedSince(consolidated whatsapp, scan 1) error = %v, want errProjectionTargetUnverifiable", err)
 	}
-	if !deleted {
+	if !consolidated {
 		t.Fatal("afterResolveLegacyConversationID hook did not fire")
 	}
 	if cursor.updatedAtMS != outboxRow.UpdatedAtMS || len(cursor.processedRows) != 0 {
 		t.Fatalf("cursor after scan 1 = (%d, %d processed), want watermark=%d and 0 processed", cursor.updatedAtMS, len(cursor.processedRows), outboxRow.UpdatedAtMS)
 	}
 
-	// Second scan while the deleted legacy conversation stays absent must also
-	// retry safely and never fall back to writing an orphaned row under waV2ID.
-	err = projector.projectConfirmedSince(context.Background(), &cursor)
-	if !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("projectConfirmedSince(deleted whatsapp, scan 2) error = %v, want errProjectionTargetUnverifiable", err)
+	// Scan 2: Now that waLegacyID is permanently consolidated, projection skips
+	// safely without falling back to waV2ID and advances the cursor cleanly.
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(consolidated whatsapp, scan 2) error = %v, want nil", err)
 	}
-	if cursor.updatedAtMS != outboxRow.UpdatedAtMS || len(cursor.processedRows) != 0 {
-		t.Fatalf("cursor after scan 2 = (%d, %d processed), want watermark=%d and 0 processed", cursor.updatedAtMS, len(cursor.processedRows), outboxRow.UpdatedAtMS)
+	if !cursor.alreadyProcessed(sqlite.PendingRow{OutboxID: outboxRow.OutboxID, UpdatedAtMS: outboxRow.UpdatedAtMS}) {
+		t.Fatalf("cursor did not mark %q processed after permanent consolidation", outboxRow.OutboxID)
 	}
 	for _, convID := range []string{waLegacyID, waV2ID} {
 		if msgs, err := legacy.GetMessagesByConversation(convID, 50); err != nil || len(msgs) != 0 {
@@ -1854,7 +1867,123 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationDeletedAfterR
 		}
 	}
 	if len(events.conversationIDs) != 0 {
-		t.Fatalf("published conversationIDs = %v, want none when legacy conversation disappeared", events.conversationIDs)
+		t.Fatalf("published conversationIDs = %v, want none after alias consolidation", events.conversationIDs)
+	}
+
+	// Also verify replay from cursor(0) when an already-projected message moved
+	// into waCanonicalID via MergeConversationIDs preserves it and advances cursor.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "whatsapp:wa-concurrent-consolidate-1", ConversationID: waCanonicalID,
+		Body: "must not orphan when legacy whatsapp row consolidates", TimestampMS: outboxRow.UpdatedAtMS,
+		Status: "sent", IsFromMe: true, SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed canonical moved message: %v", err)
+	}
+	replayCursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &replayCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(replay after canonical move) error = %v, want nil", err)
+	}
+	if !replayCursor.alreadyProcessed(sqlite.PendingRow{OutboxID: outboxRow.OutboxID, UpdatedAtMS: outboxRow.UpdatedAtMS}) {
+		t.Fatalf("replay cursor did not advance past %q", outboxRow.OutboxID)
+	}
+	if got, err := legacy.GetMessageByID("whatsapp:wa-concurrent-consolidate-1"); err != nil || got == nil || got.ConversationID != waCanonicalID {
+		t.Fatalf("canonical message after replay = (%+v, %v), want intact in %q", got, err, waCanonicalID)
+	}
+	if msgs, err := legacy.GetMessagesByConversation(waV2ID, 50); err != nil || len(msgs) != 0 {
+		t.Fatalf("orphan messages under %q after replay = (%d, %v), want 0", waV2ID, len(msgs), err)
+	}
+}
+
+func TestProjectorRefusesLateShadowingHashConversationForAdoptedWhatsAppAndSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		accountID string
+		platform  bridge.Platform
+		legacyID  string
+		source    string
+		remoteMsg string
+	}{
+		{
+			name:      "whatsapp",
+			accountID: whatsappAccountID,
+			platform:  bridge.PlatformWhatsApp,
+			legacyID:  "whatsapp:15550002222@s.whatsapp.net",
+			source:    "whatsapp",
+			remoteMsg: "whatsapp:wa-late-shadow-1",
+		},
+		{
+			name:      "signal",
+			accountID: signalAccountID,
+			platform:  bridge.PlatformSignal,
+			legacyID:  "signal:+15550003333",
+			source:    "signal",
+			remoteMsg: "signal:1700000088888",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			v2HashID := v2keys.DeriveID("conversation", tc.accountID, tc.legacyID)
+
+			adapter := scripted.New(tc.accountID, tc.platform)
+			adapter.EnqueueTextResult(bridge.SendResult{
+				RemoteMessageID: tc.remoteMsg,
+				AcceptedAt:      time.Now(),
+			})
+			registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+			service := newSubmitTestService(t, v2, registry, nil)
+			deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+			sub, err := SubmitText(context.Background(), deps, TextInput{
+				ConversationID: tc.legacyID,
+				Body:           "must not land in late shadowing hash conversation",
+				IdempotencyKey: "late-shadow-" + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			delivery, err := service.Get(context.Background(), sub.OutboxID)
+			if err != nil || delivery.State != messaging.OutboxConfirmed {
+				t.Fatalf("delivery after DispatchDue = (%+v, %v), want confirmed", delivery, err)
+			}
+
+			// Introduce an unrelated shadowing legacy conversation literally keyed
+			// by v2HashID with the same source platform AFTER confirmation.
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: v2HashID,
+				Name:           "Late Shadow Thread",
+				Participants:   `[{"name":"Shadow","number":"+15559997777"}]`,
+				LastMessageTS:  1_900_000_000_000,
+				SourcePlatform: tc.source,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(late shadow): %v", err)
+			}
+
+			outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			events := &projectorTestEvents{}
+			projector := Projector{
+				V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+				Logger: zerolog.Nop(), Now: time.Now,
+			}
+			cursor := newProjectorCursor(0)
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+				t.Fatalf("projectConfirmedSince(): %v", err)
+			}
+
+			if msgs, err := legacy.GetMessagesByConversation(v2HashID, 50); err != nil || len(msgs) != 0 {
+				t.Fatalf("shadowing hash thread %q messages = (%d, %v), want 0", v2HashID, len(msgs), err)
+			}
+			for _, convID := range events.conversationIDs {
+				if convID == v2HashID {
+					t.Fatalf("published conversationIDs = %v, must not publish for shadowing hash %q", events.conversationIDs, v2HashID)
+				}
+			}
+		})
 	}
 }
 

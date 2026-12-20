@@ -269,19 +269,26 @@ func (p *Projector) legacyConversationID(v2ConversationID string) (string, bool,
 		// the two current rosters agree.
 		return "", false, nil
 	}
+	isDerivedAdopted := conv.ConversationID != conv.RemoteConversationID &&
+		conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID)
 	resolved, err := resolveLegacyConversationID(p.Legacy, conv)
 	if err != nil {
 		return "", false, err
 	}
 	if resolved != "" {
+		if isDerivedAdopted && resolved == conv.ConversationID {
+			// A shadowing legacy conversation literally keyed by this derived v2
+			// hash was introduced after adoption: refuse ambiguous projection.
+			return "", false, nil
+		}
 		return resolved, true, nil
 	}
-	if conv.ConversationID != conv.RemoteConversationID &&
-		conv.ConversationID == v2keys.DeriveID("conversation", conv.AccountID, conv.RemoteConversationID) {
-		// Adopted/migrated v2 conversation whose legacy conversation is absent
-		// (e.g. during WhatsApp alias consolidation): treat as retryable rather
-		// than writing an orphaned message under the opaque v2 hash.
-		return "", false, fmt.Errorf("conversation %q: %w", v2ConversationID, errProjectionTargetUnverifiable)
+	if isDerivedAdopted {
+		// Adopted/migrated non-Google v2 conversation whose legacy conversation
+		// is absent (for example after WhatsApp MergeConversationIDs alias
+		// consolidation): never write an orphaned message under the opaque v2
+		// hash and do not pin the projector cursor indefinitely.
+		return "", false, nil
 	}
 	return v2ConversationID, true, nil
 }
