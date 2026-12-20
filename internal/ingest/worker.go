@@ -1889,44 +1889,57 @@ func (w *Worker) resolveReactionTarget(
 		return sqlite.Message{}, false, err
 	}
 	targetRemoteID := strings.TrimSpace(reaction.TargetRemoteMessageID)
+	if platform == bridge.PlatformSignal {
+		if timestamp, parseErr := strconv.ParseInt(targetRemoteID, 10, 64); parseErr == nil &&
+			timestamp > 0 && strconv.FormatInt(timestamp, 10) == targetRemoteID {
+			if fallback, ferr := w.messages.FindSignalOutgoingFallbackByTimestamp(
+				ctx,
+				accountID,
+				conversation.ConversationID,
+				timestamp,
+			); ferr == nil {
+				return fallback, true, nil
+			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+				return sqlite.Message{}, false, ferr
+			}
+			target, err := w.messages.GetMessageByRemote(
+				ctx,
+				accountID,
+				conversation.ConversationID,
+				targetRemoteID,
+			)
+			if err == nil {
+				displaced, derr := w.isDisplacedNonSelfSender(target.SenderIdentityID)
+				if derr != nil {
+					return sqlite.Message{}, false, derr
+				}
+				if !displaced {
+					return target, true, nil
+				}
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return sqlite.Message{}, false, err
+			}
+			alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
+			target, err = w.messages.GetMessageByRemote(
+				ctx,
+				accountID,
+				conversation.ConversationID,
+				alias,
+			)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				return sqlite.Message{}, false, nil
+			}
+			if err != nil {
+				return sqlite.Message{}, false, err
+			}
+			return target, true, nil
+		}
+	}
 	target, err := w.messages.GetMessageByRemote(
 		ctx,
 		accountID,
 		conversation.ConversationID,
 		targetRemoteID,
-	)
-	if err == nil {
-		return target, true, nil
-	}
-	if !errors.Is(err, sqlite.ErrNotFound) {
-		return sqlite.Message{}, false, err
-	}
-	if platform != bridge.PlatformSignal {
-		return sqlite.Message{}, false, nil
-	}
-
-	timestamp, err := strconv.ParseInt(targetRemoteID, 10, 64)
-	if err != nil {
-		return sqlite.Message{}, false, nil
-	}
-	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
-	target, err = w.messages.GetMessageByRemote(
-		ctx,
-		accountID,
-		conversation.ConversationID,
-		alias,
-	)
-	if err == nil {
-		return target, true, nil
-	}
-	if !errors.Is(err, sqlite.ErrNotFound) {
-		return sqlite.Message{}, false, err
-	}
-	target, err = w.messages.FindSignalOutgoingFallbackByTimestamp(
-		ctx,
-		accountID,
-		conversation.ConversationID,
-		timestamp,
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return sqlite.Message{}, false, nil
@@ -2139,13 +2152,15 @@ func (w *Worker) messageProjection(
 		}
 	}
 
+	var existingSignalOutgoing *sqlite.Message
 	if platform == bridge.PlatformSignal && direction == sqlite.MessageDirectionOutgoing {
-		remoteMessageID, err = w.signalOutgoingRemoteID(
+		remoteMessageID, existingSignalOutgoing, err = w.signalOutgoingRemoteID(
 			ctx,
 			accountID,
 			conversation.ConversationID,
 			remoteConversationID,
 			remoteMessageID,
+			event.Sender.Raw,
 		)
 		if err != nil {
 			return sqlite.MessageProjection{}, nil, err
@@ -2201,6 +2216,10 @@ func (w *Worker) messageProjection(
 	var replyToRemoteID *string
 	if reply := strings.TrimSpace(event.ReplyToRemoteID); reply != "" {
 		replyToRemoteID = &reply
+	} else if existingSignalOutgoing != nil && existingSignalOutgoing.ReplyToRemoteID != nil {
+		if preserved := strings.TrimSpace(*existingSignalOutgoing.ReplyToRemoteID); preserved != "" {
+			replyToRemoteID = &preserved
+		}
 	}
 	attachments := make([]sqlite.MessageAttachment, 0, len(event.Attachments))
 	for index, attachment := range event.Attachments {
@@ -2240,35 +2259,75 @@ func (w *Worker) messageProjection(
 	}, nil, nil
 }
 
+func (w *Worker) isDisplacedNonSelfSender(identityID *string) (bool, error) {
+	if identityID == nil || strings.TrimSpace(*identityID) == "" || w.store == nil {
+		return false, nil
+	}
+	identity, err := w.store.GetIdentity(strings.TrimSpace(*identityID))
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !identity.IsSelf, nil
+}
+
 func (w *Worker) signalOutgoingRemoteID(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
 	remoteConversationID string,
 	remoteMessageID string,
-) (string, error) {
-	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); err == nil {
-		return remoteMessageID, nil
-	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", err
-	}
+	senderRaw string,
+) (string, *sqlite.Message, error) {
 	timestamp, err := strconv.ParseInt(remoteMessageID, 10, 64)
-	if err != nil {
-		return remoteMessageID, nil
+	if err != nil || timestamp <= 0 || strconv.FormatInt(timestamp, 10) != remoteMessageID {
+		if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); getErr == nil {
+			return remoteMessageID, &existing, nil
+		} else if errors.Is(getErr, sqlite.ErrNotFound) {
+			return remoteMessageID, nil, nil
+		} else {
+			return "", nil, getErr
+		}
+	}
+	if fallback, ferr := w.messages.FindSignalOutgoingFallbackByTimestamp(ctx, accountID, conversationID, timestamp); ferr == nil {
+		return fallback.RemoteMessageID, &fallback, nil
+	} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+		return "", nil, ferr
+	}
+	displacedNumeric := false
+	if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); getErr == nil {
+		displaced, derr := w.isDisplacedNonSelfSender(existing.SenderIdentityID)
+		if derr != nil {
+			return "", nil, derr
+		}
+		if !displaced {
+			return remoteMessageID, &existing, nil
+		}
+		displacedNumeric = true
+	} else if !errors.Is(getErr, sqlite.ErrNotFound) {
+		return "", nil, getErr
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
-	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); err == nil {
-		return alias, nil
-	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", err
+	if aliased, aerr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); aerr == nil {
+		return alias, &aliased, nil
+	} else if !errors.Is(aerr, sqlite.ErrNotFound) {
+		return "", nil, aerr
 	}
-	if fallback, err := w.messages.FindSignalOutgoingFallbackByTimestamp(ctx, accountID, conversationID, timestamp); err == nil {
-		return fallback.RemoteMessageID, nil
-	} else if errors.Is(err, sqlite.ErrNotFound) {
-		return remoteMessageID, nil
-	} else {
-		return "", err
+	if displacedNumeric {
+		if sender := strings.TrimSpace(senderRaw); sender != "" {
+			fallbackID := remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
+			if existingFallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, fallbackID); ferr == nil {
+				return fallbackID, &existingFallback, nil
+			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+				return "", nil, ferr
+			}
+			return fallbackID, nil, nil
+		}
+		return alias, nil, nil
 	}
+	return remoteMessageID, nil, nil
 }
 
 func (w *Worker) advanceReadCursor(

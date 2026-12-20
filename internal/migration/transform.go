@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1154,23 +1155,29 @@ func identityID(key identityKey) string {
 	return v2keys.DeriveID("identity", key.AccountID, key.Kind+"\x1f"+key.Canonical)
 }
 
+func isPositiveDecimalTimestamp(raw string) bool {
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && ts > 0 && strconv.FormatInt(ts, 10) == raw
+}
+
 func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct{}, map[string]struct{}) {
-	fallbackTS := map[string]struct{}{}
-	fallbackSenders := map[string]struct{}{}
+	fallbackSendersByTS := map[string]map[string]struct{}{}
 	for _, m := range messages {
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
 		}
 		rawTS, suffix, ok := strings.Cut(strings.TrimSpace(m.SourceID), ":")
-		if !ok || rawTS == "" || !v2keys.IsSignalIncomingSourceID(suffix) {
+		if !ok || !isPositiveDecimalTimestamp(rawTS) || !v2keys.IsSignalIncomingSourceID(suffix) {
 			continue
 		}
 		if sender := strings.ToLower(strings.TrimSpace(m.SenderNumber)); sender != "" {
-			fallbackTS[rawTS] = struct{}{}
-			fallbackSenders[sender] = struct{}{}
+			if fallbackSendersByTS[rawTS] == nil {
+				fallbackSendersByTS[rawTS] = map[string]struct{}{}
+			}
+			fallbackSendersByTS[rawTS][sender] = struct{}{}
 		}
 	}
-	if len(fallbackTS) == 0 {
+	if len(fallbackSendersByTS) == 0 {
 		return nil, nil
 	}
 	displacedSenders := map[string]struct{}{}
@@ -1183,14 +1190,18 @@ func displacedSignalOutgoingSenders(messages []legacyMessage) (map[string]struct
 		if m.SourceID != "" && !strings.Contains(m.SourceID, ":") {
 			numericTS = strings.TrimSpace(m.SourceID)
 		}
-		if _, ok := fallbackTS[numericTS]; !ok {
+		if !isPositiveDecimalTimestamp(numericTS) {
+			continue
+		}
+		owners, ok := fallbackSendersByTS[numericTS]
+		if !ok {
 			continue
 		}
 		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
 		if sender == "" {
 			continue
 		}
-		if _, isCurrent := fallbackSenders[sender]; !isCurrent {
+		if _, ownsAtTS := owners[sender]; !ownsAtTS {
 			displacedSenders[sender] = struct{}{}
 			displacedMsgIDs[m.ID] = struct{}{}
 		}

@@ -560,16 +560,45 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	b.account = chainMe
 	b.mu.Unlock()
 
-	// Outbound reactions must also accept the validated fallback SourceID.
-	args, err := ReactionTargetArgs(ReactionTarget{RemoteID: currentMsg.SourceID, Outgoing: true}, chainMe)
+	// Outbound reactions and quotes must verify fallback ownership against
+	// (conversationID, account) and reject wrong chats, wrong accounts, and
+	// legacy "signal:" prefixes.
+	args, err := ReactionTargetArgsForConversation(thread, ReactionTarget{RemoteID: currentMsg.SourceID, Outgoing: true}, chainMe)
 	if err != nil {
-		t.Fatalf("ReactionTargetArgs(fallback SourceID=%q) = %v, want nil", currentMsg.SourceID, err)
+		t.Fatalf("ReactionTargetArgsForConversation(fallback SourceID=%q) = %v, want nil", currentMsg.SourceID, err)
 	}
 	if strings.Join(args, " ") != "-a "+chainMe+" -t 1700000000000" {
-		t.Fatalf("ReactionTargetArgs(fallback) = %q, want -a %s -t 1700000000000", args, chainMe)
+		t.Fatalf("ReactionTargetArgsForConversation(fallback) = %q, want -a %s -t 1700000000000", args, chainMe)
 	}
-	if _, err := ReactionTargetArgs(ReactionTarget{RemoteID: "1700000000000:notahash", Outgoing: true}, chainMe); err == nil {
-		t.Fatal("ReactionTargetArgs accepted malformed fallback ID")
+	for _, bad := range []struct {
+		name   string
+		conv   string
+		acct   string
+		remote string
+	}{
+		{"wrong chat", "signal:+15558887777", chainMe, currentMsg.SourceID},
+		{"wrong account", thread, oldMe, currentMsg.SourceID},
+		{"malformed fallback", thread, chainMe, "1700000000000:notahash"},
+		{"legacy signal prefix", thread, chainMe, "signal:1700000000000"},
+	} {
+		if _, err := ReactionTargetArgsForConversation(bad.conv, ReactionTarget{RemoteID: bad.remote, Outgoing: true}, bad.acct); err == nil {
+			t.Fatalf("ReactionTargetArgsForConversation(%s) succeeded, want error", bad.name)
+		}
+	}
+
+	sentAt := time.UnixMilli(chainStart)
+	quoteArgs, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, chainMe, nil)
+	if err != nil {
+		t.Fatalf("QuoteArgsForConversation(fallback) = %v, want nil", err)
+	}
+	if strings.Join(quoteArgs, " ") != "--quote-timestamp 1700000000000 --quote-author "+chainMe+" --quote-message quoted" {
+		t.Fatalf("QuoteArgsForConversation(fallback) = %q", quoteArgs)
+	}
+	if _, err := QuoteArgsForConversation("signal:+15558887777", ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, chainMe, nil); err == nil {
+		t.Fatal("QuoteArgsForConversation(wrong chat) succeeded, want error")
+	}
+	if _, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, oldMe, nil); err == nil {
+		t.Fatal("QuoteArgsForConversation(wrong account) succeeded, want error")
 	}
 }
 

@@ -675,23 +675,63 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		remoteConversationID = "signal:+16505550100"
 		conversationID       = "signal-fallback-conversation"
 		timestamp            = int64(1_700_000_006_000)
+		displacedMessageID   = "migrated-displaced-numeric"
 		migratedMessageID    = "migrated-signal-fallback"
+		displacedIdentityID  = "signal-old-me-identity"
 	)
 	harness := newSignalWorkerHarness(t, "fallback-alias.sqlite3")
 	seedSignalConversation(t, harness.store, conversationID, remoteConversationID)
+	if err := harness.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     displacedIdentityID,
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15559990000",
+		RawValue:       "+15559990000",
+		DisplayName:    "Old Me",
+		IsSelf:         false,
+		MetadataJSON:   `{}`,
+		CreatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+		UpdatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(displaced): %v", err)
+	}
+	displacedSender := displacedIdentityID
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        displacedMessageID,
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000006000",
+			SenderIdentityID: &displacedSender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "previous account message",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     timestamp,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(displaced numeric): %v", err)
+	}
 	fallbackRemoteID := "1700000006000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15551230000", timestamp)
-	seedSignalMessage(
-		t,
-		harness.messages,
-		migratedMessageID,
-		conversationID,
-		fallbackRemoteID,
-		"migrated fallback body",
-		timestamp,
-	)
+	replyTarget := "parent-remote-id"
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       migratedMessageID,
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: fallbackRemoteID,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "migrated fallback body",
+			ReplyToRemoteID: &replyTarget,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    timestamp,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(fallback): %v", err)
+	}
 	harness.start(t)
 
-	// Inbound reaction before replay must resolve the migrated fallback row.
+	// Inbound reaction before replay must resolve the current account's fallback row,
+	// not the displaced previous account's numeric row at the same timestamp.
 	reactLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006500,"dataMessage":{"timestamp":1700000006500,"reaction":{"emoji":"🔥","target":{"timestamp":1700000006000,"authorNumber":"+15551230000"}}}}}`)
 	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, reactLine)); err != nil {
 		t.Fatalf("AppendIngress(reaction): %v", err)
@@ -701,7 +741,8 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	})
 	assertSingleActiveReaction(t, harness.reactions, migratedMessageID, "🔥", "+16505550100", false)
 
-	// Outgoing sync replay must converge onto the existing fallback row without duplicating.
+	// Outgoing sync replay must converge onto the current account's fallback row,
+	// preserve its reply_to_remote_id, and leave the previous account's row untouched.
 	syncLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"outgoing sync replay"}}}}`)
 	record := mustBuildSignalRecordWithResolutions(t, syncLine, "", "+16505550100")
 	if err := harness.sink.AppendIngress(context.Background(), record); err != nil {
@@ -713,8 +754,26 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 		)
 		return err == nil && message.Body == "outgoing sync replay"
 	})
-	if got := countSignalRows(t, harness.path, "messages"); got != 1 {
-		t.Fatalf("message rows = %d, want one converged fallback row", got)
+	if got := countSignalRows(t, harness.path, "messages"); got != 2 {
+		t.Fatalf("message rows = %d, want two rows (displaced numeric + converged fallback)", got)
+	}
+	fallbackMsg, err := harness.messages.GetMessageByRemote(
+		context.Background(), signalDecoderAccountID, conversationID, fallbackRemoteID,
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(fallback): %v", err)
+	}
+	if fallbackMsg.ReplyToRemoteID == nil || *fallbackMsg.ReplyToRemoteID != replyTarget {
+		t.Fatalf("fallback reply_to_remote_id = %v, want %q", fallbackMsg.ReplyToRemoteID, replyTarget)
+	}
+	displacedMsg, err := harness.messages.GetMessageByRemote(
+		context.Background(), signalDecoderAccountID, conversationID, "1700000006000",
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(displaced): %v", err)
+	}
+	if displacedMsg.Body != "previous account message" || displacedMsg.SenderIdentityID == nil || *displacedMsg.SenderIdentityID != displacedIdentityID {
+		t.Fatalf("displaced previous-account row was mutated: %+v", displacedMsg)
 	}
 }
 

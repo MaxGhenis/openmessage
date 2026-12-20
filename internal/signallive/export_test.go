@@ -198,7 +198,7 @@ func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
 }
 
 func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, error) {
-	spec, err := b.replyQuoteSpec(reply, account)
+	spec, err := b.replyQuoteSpec("", reply, account)
 	if err != nil {
 		return nil, err
 	}

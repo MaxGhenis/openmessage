@@ -71,7 +71,18 @@ func (s signalQuoteSpec) args() []string {
 
 // QuoteArgs formats resolved quote fields for a reply to target sent from account.
 func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) string) ([]string, error) {
-	spec, err := resolveQuoteSpec(target, account, resolveAuthor)
+	spec, err := resolveQuoteSpec("", target, account, resolveAuthor)
+	if err != nil {
+		return nil, err
+	}
+	return spec.args(), nil
+}
+
+// QuoteArgsForConversation formats resolved quote fields while verifying
+// ownership of "<ts>:<40-hex>" collision-fallback remote IDs against
+// (conversationID, account).
+func QuoteArgsForConversation(conversationID string, target ReplyTarget, account string, resolveAuthor func(string) string) ([]string, error) {
+	spec, err := resolveQuoteSpec(conversationID, target, account, resolveAuthor)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +98,7 @@ func applyQuoteRPCParams(params map[string]any, spec signalQuoteSpec) {
 	params["quoteMessage"] = spec.message
 }
 
-func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
+func resolveQuoteSpec(conversationID string, target ReplyTarget, account string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	self := author == "" || addressesMatch(author, account)
 	if self {
@@ -100,8 +111,14 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 	}
 
 	var timestampMS int64
-	if remoteTimestamp, ok := signalEditableTimestamp(target.RemoteID); ok && self {
+	if remoteTimestamp, ok := signalTimestampID(target.RemoteID); ok && self {
 		timestampMS = remoteTimestamp
+	} else if _, _, isFallback := signalFallbackTimestamp(target.RemoteID); isFallback && self {
+		if verifiedTS, ok := signalEditableTimestampForAccount(conversationID, account, target.RemoteID); ok {
+			timestampMS = verifiedTS
+		} else {
+			return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
+		}
 	} else if !target.SentAt.IsZero() {
 		timestampMS = target.SentAt.UnixMilli()
 	}
@@ -132,7 +149,7 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 // legacy-primary mirror (v2wire.MirrorReplyTarget) keys a message that way,
 // and its copy carries no sender or attachment, so the legacy row stays the
 // better source there, exactly as before.
-func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteSpec, error) {
+func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
 		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
@@ -147,7 +164,7 @@ func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteS
 	if held {
 		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
-	return resolveQuoteSpec(reply, account, b.resolveContactAddress)
+	return resolveQuoteSpec(conversationID, reply, account, b.resolveContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message

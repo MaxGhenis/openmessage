@@ -53,19 +53,34 @@ type ReactionTarget struct {
 // Quotes (QuoteArgs) are more lenient about a sent message's time: a quote
 // carries the quoted text with it.
 func ReactionTargetArgs(target ReactionTarget, account string) ([]string, error) {
-	author, timestampMS, err := resolveReactionTarget(target, account)
+	author, timestampMS, err := resolveReactionTarget("", target, account)
 	if err != nil {
 		return nil, err
 	}
 	return []string{"-a", author, "-t", strconv.FormatInt(timestampMS, 10)}, nil
 }
 
-func resolveReactionTarget(target ReactionTarget, account string) (string, int64, error) {
+// ReactionTargetArgsForConversation resolves signal-cli sendReaction target
+// arguments while verifying ownership of "<ts>:<40-hex>" collision-fallback
+// remote IDs against (conversationID, account).
+func ReactionTargetArgsForConversation(conversationID string, target ReactionTarget, account string) ([]string, error) {
+	author, timestampMS, err := resolveReactionTarget(conversationID, target, account)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"-a", author, "-t", strconv.FormatInt(timestampMS, 10)}, nil
+}
+
+func resolveReactionTarget(conversationID string, target ReactionTarget, account string) (string, int64, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	var timestampMS int64
 	if target.Outgoing {
 		author = normalizeSignalAddress(account)
-		timestampMS, _ = signalEditableTimestamp(target.RemoteID)
+		if ts, ok := signalTimestampID(target.RemoteID); ok {
+			timestampMS = ts
+		} else if ts, ok := signalEditableTimestampForAccount(conversationID, account, target.RemoteID); ok {
+			timestampMS = ts
+		}
 	} else if v2keys.IsSignalIncomingSourceID(strings.TrimSpace(target.RemoteID)) && !target.SentAt.IsZero() {
 		timestampMS = target.SentAt.UnixMilli()
 	}

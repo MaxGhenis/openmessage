@@ -324,6 +324,7 @@ func (r *MessageRepository) FindSignalOutgoingFallbackByTimestamp(
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND direction = 'outgoing'
+		  AND sender_identity_id IS NULL
 		  AND remote_message_id GLOB ?
 		  AND length(remote_message_id) = ?
 		LIMIT 2

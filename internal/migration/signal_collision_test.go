@@ -37,7 +37,20 @@ func TestMigratedSignalCrossAccountCollisionPreservesDisplacedSenderOwnership(t 
 	}))
 	fallbackHash := v2keys.SignalIncomingSourceID(thread, me, ts)
 	fallbackSourceID := "1700000000000:" + fallbackHash
+	desktopLocalHash := v2keys.SignalIncomingSourceID(thread, oldMe, ts-60_000)
 	for _, msg := range []legacydb.Message{
+		{
+			MessageID:      "signal:local:" + desktopLocalHash,
+			ConversationID: thread,
+			SenderName:     "Old Me",
+			SenderNumber:   oldMe,
+			Body:           "unrelated desktop import from previous account",
+			TimestampMS:    ts - 60_000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "local:" + desktopLocalHash,
+		},
 		{
 			MessageID:      "signal:1700000000000",
 			ConversationID: thread,

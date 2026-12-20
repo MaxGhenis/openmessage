@@ -1150,7 +1150,7 @@ func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply R
 	}
 
 	params := map[string]any{"account": account, "message": body}
-	quoteSpec, err := b.replyQuoteSpec(reply, account)
+	quoteSpec, err := b.replyQuoteSpec(conversationID, reply, account)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1286,7 +1286,7 @@ func (b *Bridge) sendEditRequestForAccount(account, conversationID, targetRemote
 		"editTimestamp": targetTS,
 	}
 	if strings.TrimSpace(quote.RemoteID) != "" || !quote.SentAt.IsZero() {
-		quoteSpec, quoteErr := b.replyQuoteSpec(quote, account)
+		quoteSpec, quoteErr := b.replyQuoteSpec(conversationID, quote, account)
 		if quoteErr != nil {
 			return 0, quoteErr
 		}
@@ -1338,7 +1338,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 					if account != "" {
 						_, ok = signalEditableTimestampForAccount(target.ConversationID, account, composite)
 					} else {
-						_, ok = signalEditableTimestamp(composite)
+						_, _, ok = signalFallbackTimestamp(composite)
 					}
 					if ok {
 						return composite, true
@@ -1496,7 +1496,7 @@ func (b *Bridge) sendMediaRequest(
 	if caption = strings.TrimSpace(caption); caption != "" {
 		params["message"] = caption
 	}
-	quoteSpec, err := b.replyQuoteSpec(reply, account)
+	quoteSpec, err := b.replyQuoteSpec(conversationID, reply, account)
 	if err != nil {
 		return result, err
 	}
@@ -1654,7 +1654,7 @@ func (b *Bridge) SendReactionRequest(
 	if err != nil {
 		return err
 	}
-	targetAuthor, targetTimestamp, err := resolveReactionTarget(target, account)
+	targetAuthor, targetTimestamp, err := resolveReactionTarget(conversationID, target, account)
 	if err != nil {
 		return err
 	}
@@ -4285,32 +4285,29 @@ func (b *Bridge) snapshotAccount() string {
 	return strings.TrimSpace(b.account)
 }
 
-// signalEditableTimestamp parses a numeric Signal send timestamp or a validated
-// "<ts>:<40-lowercase-hex>" collision-fallback source ID.
-func signalEditableTimestamp(raw string) (int64, bool) {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "signal:")
-	if ts, ok := signalTimestampID(trimmed); ok {
-		return ts, true
+// signalFallbackTimestamp parses a "<ts>:<40-lowercase-hex>" collision-fallback
+// source ID without stripping any "signal:" prefix.
+func signalFallbackTimestamp(raw string) (int64, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	rawTS, suffix, hasSep := strings.Cut(trimmed, ":")
+	if !hasSep || !isLowerHexSHA1(suffix) {
+		return 0, "", false
 	}
-	if rawTS, suffix, hasSep := strings.Cut(trimmed, ":"); hasSep && isLowerHexSHA1(suffix) {
-		return signalTimestampID(rawTS)
+	ts, ok := signalTimestampID(rawTS)
+	if !ok {
+		return 0, "", false
 	}
-	return 0, false
+	return ts, suffix, true
 }
 
 // signalEditableTimestampForAccount validates a numeric timestamp or verifies
 // that a "<ts>:<40-lowercase-hex>" collision-fallback source ID belongs to
-// (conversationID, account, ts).
+// (conversationID, account, ts). It does not strip "signal:" prefixes.
 func signalEditableTimestampForAccount(conversationID, account, raw string) (int64, bool) {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "signal:")
-	if ts, ok := signalTimestampID(trimmed); ok {
+	if ts, ok := signalTimestampID(raw); ok {
 		return ts, true
 	}
-	rawTS, suffix, hasSep := strings.Cut(trimmed, ":")
-	if !hasSep || !isLowerHexSHA1(suffix) {
-		return 0, false
-	}
-	ts, ok := signalTimestampID(rawTS)
+	ts, suffix, ok := signalFallbackTimestamp(raw)
 	if !ok {
 		return 0, false
 	}
@@ -5037,7 +5034,7 @@ func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, er
 	if target.TimestampMS == 0 {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
-	return resolveQuoteSpec(legacyReplyTarget(target), account, b.resolveContactAddress)
+	return resolveQuoteSpec(target.ConversationID, legacyReplyTarget(target), account, b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {
