@@ -1907,6 +1907,7 @@ func (w *Worker) resolveReactionTarget(
 					return sqlite.Message{}, false, ferr
 				}
 			}
+			displacedNumeric := false
 			target, err := w.messages.GetMessageByRemote(
 				ctx,
 				accountID,
@@ -1921,6 +1922,7 @@ func (w *Worker) resolveReactionTarget(
 				if owned {
 					return target, true, nil
 				}
+				displacedNumeric = true
 			} else if !errors.Is(err, sqlite.ErrNotFound) {
 				return sqlite.Message{}, false, err
 			}
@@ -1932,6 +1934,12 @@ func (w *Worker) resolveReactionTarget(
 				alias,
 			)
 			if err == nil {
+				// When the numeric row at this timestamp had an ownership
+				// conflict, require positive sender ownership before selecting
+				// a local alias (never adopt a senderless row).
+				if displacedNumeric && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
+					return sqlite.Message{}, false, nil
+				}
 				owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 				if aerr != nil {
 					return sqlite.Message{}, false, aerr
@@ -2339,12 +2347,18 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	if aliased, aerr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, alias); aerr == nil {
-		owned, derr := w.signalRowOwnedBySender(aliased.SenderIdentityID, sender)
-		if derr != nil {
-			return "", nil, derr
-		}
-		if owned {
-			return alias, &aliased, nil
+		// When the numeric row at this timestamp had an ownership conflict,
+		// require positive sender ownership before reusing a local alias so
+		// a senderless Desktop row is never overwritten.
+		hasPositiveSender := aliased.SenderIdentityID != nil && strings.TrimSpace(*aliased.SenderIdentityID) != ""
+		if !displacedNumeric || hasPositiveSender {
+			owned, derr := w.signalRowOwnedBySender(aliased.SenderIdentityID, sender)
+			if derr != nil {
+				return "", nil, derr
+			}
+			if owned {
+				return alias, &aliased, nil
+			}
 		}
 		displacedNumeric = true
 	} else if !errors.Is(aerr, sqlite.ErrNotFound) {

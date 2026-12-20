@@ -1194,6 +1194,9 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 		if !m.IsFromMe || normalizeLegacyPlatform(m.Platform) != "signal" {
 			continue
 		}
+		if strings.HasPrefix(strings.TrimSpace(deriveRemoteMessageID(m)), "received:") {
+			continue
+		}
 		sender := strings.ToLower(strings.TrimSpace(m.SenderNumber))
 		if sender == "" {
 			continue
@@ -1221,6 +1224,16 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 				fallbackSendersByTS[tsStr] = map[string]struct{}{}
 			}
 			fallbackSendersByTS[tsStr][sender] = struct{}{}
+		}
+	}
+
+	// Only composite fallbacks arising from a genuine multi-account collision
+	// establish global active ownership; same-account cross-chat fallbacks do not.
+	for tsStr, senders := range sendersByTS {
+		if len(senders) < 2 {
+			continue
+		}
+		for sender := range fallbackSendersByTS[tsStr] {
 			establishedFallbackOwners[sender] = struct{}{}
 		}
 	}

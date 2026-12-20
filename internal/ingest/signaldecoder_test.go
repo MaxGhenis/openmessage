@@ -941,6 +941,57 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if currentLocalAfter.Body != "currentMe desktop local row" || currentLocalAfter.SenderIdentityID == nil || *currentLocalAfter.SenderIdentityID != selfIdentityID {
 		t.Fatalf("currentMe local row was overwritten by reverse-alias replay: %+v", currentLocalAfter)
 	}
+
+	// Even when the local alias row is completely senderless (SenderIdentityID==nil),
+	// a conflict on the numeric row at the same timestamp must block adopting the
+	// senderless local alias on replay or inbound reaction.
+	const senderlessTS = int64(1_700_000_009_000)
+	senderlessAlias := v2keys.SignalLocalAlias(remoteConversationID, senderlessTS)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-old-aci-numeric-2",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000009000",
+			SenderIdentityID: &oldACISender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "oldMe ACI numeric row 2",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     senderlessTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(old ACI numeric 2): %v", err)
+	}
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "migrated-senderless-local",
+			ConversationID:  conversationID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: senderlessAlias,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "senderless desktop local row",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    senderlessTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(senderless local): %v", err)
+	}
+	senderlessOldSync := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+15559990000","timestamp":1700000009000,"syncMessage":{"sentMessage":{"timestamp":1700000009000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"oldMe phone replay 2"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, senderlessOldSync, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(senderless collision sync): %v", err)
+	}
+	wantSenderlessFallback := "1700000009000:" + v2keys.SignalIncomingSourceID(remoteConversationID, "+15559990000", senderlessTS)
+	waitSignalCondition(t, "Signal replay avoids senderless local alias on numeric conflict", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, wantSenderlessFallback)
+		return err == nil && msg.Body == "oldMe phone replay 2"
+	})
+	senderlessAfter, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, senderlessAlias)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(senderless local): %v", err)
+	}
+	if senderlessAfter.Body != "senderless desktop local row" {
+		t.Fatalf("senderless local row was overwritten: %+v", senderlessAfter)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

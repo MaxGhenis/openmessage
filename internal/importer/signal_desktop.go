@@ -299,6 +299,22 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
 			}
+			if existing == nil {
+				rawAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
+				resolvedAddr := strings.TrimSpace(signalDesktopResolveIdentity(rawAddr, byServiceID, byE164).Address)
+				if fallbackAddr := firstNonEmpty(resolvedAddr, rawAddr); fallbackAddr != "" {
+					fbID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10) + ":" + v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
+					if fb, _ := store.GetMessageByID(fbID); fb != nil &&
+						fb.ConversationID == msg.ConversationID &&
+						fb.SourcePlatform == "signal" &&
+						fb.IsFromMe &&
+						signalDesktopSameAccount(fb.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+						existing = fb
+						msg.MessageID = fb.MessageID
+						msg.SourceID = fb.SourceID
+					}
+				}
+			}
 		}
 		// Outgoing Desktop IDs hash (conversationID, "me", timestamp) without the
 		// account, so a previous Signal account's outgoing row can occupy the same

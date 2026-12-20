@@ -615,7 +615,8 @@ func TestMirrorReplyTargetGoogleUnquotableWhitespaceSourceID(t *testing.T) {
 }
 
 func TestMirrorReplyTargetAcceptsSignalOutgoingCollisionFallback(t *testing.T) {
-	legacy, v2 := openMirrorStores(t)
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
 	convID := "signal:+15551234567"
 	if err := legacy.UpsertConversation(&db.Conversation{
 		ConversationID: convID, Name: "Taylor", SourcePlatform: "signal",

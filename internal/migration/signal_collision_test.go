@@ -244,6 +244,33 @@ func TestMigratedSignalNumericAndLocalCollisionPreservesDisplacedSender(t *testi
 					SourcePlatform: "signal",
 					SourceID:       "1700000015000",
 				},
+				// Same-account cross-chat fallback from oldMe must NOT establish
+				// global ownership for oldMe over newer active account messages.
+				{
+					MessageID:      "signal:1700000001000:" + v2keys.SignalIncomingSourceID(thread, oldMe, ts-4000),
+					ConversationID: thread,
+					SenderName:     "Old Me",
+					SenderNumber:   oldMe,
+					Body:           "oldMe same-account cross-chat fallback",
+					TimestampMS:    ts - 4000,
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "1700000001000:" + v2keys.SignalIncomingSourceID(thread, oldMe, ts-4000),
+				},
+				// Delayed received-only row from oldMe must NOT outrank me's genuine send.
+				{
+					MessageID:      "signal:received:sent:" + v2keys.SignalIncomingSourceID(thread, oldMe, ts+500_000),
+					ConversationID: thread,
+					SenderName:     "Old Me",
+					SenderNumber:   oldMe,
+					Body:           "oldMe delayed received-only row",
+					TimestampMS:    ts + 500_000,
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "received:sent:" + v2keys.SignalIncomingSourceID(thread, oldMe, ts+500_000),
+				},
 			} {
 				mustNoError(t, legacy.UpsertMessage(&msg))
 			}

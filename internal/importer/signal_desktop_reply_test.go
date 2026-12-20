@@ -292,6 +292,60 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				if err != nil || gotRec == nil || gotRec.SourceID != "received:sent:"+recHash || gotRec.Body != "current received-only outgoing" {
 					t.Fatalf("received-only outgoing fallback = %+v, %v", gotRec, err)
 				}
+
+				// Desktop rescan must resolve an existing live composite fallback
+				// (whose numeric slot is held by oldMe) BEFORE duplicate prediction
+				// so an initially unlinked live reply gets its ReplyToID repaired.
+				const liveReplyTS = sent + 60_000
+				liveReplyHash := v2keys.SignalIncomingSourceID(thread, me, liveReplyTS)
+				liveReplySource := fmt.Sprintf("%d:%s", liveReplyTS, liveReplyHash)
+				liveReplyID := "signal:" + liveReplySource
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      fmt.Sprintf("signal:%d", liveReplyTS),
+					ConversationID: thread,
+					Body:           "oldMe numeric at liveReplyTS",
+					TimestampMS:    liveReplyTS,
+					SenderNumber:   oldMe,
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       fmt.Sprintf("%d", liveReplyTS),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.UpsertArchivedMessage(&db.Message{
+					MessageID:      liveReplyID,
+					ConversationID: thread,
+					Body:           "my live fallback reply",
+					TimestampMS:    liveReplyTS,
+					SenderNumber:   me,
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       liveReplySource,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				rescanDir := stubSignalDesktopExport(t, signalDesktopExport{
+					Conversations: []signalDesktopConversationRow{
+						{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: liveReplyTS},
+						{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+					},
+					Messages: []signalDesktopMessageRow{{
+						ID:             "live-fallback-reply",
+						ConversationID: "peer",
+						Type:           "outgoing",
+						Body:           "my live fallback reply",
+						SentAt:         liveReplyTS,
+						QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+					}},
+				})
+				rescanResult, err := (&SignalDesktop{SupportDir: rescanDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(rescanResult.Errors) != 0 {
+					t.Fatalf("ImportFromDB(fallback rescan) = %+v, %v", rescanResult, err)
+				}
+				repairedLive, err := store.GetMessageByID(liveReplyID)
+				if err != nil || repairedLive == nil || repairedLive.ReplyToID != wantFallbackID {
+					t.Fatalf("live composite fallback after Desktop rescan = %+v, %v; want ReplyToID=%q", repairedLive, err, wantFallbackID)
+				}
 			}
 		})
 	}
