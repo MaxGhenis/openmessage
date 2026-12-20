@@ -2254,6 +2254,19 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 	})
 	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_window_expired")
 
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			AuthorID: "+15559990000",
+			Outgoing: true,
+			SentAt:   signalAdapterTestEpoch.Add(-10 * time.Minute),
+		},
+		Body: "wrong account",
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_target_not_owned")
+
 	poller.textErr = signallive.ErrReplyTargetNotFound
 	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
 		AccountID:    "signal-primary",

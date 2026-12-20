@@ -391,13 +391,21 @@ type storedReaction struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
+type signalNearbyReactionKey struct {
+	conversationID  string
+	targetTimestamp int64
+	targetAuthor    string
+	actorID         string
+}
+
 type Bridge struct {
-	mu         sync.RWMutex
-	recoveryMu sync.Mutex
-	walMu      sync.Mutex
-	walMemory  []signalReceiveRecoveryRecord
-	daemonMu   sync.RWMutex
-	daemon     SignalDaemon
+	mu              sync.RWMutex
+	recoveryMu      sync.Mutex
+	walMu           sync.Mutex
+	walMemory       []signalReceiveRecoveryRecord
+	daemonMu        sync.RWMutex
+	daemon          SignalDaemon
+	nearbyReactions map[signalNearbyReactionKey]string
 
 	attachmentSemOnce sync.Once
 	attachmentSem     chan struct{}
@@ -3335,6 +3343,10 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		return errSignalEditTargetNotFound
 	}
 	updated := *targetMessage
+	// Leave Reactions empty on edit upserts so ON CONFLICT preserves the live
+	// reactions column inside the transaction rather than resurrecting a
+	// reaction removed concurrently between lookup and upsert.
+	updated.Reactions = ""
 	updated.Body = dataMessage.displayBody()
 	updated.Edited = true
 	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
@@ -3485,11 +3497,88 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message, copyRepl
 	}
 }
 
+func (b *Bridge) rememberNearbyReaction(key signalNearbyReactionKey, messageID string) {
+	if b == nil || messageID == "" || key.targetTimestamp == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nearbyReactions == nil || len(b.nearbyReactions) >= 1024 {
+		b.nearbyReactions = make(map[signalNearbyReactionKey]string)
+	}
+	b.nearbyReactions[key] = messageID
+}
+
+func (b *Bridge) takeNearbyReaction(key signalNearbyReactionKey) string {
+	if b == nil || key.targetTimestamp == 0 {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	id := b.nearbyReactions[key]
+	delete(b.nearbyReactions, key)
+	return id
+}
+
+func (b *Bridge) forgetNearbyReaction(key signalNearbyReactionKey) {
+	if b == nil || key.targetTimestamp == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.nearbyReactions, key)
+}
+
 func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string, serverReceivedTS int64) error {
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
 	}
-	targetMessage, err := b.findReactionTarget(conversationID, reaction, account)
+	targetTimestamp := signalReactionTargetTimestamp(reaction)
+	if targetTimestamp == 0 {
+		return nil
+	}
+	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
+	nearbyKey := signalNearbyReactionKey{
+		conversationID:  conversationID,
+		targetTimestamp: targetTimestamp,
+		targetAuthor:    strings.ToLower(normalizeSignalAddress(targetAuthor)),
+		actorID:         strings.ToLower(strings.TrimSpace(actorID)),
+	}
+
+	action := ""
+	if reaction.IsRemove {
+		action = "remove"
+	}
+	applyUpdate := func(messageID string) (bool, error) {
+		return b.store.UpdateMessageReactionsWithServerTS(messageID, serverReceivedTS, func(stored string) (string, bool, error) {
+			if reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" &&
+				!storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
+				return stored, false, nil
+			}
+			return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+		})
+	}
+
+	// If an earlier reaction add landed on a guessed nearby message, direct its
+	// removal back to that exact recorded message even if a closer row (such as
+	// an outbox sync transcript) arrived in the meantime. Consuming the entry
+	// ensures duplicate removals never cascade to unrelated nearby messages.
+	if reaction.IsRemove {
+		if recordedID := b.takeNearbyReaction(nearbyKey); recordedID != "" {
+			changed, err := applyUpdate(recordedID)
+			if err != nil {
+				return err
+			}
+			if changed {
+				if b.callbacks.OnMessagesChange != nil {
+					b.callbacks.OnMessagesChange(conversationID)
+				}
+				return nil
+			}
+		}
+	}
+
+	targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor, account, false)
 	if err != nil {
 		return err
 	}
@@ -3497,32 +3586,15 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		return nil
 	}
 
-	action := ""
-	if reaction.IsRemove {
-		action = "remove"
-	}
-	changed, err := b.store.UpdateMessageReactionsWithServerTS(targetMessage.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
-		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-	})
+	changed, err := applyUpdate(targetMessage.MessageID)
 	if err != nil {
 		return err
 	}
-	if !changed && reaction.IsRemove {
-		if fallback, ferr := b.findReactionRemovalFallback(conversationID, reaction, actorID, account, targetMessage.MessageID); ferr != nil {
-			return ferr
-		} else if fallback != nil {
-			changed, err = b.store.UpdateMessageReactionsWithServerTS(fallback.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
-				if !storedReactionsContainActorEmoji(stored, actorID, reaction.Emoji) {
-					return stored, false, nil
-				}
-				return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
-			})
-			if err != nil {
-				return err
-			}
-			if changed {
-				targetMessage = fallback
-			}
+	if !reaction.IsRemove {
+		if match == signalTargetNearby {
+			b.rememberNearbyReaction(nearbyKey, targetMessage.MessageID)
+		} else {
+			b.forgetNearbyReaction(nearbyKey)
 		}
 	}
 	if !changed {
@@ -3532,42 +3604,6 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		b.callbacks.OnMessagesChange(targetMessage.ConversationID)
 	}
 	return nil
-}
-
-// findReactionRemovalFallback locates the nearest same-author message in the
-// reaction timestamp window that actually holds actorID's reaction when a
-// removal's primary target shifted (for example after an outbox row's sync
-// transcript arrived closer to targetTimestamp than the earlier fallback row).
-func (b *Bridge) findReactionRemovalFallback(conversationID string, reaction *signalReaction, actorID, account, skipMessageID string) (*db.Message, error) {
-	targetTimestamp := signalReactionTargetTimestamp(reaction)
-	if b == nil || b.store == nil || reaction == nil || targetTimestamp == 0 {
-		return nil, nil
-	}
-	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
-	windowMS := int64(reactionMatchWindow / time.Millisecond)
-	messages, err := b.store.GetMessagesByConversationBetween(conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS, 50)
-	if err != nil {
-		return nil, err
-	}
-	var best *db.Message
-	bestDelta := int64(-1)
-	for _, m := range messages {
-		if m == nil || m.MessageID == skipMessageID {
-			continue
-		}
-		if targetAuthor != "" && !addressesMatch(normalizeSignalAddress(m.SenderNumber), targetAuthor) {
-			continue
-		}
-		if !storedReactionsContainActorEmoji(m.Reactions, actorID, reaction.Emoji) {
-			continue
-		}
-		delta := absInt64(m.TimestampMS - targetTimestamp)
-		if best == nil || delta < bestDelta || (delta == bestDelta && m.MessageID < best.MessageID) {
-			best = m
-			bestDelta = delta
-		}
-	}
-	return best, nil
 }
 
 func storedReactionsContainActorEmoji(existingJSON, actorID, emoji string) bool {
@@ -3700,7 +3736,7 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if useEditTimes {
 		filtered := make([]*db.Message, 0, len(messages))
 		for _, m := range messages {
-			if !signalMessageSentAtConflicts(m, targetTimestamp) {
+			if !signalMessageHasDriftedSendTimestamp(m) {
 				filtered = append(filtered, m)
 			}
 		}
@@ -3711,9 +3747,26 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp, nil), signalTargetNearby, nil
 }
 
+// signalAuthoritativeSendTimestamp extracts the authoritative send timestamp
+// embedded in a numeric ("signal:<T>") or composite ("signal:<T>:<40-hex>")
+// Signal message ID.
+func signalAuthoritativeSendTimestamp(messageID string) (int64, bool) {
+	raw, ok := strings.CutPrefix(strings.TrimSpace(messageID), "signal:")
+	if !ok || raw == "" {
+		return 0, false
+	}
+	if ts, ok := signalTimestampID(raw); ok {
+		return ts, true
+	}
+	if ts, _, ok := signalFallbackTimestamp(raw); ok {
+		return ts, true
+	}
+	return 0, false
+}
+
 // signalMessageSentAtConflicts reports whether m cannot have been sent at
-// targetTimestamp: either it only records a received timestamp, or its numeric
-// "signal:<T>" send ID names a different timestamp.
+// targetTimestamp: either it only records a received timestamp, or its
+// authoritative numeric/composite send ID names a different timestamp.
 func signalMessageSentAtConflicts(m *db.Message, targetTimestamp int64) bool {
 	if m == nil {
 		return true
@@ -3721,10 +3774,25 @@ func signalMessageSentAtConflicts(m *db.Message, targetTimestamp int64) bool {
 	if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
 		return true
 	}
-	if raw, ok := strings.CutPrefix(strings.TrimSpace(m.MessageID), "signal:"); ok && raw != "" {
-		if ts, err := strconv.ParseInt(raw, 10, 64); err == nil && ts > 0 && ts != targetTimestamp {
-			return true
-		}
+	if ts, ok := signalAuthoritativeSendTimestamp(m.MessageID); ok && ts != targetTimestamp {
+		return true
+	}
+	return false
+}
+
+// signalMessageHasDriftedSendTimestamp reports whether m is either received-only
+// or carries an authoritative send ID whose timestamp disagrees with its stored
+// confirmation TimestampMS (indicating a confirmation-time collision that must
+// not win nearby edit fallback at the drifted confirmation timestamp).
+func signalMessageHasDriftedSendTimestamp(m *db.Message) bool {
+	if m == nil {
+		return true
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+		return true
+	}
+	if ts, ok := signalAuthoritativeSendTimestamp(m.MessageID); ok && m.TimestampMS > 0 && ts != m.TimestampMS {
+		return true
 	}
 	return false
 }
@@ -4533,6 +4601,29 @@ func (b *Bridge) signalMessageOwnedByAccount(m *db.Message, account string) bool
 		return true
 	}
 	return addressesMatch(b.resolveContactAddress(sender), b.resolveContactAddress(account))
+}
+
+// OwnsAccountAddress reports whether addr matches the connected Signal account
+// or any of its cached aliases (e.g. ACI <-> E.164).
+func (b *Bridge) OwnsAccountAddress(addr string) bool {
+	if b == nil {
+		return false
+	}
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	account := strings.TrimSpace(b.Status().Account)
+	if account == "" {
+		return false
+	}
+	resolved := firstNonEmpty(b.resolveContactAddressAtCapture(addr), normalizeSignalAddress(addr))
+	for _, alias := range b.accountAliases(account) {
+		if addressesMatch(addr, alias) || (resolved != "" && addressesMatch(resolved, alias)) {
+			return true
+		}
+	}
+	return false
 }
 
 // signalMessageOwnedByAccountAtCapture checks account ownership using only

@@ -260,7 +260,20 @@ func TestDedupeSignalMessagesPreservesDiscardedDuplicateReplyLink(t *testing.T) 
 		{
 			MessageID: "signal:1700000005000", ConversationID: thread, SenderNumber: "+15551230000",
 			Body: "longer surviving numeric copy", TimestampMS: 1700000005000, IsFromMe: true,
+			ReplyToID:      "signal:deleted-dangling-parent",
 			SourcePlatform: "signal", SourceID: "1700000005000",
+		},
+		// Drifted composite fallback (sent at 1700000001000, confirmed at 1700000008000)
+		// must survive alongside a longer genuine send at 1700000008000.
+		{
+			MessageID: "signal:1700000001000:abcd1234abcd1234abcd1234abcd1234abcd1234", ConversationID: thread, SenderNumber: "+15551230000",
+			Body: "short drifted composite", TimestampMS: 1700000008000, IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000001000:abcd1234abcd1234abcd1234abcd1234abcd1234",
+		},
+		{
+			MessageID: "signal:1700000008000", ConversationID: thread, SenderNumber: "+15551230000",
+			Body: "longer genuine send at 8000", TimestampMS: 1700000008000, IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000008000",
 		},
 	} {
 		if err := store.UpsertMessage(m); err != nil {
@@ -285,5 +298,11 @@ func TestDedupeSignalMessagesPreservesDiscardedDuplicateReplyLink(t *testing.T) 
 	}
 	if gone, err := store.GetMessageByID("signal:local:short"); err != nil || gone != nil {
 		t.Fatalf("discarded copy still present: %+v, %v", gone, err)
+	}
+	if comp, err := store.GetMessageByID("signal:1700000001000:abcd1234abcd1234abcd1234abcd1234abcd1234"); err != nil || comp == nil {
+		t.Fatalf("drifted composite fallback was wrongly deduped: %+v, %v", comp, err)
+	}
+	if gen8, err := store.GetMessageByID("signal:1700000008000"); err != nil || gen8 == nil {
+		t.Fatalf("genuine send at 8000 missing: %+v, %v", gen8, err)
 	}
 }

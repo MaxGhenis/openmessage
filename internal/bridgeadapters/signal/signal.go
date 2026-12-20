@@ -282,6 +282,23 @@ func (a *Adapter) EditMessage(
 			Cause:       signallive.ErrEditNotEditable,
 		}
 	}
+	if targetAuthor := strings.TrimSpace(req.Target.AuthorID); targetAuthor != "" {
+		owned := signallive.AddressesMatch(targetAuthor, status.Account)
+		if !owned {
+			if checker, ok := a.poller.(interface{ OwnsAccountAddress(string) bool }); ok {
+				owned = checker.OwnsAccountAddress(targetAuthor)
+			}
+		}
+		if !owned {
+			return bridge.SendResult{}, bridge.OpError{
+				Class:       bridge.FailureUnsupported,
+				Operation:   "edit_message",
+				Fingerprint: "signal_edit_target_not_owned",
+				Dispatch:    bridge.DispatchNotCalled,
+				Cause:       signallive.ErrEditNotEditable,
+			}
+		}
+	}
 	now := time.Now
 	if a.now != nil {
 		now = a.now

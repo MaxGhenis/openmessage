@@ -572,4 +572,48 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if idB.IsSelf {
 		t.Fatalf("displaced B identity = %+v, want IsSelf=false", idB)
 	}
+
+	// Reciprocal phone<->ACI alias evidence in one migration (one fallback hashed
+	// under ACI with E.164 sender, another hashed under E.164 with ACI sender)
+	// must collapse into a single equivalence class without displacing either.
+	const (
+		recipT1 = int64(1700000080000)
+		recipT2 = int64(1700000085000)
+	)
+	root4 := t.TempDir()
+	legacyPath4 := filepath.Join(root4, "messages.db")
+	legacy4, err := legacydb.New(legacyPath4)
+	mustNoError(t, err)
+	for _, c := range []*legacydb.Conversation{
+		{ConversationID: thread, Name: "Taylor", SourcePlatform: "signal", LastMessageTS: recipT2, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`},
+		{ConversationID: chat2, Name: "Other", SourcePlatform: "signal", LastMessageTS: recipT2, Participants: `[{"name":"Other","number":"` + other + `"}]`},
+	} {
+		mustNoError(t, legacy4.UpsertConversation(c))
+	}
+	fbACIHashPhoneSender := "1700000080000:" + v2keys.SignalIncomingSourceID(chat2, meACI, recipT1)
+	fbPhoneHashACISender := "1700000085000:" + v2keys.SignalIncomingSourceID(chat2, me, recipT2)
+	for _, msg := range []legacydb.Message{
+		{MessageID: "signal:1700000080000", ConversationID: thread, SenderName: "Me", SenderNumber: meACI, Body: "T1 ACI num", TimestampMS: recipT1, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000080000"},
+		{MessageID: "signal:" + fbACIHashPhoneSender, ConversationID: chat2, SenderName: "Me", SenderNumber: me, Body: "T1 phone sender ACI hash", TimestampMS: recipT1, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fbACIHashPhoneSender},
+		{MessageID: "signal:1700000085000", ConversationID: thread, SenderName: "Me", SenderNumber: me, Body: "T2 phone num", TimestampMS: recipT2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000085000"},
+		{MessageID: "signal:" + fbPhoneHashACISender, ConversationID: chat2, SenderName: "Me", SenderNumber: meACI, Body: "T2 ACI sender phone hash", TimestampMS: recipT2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fbPhoneHashACISender},
+	} {
+		mustNoError(t, legacy4.UpsertMessage(&msg))
+	}
+	mustNoError(t, legacy4.Close())
+
+	staged4 := filepath.Join(root4, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath4, TempStorePath: staged4,
+		TempBlobPath: filepath.Join(root4, "blobs.tmp"),
+		TargetPath:   filepath.Join(root4, "canonical"), TargetStorePath: filepath.Join(root4, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target4 := openReadOnlyTestDB(t, staged4)
+	var nonSelfCount int
+	mustNoError(t, target4.QueryRow(`SELECT COUNT(*) FROM identities WHERE is_self = 0 AND canonical_value IN (?, ?)`, me, meACI).Scan(&nonSelfCount))
+	if nonSelfCount != 0 {
+		t.Fatalf("reciprocal alias migration marked %d self aliases as non-self, want 0", nonSelfCount)
+	}
 }

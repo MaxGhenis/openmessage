@@ -1477,4 +1477,70 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("identical-body photo genuine send and incoming received-only collision survive rescans", func(t *testing.T) {
+		const tReply = ts + 5_000
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		// Pass 1: import genuine outgoing photo + reply to it.
+		support1 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tReply},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "gen-photo", ConversationID: "peer", Type: "outgoing", Body: "[Photo]", SentAt: ts, ReceivedAt: ts},
+				{ID: "reply-photo", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "nice photo", SentAt: tReply, ReceivedAt: tReply,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q,"text":"[Photo]"}`, ts, me)},
+			},
+		})
+		res1, err := (&SignalDesktop{SupportDir: support1, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res1.Errors) != 0 {
+			t.Fatalf("pass 1 ImportFromDB = %+v, %v", res1, err)
+		}
+		genID, _ := signalDesktopMessageIDs(thread, me, ts, "", true)
+		replyID, _ := signalDesktopMessageIDs(thread, taylor, tReply, "", false)
+
+		// Pass 2: rescan where received-only identical-body "[Photo]" appears
+		// BEFORE the genuine photo (and without the reply in the batch), plus
+		// an incoming genuine + incoming received-only collision at the same time.
+		const tIn = ts + 20_000
+		support2 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tIn},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "rec-photo", ConversationID: "peer", Type: "outgoing", Body: "[Photo]", SentAt: 0, ReceivedAt: ts},
+				{ID: "gen-photo", ConversationID: "peer", Type: "outgoing", Body: "[Photo]", SentAt: ts, ReceivedAt: ts},
+				{ID: "in-rec", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "incoming rec", SentAt: 0, ReceivedAt: tIn},
+				{ID: "in-gen", ConversationID: "peer", Type: "incoming", Source: taylor, Body: "incoming gen", SentAt: tIn, ReceivedAt: tIn},
+			},
+		})
+		res2, err := (&SignalDesktop{SupportDir: support2, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res2.Errors) != 0 {
+			t.Fatalf("pass 2 ImportFromDB = %+v, %v", res2, err)
+		}
+		genAfter, err := store.GetMessageByID(genID)
+		if err != nil || genAfter == nil || strings.HasPrefix(genAfter.SourceID, "received:") {
+			t.Fatalf("genuine photo after reversed rescan = %+v, %v; want non-received", genAfter, err)
+		}
+		replyAfter, err := store.GetMessageByID(replyID)
+		if err != nil || replyAfter == nil || replyAfter.ReplyToID != genID {
+			t.Fatalf("reply to genuine photo lost link: %+v, %v; want %q", replyAfter, err, genID)
+		}
+		inGenID, _ := signalDesktopMessageIDs(thread, taylor, tIn, "", false)
+		inGen, err := store.GetMessageByID(inGenID)
+		if err != nil || inGen == nil || inGen.Body != "incoming gen" || strings.HasPrefix(inGen.SourceID, "received:") {
+			t.Fatalf("incoming genuine row = %+v, %v", inGen, err)
+		}
+		inRec, err := store.GetMessageByID("signal:" + v2keys.SignalReceivedSourceID(thread, taylor, tIn))
+		if err != nil || inRec == nil || inRec.Body != "incoming rec" || !strings.HasPrefix(inRec.SourceID, "received:") {
+			t.Fatalf("incoming received-only row = %+v, %v", inRec, err)
+		}
+	})
 }

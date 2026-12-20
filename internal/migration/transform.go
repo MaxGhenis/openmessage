@@ -1198,7 +1198,48 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 			rawSenders[strings.ToLower(raw)] = raw
 		}
 	}
-	aliasToCanon := map[string]string{}
+	// Collapse verified same-account aliases into equivalence classes using
+	// union-find with a deterministic representative (preferring E.164 over
+	// UUID/ACI, then lexicographically smaller) so reciprocal phone<->ACI
+	// evidence never cycles or splits one account into competing owners.
+	ufParent := map[string]string{}
+	var ufFind func(string) string
+	ufFind = func(x string) string {
+		x = strings.ToLower(strings.TrimSpace(x))
+		p, ok := ufParent[x]
+		if !ok || p == x {
+			return x
+		}
+		root := ufFind(p)
+		ufParent[x] = root
+		return root
+	}
+	preferAliasRep := func(a, b string) string {
+		aPhone := strings.HasPrefix(a, "+")
+		bPhone := strings.HasPrefix(b, "+")
+		if aPhone != bPhone {
+			if aPhone {
+				return a
+			}
+			return b
+		}
+		if a <= b {
+			return a
+		}
+		return b
+	}
+	ufUnion := func(a, b string) {
+		ra, rb := ufFind(a), ufFind(b)
+		if ra == "" || rb == "" || ra == rb {
+			return
+		}
+		rep := preferAliasRep(ra, rb)
+		if rep == ra {
+			ufParent[rb] = ra
+		} else {
+			ufParent[ra] = rb
+		}
+	}
 	for _, m := range messages {
 		tsStr, isFallback, ok := signalOutgoingCollisionTimestamp(m)
 		if !ok || !isFallback {
@@ -1218,21 +1259,12 @@ func signalCollisionOwnership(messages []legacyMessage) (map[string]struct{}, ma
 				continue
 			}
 			if v2keys.SignalIncomingSourceID(m.ConversationID, candidateRaw, parsedTS) == suffix {
-				aliasToCanon[sender] = candidateLower
-				break
+				ufUnion(sender, candidateLower)
 			}
 		}
 	}
 	canonicalSender := func(s string) string {
-		cur := strings.ToLower(strings.TrimSpace(s))
-		for hops := 0; hops < 4; hops++ {
-			next, ok := aliasToCanon[cur]
-			if !ok || next == cur {
-				break
-			}
-			cur = next
-		}
-		return cur
+		return ufFind(s)
 	}
 
 	maxTSBySender := map[string]int64{}

@@ -7,14 +7,19 @@ import (
 
 // signalDuplicateEligible selects Signal rows eligible for sent-time
 // deduplication: rows with a positive timestamp, not marked "received:", and
-// not carrying an authoritative numeric send ID ("signal:<T1>") that disagrees
-// with the stored confirmation timestamp_ms (which identifies a distinct send
-// confirmed at another time, not a duplicate of a message sent then).
+// not carrying an authoritative numeric ("signal:<T1>") or composite
+// ("signal:<T1>:<hash>") send ID whose send timestamp disagrees with the stored
+// confirmation timestamp_ms (which identifies a distinct send confirmed at
+// another time, not a duplicate of a message sent then).
 const signalDuplicateEligible = `source_platform = 'signal'
 	AND timestamp_ms > 0
 	AND trim(source_id) NOT LIKE 'received:%'
 	AND (NOT (message_id GLOB 'signal:[0-9]*' AND substr(message_id, 8) NOT GLOB '*[^0-9]*')
-		OR message_id = 'signal:' || timestamp_ms)`
+		OR message_id = 'signal:' || timestamp_ms)
+	AND (NOT (message_id GLOB 'signal:[0-9]*:*'
+			AND length(substr(message_id, 8, instr(substr(message_id, 8), ':') - 1)) > 0
+			AND substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
+		OR substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) = CAST(timestamp_ms AS TEXT))`
 
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then most reactions, then
@@ -37,12 +42,19 @@ func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int
 	if !ok || raw == "" {
 		return false
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < '0' || raw[i] > '9' {
+	tsPart := raw
+	if before, after, hasSep := strings.Cut(raw, ":"); hasSep {
+		if before == "" || after == "" {
+			return false
+		}
+		tsPart = before
+	}
+	for i := 0; i < len(tsPart); i++ {
+		if tsPart[i] < '0' || tsPart[i] > '9' {
 			return false
 		}
 	}
-	return raw != strconv.FormatInt(timestampMS, 10)
+	return tsPart != strconv.FormatInt(timestampMS, 10)
 }
 
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
@@ -86,6 +98,10 @@ func (s *Store) dedupeSignalMessages() error {
 			AND trim(messages.source_id) NOT LIKE 'received:%'
 			AND (NOT (messages.message_id GLOB 'signal:[0-9]*' AND substr(messages.message_id, 8) NOT GLOB '*[^0-9]*')
 				OR messages.message_id = 'signal:' || messages.timestamp_ms)
+			AND (NOT (messages.message_id GLOB 'signal:[0-9]*:*'
+					AND length(substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1)) > 0
+					AND substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
+				OR substr(messages.message_id, 8, instr(substr(messages.message_id, 8), ':') - 1) = CAST(messages.timestamp_ms AS TEXT))
 			AND messages.media_id = ''
 			AND messages.conversation_id = attachment.conversation_id
 			AND messages.sender_number = attachment.sender_number
@@ -105,8 +121,16 @@ func (s *Store) dedupeSignalMessages() error {
 			AND trim(copy.kept_source_id) NOT LIKE 'received:%'
 			AND (NOT (copy.message_id GLOB 'signal:[0-9]*' AND substr(copy.message_id, 8) NOT GLOB '*[^0-9]*')
 				OR copy.message_id = 'signal:' || copy.timestamp_ms)
+			AND (NOT (copy.message_id GLOB 'signal:[0-9]*:*'
+					AND length(substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1)) > 0
+					AND substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
+				OR substr(copy.message_id, 8, instr(substr(copy.message_id, 8), ':') - 1) = CAST(copy.timestamp_ms AS TEXT))
 			AND (NOT (copy.kept_id GLOB 'signal:[0-9]*' AND substr(copy.kept_id, 8) NOT GLOB '*[^0-9]*')
-				OR copy.kept_id = 'signal:' || copy.timestamp_ms)`); err != nil {
+				OR copy.kept_id = 'signal:' || copy.timestamp_ms)
+			AND (NOT (copy.kept_id GLOB 'signal:[0-9]*:*'
+					AND length(substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1)) > 0
+					AND substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')
+				OR substr(copy.kept_id, 8, instr(substr(copy.kept_id, 8), ':') - 1) = CAST(copy.timestamp_ms AS TEXT))`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`
@@ -141,7 +165,19 @@ func (s *Store) dedupeSignalMessages() error {
 		UPDATE messages SET reply_to_id = parent_link.reply_to_id
 		FROM parent_link
 		WHERE messages.message_id = parent_link.kept_id
-			AND messages.reply_to_id = ''`); err != nil {
+			AND (
+				messages.reply_to_id = ''
+				OR NOT EXISTS (
+					SELECT 1 FROM messages AS cur
+					WHERE cur.message_id = messages.reply_to_id
+						AND cur.message_id != messages.message_id
+						AND cur.source_platform = 'signal'
+						AND cur.conversation_id = messages.conversation_id
+						AND trim(cur.source_id) NOT LIKE 'received:%'
+						AND cur.message_id NOT LIKE 'signal:missing-edit:%'
+						AND cur.message_id NOT IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)
+				)
+			)`); err != nil {
 		return err
 	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {

@@ -892,6 +892,11 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}); err != nil {
 		t.Fatalf("UpsertIdentity(self): %v", err)
 	}
+	storedSelfIdentity, err := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), "+15551230000")
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(self): %v", err)
+	}
+	selfIdentityID = storedSelfIdentity.IdentityID
 	oldACISender := oldACIIdentityID
 	currentSelfSender := selfIdentityID
 	reverseAlias := v2keys.SignalLocalAlias(remoteConversationID, reverseTS)

@@ -79,6 +79,18 @@ func resolveReactionTargetForAliases(conversationID string, target ReactionTarge
 	author := normalizeSignalAddress(target.AuthorID)
 	var timestampMS int64
 	if target.Outgoing {
+		if author != "" {
+			matched := addressesMatch(author, account)
+			for _, alias := range aliases {
+				if matched {
+					break
+				}
+				matched = addressesMatch(author, alias)
+			}
+			if !matched {
+				return "", 0, errors.New("signal reaction target author does not belong to connected account")
+			}
+		}
 		author = normalizeSignalAddress(account)
 		if ts, ok := signalTimestampID(target.RemoteID); ok {
 			timestampMS = ts

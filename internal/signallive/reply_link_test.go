@@ -1102,18 +1102,43 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if fb, ok := b.findUniqueOwnedSignalFallback(thread, "", uncachedACITS); ok || fb != nil {
 		t.Fatalf("findUniqueOwnedSignalFallback with empty account = (%+v, %v), want (nil, false)", fb, ok)
 	}
-	const crowdedTS = chainStart + 120_000
+	// First verify a sole eligible fallback beyond 12 earlier-sorting rows still resolves.
+	const soleBeyondTS = chainStart + 118_000
 	for i := 0; i < 12; i++ {
 		if err := b.store.UpsertMessage(&db.Message{
-			MessageID: fmt.Sprintf("signal:000-filler-%02d", i), ConversationID: thread, SenderNumber: chainTaylor,
-			Body: "filler", TimestampMS: crowdedTS, Status: "received", SourcePlatform: "signal",
-			SourceID: fmt.Sprintf("000-filler-%02d", i),
+			MessageID: fmt.Sprintf("signal:000-sole-filler-%02d", i), ConversationID: thread, SenderNumber: chainTaylor,
+			Body: "filler", TimestampMS: soleBeyondTS, Status: "received", SourcePlatform: "signal",
+			SourceID: fmt.Sprintf("000-sole-filler-%02d", i),
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	fbA := "1700000120000:" + signalIncomingSourceID(thread, "aaaaaaaa-1111-2222-3333-444444444444", crowdedTS, "")
-	fbB := "1700000120000:" + signalIncomingSourceID(thread, "bbbbbbbb-1111-2222-3333-444444444444", crowdedTS, "")
+	soleSrc := "1700000118000:" + signalIncomingSourceID(thread, "cccccccc-1111-2222-3333-444444444444", soleBeyondTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: "signal:" + soleSrc, ConversationID: thread, SenderNumber: chainMe,
+		Body: "sole fallback beyond 10", TimestampMS: soleBeyondTS, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: soleSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fb, ok := b.findUniqueOwnedSignalFallback(thread, chainMe, soleBeyondTS); !ok || fb == nil || fb.MessageID != "signal:"+soleSrc {
+		t.Fatalf("sole fallback beyond 10 fillers = (%+v, %v), want %q", fb, ok, "signal:"+soleSrc)
+	}
+	// Next arrange one eligible fallback inside the first 10 rows (by message_id
+	// order) and a second eligible fallback past the 10-row cutoff, so a
+	// LIMIT-10 query would falsely report a unique match.
+	const crowdedTS = chainStart + 120_000
+	fbA := "1700000120000:000000000000000000000000000000000000000a"
+	fbB := "1700000120000:fffffffffffffffffffffffffffffffffffffffb"
+	for i := 0; i < 10; i++ {
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:1700000120000:55555555555555555555555555555555555555%02d", i), ConversationID: thread, SenderNumber: chainTaylor,
+			Body: "mid filler", TimestampMS: crowdedTS, Status: "received", SourcePlatform: "signal",
+			SourceID: fmt.Sprintf("1700000120000:55555555555555555555555555555555555555%02d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, src := range []string{fbA, fbB} {
 		if err := b.store.UpsertMessage(&db.Message{
 			MessageID: "signal:" + src, ConversationID: thread, SenderNumber: chainMe,
@@ -1124,7 +1149,57 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 		}
 	}
 	if fb, ok := b.findUniqueOwnedSignalFallback(thread, chainMe, crowdedTS); ok || fb != nil {
-		t.Fatalf("findUniqueOwnedSignalFallback with 2 eligible fallbacks after 12 fillers = (%+v, %v), want (nil, false)", fb, ok)
+		t.Fatalf("findUniqueOwnedSignalFallback with 1 before and 1 after 10-row cutoff = (%+v, %v), want (nil, false)", fb, ok)
+	}
+
+	// Drifted composite fallback (sent at T1, confirmed at T2) must not be
+	// overwritten by an edit targeting a missing message at T2.
+	const compT1 = chainStart + 130_000
+	const compT2 = compT1 + 4_000
+	compSrc := fmt.Sprintf("%d:%s", compT1, signalIncomingSourceID(thread, chainMe, compT1, ""))
+	compID := "signal:" + compSrc
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: compID, ConversationID: thread, SenderNumber: chainMe,
+		Body: "original composite send", TimestampMS: compT2, Status: "sent",
+		IsFromMe: true, SourcePlatform: "signal", SourceID: compSrc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: compT2 - chainStart + 60_000, target: compT2 - chainStart, body: "edit of missing T2", kind: "edit", mine: true}.receive(b)
+	if gotComp, err := b.store.GetMessageByID(compID); err != nil || gotComp == nil || gotComp.Body != "original composite send" || gotComp.Edited {
+		t.Fatalf("drifted composite fallback was overwritten by edit: %+v, %v", gotComp, err)
+	}
+
+	// Wrong-account ownership checks must reject outbound reactions and
+	// OwnsAccountAddress for another account's sender identity.
+	b.account = chainMe
+	if b.OwnsAccountAddress(oldMe) {
+		t.Fatalf("OwnsAccountAddress(%q) = true while connected as %q, want false", oldMe, chainMe)
+	}
+	if !b.OwnsAccountAddress(chainMe) {
+		t.Fatalf("OwnsAccountAddress(%q) = false while connected as %q, want true", chainMe, chainMe)
+	}
+	if _, _, err := resolveReactionTargetForAliases(thread, ReactionTarget{
+		RemoteID: fmt.Sprint(chainStart),
+		AuthorID: oldMe,
+		Outgoing: true,
+	}, chainMe, []string{chainMe}); err == nil {
+		t.Fatalf("resolveReactionTargetForAliases allowed wrong-account outgoing target %q under %q", oldMe, chainMe)
+	}
+
+	// Concurrent reaction removal before edit upsert must not be resurrected by
+	// applySignalEdit's pre-fetched message copy.
+	const reactEditTS = chainStart + 150_000
+	chainStep{at: reactEditTS - chainStart, body: "before react edit", mine: true}.receive(b)
+	chainStep{at: reactEditTS - chainStart + 2_000, target: reactEditTS - chainStart, body: "👍", kind: "react", mine: true}.receive(b)
+	if _, err := b.store.UpdateMessageReactions(fmt.Sprintf("signal:%d", reactEditTS), func(string) (string, bool, error) {
+		return "", true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: reactEditTS - chainStart + 10_000, target: reactEditTS - chainStart, body: "after react edit", kind: "edit", mine: true}.receive(b)
+	if gotRE, err := b.store.GetMessageByID(fmt.Sprintf("signal:%d", reactEditTS)); err != nil || gotRE == nil || gotRE.Body != "after react edit" || gotRE.Reactions != "" {
+		t.Fatalf("edit resurrected removed reaction: %+v, %v", gotRE, err)
 	}
 }
 

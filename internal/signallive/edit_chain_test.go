@@ -395,4 +395,24 @@ func TestSignalReactionToAnOutboxMessageComesOffWhereItWent(t *testing.T) {
 			}
 		})
 	}
+
+	// Duplicate reaction removal must not remove the same actor's reaction from
+	// another nearby message, and removing a different emoji must leave the
+	// stored reaction intact.
+	b3 := openChainBridge(t, t.TempDir())
+	chainStep{at: 0, body: "M1", mine: true}.receive(b3)
+	chainStep{at: 2 * s, body: "M2", mine: true}.receive(b3)
+	chainStep{at: 10 * s, target: 0, body: "👍", kind: "react", mine: true}.receive(b3)
+	chainStep{at: 11 * s, target: 2 * s, body: "👍", kind: "react", mine: true}.receive(b3)
+	// Removing a different emoji ("😂") on M1 must leave M1's "👍" intact.
+	chainStep{at: 12 * s, target: 0, body: "😂", kind: "react", mine: true, remove: true}.receive(b3)
+	if got, want := chainThread(t, b3), []string{"M1 👍1", "M2 👍1"}; !slices.Equal(got, want) {
+		t.Errorf("after wrong-emoji remove = %q, want %q", got, want)
+	}
+	// Removing "👍" from M1 twice must leave M2's "👍" intact.
+	chainStep{at: 13 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b3)
+	chainStep{at: 14 * s, target: 0, body: "👍", kind: "react", mine: true, remove: true}.receive(b3)
+	if got, want := chainThread(t, b3), []string{"M1", "M2 👍1"}; !slices.Equal(got, want) {
+		t.Errorf("after duplicate remove = %q, want %q", got, want)
+	}
 }
