@@ -1731,7 +1731,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 	if strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") {
 		return errors.New("signal reaction target timestamp is unavailable")
 	}
-	targetAuthor := b.resolveContactAddress(target.SenderNumber)
+	targetAuthor := b.resolveUnambiguousContactAddress(target.SenderNumber)
 	targetTimestamp := target.TimestampMS
 	if ts, _, ok := legacySignalOutgoingTimestamp(target); ok {
 		// Signal names a send by its send time, which a "signal:<T>" ID
@@ -2925,7 +2925,7 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if env == nil || env.TypingMessage == nil || b.callbacks.OnTypingChange == nil {
 		return
 	}
-	source := b.resolveContactAddress(signalEnvelopeSource(env))
+	source := b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
 	if source == "" || addressesMatch(source, account) {
 		return
 	}
@@ -2948,7 +2948,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		return nil
 	}
 
-	source := b.resolveContactAddress(signalEnvelopeSource(env))
+	source := b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
 	groupID := ""
 	groupTitle := ""
 	if env.DataMessage.GroupInfo != nil {
@@ -3084,7 +3084,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		return nil
 	}
 
-	source := b.resolveContactAddress(signalEnvelopeSource(env))
+	source := b.resolveUnambiguousContactAddress(signalEnvelopeSource(env))
 	groupID := ""
 	groupTitle := ""
 	if info := signalEditGroupInfo(env.EditMessage); info != nil {
@@ -3336,7 +3336,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 		return nil
 	}
 	editedMS := cmp.Or(sent.EditMessage.DataMessage.Timestamp, env.Timestamp)
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editedMS, b.resolveUnambiguousContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3400,7 +3400,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
-	resolvedAuthor := b.resolveContactAddress(targetAuthor)
+	resolvedAuthor := b.resolveUnambiguousContactAddress(targetAuthor)
 	for attempt := 0; attempt < 2; attempt++ {
 		targetMessage, match, err := b.findTimestampTarget(conversationID, targetTimestamp, resolvedAuthor, account, true)
 		if err != nil {
@@ -4146,6 +4146,25 @@ func (b *Bridge) resolveContactAddress(value string) string {
 	return value
 }
 
+// resolveUnambiguousContactAddress warms the contact cache when needed and
+// then resolves value strictly through bidirectional 1:1 unique aliases across
+// cached and persisted mappings so conflicting ACIs never collapse to a shared
+// phone number.
+func (b *Bridge) resolveUnambiguousContactAddress(value string) string {
+	norm := normalizeSignalAddress(value)
+	if norm == "" {
+		return ""
+	}
+	if strings.HasPrefix(norm, "+") {
+		return norm
+	}
+	if b != nil {
+		_ = b.resolveContactAddress(norm)
+		return b.resolveContactOrPersistedAddressAtCapture(norm)
+	}
+	return norm
+}
+
 // resolveContactAddressAtCapture resolves only from the already-loaded contact
 // cache. Unlike resolveContactAddress, it must not refresh contacts: capture is
 // on the durable tee boundary, where running signal-cli or mutating state
@@ -4633,12 +4652,16 @@ func hasUnresolvedExactEditCandidate(authCandidates, exactCandidates, editedCand
 			if m == nil {
 				continue
 			}
+			// Any unmatched outgoing candidate at exact targetTimestamp (even a
+			// senderless Desktop signal:local: row, since verified senderless
+			// numeric outbox rows already returned above) must stop speculative
+			// nearby editing of an unrelated send.
+			if m.IsFromMe && isSelfAuthor {
+				return true
+			}
 			sender := normalizeSignalAddress(m.SenderNumber)
 			if sender == "" {
 				continue
-			}
-			if m.IsFromMe && isSelfAuthor {
-				return true
 			}
 			if normTarget != "" && strings.HasPrefix(sender, "+") != targetIsPhone {
 				return true

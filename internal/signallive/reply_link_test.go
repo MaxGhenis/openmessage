@@ -2088,4 +2088,80 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if _, err := b.EditMessage(thread, conflictMsgID, "should fail cached-vs-persisted conflict"); !errors.Is(err, ErrEditNotEditable) {
 		t.Fatalf("EditMessage(cached A->P vs persisted B->P) = %v, want ErrEditNotEditable", err)
 	}
+
+	// Outbound quote resolution (signalQuoteSpec) must also preserve explicit
+	// author A instead of collapsing A to P under conflicting cached/persisted
+	// aliases.
+	if spec, err := b.signalQuoteSpec(thread, conflictMsgID, conflictPhone); err != nil || spec.author != conflictACIA {
+		t.Fatalf("signalQuoteSpec(cached A->P vs persisted B->P) = (%+v, %v), want author=%q", spec, err, conflictACIA)
+	}
+	b.mu.Lock()
+	b.contactByACI = map[string]string{
+		conflictACIA: conflictPhone,
+		conflictACIB: conflictPhone,
+	}
+	b.mu.Unlock()
+	if spec, err := b.signalQuoteSpec(thread, conflictMsgID, conflictPhone); err != nil || spec.author != conflictACIA {
+		t.Fatalf("signalQuoteSpec(conflicting cached A->P & B->P) = (%+v, %v), want author=%q", spec, err, conflictACIA)
+	}
+
+	// Incoming group edit identifying A by service ID must NOT collapse to P
+	// and edit a P-owned message when A and B both map to P.
+	const grpID = "group-ambig-1"
+	const grpConv = "signal-group:" + grpID
+	const grpTS = chainStart + 170_000
+	grpPMsgID := "signal:" + signalIncomingSourceID(grpConv, conflictPhone, grpTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: grpPMsgID, ConversationID: grpConv, SenderName: "P", SenderNumber: conflictPhone,
+		Body: "P original in group", TimestampMS: grpTS, Status: "received", IsFromMe: false,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(grpPMsgID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.handleEditMessage("+15559990000", &signalEnvelope{
+		SourceUUID: conflictACIA,
+		Timestamp:  grpTS + 5_000,
+		EditMessage: &signalEditMessage{
+			TargetSentTimestamp: grpTS,
+			DataMessage: &signalDataMessage{
+				Timestamp: grpTS + 5_000,
+				Message:   "A must not overwrite P",
+				GroupInfo: &signalGroupInfo{GroupID: grpID, GroupName: "Ambig Group"},
+			},
+		},
+	}, false); err != nil && !errors.Is(err, errSignalEditTargetNotFound) {
+		t.Fatalf("handleEditMessage(ambiguous group ACI) = %v", err)
+	}
+	if gotGrpP, err := b.store.GetMessageByID(grpPMsgID); err != nil || gotGrpP == nil || gotGrpP.Body != "P original in group" {
+		t.Fatalf("ambiguous ACI group edit overwrote P-owned message: %+v, %v", gotGrpP, err)
+	}
+
+	// Senderless Desktop signal:local: row at exact T must stop speculative
+	// editing of an unrelated phone-number outgoing message at T+2s.
+	b.mu.Lock()
+	b.account = chainMe
+	b.contactByACI = map[string]string{}
+	b.mu.Unlock()
+	const slDeskOff = int64(180_000)
+	const slDeskTS = chainStart + slDeskOff
+	slDeskID := localOutgoingMessageID(thread, slDeskTS, "")
+	slNearID := fmt.Sprintf("signal:%d", slDeskTS+2_000)
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: slDeskID, ConversationID: thread, SenderName: "Me", SenderNumber: "",
+		Body: "senderless desktop local at T", TimestampMS: slDeskTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(slDeskID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: slNearID, ConversationID: thread, SenderName: "Me", SenderNumber: chainMe,
+		Body: "senderless nearby untouched", TimestampMS: slDeskTS + 2_000, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", slDeskTS+2_000),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: slDeskOff + 5_000, target: slDeskOff, body: "must not edit nearby via senderless local", kind: "edit", mine: true}.receive(b)
+	if gotSLNear, err := b.store.GetMessageByID(slNearID); err != nil || gotSLNear == nil || gotSLNear.Body != "senderless nearby untouched" {
+		t.Fatalf("edit targeting senderless Desktop local overwrote nearby send: %+v, %v", gotSLNear, err)
+	}
 }

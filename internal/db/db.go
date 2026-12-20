@@ -592,6 +592,7 @@ func (s *Store) migrate() error {
 		reply_to_id TEXT NOT NULL DEFAULT '',
 		edited INTEGER NOT NULL DEFAULT 0,
 		signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0,
+		signal_desktop_reaction_server_ts INTEGER NOT NULL DEFAULT 0,
 		thumbnail_media_id TEXT NOT NULL DEFAULT ''
 	);
 
@@ -708,6 +709,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN signal_edit_times TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN signal_reaction_server_ts INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN signal_desktop_reaction_server_ts INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN replaced_by TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
@@ -737,7 +739,7 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(`SELECT signal_edit_times, replaced_by FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add message edit columns: %w", err)
 	}
-	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts FROM messages LIMIT 0`); err != nil {
+	if _, err := s.db.Exec(`SELECT signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages LIMIT 0`); err != nil {
 		return fmt.Errorf("add the Signal reaction server timestamp column: %w", err)
 	}
 	if _, err := s.db.Exec(`SELECT wire_id, delivery_status, evidence_ts_ms FROM outgoing_send_keys LIMIT 0`); err != nil {

@@ -1245,7 +1245,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	// stranding the reaction on B while writing a tombstone on A.
 	for _, m := range []*Message{
 		{MessageID: "signal:rm-race-a", ConversationID: "signal:+1", SenderNumber: "+1", Body: "race A", TimestampMS: 22_700, SourcePlatform: "signal", SourceID: "rm-race-a"},
-		{MessageID: "signal:rm-race-b", ConversationID: "signal:+1", SenderNumber: "+1", Body: "race B", TimestampMS: 22_750, Reactions: `[{"emoji":"👍","count":1,"actors":["+8"]}]`, SourcePlatform: "signal", SourceID: "rm-race-b"},
+		{MessageID: "signal:rm-race-b", ConversationID: "signal:+1", SenderNumber: "+1", Body: "race B", TimestampMS: 22_750, SourcePlatform: "signal", SourceID: "rm-race-b"},
 	} {
 		if err := store.UpsertMessage(m); err != nil {
 			t.Fatal(err)
@@ -1253,7 +1253,7 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
 		"signal:rm-race-b", 100, "signal:+1", 22_700, "+1", "+8", "👍", true, false, false,
-		func(stored string) (string, bool, error) { return stored, true, nil }, nil,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+8"]}]`, true, nil }, nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1644,6 +1644,107 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		}
 	}
 
+	t.Run("guessed_replay_does_not_synthesize_exact", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:replay-guess-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "replay X", TimestampMS: 24_000, SourcePlatform: "signal", SourceID: "replay-guess-x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Initial guessed add + replay of same guessed add on X -> removing T must clear X.
+		for _, ts := range []int64{100, 150} {
+			if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+				"signal:replay-guess-x", ts, "signal:+1", 24_050, "+1", "+18", "👍", true, false, false,
+				func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+18"]}]`, true, nil }, nil,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+			"signal:+1", 24_050, "+1", "+18", 200,
+			func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+		); err != nil || !handled || !changed {
+			t.Fatalf("remove replayed guessed reaction = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+		}
+		if got, err := store.GetMessageByID("signal:replay-guess-x"); err != nil || got == nil || got.Reactions != "" {
+			t.Fatalf("replayed guessed reaction synthesized false exact baseline: %+v, %v", got, err)
+		}
+	})
+
+	t.Run("older_desktop_snapshot_cannot_reverse_newer_desktop", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:desk-order-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk order", TimestampMS: 24_100, SourcePlatform: "signal", SourceID: "desk-order-x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:desk-order-x", 100, "signal:+1", 24_100, "+1", "+19", "👍", false, true, true,
+			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+19"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-order-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk order", TimestampMS: 24_100, SourcePlatform: "signal", SourceID: "desk-order-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"❤️","count":1,"actors":["+19"]}]`, 900, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Older Desktop snapshot at 700 must be rejected even though 700 > live watermark 100.
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-order-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk order", TimestampMS: 24_100, SourcePlatform: "signal", SourceID: "desk-order-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"😂","count":1,"actors":["+19"]}]`, 700, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.GetMessageByID("signal:desk-order-x"); err != nil || got == nil || !strings.Contains(got.Reactions, "❤️") {
+			t.Fatalf("older Desktop snapshot reversed newer Desktop reaction: %+v, %v", got, err)
+		}
+		// Equal Desktop snapshot at 900 can still repair a delayed live event at 500.
+		if _, err := store.UpdateMessageReactionsWithServerTS("signal:desk-order-x", 500, func(string) (string, bool, error) {
+			return `[{"emoji":"😮","count":1,"actors":["+19"]}]`, true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:desk-order-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk order", TimestampMS: 24_100, SourcePlatform: "signal", SourceID: "desk-order-x",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"❤️","count":1,"actors":["+19"]}]`, 900, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.GetMessageByID("signal:desk-order-x"); err != nil || got == nil || !strings.Contains(got.Reactions, "❤️") {
+			t.Fatalf("equal Desktop snapshot failed to repair delayed live reaction: %+v, %v", got, err)
+		}
+	})
+
+	t.Run("unrecorded_nearby_removal_preserves_desktop_only_reaction", func(t *testing.T) {
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:desk-rm-protect-x", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "desk protect X", TimestampMS: 24_200, Reactions: `[{"emoji":"👍","count":1,"actors":["+20"]}]`,
+			SourcePlatform: "signal", SourceID: "desk-rm-protect-x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Nearby removal-before-add for missing 24250 lands on X with no prior redirect:
+		// must NOT erase X's independent Desktop 👍, and must record guessed tombstone (is_exact=0).
+		if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:desk-rm-protect-x", 200, "signal:+1", 24_250, "+1", "+20", "👍", false, false, false,
+			func(string) (string, bool, error) { return "", true, nil }, nil,
+		); err != nil || changed {
+			t.Fatalf("unrecorded nearby removal = (%v, %v), want (false, nil)", changed, err)
+		}
+		if got, err := store.GetMessageByID("signal:desk-rm-protect-x"); err != nil || got == nil || !strings.Contains(got.Reactions, "👍") {
+			t.Fatalf("unrecorded nearby removal erased independent Desktop reaction: %+v, %v", got, err)
+		}
+		// Delayed add at 150 for missing 24250 must be blocked by the recorded tombstone.
+		if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:desk-rm-protect-x", 150, "signal:+1", 24_250, "+1", "+20", "👍", true, false, false,
+			func(string) (string, bool, error) { return `[{"emoji":"👍","count":1,"actors":["+20"]}]`, true, nil }, nil,
+		); err != nil || changed {
+			t.Fatalf("delayed add after unrecorded nearby removal = (%v, %v), want (false, nil)", changed, err)
+		}
+	})
+
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns
 	// ErrSignalOutgoingOwnerConflict when another account concurrently claimed
 	// the target row so callers can retry without carrying over borrowed fields.
@@ -1955,5 +2056,47 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 		strings.Contains(got7k.Reactions, "+333") || !strings.Contains(got7k.Reactions, `"count":2`) ||
 		!strings.Contains(got7k.Reactions, "🎉") {
 		t.Fatalf("per-actor merged reactions = %q, want +111, +222, unattributed count=2 on 👍 and 🎉 without removed +333", got7k.Reactions)
+	}
+
+	// Startup dedupe must transfer signal_genuine_sends from deleted duplicates
+	// to the survivor and remove losing IDs so DeleteConversation leaves zero
+	// orphaned genuine-send rows behind.
+	if err := store.UpsertConversation(&Conversation{ConversationID: "signal:+dedupdel", Name: "DedupDel", SourcePlatform: "signal"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:8000", ConversationID: "signal:+dedupdel", SenderNumber: "+1",
+		Body: "survivor longer 8000", TimestampMS: 8_000, IsFromMe: true, SourcePlatform: "signal", SourceID: "8000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:local:8000loser", ConversationID: "signal:+dedupdel", SenderNumber: "+1",
+		Body: "short", TimestampMS: 8_000, IsFromMe: true, SourcePlatform: "signal", SourceID: "local:8000loser",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkSignalGenuineSend("signal:local:8000loser"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if isGen, err := store.IsSignalGenuineSend("signal:8000"); err != nil || !isGen {
+		t.Fatalf("survivor genuine-send provenance = (%v, %v), want (true, nil)", isGen, err)
+	}
+	if isLostGen, err := store.IsSignalGenuineSend("signal:local:8000loser"); err != nil || isLostGen {
+		t.Fatalf("deleted duplicate genuine-send provenance = (%v, %v), want (false, nil)", isLostGen, err)
+	}
+	if err := store.DeleteConversation("signal:+dedupdel"); err != nil {
+		t.Fatal(err)
+	}
+	if isAfterDel, err := store.IsSignalGenuineSend("signal:8000"); err != nil || isAfterDel {
+		t.Fatalf("DeleteConversation left survivor genuine-send provenance = (%v, %v), want (false, nil)", isAfterDel, err)
 	}
 }

@@ -841,4 +841,53 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if gotACIComp != wantCanonACIComp {
 		t.Fatalf("uppercase ACI composite migrated as %q, want canonical lowercase %q", gotACIComp, wantCanonACIComp)
 	}
+
+	// Switch-back scenario: A owns numeric at T, B owns composite fallback at T,
+	// then the user switches back to A and sends a newer message at T+10s.
+	// Active-account inference must keep A as is_self=1 (and A's reactions as
+	// self) while classifying B as displaced (is_self=0).
+	const sbTS = int64(1700000110000)
+	const acctBackA = "+15556660001"
+	const acctBackB = "+15556660002"
+	root8 := t.TempDir()
+	legacyPath8 := filepath.Join(root8, "messages.db")
+	legacy8, err := legacydb.New(legacyPath8)
+	mustNoError(t, err)
+	mustNoError(t, legacy8.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: sbTS + 10_000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	sbCompB := "1700000110000:" + v2keys.SignalIncomingSourceID(thread, acctBackB, sbTS)
+	mustNoError(t, legacy8.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000110000", ConversationID: thread, SenderName: "A", SenderNumber: acctBackA,
+		Body: "A numeric at T", TimestampMS: sbTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000110000",
+	}))
+	mustNoError(t, legacy8.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:" + sbCompB, ConversationID: thread, SenderName: "B", SenderNumber: acctBackB,
+		Body: "B composite at T", TimestampMS: sbTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: sbCompB,
+	}))
+	mustNoError(t, legacy8.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000120000", ConversationID: thread, SenderName: "A", SenderNumber: acctBackA,
+		Body: "A newer outgoing after switch-back", TimestampMS: sbTS + 10_000, Status: "sent", IsFromMe: true,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["` + acctBackA + `"]}]`,
+		SourcePlatform: "signal", SourceID: "1700000120000",
+	}))
+	mustNoError(t, legacy8.Close())
+	staged8 := filepath.Join(root8, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath8, TempStorePath: staged8,
+		TempBlobPath: filepath.Join(root8, "blobs.tmp"),
+		TargetPath:   filepath.Join(root8, "canonical"), TargetStorePath: filepath.Join(root8, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target8 := openReadOnlyTestDB(t, staged8)
+	var aSelf, bSelf int
+	mustNoError(t, target8.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, acctBackA).Scan(&aSelf))
+	mustNoError(t, target8.QueryRow(`SELECT is_self FROM identities WHERE canonical_value = ?`, acctBackB).Scan(&bSelf))
+	if aSelf != 1 || bSelf != 0 {
+		t.Fatalf("switch-back active account classification = (A is_self=%d, B is_self=%d), want (1, 0)", aSelf, bSelf)
+	}
 }

@@ -446,9 +446,9 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 	}
 	var cur Message
 	var editTimes string
-	var reactionServerTS int64
+	var reactionServerTS, desktopReactionServerTS int64
 	err := tx.QueryRow(
-		`SELECT `+messageColumns+`, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		`SELECT `+messageColumns+`, signal_edit_times, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
 		oldID,
 	).Scan(
 		&cur.MessageID, &cur.ConversationID, &cur.SenderName, &cur.SenderNumber,
@@ -456,7 +456,7 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 		&cur.MediaID, &cur.MimeType, &cur.DecryptionKey, &cur.Reactions, &cur.ReplyToID,
 		&cur.SourcePlatform, &cur.SourceID, &cur.Transcript, &cur.TranscribedAtMS,
 		&cur.TranscriptModel, &cur.Edited, &cur.ReplacedBy,
-		&editTimes, &reactionServerTS,
+		&editTimes, &reactionServerTS, &desktopReactionServerTS,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -498,10 +498,10 @@ func (s *Store) relocateReceivedIncomingTx(tx *sql.Tx, replacement *Message) (st
 	if err := s.upsertMessageAndIndexTx(tx, &cur); err != nil {
 		return "", err
 	}
-	if editTimes != "" || reactionServerTS != 0 || cur.ReplacedBy != "" || cur.Transcript != "" || cur.TranscribedAtMS != 0 || cur.TranscriptModel != "" {
+	if editTimes != "" || reactionServerTS != 0 || desktopReactionServerTS != 0 || cur.ReplacedBy != "" || cur.Transcript != "" || cur.TranscribedAtMS != 0 || cur.TranscriptModel != "" {
 		if _, err := tx.Exec(
-			`UPDATE messages SET signal_edit_times = ?, signal_reaction_server_ts = ?, replaced_by = ?, transcript = ?, transcribed_at = ?, transcript_model = ? WHERE message_id = ?`,
-			editTimes, reactionServerTS, cur.ReplacedBy, cur.Transcript, cur.TranscribedAtMS, cur.TranscriptModel, newID,
+			`UPDATE messages SET signal_edit_times = ?, signal_reaction_server_ts = ?, signal_desktop_reaction_server_ts = ?, replaced_by = ?, transcript = ?, transcribed_at = ?, transcript_model = ? WHERE message_id = ?`,
+			editTimes, reactionServerTS, desktopReactionServerTS, cur.ReplacedBy, cur.Transcript, cur.TranscribedAtMS, cur.TranscriptModel, newID,
 		); err != nil {
 			return "", err
 		}
@@ -1086,20 +1086,20 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, senderNum, sourceID, body, reactions, editTimes string, rxTS int64, err error) {
+	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, senderNum, sourceID, body, reactions, editTimes string, rxTS, deskRxTS int64, err error) {
 		qErr := tx.QueryRow(
-			`SELECT is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+			`SELECT is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
 			id,
-		).Scan(&isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS)
+		).Scan(&isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS, &deskRxTS)
 		if errors.Is(qErr, sql.ErrNoRows) {
-			return false, false, false, false, "", "", "", "", "", 0, nil
+			return false, false, false, false, "", "", "", "", "", 0, 0, nil
 		}
 		if qErr != nil {
-			return false, false, false, false, "", "", "", "", "", 0, qErr
+			return false, false, false, false, "", "", "", "", "", 0, 0, qErr
 		}
-		return true, isFromMe, mentionsMe, edited, senderNum, sourceID, body, reactions, editTimes, rxTS, nil
+		return true, isFromMe, mentionsMe, edited, senderNum, sourceID, body, reactions, editTimes, rxTS, deskRxTS, nil
 	}
-	existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, err := loadExisting(copyMsg.MessageID)
+	existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err := loadExisting(copyMsg.MessageID)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
@@ -1117,7 +1117,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		if targetFallback != "" && targetFallback != copyMsg.MessageID {
 			copyMsg.MessageID = targetFallback
 			copyMsg.SourceID = strings.TrimPrefix(targetFallback, "signal:")
-			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, err = loadExisting(copyMsg.MessageID)
+			existedInTx, exIsFromMe, exMentionsMe, exEdited, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
 			if err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
@@ -1222,9 +1222,13 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
-		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > curServerTS {
+		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > curServerTS && desktopServerTS >= exDesktopReactionServerTS {
 			if desktopReactions != curReactions {
-				if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, desktopReactions, copyMsg.MessageID); err != nil {
+				if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopReactions, desktopServerTS, copyMsg.MessageID); err != nil {
+					return SignalDesktopUpsertResult{}, err
+				}
+			} else if desktopServerTS > exDesktopReactionServerTS {
+				if _, err := tx.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopServerTS, copyMsg.MessageID); err != nil {
 					return SignalDesktopUpsertResult{}, err
 				}
 			}
@@ -1239,6 +1243,9 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			}
 		}
 		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > phReactionServerTS {
+			if _, err := tx.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopServerTS, copyMsg.MessageID); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
 			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, desktopReactions, desktopServerTS); err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
@@ -1719,14 +1726,15 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	// pre-existing) exact reaction on messageID that has no durable ownership
 	// row yet, record that exact baseline before mutating messages.reactions so
 	// removing or relocating the guessed reaction later restores it cleanly.
+	// Check ALL active rows (including the current redirect) so replaying or
+	// updating an existing guessed redirect never synthesizes a false exact row.
 	if recordNearby && targetTS != 0 {
 		if prevDirectEmoji := signalStoredReactionActorEmoji(stored, actorID); prevDirectEmoji != "" {
 			var existingActive int
 			if cErr := tx.QueryRow(`
 				SELECT COUNT(*) FROM signal_nearby_reaction_targets
-				WHERE message_id = ? AND actor_id = ? AND removed = 0
-					AND NOT (conversation_id = ? AND target_timestamp = ? AND target_author = ?)`,
-				messageID, actorID, redirectConv, targetTS, targetAuthor,
+				WHERE message_id = ? AND actor_id = ? AND removed = 0`,
+				messageID, actorID,
 			).Scan(&existingActive); cErr != nil {
 				return false, cErr
 			}
@@ -1747,6 +1755,31 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				}
 			}
 		}
+	}
+
+	// An unrecorded nearby removal-before-add (no prior redirect for targetTS)
+	// must never erase an independent Desktop/live reaction already on messageID:
+	// record the guessed removal tombstone (is_exact=0) without mutating stored.
+	if !recordNearby && !clearRedirect && !isExactMatch && !matchedPrevRecord {
+		if targetTS != 0 && serverTS > 0 {
+			if _, err := tx.Exec(`
+				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts, is_exact)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0)
+				ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
+				DO UPDATE SET
+					message_id = excluded.message_id,
+					emoji = excluded.emoji,
+					removed = 1,
+					last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)`,
+				redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji), serverTS,
+			); err != nil {
+				return false, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 
 	reactions, changed, err := change(stored)

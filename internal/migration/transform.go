@@ -1403,23 +1403,30 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 		}
 	}
 
-	// Reconcile contradictory multi-account fallback ownership globally before
-	// assigning displaced status: if two or more accounts own composite fallbacks
-	// in different colliding timestamp groups, pick the single most-recent active
-	// account (highest authoritative outgoing send timestamp, tie-broken by
-	// highest colliding fallback timestamp) so active sends stay editable in v2.
-	if len(establishedFallbackOwners) >= 2 {
+	// Infer the single active account globally across all colliding senders:
+	// highest authoritative outgoing send timestamp wins (so switching back to
+	// a previous account and sending newer messages never classifies the active
+	// account as displaced), breaking ties by established composite-fallback
+	// ownership and latest fallback timestamp, and failing closed on ties.
+	if len(collidingSenders) >= 2 {
 		var bestSendTS int64 = -1
+		var bestHasFB bool
 		var bestFBTS int64 = -1
 		var winners []string
-		for sender := range establishedFallbackOwners {
+		for sender := range collidingSenders {
 			sTS := maxTSBySender[sender]
+			_, hasFB := establishedFallbackOwners[sender]
 			fbTS := maxFallbackTS[sender]
-			if sTS > bestSendTS || (sTS == bestSendTS && fbTS > bestFBTS) {
+			better := sTS > bestSendTS ||
+				(sTS == bestSendTS && hasFB && !bestHasFB) ||
+				(sTS == bestSendTS && hasFB == bestHasFB && fbTS > bestFBTS)
+			equal := sTS == bestSendTS && hasFB == bestHasFB && fbTS == bestFBTS
+			if better {
 				bestSendTS = sTS
+				bestHasFB = hasFB
 				bestFBTS = fbTS
 				winners = []string{sender}
-			} else if sTS == bestSendTS && fbTS == bestFBTS {
+			} else if equal {
 				winners = append(winners, sender)
 			}
 		}
@@ -1432,67 +1439,6 @@ func signalCollisionOwnership(messages []legacyMessage, verifiedAliases map[stri
 			}
 		} else {
 			for sender := range collidingSenders {
-				markDisplaced(sender)
-			}
-		}
-		return displacedSenders, preserveMsgIDs
-	}
-
-	for tsStr, senders := range sendersByTS {
-		if len(senders) < 2 {
-			continue
-		}
-		if fbOwners := fallbackSendersByTS[tsStr]; len(fbOwners) > 0 {
-			for sender := range senders {
-				if _, ownsFallback := fbOwners[sender]; !ownsFallback {
-					markDisplaced(sender)
-				}
-			}
-			continue
-		}
-		// Prefer a sender already established as a composite fallback owner
-		// elsewhere in the store before falling back to recency comparison.
-		var establishedHere []string
-		for sender := range senders {
-			if _, ok := establishedFallbackOwners[sender]; ok {
-				establishedHere = append(establishedHere, sender)
-			}
-		}
-		if len(establishedHere) > 0 && len(establishedHere) < len(senders) {
-			establishedSet := map[string]struct{}{}
-			for _, s := range establishedHere {
-				establishedSet[s] = struct{}{}
-			}
-			for sender := range senders {
-				if _, ok := establishedSet[sender]; !ok {
-					markDisplaced(sender)
-				}
-			}
-			continue
-		}
-		// No composite fallback owner distinguishes these senders: infer the
-		// active account from highest authoritative outgoing send timestamp
-		// across the store, failing closed on ties.
-		var bestTS int64 = -1
-		var winners []string
-		for sender := range senders {
-			sTS := maxTSBySender[sender]
-			if sTS > bestTS {
-				bestTS = sTS
-				winners = []string{sender}
-			} else if sTS == bestTS {
-				winners = append(winners, sender)
-			}
-		}
-		if len(winners) == 1 {
-			winner := winners[0]
-			for sender := range senders {
-				if sender != winner {
-					markDisplaced(sender)
-				}
-			}
-		} else {
-			for sender := range senders {
 				markDisplaced(sender)
 			}
 		}

@@ -297,10 +297,35 @@ func (s *Store) dedupeSignalMessages() error {
 			AND signal_nearby_reaction_targets.message_id = copy.message_id`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO signal_genuine_sends (message_id)
+		SELECT DISTINCT copy.kept_id
+		FROM _signal_dedupe_ranks AS copy
+		INNER JOIN signal_genuine_sends AS g ON g.message_id = copy.message_id
+		WHERE copy.rn > 1`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE messages
+		SET signal_desktop_reaction_server_ts = MAX(
+			signal_desktop_reaction_server_ts,
+			COALESCE((
+				SELECT MAX(m2.signal_desktop_reaction_server_ts)
+				FROM _signal_dedupe_ranks AS copy
+				INNER JOIN messages AS m2 ON m2.message_id = copy.message_id
+				WHERE copy.kept_id = messages.message_id AND copy.rn > 1
+			), 0)
+		)
+		WHERE message_id IN (SELECT DISTINCT kept_id FROM _signal_dedupe_ranks WHERE rn > 1)`); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_genuine_sends WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DROP TABLE IF EXISTS temp._signal_dedupe_ranks`); err != nil {

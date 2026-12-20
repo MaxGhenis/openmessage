@@ -204,7 +204,7 @@ func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, accoun
 // bridge's verified account aliases without overriding a failed composite hash
 // check.
 func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTarget, account string) (signalQuoteSpec, error) {
-	return resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveContactAddress)
+	return resolveQuoteSpecForAliases(conversationID, target, account, b.accountAliases(account), b.resolveUnambiguousContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message
