@@ -161,7 +161,7 @@ func BuildSignalIngressWithMetadata(
 	return &bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    signalDedupeKeyForSource(line, resolvedSource),
+		DedupeKey:    signalDedupeKey(line),
 		Codec:        SignalJSONRPCCodec,
 		CodecVersion: SignalJSONRPCCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -230,10 +230,6 @@ func marshalSignalJSONRPCFrame(
 }
 
 func signalDedupeKey(line []byte) string {
-	return signalDedupeKeyForSource(line, "")
-}
-
-func signalDedupeKeyForSource(line []byte, resolvedSource string) string {
 	var probe struct {
 		Envelope signallive.Envelope `json:"envelope"`
 		Result   *struct {
@@ -246,11 +242,17 @@ func signalDedupeKeyForSource(line []byte, resolvedSource string) string {
 			envelope = probe.Result.Envelope
 		}
 		if source := strings.TrimSpace(signallive.EnvelopeSource(&envelope)); source != "" && envelope.Timestamp != 0 {
-			// When capture preserved an explicit ACI to disambiguate a shared
-			// phone number, key dedupe by that ACI so simultaneous messages from
-			// two ACIs sharing the same phone never collapse.
-			if rs := strings.TrimSpace(resolvedSource); rs != "" && strings.HasPrefix(source, "+") && !strings.HasPrefix(rs, "+") {
-				source = rs
+			// Dedupe deliberately uses only immutable raw envelope fields so
+			// mutable contact resolution never splits WAL replays. When an
+			// envelope carries both a phone number and an explicit ACI, include
+			// both so simultaneous messages from distinct ACIs sharing a phone
+			// stay separate without depending on contact cache state.
+			aci := strings.TrimSpace(envelope.SourceServiceID)
+			if aci == "" {
+				aci = strings.TrimSpace(envelope.SourceUUID)
+			}
+			if aci != "" && !strings.HasPrefix(aci, "+") && strings.HasPrefix(source, "+") && !strings.EqualFold(aci, source) {
+				return "env:" + source + ":" + aci + ":" + strconv.FormatInt(envelope.Timestamp, 10)
 			}
 			return "env:" + source + ":" + strconv.FormatInt(envelope.Timestamp, 10)
 		}

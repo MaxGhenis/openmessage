@@ -499,6 +499,25 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, displaced
 		}
 		ownNumbers[platform][norm] = struct{}{}
 	}
+	// For Signal, collect canonical non-displaced outgoing sender groups so an
+	// unverified phone + unrelated ACI without a verified alias never both claim
+	// SelfReactorKey ('self') and drop one another's reactions on the same message.
+	signalOwnCanonical := func(raw string) string {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower == "" {
+			return ""
+		}
+		if !strings.HasPrefix(lower, "+") {
+			for _, alias := range state.signalVerifiedAliases[lower] {
+				if aLower := strings.ToLower(strings.TrimSpace(alias)); strings.HasPrefix(aLower, "+") {
+					return aLower
+				}
+			}
+		}
+		return lower
+	}
+	signalOwnMaxTS := map[string]int64{}
+	signalOwnMembers := map[string][]string{}
 	for _, message := range dataset.messages {
 		platform, number := normalizeLegacyPlatform(message.Platform), strings.TrimSpace(message.SenderNumber)
 		if !message.IsFromMe {
@@ -513,10 +532,14 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, displaced
 				continue
 			}
 			if isE164(number) || isSignalACI(number) {
-				addOwn(platform, number)
+				canon := signalOwnCanonical(number)
+				if message.TimestampMS > signalOwnMaxTS[canon] {
+					signalOwnMaxTS[canon] = message.TimestampMS
+				}
+				signalOwnMembers[canon] = append(signalOwnMembers[canon], number)
 				for _, alias := range state.signalVerifiedAliases[lower] {
 					if _, displaced := displacedSignalSenders[strings.ToLower(strings.TrimSpace(alias))]; !displaced {
-						addOwn(platform, alias)
+						signalOwnMembers[canon] = append(signalOwnMembers[canon], alias)
 					}
 				}
 			}
@@ -524,6 +547,34 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, displaced
 		}
 		if isE164(number) {
 			addOwn(platform, number)
+		}
+	}
+	// Only elect a single verified Signal self group into ownNumbers["signal"]
+	// so distinct unverified phone/ACI senders preserve separate identity-keyed
+	// reactions until verified alias or active-account evidence links them.
+	if len(signalOwnMembers) == 1 {
+		for _, members := range signalOwnMembers {
+			for _, m := range members {
+				addOwn("signal", m)
+			}
+		}
+	} else if len(signalOwnMembers) > 1 {
+		var bestCanon string
+		var bestTS int64 = -1
+		tie := false
+		for canon, ts := range signalOwnMaxTS {
+			if ts > bestTS {
+				bestTS = ts
+				bestCanon = canon
+				tie = false
+			} else if ts == bestTS {
+				tie = true
+			}
+		}
+		if !tie && bestCanon != "" {
+			for _, m := range signalOwnMembers[bestCanon] {
+				addOwn("signal", m)
+			}
 		}
 	}
 	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages, state.signalVerifiedAliases)

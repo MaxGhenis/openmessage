@@ -55,6 +55,7 @@ type v2Stack struct {
 	notifierFallbackInterval time.Duration
 
 	registerMu           sync.Mutex
+	signalActiveMu       sync.Mutex
 	signalActiveAccounts map[string]string
 }
 
@@ -214,13 +215,13 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 			if err := s.Store.ReconcileActiveSignalSelf(acctID, connectedAccount); err != nil {
 				return err
 			}
-			s.registerMu.Lock()
+			s.signalActiveMu.Lock()
 			w := s.worker
 			if s.signalActiveAccounts == nil {
 				s.signalActiveAccounts = map[string]string{}
 			}
 			s.signalActiveAccounts[acctID] = connectedAccount
-			s.registerMu.Unlock()
+			s.signalActiveMu.Unlock()
 			if w != nil {
 				w.SetActiveSignalAccount(acctID, connectedAccount)
 			}
@@ -357,12 +358,12 @@ func newV2Stack(deps v2StackDeps) (_ *v2Stack, resultErr error) {
 	stack.Sink = sink
 	stack.Counters = counters
 	stack.outbox = outbox
-	stack.registerMu.Lock()
+	stack.signalActiveMu.Lock()
 	stack.worker = worker
 	for acctID, connected := range stack.signalActiveAccounts {
 		worker.SetActiveSignalAccount(acctID, connected)
 	}
-	stack.registerMu.Unlock()
+	stack.signalActiveMu.Unlock()
 	return stack, nil
 }
 

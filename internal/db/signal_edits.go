@@ -215,12 +215,21 @@ func (s *Store) SetSignalReplyToIfUnresolved(messageID, replyToID string) (bool,
 	return n > 0, err
 }
 
+// SignalReplyTargetAuth carries the expected author ownership of a resolved
+// Signal reply target so write transactions can fail closed if the target ID
+// (e.g. a reused numeric timestamp) was concurrently deleted and claimed by
+// another account before commit.
+type SignalReplyTargetAuth struct {
+	Authors             []string
+	AllowSenderlessSelf bool
+}
+
 // SetSignalReplyToIfUnresolvedForSource atomically sets reply_to_id on
 // messageID (or on its relocated "signal:<expectedSourceID>" row if a
 // concurrent live arrival relocated a received-only incoming row) while
 // verifying that the target row still carries expectedSourceID.
 func (s *Store) SetSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID string) (bool, error) {
-	return s.setSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID, nil, false, false)
+	return s.setSignalReplyToIfUnresolvedChecked(messageID, expectedSourceID, false, false, nil, replyToID, nil, false, false)
 }
 
 // SetSignalReplyToIfUnresolvedForSourceAndAuthor behaves like
@@ -233,11 +242,32 @@ func (s *Store) SetSignalReplyToIfUnresolvedForSourceAndAuthor(
 	expectedAuthors []string,
 	allowSenderlessSelf bool,
 ) (bool, error) {
-	return s.setSignalReplyToIfUnresolvedForSource(messageID, expectedSourceID, replyToID, expectedAuthors, allowSenderlessSelf, true)
+	return s.setSignalReplyToIfUnresolvedChecked(messageID, expectedSourceID, false, false, nil, replyToID, expectedAuthors, allowSenderlessSelf, true)
 }
 
-func (s *Store) setSignalReplyToIfUnresolvedForSource(
-	messageID, expectedSourceID, replyToID string,
+// SetSignalReplyToIfUnresolvedChecked verifies BOTH the replying row's
+// direction/sender ownership AND the quoted target row's author ownership
+// inside the SQLite transaction before writing reply_to_id.
+func (s *Store) SetSignalReplyToIfUnresolvedChecked(
+	messageID, expectedSourceID string,
+	expectedReplyIsFromMe bool,
+	expectedReplySenders []string,
+	replyToID string,
+	expectedTargetAuthors []string,
+	allowTargetSenderlessSelf bool,
+) (bool, error) {
+	return s.setSignalReplyToIfUnresolvedChecked(
+		messageID, expectedSourceID, true, expectedReplyIsFromMe, expectedReplySenders,
+		replyToID, expectedTargetAuthors, allowTargetSenderlessSelf, true,
+	)
+}
+
+func (s *Store) setSignalReplyToIfUnresolvedChecked(
+	messageID, expectedSourceID string,
+	checkReplyOwner bool,
+	expectedReplyIsFromMe bool,
+	expectedReplySenders []string,
+	replyToID string,
 	expectedAuthors []string,
 	allowSenderlessSelf bool,
 	checkAuthor bool,
@@ -248,7 +278,7 @@ func (s *Store) setSignalReplyToIfUnresolvedForSource(
 	if messageID == "" || replyToID == "" {
 		return false, nil
 	}
-	if expectedSourceID == "" && !checkAuthor {
+	if expectedSourceID == "" && !checkAuthor && !checkReplyOwner {
 		return s.SetSignalReplyToIfUnresolved(messageID, replyToID)
 	}
 	tx, err := s.db.Begin()
@@ -258,12 +288,13 @@ func (s *Store) setSignalReplyToIfUnresolvedForSource(
 	defer tx.Rollback()
 
 	targetMsgID := messageID
-	var curSourceID, msgConv string
-	err = tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, messageID).Scan(&curSourceID, &msgConv)
+	var curSourceID, msgConv, msgSender string
+	var msgIsFromMe bool
+	err = tx.QueryRow(`SELECT source_id, conversation_id, sender_number, is_from_me FROM messages WHERE message_id = ?`, messageID).Scan(&curSourceID, &msgConv, &msgSender, &msgIsFromMe)
 	if errors.Is(err, sql.ErrNoRows) {
 		if strings.HasPrefix(expectedSourceID, "received:") {
 			targetMsgID = "signal:" + expectedSourceID
-			if err := tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv); errors.Is(err, sql.ErrNoRows) {
+			if err := tx.QueryRow(`SELECT source_id, conversation_id, sender_number, is_from_me FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv, &msgSender, &msgIsFromMe); errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			} else if err != nil {
 				return false, err
@@ -276,7 +307,7 @@ func (s *Store) setSignalReplyToIfUnresolvedForSource(
 	} else if expectedSourceID != "" && strings.TrimSpace(curSourceID) != expectedSourceID {
 		if strings.HasPrefix(expectedSourceID, "received:") {
 			targetMsgID = "signal:" + expectedSourceID
-			if err := tx.QueryRow(`SELECT source_id, conversation_id FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv); errors.Is(err, sql.ErrNoRows) {
+			if err := tx.QueryRow(`SELECT source_id, conversation_id, sender_number, is_from_me FROM messages WHERE message_id = ?`, targetMsgID).Scan(&curSourceID, &msgConv, &msgSender, &msgIsFromMe); errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			} else if err != nil {
 				return false, err
@@ -287,6 +318,35 @@ func (s *Store) setSignalReplyToIfUnresolvedForSource(
 	}
 	if targetMsgID == replyToID {
 		return false, nil
+	}
+	if checkReplyOwner {
+		if msgIsFromMe != expectedReplyIsFromMe {
+			return false, nil
+		}
+		trimmedReplySender := strings.TrimSpace(msgSender)
+		hasExpectedSender := false
+		for _, cand := range expectedReplySenders {
+			if strings.TrimSpace(cand) != "" {
+				hasExpectedSender = true
+				break
+			}
+		}
+		if trimmedReplySender != "" && hasExpectedSender {
+			matched := false
+			for _, cand := range expectedReplySenders {
+				if trimmed := strings.TrimSpace(cand); trimmed != "" && strings.EqualFold(trimmed, trimmedReplySender) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false, nil
+			}
+		} else if trimmedReplySender != "" && !hasExpectedSender {
+			// Original replying row was senderless; reject if concurrently
+			// replaced by an explicitly identified message from another account.
+			return false, nil
+		}
 	}
 	if checkAuthor {
 		var tgtConv, tgtPlatform, tgtSourceID, tgtSender string
@@ -474,7 +534,45 @@ func validateSignalReplyTarget(q signalReplyTargetQuerier, conversationID, messa
 }
 
 func validateSignalReplyTargetTx(tx *sql.Tx, conversationID, messageID, replyToID string) (string, error) {
-	return validateSignalReplyTarget(tx, conversationID, messageID, replyToID)
+	return validateSignalReplyTargetForAuthorTx(tx, conversationID, messageID, replyToID, nil)
+}
+
+func validateSignalReplyTargetForAuthorTx(tx *sql.Tx, conversationID, messageID, replyToID string, auth *SignalReplyTargetAuth) (string, error) {
+	replyToID = strings.TrimSpace(replyToID)
+	if replyToID == "" || replyToID == strings.TrimSpace(messageID) || strings.HasPrefix(replyToID, "signal:missing-edit:") {
+		return "", nil
+	}
+	if auth == nil {
+		return validateSignalReplyTarget(tx, conversationID, messageID, replyToID)
+	}
+	var targetSourceID, targetConvoID, targetPlatform, targetSender string
+	var targetIsFromMe bool
+	err := tx.QueryRow(
+		`SELECT source_id, conversation_id, source_platform, sender_number, is_from_me FROM messages WHERE message_id = ?`,
+		replyToID,
+	).Scan(&targetSourceID, &targetConvoID, &targetPlatform, &targetSender, &targetIsFromMe)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if targetPlatform != "signal" || targetConvoID != conversationID || strings.HasPrefix(strings.TrimSpace(targetSourceID), "received:") {
+		return "", nil
+	}
+	targetSender = strings.TrimSpace(targetSender)
+	if targetSender == "" {
+		if !auth.AllowSenderlessSelf || !targetIsFromMe {
+			return "", nil
+		}
+		return replyToID, nil
+	}
+	for _, cand := range auth.Authors {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" && strings.EqualFold(trimmed, targetSender) {
+			return replyToID, nil
+		}
+	}
+	return "", nil
 }
 
 // HasValidSignalReplyTarget reports whether replyToID currently points to an
@@ -869,7 +967,14 @@ func (s *Store) UpsertSignalMessageCompletingPlaceholder(m *Message, placeholder
 // completes any matching missing-edit placeholder using the authoritative send
 // timestamp, and persists the message.
 func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true)
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, nil)
+}
+
+// UpsertSignalOutgoingMessageWithReplyAuth behaves like
+// UpsertSignalOutgoingMessage while revalidating reply target ownership inside
+// the SQLite transaction.
+func (s *Store) UpsertSignalOutgoingMessageWithReplyAuth(m *Message, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo bool, replyAuth *SignalReplyTargetAuth) error {
+	return s.upsertSignalMessageWithConvo(m, nil, allowedAliases, conflictFallbackID, placeholderID, copyReplyTo, true, replyAuth)
 }
 
 // UpsertSignalIncomingMessageAndConversation commits an incoming Signal message
@@ -877,7 +982,14 @@ func (s *Store) UpsertSignalOutgoingMessage(m *Message, allowedAliases []string,
 // with its transactional conversation update and unread increment in a single
 // SQLite transaction.
 func (s *Store) UpsertSignalIncomingMessageAndConversation(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool) error {
-	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false)
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, nil)
+}
+
+// UpsertSignalIncomingMessageAndConversationWithReplyAuth behaves like
+// UpsertSignalIncomingMessageAndConversation while revalidating reply target
+// ownership inside the SQLite transaction.
+func (s *Store) UpsertSignalIncomingMessageAndConversationWithReplyAuth(m *Message, convo *Conversation, placeholderID string, copyReplyTo bool, replyAuth *SignalReplyTargetAuth) error {
+	return s.upsertSignalMessageWithConvo(m, convo, nil, "", placeholderID, copyReplyTo, false, replyAuth)
 }
 
 func findMatchingMissingEditPlaceholderTx(
@@ -948,7 +1060,7 @@ func findMatchingMissingEditPlaceholderTx(
 	return matched, nil
 }
 
-func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo, preserveExistingBody bool) error {
+func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, allowedAliases []string, conflictFallbackID, placeholderID string, copyReplyTo, preserveExistingBody bool, replyAuth *SignalReplyTargetAuth) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1051,7 +1163,7 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 		copyMsg.Reactions = phReactions
 	}
 	if copyMsg.ReplyToID != "" {
-		validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+		validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
 		if err != nil {
 			return err
 		}
@@ -1388,9 +1500,11 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 				return SignalDesktopUpsertResult{}, err
 			}
 		}
-		if strings.TrimSpace(desktopReactions) != "" && desktopServerTS > phReactionServerTS {
-			if _, err := tx.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopServerTS, copyMsg.MessageID); err != nil {
-				return SignalDesktopUpsertResult{}, err
+		if strings.TrimSpace(desktopReactions) != "" && (desktopServerTS > phReactionServerTS || (desktopServerTS == 0 && phReactionServerTS == 0)) {
+			if desktopServerTS > 0 {
+				if _, err := tx.Exec(`UPDATE messages SET signal_desktop_reaction_server_ts = MAX(signal_desktop_reaction_server_ts, ?) WHERE message_id = ?`, desktopServerTS, copyMsg.MessageID); err != nil {
+					return SignalDesktopUpsertResult{}, err
+				}
 			}
 			if err := reconcileDesktopReactionsTargetsTx(tx, copyMsg.MessageID, effectiveDesktopReactions, desktopServerTS); err != nil {
 				return SignalDesktopUpsertResult{}, err
@@ -1467,7 +1581,7 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 // edit that arrives late doesn't replace its text, and only adds its time, so
 // a later edit can still name it.
 func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) error {
-	return s.upsertSignalEditCore(m, editedMS, keepTime, false)
+	return s.upsertSignalEditCore(m, editedMS, keepTime, false, nil)
 }
 
 // UpdateExistingSignalEdit applies an edit transactionally only when m.MessageID
@@ -1475,7 +1589,13 @@ func (s *Store) UpsertSignalEdit(m *Message, editedMS int64, keepTime bool) erro
 // m.MessageID before this transaction began, it returns ErrMessageNotFound
 // without recreating the deleted row.
 func (s *Store) UpdateExistingSignalEdit(m *Message, editedMS int64, keepTime bool) error {
-	return s.upsertSignalEditCore(m, editedMS, keepTime, true)
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true, nil)
+}
+
+// UpdateExistingSignalEditWithReplyAuth behaves like UpdateExistingSignalEdit
+// while revalidating reply target author ownership inside the transaction.
+func (s *Store) UpdateExistingSignalEditWithReplyAuth(m *Message, editedMS int64, keepTime bool, replyAuth *SignalReplyTargetAuth) error {
+	return s.upsertSignalEditCore(m, editedMS, keepTime, true, replyAuth)
 }
 
 // UpsertSignalMissingEditPlaceholder transactionally verifies that no
@@ -1485,6 +1605,13 @@ func (s *Store) UpdateExistingSignalEdit(m *Message, editedMS int64, keepTime bo
 // exists inside the transaction, it returns that original's message ID without
 // inserting the placeholder so the caller can re-apply the edit to the original.
 func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedMS int64, keepTime bool, senderAliases []string) (string, error) {
+	return s.UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder, editedMS, keepTime, senderAliases, nil)
+}
+
+// UpsertSignalMissingEditPlaceholderWithReplyAuth behaves like
+// UpsertSignalMissingEditPlaceholder while revalidating reply target author
+// ownership inside the transaction.
+func (s *Store) UpsertSignalMissingEditPlaceholderWithReplyAuth(placeholder *Message, editedMS int64, keepTime bool, senderAliases []string, replyAuth *SignalReplyTargetAuth) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -1567,7 +1694,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedM
 	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
 		copyMsg := *placeholder
 		if copyMsg.ReplyToID != "" {
-			validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
 			if err != nil {
 				return "", err
 			}
@@ -1590,7 +1717,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholder(placeholder *Message, editedM
 	return "", tx.Commit()
 }
 
-func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requireExisting bool) error {
+func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requireExisting bool, replyAuth *SignalReplyTargetAuth) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1633,7 +1760,7 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 	if editedMS <= 0 || maxExistingEditTS == 0 || maxExistingEditTS <= editedMS {
 		copyMsg := *m
 		if copyMsg.ReplyToID != "" {
-			validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
+			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
 			if err != nil {
 				return err
 			}
@@ -2437,27 +2564,29 @@ func filterDesktopReactionsByNewerRecordsTx(
 }
 
 func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions string, desktopServerTS int64) error {
-	if desktopServerTS <= 0 {
+	if desktopServerTS < 0 {
 		return nil
 	}
 	desktopByActor := map[string]string{}
-	if trimmed := strings.TrimSpace(desktopReactions); trimmed != "" {
-		var items []struct {
-			Emoji  string   `json:"emoji"`
-			Actors []string `json:"actors"`
-		}
-		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-			return nil
-		}
-		for _, item := range items {
-			emoji := strings.TrimSpace(item.Emoji)
-			if emoji == "" {
-				continue
+	if desktopServerTS > 0 {
+		if trimmed := strings.TrimSpace(desktopReactions); trimmed != "" {
+			var items []struct {
+				Emoji  string   `json:"emoji"`
+				Actors []string `json:"actors"`
 			}
-			for _, actor := range item.Actors {
-				key := strings.ToLower(strings.TrimSpace(actor))
-				if key != "" {
-					desktopByActor[key] = emoji
+			if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+				return nil
+			}
+			for _, item := range items {
+				emoji := strings.TrimSpace(item.Emoji)
+				if emoji == "" {
+					continue
+				}
+				for _, actor := range item.Actors {
+					key := strings.ToLower(strings.TrimSpace(actor))
+					if key != "" {
+						desktopByActor[key] = emoji
+					}
 				}
 			}
 		}
@@ -2514,7 +2643,7 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 		// change reaction emojis while sharing the archive's max message
 		// timestamp; strictly newer live reactions already blocked Desktop in
 		// UpsertSignalDesktopMessage).
-		if r.lastTS > desktopServerTS {
+		if desktopServerTS <= 0 || r.lastTS > desktopServerTS {
 			continue
 		}
 		if newEmoji, active := desktopByActor[key]; active {
@@ -2646,6 +2775,9 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 				}
 				continue
 			}
+			if desktopServerTS <= 0 {
+				continue
+			}
 			if newEmoji, active := desktopByActor[key]; active {
 				if _, err := tx.Exec(`
 					UPDATE signal_nearby_reaction_targets
@@ -2680,7 +2812,7 @@ func reconcileDesktopReactionsTargetsTx(tx *sql.Tx, messageID, desktopReactions 
 	// so later removing or relocating the guessed redirect preserves Desktop's
 	// reaction on messageID. Exclude received-only rows whose timestamp is a
 	// receipt time rather than a Signal send time.
-	if !isReceivedOnly && msgConv != "" && msgTS > 0 {
+	if desktopServerTS > 0 && !isReceivedOnly && msgConv != "" && msgTS > 0 {
 		msgAuthor := strings.ToLower(strings.TrimSpace(msgSender))
 		for actorKey, newEmoji := range desktopByActor {
 			if !hasActiveGuessedForActor[actorKey] || hasExactForActor[actorKey] {

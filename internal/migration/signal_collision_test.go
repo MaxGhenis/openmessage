@@ -932,4 +932,45 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if oldDistSelf != 0 || newDistSelf != 1 {
 		t.Fatalf("distinct-timestamp multi-account classification = (old is_self=%d, new is_self=%d), want (0, 1)", oldDistSelf, newDistSelf)
 	}
+
+	// Lone phone A and unrelated lone ACI B (distinct timestamps, no verified
+	// alias) both reacting on the same message must NOT collapse onto 'self'
+	// and drop one reaction during migration.
+	const unaliasedTS = int64(1700000150000)
+	const unaliasedPhone = "+15558880001"
+	const unaliasedACI = "99999999-1111-2222-3333-444444444444"
+	root10 := t.TempDir()
+	legacyPath10 := filepath.Join(root10, "messages.db")
+	legacy10, err := legacydb.New(legacyPath10)
+	mustNoError(t, err)
+	mustNoError(t, legacy10.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: unaliasedTS + 20_000, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	mustNoError(t, legacy10.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000150000", ConversationID: thread, SenderName: "PhoneMe", SenderNumber: unaliasedPhone,
+		Body: "Phone outgoing", TimestampMS: unaliasedTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000150000",
+	}))
+	mustNoError(t, legacy10.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000160000", ConversationID: thread, SenderName: "ACIMe", SenderNumber: unaliasedACI,
+		Body: "ACI outgoing", TimestampMS: unaliasedTS + 10_000, Status: "sent", IsFromMe: true,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["` + unaliasedPhone + `"]},{"emoji":"🔥","count":1,"actors":["` + unaliasedACI + `"]}]`,
+		SourcePlatform: "signal", SourceID: "1700000160000",
+	}))
+	mustNoError(t, legacy10.Close())
+	staged10 := filepath.Join(root10, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath10, TempStorePath: staged10,
+		TempBlobPath: filepath.Join(root10, "blobs.tmp"),
+		TargetPath:   filepath.Join(root10, "canonical"), TargetStorePath: filepath.Join(root10, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target10 := openReadOnlyTestDB(t, staged10)
+	var preservedRxCount int
+	mustNoError(t, target10.QueryRow(`SELECT COUNT(*) FROM reactions WHERE state = 'active'`).Scan(&preservedRxCount))
+	if preservedRxCount != 2 {
+		t.Fatalf("unverified phone+ACI reactions preserved = %d, want 2 (neither dropped)", preservedRxCount)
+	}
 }

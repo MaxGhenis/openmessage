@@ -2154,6 +2154,75 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		if gotRep2, err := store.GetMessageByID("signal:reply-24960"); err != nil || gotRep2 == nil || gotRep2.ReplyToID != "" {
 			t.Fatalf("reassigned numeric ID hijacked reply link: %+v, %v", gotRep2, err)
 		}
+		// 13) desktopServerTS=0 fresh Desktop import with a newer active parked
+		// reaction (R at 400 on X) must relocate ownership onto T and clear X so
+		// a later removal at 500 leaves both X and T empty.
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:ts0-act-x-24980", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "X for ts0 active relocate", TimestampMS: 24_980, SourcePlatform: "signal", SourceID: "ts0-act-x-24980",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+			"signal:ts0-act-x-24980", 400, "signal:+1", 24_990, "+1", "+32", "🔥", true, false, false,
+			func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1,"actors":["+32"]}]`, true, nil }, nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSignalDesktopMessage(&Message{
+			MessageID: "signal:ts0-act-t-24990", ConversationID: "signal:+1", SenderNumber: "+1",
+			Body: "T from ts0 Desktop export", TimestampMS: 24_990, SourcePlatform: "signal", SourceID: "ts0-act-t-24990",
+		}, "+1", nil, true, "", "", "", "", `[{"emoji":"👍","count":1,"actors":["+33"]}]`, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gotActX, err := store.GetMessageByID("signal:ts0-act-x-24980"); err != nil || gotActX == nil || gotActX.Reactions != "" {
+			t.Fatalf("ts0 fresh Desktop import left duplicate parked reaction on X: %+v, %v", gotActX, err)
+		}
+		if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+			"signal:+1", 24_990, "+1", "+32", 500,
+			func(stored, prevEmoji string) (string, bool, bool, error) {
+				next, chg, uErr := signalRemoveStoredReactionActor(stored, "+32", prevEmoji)
+				return next, chg, true, uErr
+			},
+		); err != nil || !handled || !changed {
+			t.Fatalf("removal after ts0 relocation = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+		}
+		if gotActT, err := store.GetMessageByID("signal:ts0-act-t-24990"); err != nil || gotActT == nil || strings.Contains(gotActT.Reactions, "+32") {
+			t.Fatalf("ts0 relocated reaction survived removal on T: %+v, %v", gotActT, err)
+		}
+		// 14) Live incoming reply with ReplyAuth rejects a concurrently
+		// reassigned numeric target owned by B, and SetSignalReplyToIfUnresolvedChecked
+		// rejects attaching A's deferred quote onto a replying row replaced by B.
+		if err := store.UpsertSignalIncomingMessageAndConversationWithReplyAuth(
+			&Message{
+				MessageID: "signal:live-reply-24965", ConversationID: "signal:+1", SenderNumber: "+1",
+				Body: "live reply quoting A", TimestampMS: 24_965, ReplyToID: "signal:24960",
+				SourcePlatform: "signal", SourceID: "live-reply-24965",
+			},
+			&Conversation{ConversationID: "signal:+1", Name: "+1", SourcePlatform: "signal", LastMessageTS: 24_965},
+			"", true,
+			&SignalReplyTargetAuth{Authors: []string{"+15551110000"}, AllowSenderlessSelf: false},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if gotLiveRep, err := store.GetMessageByID("signal:live-reply-24965"); err != nil || gotLiveRep == nil || gotLiveRep.ReplyToID != "" {
+			t.Fatalf("live reply linked to reassigned numeric target owned by B: %+v, %v", gotLiveRep, err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:24995", ConversationID: "signal:+1", SenderNumber: "+15552220000",
+			Body: "B replaced A numeric reply row", TimestampMS: 24_995, IsFromMe: true, SourcePlatform: "signal", SourceID: "24995",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if updated, err := store.SetSignalReplyToIfUnresolvedChecked(
+			"signal:24995", "24995", true, []string{"+15551110000"},
+			"signal:24960", []string{"+15552220000"}, false,
+		); err != nil || updated {
+			t.Fatalf("SetSignalReplyToIfUnresolvedChecked(reassigned replying row) = (%v, %v), want (false, nil)", updated, err)
+		}
+		if gotReplacedRep, err := store.GetMessageByID("signal:24995"); err != nil || gotReplacedRep == nil || gotReplacedRep.ReplyToID != "" {
+			t.Fatalf("deferred quote attached to replacement reply row owned by B: %+v, %v", gotReplacedRep, err)
+		}
 	})
 
 	// UpsertSignalOutgoingMessage with empty conflictFallbackID returns

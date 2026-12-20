@@ -849,3 +849,52 @@ func assertPrivateDirectory(t *testing.T, path string) {
 		t.Fatalf("mode for %q = %#o, want 0700", path, got)
 	}
 }
+
+type alreadyConnectedSignalAdapter struct {
+	accountID string
+	connected string
+}
+
+func (a *alreadyConnectedSignalAdapter) AccountID() string         { return a.accountID }
+func (a *alreadyConnectedSignalAdapter) Platform() bridge.Platform { return bridge.PlatformSignal }
+func (a *alreadyConnectedSignalAdapter) Start(
+	context.Context,
+	bridge.StartRequest,
+	bridge.ConnectionSink,
+) (bridge.Run, error) {
+	return nil, nil
+}
+func (a *alreadyConnectedSignalAdapter) SetActiveAccountObserver(observer func(accountID, connectedAccount string) error) error {
+	if observer != nil && a.connected != "" {
+		return observer(a.accountID, a.connected)
+	}
+	return nil
+}
+
+func TestV2StackRegisterAlreadyConnectedSignalAdapterDoesNotDeadlock(t *testing.T) {
+	stack, err := newV2Stack(v2StackDeps{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("newV2Stack(): %v", err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- stack.RegisterAdapter(&alreadyConnectedSignalAdapter{
+			accountID: "signal-primary",
+			connected: "+15552220000",
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RegisterAdapter(already connected): %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RegisterAdapter(already connected Signal adapter) deadlocked")
+	}
+	ident, err := stack.Store.GetIdentityByCanonical("signal-primary", sqlite.IdentityKind("e164"), "+15552220000")
+	if err != nil || !ident.IsSelf {
+		t.Fatalf("connected Signal identity after RegisterAdapter = (%+v, %v), want IsSelf=true", ident, err)
+	}
+}

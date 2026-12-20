@@ -202,12 +202,21 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	// Enforce bidirectional 1:1 uniqueness across Desktop and persisted
+	// Enforce bidirectional 1:1 uniqueness across Desktop private conversations,
+	// observed message-level (source, sourceServiceId) pairs, and persisted
 	// signal_account_aliases BEFORE recording any self alias or pruning
 	// ambiguous Desktop entries, so ambiguous mappings are neither persisted
 	// nor reconstructed during deferred quote resolution.
 	persistedAliases, _ := store.SignalAccountAliasPairs()
-	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases)
+	var msgObservedPairs [][2]string
+	for _, row := range exported.Messages {
+		src := strings.TrimSpace(row.Source)
+		sid := strings.TrimSpace(row.SourceServiceID)
+		if src != "" && sid != "" && !strings.EqualFold(src, sid) {
+			msgObservedPairs = append(msgObservedPairs, [2]string{src, sid})
+		}
+	}
+	uniqueAliases, ambiguousPhones := signalDesktopUniqueAliasMap(byServiceID, byE164, persistedAliases, msgObservedPairs)
 	if myAddr := strings.TrimSpace(s.MyAddress); myAddr != "" {
 		for _, c := range exported.Conversations {
 			e164 := strings.TrimSpace(c.E164)
@@ -301,10 +310,12 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	}
 
 	type deferredReply struct {
-		messageID        string
-		expectedSourceID string
-		conversationID   string
-		quoteJSON        string
+		messageID            string
+		expectedSourceID     string
+		expectedIsFromMe     bool
+		expectedReplySenders []string
+		conversationID       string
+		quoteJSON            string
 	}
 	var deferredReplies []deferredReply
 
@@ -642,11 +653,17 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
+			var replySenders []string
+			if trimmedSender := strings.TrimSpace(msg.SenderNumber); trimmedSender != "" {
+				replySenders = signalDesktopAccountAliases(trimmedSender, aliasIdx)
+			}
 			deferredReplies = append(deferredReplies, deferredReply{
-				messageID:        msg.MessageID,
-				expectedSourceID: strings.TrimSpace(msg.SourceID),
-				conversationID:   msg.ConversationID,
-				quoteJSON:        row.QuoteJSON,
+				messageID:            msg.MessageID,
+				expectedSourceID:     strings.TrimSpace(msg.SourceID),
+				expectedIsFromMe:     msg.IsFromMe,
+				expectedReplySenders: replySenders,
+				conversationID:       msg.ConversationID,
+				quoteJSON:            row.QuoteJSON,
 			})
 		}
 	}
@@ -661,8 +678,14 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
-		if _, err := store.SetSignalReplyToIfUnresolvedForSourceAndAuthor(
-			pending.messageID, pending.expectedSourceID, replyToID, expectedAuthors, allowSenderlessSelf,
+		if _, err := store.SetSignalReplyToIfUnresolvedChecked(
+			pending.messageID,
+			pending.expectedSourceID,
+			pending.expectedIsFromMe,
+			pending.expectedReplySenders,
+			replyToID,
+			expectedAuthors,
+			allowSenderlessSelf,
 		); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
 		}
@@ -763,7 +786,7 @@ func signalDesktopHelperStderr(err error) string {
 }
 
 func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, aliasIdx *signalDesktopAliasIndex) (string, *db.Conversation, bool) {
-	openID := signalDesktopConversationID(raw)
+	openID := signalDesktopConversationIDWithAliases(raw, aliasIdx)
 	if openID == "" {
 		return "", nil, false
 	}
@@ -789,7 +812,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 			participantsJSON = string(data)
 		}
 	} else {
-		address := signalDesktopBestAddress(raw)
+		address := signalDesktopBestAddressWithAliases(raw, aliasIdx)
 		if address == "" {
 			address = strings.TrimSpace(raw.ID)
 		}
@@ -817,7 +840,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 }
 
 func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, aliasIdx *signalDesktopAliasIndex) (*db.Message, error) {
-	conversationID := signalDesktopConversationID(rawConvo)
+	conversationID := signalDesktopConversationIDWithAliases(rawConvo, aliasIdx)
 	if conversationID == "" {
 		return nil, nil
 	}
@@ -856,7 +879,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 			rawSender = rowACI
 		}
 		if rawSender == "" && !strings.EqualFold(strings.TrimSpace(rawConvo.Type), "group") {
-			rawSender = signalDesktopBestAddress(rawConvo)
+			rawSender = signalDesktopBestAddressWithAliases(rawConvo, aliasIdx)
 		}
 		identity := signalDesktopResolveIdentity(rawSender, aliasIdx)
 		senderAddress = firstNonEmpty(identity.Address, rawSender)
@@ -1047,6 +1070,10 @@ func writeSignalDesktopHelper() (string, func(), error) {
 }
 
 func signalDesktopConversationID(raw signalDesktopConversationRow) string {
+	return signalDesktopConversationIDWithAliases(raw, nil)
+}
+
+func signalDesktopConversationIDWithAliases(raw signalDesktopConversationRow, aliasIdx *signalDesktopAliasIndex) string {
 	if strings.EqualFold(strings.TrimSpace(raw.Type), "group") {
 		groupID := strings.TrimSpace(raw.GroupID)
 		if groupID == "" {
@@ -1054,7 +1081,7 @@ func signalDesktopConversationID(raw signalDesktopConversationRow) string {
 		}
 		return "signal-group:" + groupID
 	}
-	address := signalDesktopBestAddress(raw)
+	address := signalDesktopBestAddressWithAliases(raw, aliasIdx)
 	if address == "" {
 		return ""
 	}
@@ -1062,7 +1089,18 @@ func signalDesktopConversationID(raw signalDesktopConversationRow) string {
 }
 
 func signalDesktopBestAddress(raw signalDesktopConversationRow) string {
-	return firstNonEmpty(strings.TrimSpace(raw.E164), strings.TrimSpace(raw.ServiceID), strings.TrimSpace(raw.ID))
+	return signalDesktopBestAddressWithAliases(raw, nil)
+}
+
+func signalDesktopBestAddressWithAliases(raw signalDesktopConversationRow, aliasIdx *signalDesktopAliasIndex) string {
+	e164 := strings.TrimSpace(raw.E164)
+	sid := strings.TrimSpace(raw.ServiceID)
+	if e164 != "" && sid != "" && aliasIdx != nil &&
+		!strings.EqualFold(aliasIdx.unique[strings.ToLower(sid)], e164) &&
+		aliasIdx.ambiguousPhones[strings.ToLower(e164)] {
+		return sid
+	}
+	return firstNonEmpty(e164, sid, strings.TrimSpace(raw.ID))
 }
 
 func signalDesktopDisplayName(raw signalDesktopConversationRow) string {
@@ -1127,7 +1165,7 @@ func signalDesktopPreferPhoneSender(existingSender, incomingSender string, alias
 // signal_account_aliases. If any address connects to multiple distinct peers
 // (e.g. two ACIs resolving to the same phone number), none of the ambiguous
 // endpoints are expanded.
-func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIdentity, persisted [][2]string) (map[string]string, map[string]bool) {
+func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIdentity, persisted [][2]string, observed ...[][2]string) (map[string]string, map[string]bool) {
 	edges := map[string]map[string]string{}
 	addEdge := func(a, b string) {
 		aTrim, bTrim := strings.TrimSpace(a), strings.TrimSpace(b)
@@ -1152,6 +1190,11 @@ func signalDesktopUniqueAliasMap(byServiceID, byE164 map[string]signalDesktopIde
 	}
 	for _, pair := range persisted {
 		addEdge(pair[0], pair[1])
+	}
+	for _, group := range observed {
+		for _, pair := range group {
+			addEdge(pair[0], pair[1])
+		}
 	}
 	unique := make(map[string]string, len(edges))
 	ambiguousPhones := map[string]bool{}

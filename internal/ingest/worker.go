@@ -1865,6 +1865,38 @@ func (w *Worker) prepareReactionActor(
 	createOnly bool,
 ) (preparedReactionActor, error) {
 	if reference.IsSelf {
+		if platform == bridge.PlatformSignal {
+			if actorRaw := identityRaw(reference); actorRaw != "" {
+				if !w.canReconcileSignalSelf(accountID, actorRaw, 0) {
+					// A replayed sent reaction from a previously linked Signal
+					// account must bind to that account's non-self identity key
+					// rather than colliding with the currently connected
+					// account's SelfReactorKey.
+					nonSelfRef := reference
+					nonSelfRef.IsSelf = false
+					identity, err := w.resolveIdentityFor(accountID, platform, nonSelfRef, createOnly)
+					if err != nil {
+						return preparedReactionActor{}, err
+					}
+					identityID := identity.IdentityID
+					return preparedReactionActor{
+						key:        identityID,
+						identityID: &identityID,
+					}, nil
+				}
+				identity, err := w.resolveIdentityFor(accountID, platform, reference, createOnly)
+				if err != nil {
+					return preparedReactionActor{}, err
+				}
+				identityID := identity.IdentityID
+				return preparedReactionActor{
+					key:        sqlite.SelfReactorKey,
+					identityID: &identityID,
+					isSelf:     true,
+					label:      sqlite.SelfReactorLabel,
+				}, nil
+			}
+		}
 		return preparedReactionActor{
 			key:    sqlite.SelfReactorKey,
 			isSelf: true,
@@ -2354,7 +2386,13 @@ func (w *Worker) messageProjection(
 			// messages so a subsequent sync transcript from another Signal account
 			// at the same (conversation, timestamp) cannot overwrite this row.
 			// Resolved in this branch so self is never added as a direct peer.
-			ownIdentity, ownErr := w.resolveIdentityFor(accountID, platform, event.Sender, history)
+			// Never promote a stale/replayed previous account to IsSelf=true.
+			allowPromote := !history && event.Sender.IsSelf && w.canReconcileSignalSelf(accountID, identityRaw(event.Sender), 0)
+			senderRef := event.Sender
+			if !allowPromote {
+				senderRef.IsSelf = false
+			}
+			ownIdentity, ownErr := w.resolveIdentityFor(accountID, platform, senderRef, history)
 			if ownErr != nil {
 				return sqlite.MessageProjection{}, nil, ownErr
 			}
@@ -2362,7 +2400,7 @@ func (w *Worker) messageProjection(
 			if ownID != "" {
 				senderIdentityID = &ownID
 			}
-			if !history && event.Sender.IsSelf && w.canReconcileSignalSelf(accountID, identityRaw(event.Sender), 0) {
+			if allowPromote {
 				if rErr := w.reconcileActiveSignalSelf(accountID, identityRaw(event.Sender), ownID); rErr != nil {
 					return sqlite.MessageProjection{}, nil, rErr
 				}

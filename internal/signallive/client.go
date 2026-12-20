@@ -437,14 +437,15 @@ type Bridge struct {
 	// still surfaces needs_reauth. Reset by a successful probe or an unpair.
 	probeEmptyStreak int
 
-	pairCancel     context.CancelFunc
-	receiveCancel  context.CancelFunc
-	receiveToken   uint64
-	groupNames     map[string]string
-	contactByACI   map[string]string
-	groupsLoaded   bool
-	contactsLoaded bool
-	historySync    struct {
+	pairCancel        context.CancelFunc
+	receiveCancel     context.CancelFunc
+	receiveToken      uint64
+	groupNames        map[string]string
+	contactByACI      map[string]string
+	observedPhoneACIs map[string]map[string]struct{}
+	groupsLoaded      bool
+	contactsLoaded    bool
+	historySync       struct {
 		startedAt             int64
 		lastImportAt          int64
 		importedConversations int
@@ -2604,6 +2605,7 @@ func (b *Bridge) processReceiveLineWithOptions(
 		}
 		return false, nil
 	}
+	b.observeEnvelopeIdentities(&env)
 	resolvedSource := b.resolveEnvelopeActorAtCapture(&env)
 	resolvedDestination := ""
 	if env.SyncMessage != nil {
@@ -3037,9 +3039,10 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		}
 	}
 
-	replyToID := b.signalQuoteReplyID(conversationID, env.DataMessage.Quote, account)
+	replyToID, replyAuth := b.signalQuoteReplyTarget(conversationID, env.DataMessage.Quote, account)
 	if replyToID == messageID {
 		replyToID = ""
+		replyAuth = nil
 	}
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -3060,7 +3063,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		placeholderID = placeholder.MessageID
 	}
-	if err := b.store.UpsertSignalIncomingMessageAndConversation(msg, convo, placeholderID, true); err != nil {
+	if err := b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuth(msg, convo, placeholderID, true, replyAuth); err != nil {
 		return err
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
@@ -3117,6 +3120,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
+	replyID, replyAuth := b.signalQuoteReplyTarget(conversationID, env.EditMessage.DataMessage.Quote, account)
 	return b.materializeMissingSignalEdit(signalMissingEditArgs{
 		ConversationID: conversationID,
 		TimestampMS:    env.EditMessage.TargetSentTimestamp,
@@ -3124,7 +3128,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		SenderName:     firstNonEmpty(strings.TrimSpace(env.SourceName), source),
 		SenderNumber:   source,
 		Body:           env.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      b.signalQuoteReplyID(conversationID, env.EditMessage.DataMessage.Quote, account),
+		ReplyToID:      replyID,
+		ReplyAuth:      replyAuth,
 		DataMessage:    env.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       false,
@@ -3150,7 +3155,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	if groupTitle == "" && groupID != "" {
 		groupTitle = b.groupName(groupID)
 	}
-	target := b.resolveUnambiguousContactAddress(signalSentTarget(sent))
+	target := b.resolveSentTarget(sent)
 	if target == "" && groupID == "" {
 		return nil
 	}
@@ -3197,7 +3202,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			}
 		}
 		messageTimestamp := timestamp
-		replyToID := b.signalQuoteReplyID(conversationID, sent.Quote, account)
+		replyToID, replyAuth := b.signalQuoteReplyTarget(conversationID, sent.Quote, account)
 		if existingMsg != nil {
 			messageID = existingMsg.MessageID
 			sourceID = firstNonEmpty(strings.TrimSpace(existingMsg.SourceID), strings.TrimPrefix(messageID, "signal:"))
@@ -3210,15 +3215,18 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 				if existingReply := strings.TrimSpace(existingMsg.ReplyToID); existingReply != "" {
 					if valid, err := b.store.HasValidSignalReplyTarget(conversationID, messageID, existingReply); err == nil && valid {
 						replyToID = existingReply
+						replyAuth = nil
 					}
 				}
 			} else {
 				// The match can be a guess by text, so the quote may be another send's.
 				replyToID = existingMsg.ReplyToID
+				replyAuth = nil
 			}
 		}
 		if replyToID == messageID {
 			replyToID = ""
+			replyAuth = nil
 		}
 
 		if attempt == 0 {
@@ -3306,7 +3314,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 				conflictFallbackID = "signal:" + strconv.FormatInt(timestamp, 10) + ":" + signalIncomingSourceID(conversationID, normAcct, timestamp, "")
 			}
 		}
-		if err := b.store.UpsertSignalOutgoingMessage(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch); err != nil {
+		if err := b.store.UpsertSignalOutgoingMessageWithReplyAuth(msg, b.accountAliases(account), conflictFallbackID, placeholderID, existingMsg == nil || exactMatch, replyAuth); err != nil {
 			if (errors.Is(err, db.ErrSignalOutgoingReceivedConflict) || errors.Is(err, db.ErrSignalOutgoingOwnerConflict)) && attempt == 0 {
 				continue
 			}
@@ -3342,7 +3350,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if groupTitle == "" && groupID != "" {
 		groupTitle = b.groupName(groupID)
 	}
-	target := b.resolveUnambiguousContactAddress(signalSentTarget(sent))
+	target := b.resolveSentTarget(sent)
 	if target == "" && groupID == "" {
 		return nil
 	}
@@ -3358,6 +3366,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
+	replyID, replyAuth := b.signalQuoteReplyTarget(conversationID, sent.EditMessage.DataMessage.Quote, account)
 	return b.materializeMissingSignalEdit(signalMissingEditArgs{
 		ConversationID: conversationID,
 		TimestampMS:    sent.EditMessage.TargetSentTimestamp,
@@ -3365,7 +3374,8 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 		SenderName:     firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me"),
 		SenderNumber:   account,
 		Body:           sent.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      b.signalQuoteReplyID(conversationID, sent.EditMessage.DataMessage.Quote, account),
+		ReplyToID:      replyID,
+		ReplyAuth:      replyAuth,
 		DataMessage:    sent.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       true,
@@ -3427,7 +3437,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		if targetMessage == nil {
 			return errSignalEditTargetNotFound
 		}
-		replyToID := b.signalQuoteReplyID(conversationID, dataMessage.Quote, account)
+		replyToID, replyAuth := b.signalQuoteReplyTarget(conversationID, dataMessage.Quote, account)
 		if match == signalTargetNearby && replyToID != "" && replyToID == targetMessage.MessageID {
 			// The nearby heuristic selected the very message this edit quotes;
 			// a reply cannot quote itself, so fail closed and let the caller
@@ -3446,8 +3456,10 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		// A guess at the nearest message keeps its link: it can be the very message
 		// that the edit quotes. Also reject self-links (e.g. an earlier send whose
 		// confirmation time collided with a missing reply's sent timestamp).
+		var editReplyAuth *db.SignalReplyTargetAuth
 		if replyToID != "" && replyToID != updated.MessageID && match != signalTargetNearby {
 			updated.ReplyToID = replyToID
+			editReplyAuth = replyAuth
 		}
 		if len(dataMessage.Attachments) > 0 {
 			updated.MimeType = strings.TrimSpace(dataMessage.Attachments[0].ContentType)
@@ -3458,7 +3470,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editedM
 		// Require the selected target row to still exist inside the transaction so
 		// an edit racing placeholder completion never resurrects the deleted
 		// placeholder, and re-resolve once to apply onto the completed original.
-		err = b.store.UpdateExistingSignalEdit(&updated, editedMS, match != signalTargetNearby)
+		err = b.store.UpdateExistingSignalEditWithReplyAuth(&updated, editedMS, match != signalTargetNearby, editReplyAuth)
 		if errors.Is(err, db.ErrMessageNotFound) {
 			if attempt == 0 {
 				continue
@@ -3489,6 +3501,7 @@ type signalMissingEditArgs struct {
 	SenderNumber   string
 	Body           string
 	ReplyToID      string
+	ReplyAuth      *db.SignalReplyTargetAuth
 	DataMessage    *signalDataMessage
 	Account        string
 	IsFromMe       bool
@@ -3535,7 +3548,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	} else if resolved := b.resolveUnambiguousContactAddress(args.SenderNumber); resolved != "" {
 		senderAliases = []string{resolved}
 	}
-	existingTargetID, err := b.store.UpsertSignalMissingEditPlaceholder(msg, args.EditedMS, args.EditedMS > 0, senderAliases)
+	existingTargetID, err := b.store.UpsertSignalMissingEditPlaceholderWithReplyAuth(msg, args.EditedMS, args.EditedMS > 0, senderAliases, args.ReplyAuth)
 	if err != nil {
 		return err
 	}
@@ -5074,8 +5087,13 @@ func truncateForLog(s string, n int) string {
 // if it isn't stored. It doesn't guess the ID the message would have: a link to
 // a missing message stops the reply from being edited.
 func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMessage, account string) string {
+	id, _ := b.signalQuoteReplyTarget(conversationID, quote, account)
+	return id
+}
+
+func (b *Bridge) signalQuoteReplyTarget(conversationID string, quote *signalQuotedMessage, account string) (string, *db.SignalReplyTargetAuth) {
 	if quote == nil || quote.SentAtMS == 0 {
-		return ""
+		return "", nil
 	}
 	// The author's messages can be stored under a number or an account ID.
 	// When both a phone number and an explicit ACI are present and the phone
@@ -5160,7 +5178,13 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("Failed to look up the message a Signal reply quotes")
 	}
-	return id
+	if id == "" {
+		return "", nil
+	}
+	return id, &db.SignalReplyTargetAuth{
+		Authors:             authors,
+		AllowSenderlessSelf: mine,
+	}
 }
 
 func signalMentionsMe(mentions []signalMention, account string) bool {
@@ -5183,6 +5207,58 @@ func signalMentionsMe(mentions []signalMention, account string) bool {
 	return false
 }
 
+func (b *Bridge) observePhoneACI(phone, aci string) {
+	if b == nil {
+		return
+	}
+	normPhone := normalizeSignalAddress(phone)
+	normACI := strings.ToLower(normalizeSignalAddress(aci))
+	if normPhone == "" || !strings.HasPrefix(normPhone, "+") || normACI == "" || strings.HasPrefix(normACI, "+") {
+		return
+	}
+	phoneKey := strings.ToLower(normPhone)
+	b.mu.Lock()
+	if b.observedPhoneACIs == nil {
+		b.observedPhoneACIs = map[string]map[string]struct{}{}
+	}
+	if b.observedPhoneACIs[phoneKey] == nil {
+		b.observedPhoneACIs[phoneKey] = map[string]struct{}{}
+	}
+	b.observedPhoneACIs[phoneKey][normACI] = struct{}{}
+	b.mu.Unlock()
+}
+
+func (b *Bridge) observeEnvelopeIdentities(env *signalEnvelope) {
+	if b == nil || env == nil {
+		return
+	}
+	b.observePhoneACI(env.SourceNumber, firstNonEmpty(env.SourceServiceID, env.SourceUUID))
+	if env.DataMessage != nil {
+		if q := env.DataMessage.Quote; q != nil {
+			b.observePhoneACI(q.AuthorNumber, q.AuthorUUID)
+		}
+		if r := env.DataMessage.Reaction; r != nil {
+			b.observePhoneACI(
+				firstNonEmpty(r.Target.AuthorNumber, r.TargetAuthorNumber),
+				firstNonEmpty(r.Target.AuthorACI, r.Target.AuthorServiceID, r.Target.AuthorUUID, r.TargetAuthorACI, r.TargetAuthorServiceID, r.TargetAuthorUUID),
+			)
+		}
+	}
+	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
+		sent := env.SyncMessage.SentMessage
+		b.observePhoneACI(firstNonEmpty(sent.DestinationNumber, sent.DestinationE164), firstNonEmpty(sent.DestinationServiceID, sent.DestinationUUID))
+		if q := sent.Quote; q != nil {
+			b.observePhoneACI(q.AuthorNumber, q.AuthorUUID)
+		}
+		if r := sent.Reaction; r != nil {
+			b.observePhoneACI(
+				firstNonEmpty(r.Target.AuthorNumber, r.TargetAuthorNumber),
+				firstNonEmpty(r.Target.AuthorACI, r.Target.AuthorServiceID, r.Target.AuthorUUID, r.TargetAuthorACI, r.TargetAuthorServiceID, r.TargetAuthorUUID),
+			)
+		}
+	}
+}
+
 func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 	normPhone := normalizeSignalAddress(phone)
 	if b == nil || normPhone == "" || !strings.HasPrefix(normPhone, "+") {
@@ -5196,6 +5272,9 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 				acis[normACI] = struct{}{}
 			}
 		}
+	}
+	for aci := range b.observedPhoneACIs[strings.ToLower(normPhone)] {
+		acis[aci] = struct{}{}
 	}
 	b.mu.RUnlock()
 	if len(acis) > 1 {
@@ -5214,6 +5293,24 @@ func (b *Bridge) isAmbiguousPhoneNumber(phone string) bool {
 		}
 	}
 	return len(acis) > 1
+}
+
+func (b *Bridge) resolveSentTarget(sent *signalSentMessage) string {
+	if sent == nil {
+		return ""
+	}
+	phone := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(sent.DestinationNumber),
+		strings.TrimSpace(sent.DestinationE164),
+	))
+	aci := normalizeSignalAddress(firstNonEmpty(
+		strings.TrimSpace(sent.DestinationServiceID),
+		strings.TrimSpace(sent.DestinationUUID),
+	))
+	if aci != "" && !strings.HasPrefix(aci, "+") && phone != "" && b.isAmbiguousPhoneNumber(phone) {
+		return aci
+	}
+	return b.resolveUnambiguousContactAddress(signalSentTarget(sent))
 }
 
 func (b *Bridge) resolveEnvelopeActorAtCapture(env *signalEnvelope) string {

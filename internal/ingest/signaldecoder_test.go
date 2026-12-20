@@ -498,6 +498,29 @@ func TestSignalJSONRPCCodecPreservesLineBytesAndDedupeKeys(t *testing.T) {
 	if got := signalDedupeKey(aciOnly); got != "env:11111111-2222-3333-4444-555555555555:1700000000789" {
 		t.Fatalf("signalDedupeKey(ACI-only) = %q, want raw envelope key", got)
 	}
+	// Combined phone + ACI envelopes must derive immutable dedupe keys
+	// independent of mutable contact resolution while keeping distinct ACIs
+	// sharing the same phone separate.
+	combA := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559998888","sourceUuid":"aaaaaaaa-1111-2222-3333-444444444444","timestamp":1700000000800,"dataMessage":{"timestamp":1700000000800,"message":"from A"}}}`)
+	combB := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15559998888","sourceUuid":"bbbbbbbb-1111-2222-3333-444444444444","timestamp":1700000000800,"dataMessage":{"timestamp":1700000000800,"message":"from B"}}}`)
+	recA1, _, err := BuildSignalIngress(signalDecoderAccountID, 3, signalSelf, combA, "", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(combA unresolved): %v", err)
+	}
+	recA2, _, err := BuildSignalIngress(signalDecoderAccountID, 3, signalSelf, combA, "aaaaaaaa-1111-2222-3333-444444444444", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(combA resolved): %v", err)
+	}
+	recB, _, err := BuildSignalIngress(signalDecoderAccountID, 3, signalSelf, combB, "bbbbbbbb-1111-2222-3333-444444444444", "", signalDecoderReceivedAt)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(combB): %v", err)
+	}
+	if recA1.DedupeKey != recA2.DedupeKey {
+		t.Fatalf("combined phone+ACI dedupe key drifted across resolution states: %q vs %q", recA1.DedupeKey, recA2.DedupeKey)
+	}
+	if recA1.DedupeKey == recB.DedupeKey {
+		t.Fatalf("distinct ACIs sharing a phone collided on dedupe key %q", recA1.DedupeKey)
+	}
 
 	malformed := []byte("not-json with exact bytes")
 	sum := sha256.Sum256(malformed)
@@ -1317,6 +1340,41 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if oldBIdent, gErr := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), "+15552220000"); gErr != nil || oldBIdent.IsSelf {
 		t.Fatalf("stale replay promoted old account +15552220000: %+v, %v", oldBIdent, gErr)
 	}
+	// Replaying an unseen stale outgoing transcript AND a stale sent-reaction
+	// removal from another account (+15554440000) while +15551230000 is pinned
+	// must NOT promote +15554440000 to IsSelf=true and must NOT remove
+	// +15551230000's active self reaction.
+	staleOut := []byte(`{"account":"+15554440000","envelope":{"sourceNumber":"+15554440000","timestamp":1700000015200,"syncMessage":{"sentMessage":{"timestamp":1700000015200,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"stale unseen outgoing"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, staleOut, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(staleOut): %v", err)
+	}
+	waitSignalCondition(t, "stale unseen outgoing transcript projected", func() bool {
+		_, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, "1700000015200")
+		return err == nil
+	})
+	if staleIdent, gErr := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), "+15554440000"); gErr != nil || staleIdent.IsSelf {
+		t.Fatalf("stale outgoing replay promoted unseen previous account +15554440000: %+v, %v", staleIdent, gErr)
+	}
+	beforePinnedRx := harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied
+	activeSelfRx := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000015300,"syncMessage":{"sentMessage":{"timestamp":1700000015300,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","reaction":{"emoji":"🔥","target":{"timestamp":1700000015100,"authorNumber":"+16505550100"}}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, activeSelfRx, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(activeSelfRx): %v", err)
+	}
+	waitSignalCondition(t, "connected self reaction applied", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforePinnedRx+1
+	})
+	staleSelfRemove := []byte(`{"account":"+15554440000","envelope":{"sourceNumber":"+15554440000","timestamp":1700000015400,"syncMessage":{"sentMessage":{"timestamp":1700000015400,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","reaction":{"emoji":"🔥","isRemove":true,"target":{"timestamp":1700000015100,"authorNumber":"+16505550100"}}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, staleSelfRemove, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(staleSelfRemove): %v", err)
+	}
+	waitSignalCondition(t, "stale sent reaction remove processed", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == beforePinnedRx+2
+	})
+	staleMsg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, staleRemoteID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(staleRemoteID): %v", err)
+	}
+	assertSingleActiveReaction(t, harness.reactions, staleMsg.MessageID, "🔥", sqlite.SelfReactorLabel, true)
 	// Reset connected pin so subsequent legacy multi-account test sections
 	// exercising revPhone (+15557778888) continue freely.
 	harness.worker.SetActiveSignalAccount(signalDecoderAccountID, "")
