@@ -58,6 +58,35 @@ func ResolveReplyRef(
 // has not accepted yet, yields a bare ref (RemoteID only), which is what every
 // reply carried before. Store errors fail the attempt before the transport is
 // called, like the other pre-call loads.
+// SetReplyAliasResolver registers an optional resolver consulted during
+// dispatch when a reply target still carries its provisional transport request
+// ID, allowing exact external alias mappings (such as legacy Google echo
+// reconciliation) to supply the permanent remote ID before transport call.
+func (s *MessageService) SetReplyAliasResolver(resolver ReplyAliasResolver) {
+	if s == nil {
+		return
+	}
+	s.replyAliasMu.Lock()
+	s.replyAliasResolver = resolver
+	s.replyAliasMu.Unlock()
+}
+
+func (s *MessageService) resolveProvisionalReplyAlias(
+	ctx context.Context,
+	accountID, conversationID, provisionalRemoteID string,
+) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	s.replyAliasMu.RLock()
+	resolver := s.replyAliasResolver
+	s.replyAliasMu.RUnlock()
+	if resolver == nil {
+		return "", nil
+	}
+	return resolver(ctx, accountID, conversationID, provisionalRemoteID)
+}
+
 func (s *MessageService) replyRefForLease(
 	ctx context.Context,
 	item sqlite.OutboxItem,
@@ -78,8 +107,16 @@ func (s *MessageService) replyRefForLease(
 	if err != nil {
 		return nil, "load_reply_target", err
 	}
+	resolvedRemoteID := target.RemoteMessageID
 	if awaiting {
-		return &bridge.MessageRef{RemoteID: target.RemoteMessageID}, "", nil
+		aliasID, rerr := s.resolveProvisionalReplyAlias(ctx, item.AccountID, item.ConversationID, target.RemoteMessageID)
+		if rerr != nil {
+			return nil, "load_reply_target", rerr
+		}
+		if aliasID == "" || aliasID == target.RemoteMessageID {
+			return &bridge.MessageRef{RemoteID: target.RemoteMessageID}, "", nil
+		}
+		resolvedRemoteID = aliasID
 	}
 	authorID, err := s.messageAuthorID(item, target)
 	if err != nil {
@@ -90,7 +127,7 @@ func (s *MessageService) replyRefForLease(
 		return nil, "load_reply_target_attachment", err
 	}
 	return &bridge.MessageRef{
-		RemoteID:       target.RemoteMessageID,
+		RemoteID:       resolvedRemoteID,
 		AuthorID:       authorID,
 		Outgoing:       target.Direction == sqlite.MessageDirectionOutgoing,
 		SentAt:         time.UnixMilli(target.OccurredAtMS),

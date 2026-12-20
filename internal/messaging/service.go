@@ -65,6 +65,11 @@ type PendingDelivery struct {
 	ErrorCode      string
 }
 
+// ReplyAliasResolver resolves a provisional outgoing transport request ID to
+// its permanent platform remote ID using external alias state (for example
+// legacy Google tmp_v2_ alias reconciliation while v2 ingest lags).
+type ReplyAliasResolver func(ctx context.Context, accountID, conversationID, provisionalRemoteID string) (string, error)
+
 // MessageService owns message intent submission and durable dispatch. Concrete
 // platform selection remains behind bridge.Registry.
 type MessageService struct {
@@ -94,6 +99,9 @@ type MessageService struct {
 	recoveryFailures       failureRecord[FailedRecovery]
 
 	wake chan struct{}
+
+	replyAliasMu       sync.RWMutex
+	replyAliasResolver ReplyAliasResolver
 
 	changeMu sync.Mutex
 	changed  chan struct{}

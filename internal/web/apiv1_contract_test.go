@@ -25,6 +25,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 func TestV1OutboxA3ContractMatrix(t *testing.T) {
@@ -403,6 +404,7 @@ func newA3Harness(t *testing.T, online bool, steps ...a3SendStep) *a3Harness {
 		_ = legacy.Close()
 		t.Fatal(err)
 	}
+	service.SetReplyAliasResolver(v2wire.NewLegacyReplyAliasResolver(legacy, v2))
 	mediaService, err := media.NewService(v2, registry, blobs, clock)
 	if err != nil {
 		_ = v2.Close()
@@ -1471,36 +1473,49 @@ func TestV1LegacyTmpV2ReplyReplayAcrossLegacyEchoBeforeV2Ingest(t *testing.T) {
 		t.Fatalf("freshMedia = %+v, want Deduplicated=false", freshMedia)
 	}
 
-	// Dispatch all queued sends and verify the fresh replies quote canonicalEchoID.
+	// Dispatch all queued sends and verify BOTH the original pre-echo replies AND
+	// the fresh delayed-ingest replies quote canonicalEchoID (never the temporary request ID).
 	if _, err := h.service.DispatchDue(context.Background(), 20); err != nil {
 		t.Fatalf("DispatchDue(delayed v2 ingest): %v", err)
 	}
-	var foundFreshTextQuote, foundFreshMediaQuote bool
+	var foundOrigTextQuote, foundFreshTextQuote, foundOrigMediaQuote, foundFreshMediaQuote bool
 	for _, req := range h.sender.snapshotRequests() {
-		if req.Body == "fresh text during delayed v2 ingest" {
+		switch req.Body {
+		case "replying to tmp_v2":
+			foundOrigTextQuote = true
+			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
+				t.Fatalf("original pre-echo text ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
+			}
+		case "fresh text during delayed v2 ingest":
 			foundFreshTextQuote = true
 			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
 				t.Fatalf("fresh text ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
 			}
 		}
 	}
-	if !foundFreshTextQuote {
-		t.Fatal("fresh text reply was not dispatched")
+	if !foundOrigTextQuote || !foundFreshTextQuote {
+		t.Fatalf("text replies dispatched: orig=%v fresh=%v, want both true", foundOrigTextQuote, foundFreshTextQuote)
 	}
 	mediaSender, ok := h.registry.media.(*a3MediaSender)
 	if !ok {
 		t.Fatalf("h.registry.media = %T, want *a3MediaSender", h.registry.media)
 	}
 	for _, req := range mediaSender.snapshotRequests() {
-		if req.Caption == "fresh media during delayed v2 ingest" {
+		switch req.Caption {
+		case "media reply to tmp_v2":
+			foundOrigMediaQuote = true
+			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
+				t.Fatalf("original pre-echo media ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
+			}
+		case "fresh media during delayed v2 ingest":
 			foundFreshMediaQuote = true
 			if req.ReplyTo == nil || req.ReplyTo.RemoteID != canonicalEchoID {
 				t.Fatalf("fresh media ReplyTo = %+v, want RemoteID=%q (not temporary request ID)", req.ReplyTo, canonicalEchoID)
 			}
 		}
 	}
-	if !foundFreshMediaQuote {
-		t.Fatal("fresh media reply was not dispatched")
+	if !foundOrigMediaQuote || !foundFreshMediaQuote {
+		t.Fatalf("media replies dispatched: orig=%v fresh=%v, want both true", foundOrigMediaQuote, foundFreshMediaQuote)
 	}
 
 	verifyCanonicalCopyReplays := func(t *testing.T, phase string) {

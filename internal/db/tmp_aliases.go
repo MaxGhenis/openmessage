@@ -2469,6 +2469,28 @@ func (s *Store) ProjectGoogleV2OutgoingMessageWithGuard(
 			}
 		}
 	}
+	if strings.HasPrefix(m.ReplyToID, "tmp_v2_") {
+		var echoedReplyID string
+		rerr := tx.QueryRow(`
+			SELECT a.echoed_message_id
+			FROM outgoing_tmp_aliases a
+			WHERE a.local_message_id = ?
+				AND a.echoed_message_id != ''
+				AND a.match_kind = ?
+				AND EXISTS (
+					SELECT 1 FROM messages c
+					WHERE c.message_id = a.echoed_message_id
+						AND c.conversation_id = ?
+				)
+			ORDER BY a.matched_at DESC, a.created_at DESC, a.rowid DESC
+			LIMIT 1
+		`, m.ReplyToID, tmpMatchExact, m.ConversationID).Scan(&echoedReplyID)
+		if rerr == nil && echoedReplyID != "" {
+			m.ReplyToID = echoedReplyID
+		} else if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+			return GoogleV2ProjectionResult{}, rerr
+		}
+	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}

@@ -2330,13 +2330,12 @@ func TestProjectorWhatsAppReplyPrefersSourceIDOverCollidingMessageID(t *testing.
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)
 	}
-	remote1 := "remote-1"
 	if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{
 		Message: sqlite.Message{
 			MessageID: "v2-wa-orig", AccountID: whatsappAccountID, ConversationID: waV2ID,
-			RemoteMessageID: &remote1, Direction: sqlite.MessageDirectionIncoming,
-			Kind: sqlite.MessageKindText, State: sqlite.MessageStateActive,
-			Body: "first message", OccurredAtMS: nowMS - 2000, CreatedAtMS: nowMS - 2000, UpdatedAtMS: nowMS - 2000,
+			RemoteMessageID: "remote-1", Direction: sqlite.MessageDirectionIncoming,
+			State: sqlite.MessageStateActive, Body: "first message",
+			OccurredAtMS: nowMS - 2000, CreatedAtMS: nowMS - 2000, UpdatedAtMS: nowMS - 2000,
 		},
 	}); err != nil {
 		t.Fatalf("ImportMessage(orig): %v", err)
@@ -2504,6 +2503,164 @@ func TestProjectorGoogleReplyQueuedBeforeParentReconcileResolvesToCanonicalTarge
 	}
 	if target, err := legacy.GetMessageByID(projectedReply.ReplyToID); err != nil || target == nil || target.ConversationID != legacyID {
 		t.Fatalf("projected reply target %q = (%+v, %v), want existing message in %q", projectedReply.ReplyToID, target, err, legacyID)
+	}
+
+	// 5. Concurrent race subcase: queue a second reply to a fresh parent whose
+	// placeholder tmp_v2_ is STILL present when resolveLegacyReplyID runs, then
+	// reconcile the parent inside beforeProjectLegacyWrite (right before
+	// ProjectGoogleV2OutgoingMessageWithGuard opens its write tx). The in-tx
+	// alias recheck must rewrite ReplyToID from deleted tmp_v2_ to parentCanon2.
+	parent2Sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "parent 2 msg", IdempotencyKey: "parent2-race-reconcile",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(parent2): %v", err)
+	}
+	parent2Queued, err := outbox.FindByID(context.Background(), parent2Sub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(parent2): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: parent2Queued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+	})
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(parent2): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(parent2): %v", err)
+	}
+	tmpParent2ID := db.GoogleV2PlaceholderID(parent2Queued.TransportRequestID)
+
+	reply2Sub, err := SubmitText(context.Background(), deps, TextInput{
+		ConversationID: legacyID, Body: "reply 2 concurrent parent reconcile",
+		ReplyToID: tmpParent2ID, IdempotencyKey: "reply2-race-reconcile",
+	})
+	if err != nil {
+		t.Fatalf("SubmitText(reply2): %v", err)
+	}
+	reply2Queued, err := outbox.FindByID(context.Background(), reply2Sub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(reply2): %v", err)
+	}
+	adapter.EnqueueTextResult(bridge.SendResult{
+		RemoteMessageID: reply2Queued.TransportRequestID, AcceptedAt: time.Now(), EchoExpected: true,
+	})
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(reply2): %v", err)
+	}
+
+	const parent2CanonID = "gm-parent2-race-reconciled"
+	var raceErr error
+	beforeProjectLegacyWrite = func(outboxID, _ string) {
+		if outboxID != reply2Sub.OutboxID {
+			return
+		}
+		if err := legacy.UpsertMessage(&db.Message{
+			MessageID: parent2CanonID, ConversationID: legacyID, Body: "parent 2 msg",
+			TimestampMS: nowMS + 900, Status: "OUTGOING_DELIVERED", IsFromMe: true, SourcePlatform: "sms",
+		}); err != nil {
+			raceErr = err
+			return
+		}
+		if err := legacy.EnsureOutgoingTmpAliasEchoed(tmpParent2ID, parent2CanonID); err != nil {
+			raceErr = err
+			return
+		}
+		if err := legacy.DeleteMessageByID(tmpParent2ID); err != nil {
+			raceErr = err
+		}
+	}
+	t.Cleanup(func() { beforeProjectLegacyWrite = nil })
+
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(reply2 race): %v", err)
+	}
+	beforeProjectLegacyWrite = nil
+	if raceErr != nil {
+		t.Fatalf("beforeProjectLegacyWrite race setup failed: %v", raceErr)
+	}
+	projectedReply2, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(reply2Queued.TransportRequestID))
+	if err != nil || projectedReply2 == nil {
+		t.Fatalf("projected reply2 = (%+v, %v), want present", projectedReply2, err)
+	}
+	if projectedReply2.ReplyToID != parent2CanonID {
+		t.Fatalf("projected reply2 ReplyToID = %q, want in-tx reconciled %q (not deleted %q)",
+			projectedReply2.ReplyToID, parent2CanonID, tmpParent2ID)
+	}
+	if target, err := legacy.GetMessageByID(projectedReply2.ReplyToID); err != nil || target == nil || target.ConversationID != legacyID {
+		t.Fatalf("projected reply2 target %q = (%+v, %v), want existing message in %q", projectedReply2.ReplyToID, target, err, legacyID)
+	}
+}
+
+func TestProjectorSignalPrefixedReplyPreservesValidLegacyTarget(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const sigLegacyID = "signal:+15550007777"
+	sigV2ID := v2keys.DeriveID("conversation", signalAccountID, sigLegacyID)
+	nowMS := time.Now().UnixMilli()
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: sigLegacyID, Name: "Signal Peer",
+		Participants:  `[{"name":"Signal Peer","number":"+15550007777"}]`,
+		LastMessageTS: nowMS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("legacy.UpsertConversation(): %v", err)
+	}
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: signalAccountID, BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertAccount(): %v", err)
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: sigV2ID, AccountID: signalAccountID, RemoteConversationID: sigLegacyID,
+		Kind: sqlite.ConversationKindDirect, Title: "Signal Peer",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertConversation(): %v", err)
+	}
+	// Legacy message has prefixed message_id "signal:1700000009999" and bare source_id "1700000009999",
+	// while mirrorReplyTarget stores the prefixed remote ID "signal:1700000009999".
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "signal:1700000009999", ConversationID: sigLegacyID,
+		SenderName: "Signal Peer", SenderNumber: "+15550007777",
+		Body: "quoted signal msg", TimestampMS: 1700000009999,
+		Status: "delivered", SourcePlatform: "signal", SourceID: "1700000009999",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	adapter := scripted.New(signalAccountID, bridge.PlatformSignal)
+	adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "1700000010000", AcceptedAt: time.Now()})
+	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	if _, err := SubmitText(context.Background(), Deps{
+		Legacy: legacy, V2: v2, Service: service, Registry: registry,
+	}, TextInput{
+		ConversationID: sigLegacyID, Body: "signal prefixed reply",
+		ReplyToID: "signal:1700000009999", IdempotencyKey: "sig-prefixed-reply-1",
+	}); err != nil {
+		t.Fatalf("SubmitText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
+	cursor := newProjectorCursor(0)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+	projected, err := legacy.GetMessageByID("signal:1700000010000")
+	if err != nil || projected == nil {
+		t.Fatalf("projected signal reply = (%+v, %v), want present", projected, err)
+	}
+	if projected.ReplyToID != "signal:1700000009999" {
+		t.Fatalf("projected signal ReplyToID = %q, want %q", projected.ReplyToID, "signal:1700000009999")
 	}
 }
 

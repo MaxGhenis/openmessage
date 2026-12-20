@@ -655,6 +655,40 @@ func sameStringSet(a, b []string) bool {
 	return true
 }
 
+// NewLegacyReplyAliasResolver resolves provisional Google transport request IDs
+// to their exact reconciled canonical echo IDs from the legacy store so replies
+// queued before parent echo reconciliation dispatch with the permanent quote ID
+// even while v2 ingest lags behind legacy reconciliation.
+func NewLegacyReplyAliasResolver(
+	legacy *db.Store,
+	v2 *sqlite.Store,
+) func(ctx context.Context, accountID, conversationID, provisionalRemoteID string) (string, error) {
+	return func(_ context.Context, accountID, conversationID, provisionalRemoteID string) (string, error) {
+		if legacy == nil || accountID != googleAccountID {
+			return "", nil
+		}
+		reqID := strings.TrimSpace(provisionalRemoteID)
+		if reqID == "" {
+			return "", nil
+		}
+		echoedID, err := legacy.GetEchoedMessageIDForTmp(db.GoogleV2PlaceholderID(reqID))
+		if err != nil || echoedID == "" {
+			return "", err
+		}
+		if v2 != nil && strings.TrimSpace(conversationID) != "" {
+			conv, cerr := v2.GetConversation(conversationID)
+			if cerr == nil && strings.TrimSpace(conv.RemoteConversationID) != "" {
+				if msg, merr := legacy.GetMessageByID(echoedID); merr == nil && msg != nil && msg.ConversationID != conv.RemoteConversationID {
+					return "", nil
+				} else if merr != nil {
+					return "", merr
+				}
+			}
+		}
+		return echoedID, nil
+	}
+}
+
 // ResolveConversationIDForRead maps a legacy conversation ID to its adopted v2
 // conversation ID without mutating either store. Unknown or unmigrated IDs
 // return the input unchanged; ambiguous, displaced, or shadowing legacy IDs

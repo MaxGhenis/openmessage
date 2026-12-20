@@ -777,15 +777,21 @@ func (p *Projector) resolveLegacyReplyID(
 	remoteID := strings.TrimSpace(*replyToRemoteID)
 	switch row.AccountID {
 	case whatsappAccountID, signalAccountID:
-		// Prefer authoritative conversation-scoped source_id lookup so a legacy
-		// message whose message_id happens to equal fallback with a different
-		// source_id can never be misselected.
-		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
+		// Normalize any platform prefix before source_id lookup and fallback
+		// validation so mirrored prefixed Signal IDs ("signal:<ts>") match
+		// their bare source_id ("<ts>").
+		bareRemoteID := remoteID
+		if row.AccountID == whatsappAccountID {
+			bareRemoteID = strings.TrimPrefix(remoteID, "whatsapp:")
+		} else {
+			bareRemoteID = strings.TrimPrefix(remoteID, "signal:")
+		}
+		if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, bareRemoteID); err == nil && existingID != "" {
 			return existingID
 		}
 		if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
 			storedSource := strings.TrimSpace(msg.SourceID)
-			if storedSource == "" || storedSource == remoteID {
+			if storedSource == "" || storedSource == bareRemoteID || storedSource == remoteID {
 				return fallback
 			}
 			return ""
@@ -811,8 +817,8 @@ func (p *Projector) resolveLegacyReplyID(
 					}
 				}
 				if repository != nil && parentRow.LocalMessageID != nil && strings.TrimSpace(*parentRow.LocalMessageID) != "" {
-					if parentMsg, merr := repository.GetMessage(ctx, *parentRow.LocalMessageID); merr == nil && parentMsg.RemoteMessageID != nil {
-						if permID := strings.TrimSpace(*parentMsg.RemoteMessageID); permID != "" && permID != remoteID {
+					if parentMsg, merr := repository.GetMessage(ctx, *parentRow.LocalMessageID); merr == nil {
+						if permID := strings.TrimSpace(parentMsg.RemoteMessageID); permID != "" && permID != remoteID {
 							if msg, lerr := p.Legacy.GetMessageByID(permID); lerr == nil && msg != nil && msg.ConversationID == legacyConvID {
 								return permID
 							}
