@@ -907,8 +907,28 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		gotNewerDesk.Body != "newer desktop edit" || gotNewerDesk.Edited || gotNewerDesk.MentionsMe {
 		t.Fatalf("older placeholder overwrote newer Desktop edit: %+v, %v", gotNewerDesk, err)
 	}
-	if byEdit, err := store.SignalMessagesEditedAt("signal:+1", 16_500); err != nil || len(byEdit) != 1 || byEdit[0].MessageID != "signal:desktop-newer-16000" {
-		t.Fatalf("SignalMessagesEditedAt(16500) = %+v, %v", byEdit, err)
+	if byEdit, err := store.SignalMessagesEditedAt("signal:+1", 16_100); err != nil || len(byEdit) != 1 || byEdit[0].MessageID != "signal:desktop-newer-16000" {
+		t.Fatalf("SignalMessagesEditedAt(16100) = %+v, %v", byEdit, err)
+	}
+	if byDesk, err := store.SignalMessagesEditedAt("signal:+1", 16_500); err != nil || len(byDesk) != 0 {
+		t.Fatalf("SignalMessagesEditedAt(desktop 16500) = %+v, %v; want none", byDesk, err)
+	}
+	var storedDeskEditTS int64
+	if err := store.db.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = 'signal:desktop-newer-16000'`).Scan(&storedDeskEditTS); err != nil || storedDeskEditTS != 16_500 {
+		t.Fatalf("signal_desktop_edited.edit_ts = (%d, %v), want 16500", storedDeskEditTS, err)
+	}
+	// An out-of-order older Desktop snapshot (16_200 < 16_500) must NOT
+	// overwrite the newer Desktop edit body.
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: "signal:desktop-newer-16000", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "stale older desktop snapshot", TimestampMS: 16_000, MentionsMe: true,
+		Status: "received", SourcePlatform: "signal", SourceID: "desktop-newer-16000",
+	}, "+1", nil, true, "", "", "", "", "", 0, 16_200); err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterStaleDesk, err := store.GetMessageByID("signal:desktop-newer-16000"); err != nil || gotAfterStaleDesk == nil ||
+		gotAfterStaleDesk.Body != "newer desktop edit" || gotAfterStaleDesk.MentionsMe {
+		t.Fatalf("older Desktop snapshot overwrote newer Desktop edit: %+v, %v", gotAfterStaleDesk, err)
 	}
 	if err := store.UpsertSignalEdit(&Message{
 		MessageID: "signal:missing-edit:newer-than-desktop", ConversationID: "signal:+1", SenderNumber: "+1",
@@ -948,6 +968,56 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	}
 	if keptRec, err := store.GetMessageByID("signal:local:reclassified-rec"); err != nil || keptRec == nil || keptRec.SourceID != "received:local:reclassified-rec" || keptRec.Body != "received-only body" {
 		t.Fatalf("reclassified received-only row was mutated: %+v, %v", keptRec, err)
+	}
+	// UpdateExistingSignalEdit targeting a row concurrently reclassified as
+	// received: must return ErrMessageNotFound and never restore its old source_id.
+	if err := store.UpdateExistingSignalEdit(&Message{
+		MessageID: "signal:local:reclassified-rec", ConversationID: "signal:+1", SenderNumber: "+15551112222",
+		Body: "stale live edit", TimestampMS: 18_000, IsFromMe: true, Edited: true, Status: "sent",
+		SourcePlatform: "signal", SourceID: "local:reclassified-rec",
+	}, 18_500, true); !errors.Is(err, ErrMessageNotFound) {
+		t.Fatalf("UpdateExistingSignalEdit(reclassified received) = %v, want ErrMessageNotFound", err)
+	}
+	if keptRec2, err := store.GetMessageByID("signal:local:reclassified-rec"); err != nil || keptRec2 == nil || keptRec2.SourceID != "received:local:reclassified-rec" || keptRec2.Body != "received-only body" {
+		t.Fatalf("UpdateExistingSignalEdit mutated reclassified received-only row: %+v, %v", keptRec2, err)
+	}
+
+	// Exact-target transition must retain per-actor ordering protection:
+	// nearby add at 100 -> exact replacement at 300 -> replay of add at 100
+	// must be rejected so the exact target keeps the newer reaction.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:nearby-guard-orig", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "nearby orig", TimestampMS: 19_000, SourcePlatform: "signal", SourceID: "nearby-guard-orig",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:exact-guard-target", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "exact target", TimestampMS: 19_050, SourcePlatform: "signal", SourceID: "exact-guard-target",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:nearby-guard-orig", 100, "signal:+1", 19_050, "+1", "+3", "👍", true, false,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("nearby add at 100 = (%v, %v), want (true, nil)", changed, err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:exact-guard-target", 300, "signal:+1", 19_050, "+1", "+3", "🔥", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1}]`, true, nil },
+		func(string, string) (string, bool, error) { return "", true, nil },
+	); err != nil || !changed {
+		t.Fatalf("exact replacement at 300 = (%v, %v), want (true, nil)", changed, err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:exact-guard-target", 100, "signal:+1", 19_050, "+1", "+3", "👍", false, true,
+		func(string) (string, bool, error) { return `[{"emoji":"👍","count":1}]`, true, nil }, nil,
+	); err != nil || changed {
+		t.Fatalf("stale replay at 100 after exact replacement at 300 = (%v, %v), want (false, nil)", changed, err)
+	}
+	if gotExact300, err := store.GetMessageByID("signal:exact-guard-target"); err != nil || gotExact300 == nil || gotExact300.Reactions != `[{"emoji":"🔥","count":1}]` {
+		t.Fatalf("stale replay overwrote exact replacement reaction: %+v, %v", gotExact300, err)
 	}
 }
 
@@ -1008,6 +1078,9 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.AddSignalEditTime("signal:2000", 2_550); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
 		"signal:2000", 2_600, "signal:+1", 2_010, "+15550001111", "+1", "🔥", true, false,
 		func(string) (string, bool, error) { return `[{"emoji":"🔥","count":1}]`, true, nil }, nil,
@@ -1022,8 +1095,11 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if gotKept, err := store.GetMessageByID("signal:local:desktop-short"); err != nil || gotKept == nil || gotKept.Body != "short" {
-		t.Fatalf("Desktop-edited shorter row lost startup dedupe: %+v, %v", gotKept, err)
+	if gotKept, err := store.GetMessageByID("signal:local:desktop-short"); err != nil || gotKept == nil || gotKept.Body != "short" || gotKept.Reactions != `[{"emoji":"🔥","count":1}]` {
+		t.Fatalf("Desktop-edited shorter row after startup dedupe = %+v, %v; want body \"short\" and migrated reaction", gotKept, err)
+	}
+	if byEdit, err := store.SignalMessagesEditedAt("signal:+1", 2_550); err != nil || len(byEdit) != 1 || byEdit[0].MessageID != "signal:local:desktop-short" {
+		t.Fatalf("startup dedupe lost losing duplicate's signal_edit_times: %+v, %v", byEdit, err)
 	}
 	if goneNum, _ := store.GetMessageByID("signal:2000"); goneNum != nil {
 		t.Fatalf("longer unedited numeric copy survived startup dedupe: %+v", goneNum)
@@ -1032,5 +1108,14 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	var redirectedTS int64
 	if err := store.db.QueryRow(`SELECT message_id, last_server_ts FROM signal_nearby_reaction_targets WHERE conversation_id = 'signal:+1' AND target_timestamp = 2010 AND target_author = '+15550001111' AND actor_id = '+1'`).Scan(&redirectedMsgID, &redirectedTS); err != nil || redirectedMsgID != "signal:local:desktop-short" || redirectedTS != 2_600 {
 		t.Fatalf("nearby reaction redirect after startup dedupe = (%q, %d, %v), want (signal:local:desktop-short, 2600, nil)", redirectedMsgID, redirectedTS, err)
+	}
+	if handled, changed, err := store.RemoveSignalNearbyReactionTarget(
+		"signal:+1", 2_010, "+15550001111", "+1", 2_700,
+		func(string, string) (string, bool, bool, error) { return "", true, true, nil },
+	); err != nil || !handled || !changed {
+		t.Fatalf("removing migrated nearby reaction after dedupe = (%v, %v, %v), want (true, true, nil)", handled, changed, err)
+	}
+	if gotAfterRm, err := store.GetMessageByID("signal:local:desktop-short"); err != nil || gotAfterRm == nil || gotAfterRm.Reactions != "" {
+		t.Fatalf("migrated reaction was not removed via transferred redirect: %+v, %v", gotAfterRm, err)
 	}
 }

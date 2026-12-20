@@ -1302,6 +1302,75 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	if dup, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, dupPhoneComp); err == nil {
 		t.Fatalf("phone replay duplicated verified ACI composite into %q: %+v", dupPhoneComp, dup)
 	}
+
+	// Reverse-alias lookup: even when ONLY the self ACI identity exists in the
+	// v2 store (no separate phone identity seeded for +15557778888), a phone-
+	// number replay for +15557778888 must still discover and converge onto the
+	// ACI-owned composite fallback via ListSelfIdentities reverse alias lookup.
+	const revACITS = int64(1_700_000_018_000)
+	const revACIVal = "77777777-6666-5555-4444-333333333333"
+	const revPhone = "+15557778888"
+	if err := harness.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "self-aci-only-reverse",
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("signal_aci"),
+		CanonicalValue: revACIVal,
+		RawValue:       revACIVal,
+		IsSelf:         true,
+		MetadataJSON:   `{"signal_aliases":["` + revPhone + `"]}`,
+		CreatedAtMS:    revACITS,
+		UpdatedAtMS:    revACITS,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(rev ACI): %v", err)
+	}
+	revACIRec, err := harness.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("signal_aci"), revACIVal)
+	if err != nil {
+		t.Fatalf("GetIdentityByCanonical(rev ACI): %v", err)
+	}
+	revACIID := revACIRec.IdentityID
+	revACICompID := "1700000018000:" + v2keys.SignalIncomingSourceID(remoteConversationID, revACIVal, revACITS)
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-other-numeric-18000",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  "1700000018000",
+			SenderIdentityID: &displacedSender,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "oldMe numeric at 18000",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     revACITS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(oldMe numeric 18000): %v", err)
+	}
+	if err := harness.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "migrated-rev-aci-comp-18000",
+			ConversationID:   conversationID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  revACICompID,
+			SenderIdentityID: &revACIID,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "aci-only composite before phone replay",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     revACITS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(rev ACI comp 18000): %v", err)
+	}
+	revReplay := []byte(`{"account":"+15557778888","envelope":{"sourceNumber":"+15557778888","timestamp":1700000018000,"syncMessage":{"sentMessage":{"timestamp":1700000018000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"reverse alias replay converged"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecordWithResolutions(t, revReplay, "", "+16505550100")); err != nil {
+		t.Fatalf("AppendIngress(revReplay): %v", err)
+	}
+	waitSignalCondition(t, "Signal phone replay converges via reverse self-alias lookup", func() bool {
+		msg, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, revACICompID)
+		return err == nil && msg.Body == "reverse alias replay converged"
+	})
+	dupRevPhone := "1700000018000:" + v2keys.SignalIncomingSourceID(remoteConversationID, revPhone, revACITS)
+	if dup, err := harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, dupRevPhone); err == nil {
+		t.Fatalf("reverse alias replay duplicated ACI composite into %q: %+v", dupRevPhone, dup)
+	}
 }
 
 func TestSignalReactionDeltasResolveLocalAliasAndSelfEchoIdempotently(t *testing.T) {

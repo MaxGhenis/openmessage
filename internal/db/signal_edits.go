@@ -1053,12 +1053,30 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 		}
 		placeholderID = discoveredPH
 	}
-	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes, desktopEditTS)
+	var exDesktopEditTS int64
+	if existedInTx {
+		if deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, copyMsg.MessageID).Scan(&exDesktopEditTS); deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
+			return SignalDesktopUpsertResult{}, deErr
+		}
+	}
+	effectiveDesktopEditTS := desktopEditTS
+	if exDesktopEditTS > effectiveDesktopEditTS {
+		effectiveDesktopEditTS = exDesktopEditTS
+	}
+	phMerged, phApplied, phEditTimes, phReactionServerTS, phReactions, err := loadAndMergePlaceholderTx(tx, &copyMsg, placeholderID, true, exEditTimes, effectiveDesktopEditTS)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
 	if !phApplied && existedInTx {
-		copyMsg.MentionsMe = exMentionsMe || (copyMsg.MentionsMe && !exEdited)
+		// An older Desktop snapshot must never overwrite a newer Desktop edit
+		// on a row whose messages.edited flag remains false.
+		if !exEdited && exDesktopEditTS > 0 && desktopEditTS < exDesktopEditTS &&
+			strings.TrimSpace(exBody) != "" && !isSignalPlaceholderBody(exBody) {
+			copyMsg.Body = exBody
+			copyMsg.MentionsMe = exMentionsMe
+		} else {
+			copyMsg.MentionsMe = exMentionsMe || (copyMsg.MentionsMe && !exEdited)
+		}
 	}
 	if copyMsg.ReplyToID != "" {
 		validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
@@ -1115,24 +1133,24 @@ func (s *Store) UpsertSignalDesktopMessage(m *Message, importSender string, allo
 			return SignalDesktopUpsertResult{}, err
 		}
 	}
-	// Persist Desktop edit provenance (without setting messages.edited so
-	// future Desktop rescans can still update edited bodies) so migration marks
-	// the v2 row edited, startup dedupe ranks it as edited, and stale live
-	// replays or older live edits cannot revert it.
+	// Persist Desktop edit provenance and timestamp in signal_desktop_edited
+	// (without setting messages.edited or polluting messages.signal_edit_times)
+	// so migration marks the v2 row edited, startup dedupe ranks it ahead of
+	// unedited copies, older snapshots/placeholders cannot revert it, and live
+	// SignalMessagesEditedAt lookups remain unchanged.
 	if desktopEditTS > 0 || (existedInTx && !exEdited &&
 		strings.TrimSpace(exBody) != "" && strings.TrimSpace(copyMsg.Body) != "" &&
 		!isSignalPlaceholderBody(exBody) && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body)) {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO signal_desktop_edited (message_id) VALUES (?)`, copyMsg.MessageID); err != nil {
+		if _, err := tx.Exec(`
+			INSERT INTO signal_desktop_edited (message_id, edit_ts) VALUES (?, ?)
+			ON CONFLICT(message_id) DO UPDATE SET edit_ts = MAX(signal_desktop_edited.edit_ts, excluded.edit_ts)`,
+			copyMsg.MessageID, desktopEditTS,
+		); err != nil {
 			return SignalDesktopUpsertResult{}, err
 		}
 	}
 	if phMerged {
 		if err := s.finishPlaceholderCompletionTx(tx, placeholderID, copyMsg.MessageID, phEditTimes); err != nil {
-			return SignalDesktopUpsertResult{}, err
-		}
-	}
-	if desktopEditTS > 0 {
-		if err := addSignalEditTime(tx, copyMsg.MessageID, desktopEditTS); err != nil {
 			return SignalDesktopUpsertResult{}, err
 		}
 	}
@@ -1313,16 +1331,39 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 		return err
 	}
 	defer tx.Rollback()
-	var stored string
-	err = tx.QueryRow(`SELECT signal_edit_times FROM messages WHERE message_id = ?`, m.MessageID).Scan(&stored)
+	var stored, exConv, exSender, exSourceID string
+	var exIsFromMe bool
+	err = tx.QueryRow(`SELECT signal_edit_times, conversation_id, sender_number, is_from_me, source_id FROM messages WHERE message_id = ?`, m.MessageID).
+		Scan(&stored, &exConv, &exSender, &exIsFromMe, &exSourceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if requireExisting {
 			return ErrMessageNotFound
 		}
 	} else if err != nil {
 		return err
+	} else if requireExisting {
+		// Revalidate that the existing target was not concurrently reclassified
+		// as received-only or reassigned to another conversation/direction/sender.
+		if strings.HasPrefix(strings.TrimSpace(exSourceID), "received:") ||
+			exConv != m.ConversationID ||
+			exIsFromMe != m.IsFromMe ||
+			(strings.TrimSpace(exSender) != "" && strings.TrimSpace(m.SenderNumber) != "" &&
+				!strings.EqualFold(strings.TrimSpace(exSender), strings.TrimSpace(m.SenderNumber))) {
+			return ErrMessageNotFound
+		}
 	}
-	if times := parseSignalEditTimes(stored); editedMS <= 0 || len(times) == 0 || times[0] <= editedMS {
+	var exDesktopEditTS int64
+	if deErr := tx.QueryRow(`SELECT edit_ts FROM signal_desktop_edited WHERE message_id = ?`, m.MessageID).Scan(&exDesktopEditTS); deErr != nil && !errors.Is(deErr, sql.ErrNoRows) {
+		return deErr
+	}
+	var maxExistingEditTS int64
+	if times := parseSignalEditTimes(stored); len(times) > 0 {
+		maxExistingEditTS = times[0]
+	}
+	if exDesktopEditTS > maxExistingEditTS {
+		maxExistingEditTS = exDesktopEditTS
+	}
+	if editedMS <= 0 || maxExistingEditTS == 0 || maxExistingEditTS <= editedMS {
 		copyMsg := *m
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID)
@@ -1331,8 +1372,36 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 			}
 			copyMsg.ReplyToID = validReply
 		}
-		if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
-			return err
+		if requireExisting {
+			// Update only edit-owned columns so concurrent metadata (source_id,
+			// reactions, signal_reaction_server_ts, transcript) cannot be
+			// overwritten by a stale target snapshot.
+			if err := s.withSearchIndexSyncTx(tx, copyMsg.MessageID, func(bool) (bool, error) {
+				_, uErr := tx.Exec(`
+					UPDATE messages
+					SET body = CASE WHEN ? != '' THEN ? ELSE body END,
+						edited = CASE WHEN ? != 0 THEN 1 ELSE edited END,
+						mentions_me = ?,
+						reply_to_id = CASE WHEN ? != '' THEN ? ELSE reply_to_id END,
+						media_id = CASE WHEN ? != '' THEN ? ELSE media_id END,
+						mime_type = CASE WHEN ? != '' THEN ? ELSE mime_type END
+					WHERE message_id = ?`,
+					copyMsg.Body, copyMsg.Body,
+					copyMsg.Edited,
+					copyMsg.MentionsMe,
+					copyMsg.ReplyToID, copyMsg.ReplyToID,
+					copyMsg.MediaID, copyMsg.MediaID,
+					copyMsg.MimeType, copyMsg.MimeType,
+					copyMsg.MessageID,
+				)
+				return uErr == nil, uErr
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := s.upsertMessageAndIndexTx(tx, &copyMsg); err != nil {
+				return err
+			}
 		}
 		if copyMsg.ReplyToID == "" {
 			if err := pruneInvalidSignalReplyTx(tx, copyMsg.ConversationID, copyMsg.MessageID); err != nil {
@@ -1549,12 +1618,23 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 					return false, err
 				}
 			}
-			if _, err := tx.Exec(`
-				DELETE FROM signal_nearby_reaction_targets
-				WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
-				redirectConv, targetTS, targetAuthor, actorID,
-			); err != nil {
-				return false, err
+			// Retain per-actor ordering state pointing at the exact message so
+			// later stale replays (e.g. an older nearby add from before this
+			// exact replacement) cannot overwrite the newer exact reaction.
+			if prevErr == nil || serverTS > 0 {
+				if _, err := tx.Exec(`
+					INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts)
+					VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+					ON CONFLICT(conversation_id, target_timestamp, target_author, actor_id)
+					DO UPDATE SET
+						message_id = excluded.message_id,
+						emoji = excluded.emoji,
+						removed = 0,
+						last_server_ts = MAX(signal_nearby_reaction_targets.last_server_ts, excluded.last_server_ts)`,
+					redirectConv, targetTS, targetAuthor, actorID, messageID, strings.TrimSpace(emoji), serverTS,
+				); err != nil {
+					return false, err
+				}
 			}
 		}
 	}

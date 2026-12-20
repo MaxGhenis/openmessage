@@ -22,12 +22,19 @@ const signalDuplicateEligible = `source_platform = 'signal'
 		AND length(substr(message_id, 8, instr(substr(message_id, 8), ':') - 1)) > 0
 		AND substr(message_id, 8, instr(substr(message_id, 8), ':') - 1) NOT GLOB '*[^0-9]*')`
 
+// signalDuplicateEditRankExpr ranks live edits (2) ahead of Desktop-only edits
+// (1) ahead of unedited rows (0) so a live edit is never displaced by a longer
+// Desktop copy while a shorter Desktop edit still beats an unedited original.
+const signalDuplicateEditRankExpr = `CASE WHEN edited != 0 THEN 2 WHEN EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id) THEN 1 ELSE 0 END`
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
-// and timestamp, best first: edited rows first, then most reactions, then
-// longest body, then lowest message_id. kept_id is the best one's message_id.
+// and timestamp, best first: live-edited rows first, then Desktop-edited rows,
+// then most reactions, then longest body, then lowest message_id. kept_id is
+// the best one's message_id.
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id, reply_to_id,
+		signal_edit_times, reactions, signal_reaction_server_ts,
 		ROW_NUMBER() OVER ranked AS rn,
 		FIRST_VALUE(message_id) OVER ranked AS kept_id,
 		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
@@ -35,7 +42,7 @@ const signalDuplicateRanks = `
 	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
 		PARTITION BY conversation_id, sender_number, timestamp_ms
-		ORDER BY (edited != 0 OR EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id)) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		ORDER BY ` + signalDuplicateEditRankExpr + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
 
 func signalMessageHasIncompatibleNumericSendID(messageID string, timestampMS int64) bool {
@@ -185,6 +192,60 @@ func (s *Store) dedupeSignalMessages() error {
 			)`); err != nil {
 		return err
 	}
+	// Preserve edit history (signal_edit_times) and newer/non-empty reaction
+	// state from losing duplicate rows onto kept_id before deleting them.
+	type dupMerge struct {
+		keptID         string
+		editTimes      string
+		reactions      string
+		reactionServTS int64
+	}
+	mergeRows, err := tx.Query(`
+		SELECT kept_id, signal_edit_times, reactions, signal_reaction_server_ts
+		FROM (` + signalDuplicateRanks + `)
+		WHERE rn > 1`)
+	if err != nil {
+		return err
+	}
+	var merges []dupMerge
+	for mergeRows.Next() {
+		var dm dupMerge
+		if err := mergeRows.Scan(&dm.keptID, &dm.editTimes, &dm.reactions, &dm.reactionServTS); err != nil {
+			mergeRows.Close()
+			return err
+		}
+		merges = append(merges, dm)
+	}
+	if err := mergeRows.Close(); err != nil {
+		return err
+	}
+	if err := mergeRows.Err(); err != nil {
+		return err
+	}
+	for _, dm := range merges {
+		for _, editTS := range parseSignalEditTimes(dm.editTimes) {
+			if err := addSignalEditTime(tx, dm.keptID, editTS); err != nil {
+				return err
+			}
+		}
+		if dm.reactionServTS > 0 || strings.TrimSpace(dm.reactions) != "" {
+			var keptReactions string
+			var keptServTS int64
+			if err := tx.QueryRow(`SELECT reactions, signal_reaction_server_ts FROM messages WHERE message_id = ?`, dm.keptID).Scan(&keptReactions, &keptServTS); err == nil {
+				if dm.reactionServTS > keptServTS {
+					if _, err := tx.Exec(`UPDATE messages SET reactions = ?, signal_reaction_server_ts = ? WHERE message_id = ?`, dm.reactions, dm.reactionServTS, dm.keptID); err != nil {
+						return err
+					}
+				} else if strings.TrimSpace(keptReactions) == "" && keptServTS == 0 && strings.TrimSpace(dm.reactions) != "" {
+					if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, dm.reactions, dm.keptID); err != nil {
+						return err
+					}
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+	}
 	if _, err := tx.Exec(`
 		UPDATE signal_nearby_reaction_targets
 		SET message_id = copy.kept_id
@@ -234,11 +295,12 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool
 		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
 		return "", "", nil
 	}
-	editedInt := 0
-	if m.Edited || desktopEdited {
-		editedInt = 1
+	editedRank := 0
+	if m.Edited {
+		editedRank = 2
+	} else if desktopEdited {
+		editedRank = 1
 	}
-	const editedRankExpr = `(edited != 0 OR EXISTS (SELECT 1 FROM signal_desktop_edited d WHERE d.message_id = messages.message_id))`
 	var survivorID, survivorSourceID string
 	err := s.db.QueryRow(`
 		SELECT message_id, source_id FROM messages
@@ -246,17 +308,17 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEdited bool
 			AND message_id NOT LIKE 'signal:missing-edit:%'
 			AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 			AND message_id != ?
-			AND (`+editedRankExpr+` > ?
-				OR (`+editedRankExpr+` = ?
+			AND (`+signalDuplicateEditRankExpr+` > ?
+				OR (`+signalDuplicateEditRankExpr+` = ?
 					AND (length(reactions) > length(?)
 						OR (length(reactions) = length(?)
 							AND (length(body) > length(?)
 								OR (length(body) = length(?) AND message_id < ?))))))
-		ORDER BY `+editedRankExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		ORDER BY `+signalDuplicateEditRankExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		LIMIT 1`,
 		m.ConversationID, m.SenderNumber, m.TimestampMS,
 		m.MessageID,
-		editedInt, editedInt,
+		editedRank, editedRank,
 		m.Reactions, m.Reactions,
 		m.Body, m.Body, m.MessageID,
 	).Scan(&survivorID, &survivorSourceID)

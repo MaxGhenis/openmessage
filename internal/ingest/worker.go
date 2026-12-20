@@ -2404,6 +2404,18 @@ func (w *Worker) signalSenderAliases(accountID, senderRaw string) ([]string, boo
 		return nil, false, nil
 	}
 	candidates := []string{sender}
+	addCandidate := func(val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if signallive.AddressesMatch(existing, val) {
+				return
+			}
+		}
+		candidates = append(candidates, val)
+	}
 	isSelf := false
 	if w.store != nil {
 		if key, kerr := v2keys.IdentityKey(accountID, "signal", sender); kerr == nil {
@@ -2414,14 +2426,30 @@ func (w *Worker) signalSenderAliases(accountID, senderRaw string) ([]string, boo
 				}
 				if json.Unmarshal([]byte(ident.MetadataJSON), &meta) == nil {
 					for _, alias := range meta.SignalAliases {
-						alias = strings.TrimSpace(alias)
-						if alias != "" && !signallive.AddressesMatch(alias, sender) {
-							candidates = append(candidates, alias)
-						}
+						addCandidate(alias)
 					}
 				}
 			} else if !errors.Is(ierr, sqlite.ErrNotFound) {
 				return nil, false, ierr
+			}
+			// Reverse alias lookup across self identities so an ACI-only or
+			// phone-only migrated store still resolves verified cross-kind
+			// aliases even if only one endpoint carries signal_aliases.
+			selfIdents, serr := w.store.ListSelfIdentities(accountID)
+			if serr != nil {
+				return nil, false, serr
+			}
+			for _, selfIdent := range selfIdents {
+				crossKind := (selfIdent.Kind == sqlite.IdentityKind("e164") && key.Kind == "signal_aci") ||
+					(selfIdent.Kind == sqlite.IdentityKind("signal_aci") && key.Kind == "e164")
+				if !crossKind {
+					continue
+				}
+				if signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, key.Canonical) ||
+					signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, sender) {
+					addCandidate(selfIdent.CanonicalValue)
+					isSelf = true
+				}
 			}
 		}
 	}

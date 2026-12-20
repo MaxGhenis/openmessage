@@ -444,6 +444,36 @@ func buildTransformState(dataset legacyDataset, report *Report) (*transformState
 		}
 		state.unified = append(state.unified, plan)
 	}
+	// Materialize both endpoints of every verified Signal alias pair (and
+	// propagate IsSelf to a verified self alias) so live v2 workers can always
+	// resolve phone <-> ACI alias lookups in either direction after migration.
+	if len(state.signalVerifiedAliases) > 0 {
+		signalAccount, _ := accountForPlatform("signal")
+		type aliasSeed struct {
+			value       string
+			displayName string
+			isSelf      bool
+		}
+		var seeds []aliasSeed
+		for key, candidate := range state.identities {
+			if key.AccountID != signalAccount.AccountID {
+				continue
+			}
+			for _, alias := range state.signalVerifiedAliases[strings.ToLower(strings.TrimSpace(key.Canonical))] {
+				seeds = append(seeds, aliasSeed{
+					value:       alias,
+					displayName: candidate.DisplayName,
+					isSelf:      candidate.IsSelf,
+				})
+			}
+		}
+		for _, seed := range seeds {
+			state.accounts[signalAccount.Platform] = signalAccount
+			if _, err := addIdentity(state, signalAccount, seed.value, seed.displayName, seed.isSelf, 15); err != nil {
+				return nil, fmt.Errorf("verified signal alias %q: %w", seed.value, err)
+			}
+		}
+	}
 	return state, nil
 }
 

@@ -795,10 +795,12 @@ func (s *Store) migrate() error {
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN last_server_ts INTEGER NOT NULL DEFAULT 0`)
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_desktop_edited (
-			message_id TEXT PRIMARY KEY
+			message_id TEXT PRIMARY KEY,
+			edit_ts INTEGER NOT NULL DEFAULT 0
 		)`); err != nil {
 		return fmt.Errorf("create signal_desktop_edited table: %w", err)
 	}
+	s.db.Exec(`ALTER TABLE signal_desktop_edited ADD COLUMN edit_ts INTEGER NOT NULL DEFAULT 0`)
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_account_aliases (
 			account TEXT NOT NULL,

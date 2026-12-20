@@ -773,4 +773,46 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	if deskState != string(sqlite.MessageStateEdited) {
 		t.Fatalf("migrated Desktop-edited message state = %q, want %q", deskState, sqlite.MessageStateEdited)
 	}
+
+	// ACI-only outgoing sender linked via a 1:1 unified_contacts pair to an E.164
+	// phone must materialize BOTH endpoints with is_self=1 and symmetric
+	// signal_aliases metadata so live phone replays resolve the ACI fallback.
+	const aciOnlyTS = int64(1700000105000)
+	const aciOnlySelf = "55555555-6666-7777-8888-999999999999"
+	const phoneOnlySelf = "+15554443333"
+	root7 := t.TempDir()
+	legacyPath7 := filepath.Join(root7, "messages.db")
+	legacy7, err := legacydb.New(legacyPath7)
+	mustNoError(t, err)
+	mustNoError(t, legacy7.UpsertConversation(&legacydb.Conversation{
+		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
+		LastMessageTS: aciOnlyTS, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
+	}))
+	aciOnlyComp := "1700000105000:" + v2keys.SignalIncomingSourceID(thread, aciOnlySelf, aciOnlyTS)
+	mustNoError(t, legacy7.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:" + aciOnlyComp, ConversationID: thread, SenderName: "Me", SenderNumber: aciOnlySelf,
+		Body: "aci-only composite send", TimestampMS: aciOnlyTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: aciOnlyComp,
+	}))
+	mustNoError(t, legacy7.UpsertUnifiedContact(&legacydb.UnifiedContact{
+		UnifiedID:   "self-aci-phone-link",
+		DisplayName: "Me",
+		Identifiers: `[{"platform":"signal","value":"` + aciOnlySelf + `"},{"platform":"signal","value":"` + phoneOnlySelf + `"}]`,
+	}))
+	mustNoError(t, legacy7.Close())
+	staged7 := filepath.Join(root7, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath: legacyPath7, TempStorePath: staged7,
+		TempBlobPath: filepath.Join(root7, "blobs.tmp"),
+		TargetPath:   filepath.Join(root7, "canonical"), TargetStorePath: filepath.Join(root7, "canonical", "store.sqlite3"),
+		Check: true,
+	})
+	mustNoError(t, err)
+	target7 := openReadOnlyTestDB(t, staged7)
+	var phoneSelf int
+	var phoneMeta string
+	mustNoError(t, target7.QueryRow(`SELECT is_self, metadata_json FROM identities WHERE canonical_value = ?`, phoneOnlySelf).Scan(&phoneSelf, &phoneMeta))
+	if phoneSelf != 1 || phoneMeta != `{"signal_aliases":["`+aciOnlySelf+`"]}` {
+		t.Fatalf("materialized phone alias endpoint = (is_self=%d, meta=%q), want (1, alias=%s)", phoneSelf, phoneMeta, aciOnlySelf)
+	}
 }
