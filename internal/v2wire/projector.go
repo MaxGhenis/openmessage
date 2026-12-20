@@ -22,6 +22,7 @@ const (
 	projectorInitialBatchLimit = 128
 	projectorFallbackInterval  = 5 * time.Second
 	projectorReplayWindow      = 24 * time.Hour
+	projectorMaxDeferred       = 512
 )
 
 // EventPublisher is the cycle-free subset of web.EventBroker used by the
@@ -64,6 +65,13 @@ func newProjectorCursor(updatedAtMS int64) projectorCursor {
 	}
 }
 
+func (p *Projector) now() time.Time {
+	if p != nil && p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
 // Run scans immediately, then wakes on service state transitions with a
 // five-second fallback. Projection errors are retried because the legacy
 // upsert is idempotent; a single malformed or temporarily blocked row must not
@@ -90,10 +98,6 @@ func (p *Projector) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	now := p.Now
-	if now == nil {
-		now = time.Now
-	}
 	pendingStartupRepair := false
 	startupRepairErr := p.RepairLegacyBareProjections(ctx)
 	if onStartupRepairAttempt != nil {
@@ -106,7 +110,7 @@ func (p *Projector) Run(ctx context.Context) error {
 		pendingStartupRepair = true
 		p.Logger.Warn().Err(startupRepairErr).Msg("V2 legacy bare projection startup repair had errors")
 	}
-	cursor := newProjectorCursor(now().Add(-projectorReplayWindow).UnixMilli())
+	cursor := newProjectorCursor(p.now().Add(-projectorReplayWindow).UnixMilli())
 	ticker := time.NewTicker(projectorFallbackInterval)
 	defer ticker.Stop()
 
@@ -391,12 +395,9 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 			}
 			return deferredRows[i].OutboxID < deferredRows[j].OutboxID
 		})
-		nowMS := int64(0)
-		if p.Now != nil {
-			nowMS = p.Now().UnixMilli()
-		}
+		nowMS := p.now().UnixMilli()
 		for _, row := range deferredRows {
-			if nowMS > 0 && row.UpdatedAtMS > 0 && nowMS-row.UpdatedAtMS > projectorReplayWindow.Milliseconds() {
+			if row.UpdatedAtMS > 0 && nowMS-row.UpdatedAtMS > projectorReplayWindow.Milliseconds() {
 				delete(cursor.deferred, row.OutboxID)
 				continue
 			}
@@ -503,6 +504,10 @@ func (p *Projector) projectMessageRow(
 			message.AccountID,
 			message.ConversationID,
 		)
+	}
+	if message.State == sqlite.MessageStateDeleted {
+		// Never resurrect a revoked/deleted v2 message into legacy on replay.
+		return nil
 	}
 
 	legacyConvID, legacyGuard, ok, err := p.legacyConversationGuardForRow(row)
@@ -665,6 +670,19 @@ func (c *projectorCursor) deferRow(row sqlite.PendingRow) {
 		c.deferred = make(map[string]sqlite.PendingRow)
 	}
 	c.deferred[row.OutboxID] = row
+	for len(c.deferred) > projectorMaxDeferred {
+		var oldestID string
+		var oldestMS int64
+		first := true
+		for id, candidate := range c.deferred {
+			if first || candidate.UpdatedAtMS < oldestMS || (candidate.UpdatedAtMS == oldestMS && id < oldestID) {
+				oldestID = id
+				oldestMS = candidate.UpdatedAtMS
+				first = false
+			}
+		}
+		delete(c.deferred, oldestID)
+	}
 }
 
 func (c *projectorCursor) processedCountAt(updatedAtMS int64) int {

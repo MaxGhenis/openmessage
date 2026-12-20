@@ -1923,13 +1923,29 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationConsolidatedA
 			V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
 			Logger: zerolog.Nop(), Now: time.Now,
 		}
-		// Project first message into waLegacyID, then consolidate waLegacyID -> waCanonicalID.
+		// Project first message into waLegacyID, verify it landed under waLegacyID,
+		// then consolidate waLegacyID -> waCanonicalID and verify the move.
 		initialCursor := newProjectorCursor(0)
 		if err := projector.projectConfirmedSince(context.Background(), &initialCursor); err != nil {
 			t.Fatalf("projectConfirmedSince(initial): %v", err)
 		}
+		if got, err := legacy.GetMessageByID("whatsapp:wa-moved-before-replay-1"); err != nil || got == nil || got.ConversationID != waLegacyID || got.Body != "projected before consolidation" {
+			t.Fatalf("initial projected message = (%+v, %v), want in %q", got, err, waLegacyID)
+		}
 		if err := legacy.MergeConversationIDs(waLegacyID, waCanonicalID); err != nil {
 			t.Fatalf("MergeConversationIDs(): %v", err)
+		}
+		moved, err := legacy.GetMessageByID("whatsapp:wa-moved-before-replay-1")
+		if err != nil || moved == nil || moved.ConversationID != waCanonicalID || moved.Body != "projected before consolidation" {
+			t.Fatalf("message immediately after MergeConversationIDs = (%+v, %v), want in %q", moved, err, waCanonicalID)
+		}
+		if msgs, err := legacy.GetMessagesByConversation(waLegacyID, 50); err != nil || len(msgs) != 0 {
+			t.Fatalf("waLegacyID messages after merge = (%d, %v), want 0", len(msgs), err)
+		}
+		// Advance receipt status to "read" before replay; replay must preserve it.
+		moved.Status = "read"
+		if err := legacy.UpsertMessage(moved); err != nil {
+			t.Fatalf("UpsertMessage(read status): %v", err)
 		}
 
 		// Submit a later confirmation on another WhatsApp thread to verify watermark advancement.
@@ -1952,7 +1968,8 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationConsolidatedA
 		}
 
 		// Fresh replay from cursor(0) preserves the moved message uniquely in
-		// waCanonicalID, writes nothing under waV2ID/waLegacyID, and advances cursor to row2.
+		// waCanonicalID (including its "read" receipt status), writes nothing under
+		// waV2ID/waLegacyID, and advances cursor to row2.
 		replayCursor := newProjectorCursor(0)
 		if err := projector.projectConfirmedSince(context.Background(), &replayCursor); err != nil {
 			t.Fatalf("projectConfirmedSince(replay): %v", err)
@@ -1960,8 +1977,8 @@ func TestProjectorRetriesAdoptedWhatsAppWriteWhenLegacyConversationConsolidatedA
 		if replayCursor.updatedAtMS != row2.UpdatedAtMS {
 			t.Fatalf("replayCursor.updatedAtMS = %d, want %d (row2)", replayCursor.updatedAtMS, row2.UpdatedAtMS)
 		}
-		if got, err := legacy.GetMessageByID("whatsapp:wa-moved-before-replay-1"); err != nil || got == nil || got.ConversationID != waCanonicalID || got.Body != "projected before consolidation" {
-			t.Fatalf("canonical moved message = (%+v, %v), want intact in %q", got, err, waCanonicalID)
+		if got, err := legacy.GetMessageByID("whatsapp:wa-moved-before-replay-1"); err != nil || got == nil || got.ConversationID != waCanonicalID || got.Body != "projected before consolidation" || got.Status != "read" {
+			t.Fatalf("canonical moved message after replay = (%+v, %v), want intact read in %q", got, err, waCanonicalID)
 		}
 		if msgs, err := legacy.GetMessagesByConversation(waCanonicalID, 50); err != nil || len(msgs) != 2 {
 			// Migrated fixture had 1 message in waLegacyID (moved) + our 1 projected message = 2 total.
@@ -2019,9 +2036,11 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 		t.Fatalf("FindByID(blocked): %v", err)
 	}
 	events := &projectorTestEvents{}
+	// Leave Now nil (matching production cmd/v2stack.go daemon config) to verify
+	// default clock wiring across both projection and deferred expiration.
 	projector := Projector{
 		V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
-		Logger: zerolog.Nop(), Now: time.Now,
+		Logger: zerolog.Nop(),
 	}
 	cursor := newProjectorCursor(0)
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
@@ -2049,8 +2068,9 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 		t.Fatalf("FindByID(healthy): %v", err)
 	}
 
-	// Scan 2: healthy row projects and advances the main watermark past rowBlocked,
-	// pruning rowBlocked from processedRows while keeping it in cursor.deferred.
+	// Scan 2: healthy row projects into healthyLegacyID (visible + published) and
+	// advances the main watermark past rowBlocked, pruning processedRows while
+	// keeping rowBlocked in cursor.deferred.
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
 		t.Fatalf("scan 2 error = %v, want errProjectionTargetUnverifiable (from deferred retry)", err)
 	}
@@ -2060,11 +2080,26 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 	if len(cursor.processedRows) != 1 {
 		t.Fatalf("len(cursor.processedRows) = %d, want 1 (bounded after watermark advanced)", len(cursor.processedRows))
 	}
+	healthyPlaceholderID := db.GoogleV2PlaceholderID(rowHealthy.TransportRequestID)
+	healthyMsg, err := legacy.GetMessageByID(healthyPlaceholderID)
+	if err != nil || healthyMsg == nil || healthyMsg.ConversationID != healthyLegacyID || healthyMsg.Body != "healthy send after deferred row" {
+		t.Fatalf("healthy projected message after scan 2 = (%+v, %v), want in %q", healthyMsg, err, healthyLegacyID)
+	}
+	publishedHealthy := false
+	for _, cid := range events.conversationIDs {
+		if cid == healthyLegacyID {
+			publishedHealthy = true
+		}
+	}
+	if !publishedHealthy {
+		t.Fatalf("events.conversationIDs = %v, want %q published after scan 2", events.conversationIDs, healthyLegacyID)
+	}
 	if msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rowBlocked.TransportRequestID)); err != nil || msg != nil {
 		t.Fatalf("blocked message projected prematurely = (%+v, %v), want nil", msg, err)
 	}
 
-	// Scan 3: Restore Alice's roster; deferred row projects cleanly and clears cursor.deferred.
+	// Scan 3: Restore Alice's roster; deferred row projects cleanly, clears
+	// cursor.deferred, and leaves the healthy message unique in healthyLegacyID.
 	if err := legacy.UpsertConversation(&db.Conversation{
 		ConversationID: blockedLegacyID,
 		Name:           "Migrated sms",
@@ -2082,6 +2117,143 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 	}
 	if msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(rowBlocked.TransportRequestID)); err != nil || msg == nil || msg.ConversationID != blockedLegacyID {
 		t.Fatalf("recovered placeholder = (%+v, %v), want in %q", msg, err, blockedLegacyID)
+	}
+	if healthyMsgs, err := legacy.GetMessagesByConversation(healthyLegacyID, 50); err != nil || len(healthyMsgs) != 1 || healthyMsgs[0].MessageID != healthyPlaceholderID {
+		t.Fatalf("healthyLegacyID messages after scan 3 = (%+v, %v), want 1 unique message %q", healthyMsgs, err, healthyPlaceholderID)
+	}
+
+	// Verify deferred eviction under production Now: nil clock when an expired
+	// (>24h old) deferred entry is retried.
+	expiredRow := sqlite.PendingRow{
+		OutboxID:       "expired-deferred-row",
+		AccountID:      googleAccountID,
+		ConversationID: v2keys.DeriveID("conversation", googleAccountID, blockedLegacyID),
+		Kind:           sqlite.OutboxKindText,
+		State:          sqlite.OutboxConfirmed,
+		UpdatedAtMS:    time.Now().Add(-projectorReplayWindow - time.Minute).UnixMilli(),
+	}
+	cursor.deferRow(expiredRow)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("scan 4 (expired deferred eviction) error = %v, want nil", err)
+	}
+	if len(cursor.deferred) != 0 {
+		t.Fatalf("cursor.deferred after >24h expiration = %v, want empty under nil Now clock", cursor.deferred)
+	}
+}
+
+func TestProjectorDoesNotResurrectRevokedWhatsAppMessageOnReplay(t *testing.T) {
+	for _, consolidate := range []bool{false, true} {
+		name := "ordinary adopted replay"
+		if consolidate {
+			name = "consolidated alias replay"
+		}
+		t.Run(name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const waLegacyID = "whatsapp:15550002222@s.whatsapp.net"
+			const waCanonicalID = "whatsapp:15550002222-canonical@s.whatsapp.net"
+			waV2ID := v2keys.DeriveID("conversation", whatsappAccountID, waLegacyID)
+
+			if consolidate {
+				if err := legacy.UpsertConversation(&db.Conversation{
+					ConversationID: waCanonicalID,
+					Name:           "Canonical WhatsApp",
+					Participants:   `[{"name":"Peer","number":"+15550002222"}]`,
+					LastMessageTS:  1_700_000_000_000,
+					SourcePlatform: "whatsapp",
+				}); err != nil {
+					t.Fatalf("UpsertConversation(canonical): %v", err)
+				}
+			}
+
+			adapter := scripted.New(whatsappAccountID, bridge.PlatformWhatsApp)
+			adapter.EnqueueTextResult(bridge.SendResult{
+				RemoteMessageID: "wa-revoked-1",
+				AcceptedAt:      time.Now(),
+			})
+			registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+			service := newSubmitTestService(t, v2, registry, nil)
+			deps := Deps{Legacy: legacy, V2: v2, Service: service, Registry: registry}
+
+			sub, err := SubmitText(context.Background(), deps, TextInput{
+				ConversationID: waLegacyID,
+				Body:           "revoked secret text",
+				IdempotencyKey: "wa-revoked-replay-" + name,
+			})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			events := &projectorTestEvents{}
+			projector := Projector{
+				V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events,
+				Logger: zerolog.Nop(),
+			}
+			initialCursor := newProjectorCursor(0)
+			if err := projector.projectConfirmedSince(context.Background(), &initialCursor); err != nil {
+				t.Fatalf("projectConfirmedSince(initial): %v", err)
+			}
+			if got, err := legacy.GetMessageByID("whatsapp:wa-revoked-1"); err != nil || got == nil {
+				t.Fatalf("initial projected message = (%+v, %v), want present", got, err)
+			}
+
+			// Simulate WhatsApp revoke: legacy deletes the message, v2 marks it deleted
+			// while retaining its body, and optionally MergeConversationIDs consolidates.
+			if err := legacy.DeleteMessageByID("whatsapp:wa-revoked-1"); err != nil {
+				t.Fatalf("DeleteMessageByID(): %v", err)
+			}
+			msgRepo, err := sqlite.NewMessageRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewMessageRepository(): %v", err)
+			}
+			if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+				InboxID: "inbox-wa-revoke-1", AccountID: whatsappAccountID, Generation: 1,
+				DedupeKey: "wa-revoke-1", Codec: "test", CodecVersion: 1, Payload: []byte("{}"),
+			}); err != nil {
+				t.Fatalf("AppendInbox(revoke): %v", err)
+			}
+			updated, err := msgRepo.ApplyMessageMutation(
+				context.Background(),
+				whatsappAccountID,
+				waV2ID,
+				"wa-revoked-1",
+				"delete",
+				"",
+				"inbox-wa-revoke-1",
+			)
+			if err != nil || !updated {
+				t.Fatalf("ApplyMessageMutation(delete) = (%v, %v), want (true, nil)", updated, err)
+			}
+			if consolidate {
+				if err := legacy.MergeConversationIDs(waLegacyID, waCanonicalID); err != nil {
+					t.Fatalf("MergeConversationIDs(): %v", err)
+				}
+			}
+
+			// Daemon restart replays from cursor(0): revoked message must NOT be resurrected
+			// and no event may be published.
+			replayEvents := &projectorTestEvents{}
+			replayProjector := Projector{
+				V2Store: v2, Outbox: outbox, Legacy: legacy, Events: replayEvents,
+				Logger: zerolog.Nop(),
+			}
+			replayCursor := newProjectorCursor(0)
+			if err := replayProjector.projectConfirmedSince(context.Background(), &replayCursor); err != nil {
+				t.Fatalf("projectConfirmedSince(replay after revoke): %v", err)
+			}
+			if got, err := legacy.GetMessageByID("whatsapp:wa-revoked-1"); err != nil || got != nil {
+				t.Fatalf("revoked message was resurrected on replay: (%+v, %v)", got, err)
+			}
+			if len(replayEvents.conversationIDs) != 0 {
+				t.Fatalf("replay published events = %v, want none for revoked message", replayEvents.conversationIDs)
+			}
+			_ = sub
+		})
 	}
 }
 
