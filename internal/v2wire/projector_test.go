@@ -2176,101 +2176,107 @@ func TestProjectorDeferredUnavailableGoogleRosterDoesNotPinWatermarkOrGrowProces
 }
 
 func TestProjectorRecoversAfterTemporaryMalformedRosterJSON(t *testing.T) {
-	legacy, v2 := openMigratedTestStores(t)
-	const legacyID = "google-malformed-recovery"
-	v2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
-	nowMS := time.Now().UnixMilli()
+	for _, tc := range []struct {
+		name            string
+		temporaryRoster string
+	}{
+		{name: "malformed json", temporaryRoster: `not-valid-json`},
+		{name: "participant id without phone number", temporaryRoster: `[{"name":"Alice","number":"","id":"42"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, v2 := openMigratedTestStores(t)
+			const legacyID = "google-malformed-recovery"
+			v2ID := v2keys.DeriveID("conversation", googleAccountID, legacyID)
+			nowMS := time.Now().UnixMilli()
 
-	if err := legacy.UpsertConversation(&db.Conversation{
-		ConversationID: legacyID, Name: "Alice",
-		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
-		LastMessageTS: nowMS, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("legacy.UpsertConversation(): %v", err)
-	}
-	if err := v2.UpsertConversation(sqlite.Conversation{
-		ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: legacyID,
-		Kind: sqlite.ConversationKindDirect, Title: "Alice",
-		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
-		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
-	}); err != nil {
-		t.Fatalf("v2.UpsertConversation(): %v", err)
-	}
-	const peerID = "id-malformed-alice"
-	if err := v2.UpsertIdentity(sqlite.Identity{
-		IdentityID: peerID, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
-		CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice",
-		MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
-	}); err != nil {
-		t.Fatalf("v2.UpsertIdentity(): %v", err)
-	}
-	if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
-		AccountID: googleAccountID, ConversationID: v2ID, IdentityID: peerID,
-		Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
-	}}); err != nil {
-		t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
-	}
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice",
+				Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+				LastMessageTS: nowMS, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("legacy.UpsertConversation(): %v", err)
+			}
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID: v2ID, AccountID: googleAccountID, RemoteConversationID: legacyID,
+				Kind: sqlite.ConversationKindDirect, Title: "Alice",
+				NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("v2.UpsertConversation(): %v", err)
+			}
+			alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+			if err != nil {
+				t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+			}
+			if err := v2.ReplaceConversationParticipants(v2ID, []sqlite.ConversationParticipant{{
+				AccountID: googleAccountID, ConversationID: v2ID, IdentityID: alice.IdentityID,
+				Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true,
+			}}); err != nil {
+				t.Fatalf("v2.ReplaceConversationParticipants(): %v", err)
+			}
 
-	adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
-	adapter.EnqueueTextResult(bridge.SendResult{
-		RemoteMessageID: "gm-malformed-1", AcceptedAt: time.Now(), EchoExpected: true,
-	})
-	registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
-	service := newSubmitTestService(t, v2, registry, nil)
-	sub, err := SubmitText(context.Background(), Deps{
-		Legacy: legacy, V2: v2, Service: service, Registry: registry,
-	}, TextInput{
-		ConversationID: legacyID, Body: "must recover after malformed JSON", IdempotencyKey: "malformed-recovery-key",
-	})
-	if err != nil {
-		t.Fatalf("SubmitText(): %v", err)
-	}
-	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
-		t.Fatalf("DispatchDue(): %v", err)
-	}
-	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
-	if err != nil {
-		t.Fatalf("NewOutboxRepository(): %v", err)
-	}
-	item, err := outbox.FindByID(context.Background(), sub.OutboxID)
-	if err != nil {
-		t.Fatalf("FindByID(): %v", err)
-	}
+			adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+			adapter.EnqueueTextResult(bridge.SendResult{
+				RemoteMessageID: "gm-malformed-1", AcceptedAt: time.Now(), EchoExpected: true,
+			})
+			registry := scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+			service := newSubmitTestService(t, v2, registry, nil)
+			sub, err := SubmitText(context.Background(), Deps{
+				Legacy: legacy, V2: v2, Service: service, Registry: registry,
+			}, TextInput{
+				ConversationID: legacyID, Body: "must recover after " + tc.name, IdempotencyKey: "malformed-recovery-key-" + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewOutboxRepository(): %v", err)
+			}
+			item, err := outbox.FindByID(context.Background(), sub.OutboxID)
+			if err != nil {
+				t.Fatalf("FindByID(): %v", err)
+			}
 
-	// Corrupt Participants JSON temporarily before the first projection scan.
-	if err := legacy.UpsertConversation(&db.Conversation{
-		ConversationID: legacyID, Name: "Alice",
-		Participants:  `not-valid-json`,
-		LastMessageTS: nowMS + 1000, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("UpsertConversation(malformed): %v", err)
-	}
+			// Corrupt/strip Participants temporarily before the first projection scan.
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice",
+				Participants:  tc.temporaryRoster,
+				LastMessageTS: nowMS + 1000, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("UpsertConversation(temporary): %v", err)
+			}
 
-	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
-	cursor := newProjectorCursor(0)
-	if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
-		t.Fatalf("scan 1 under malformed JSON error = %v, want errProjectionTargetUnverifiable", err)
-	}
-	if len(cursor.deferred) != 1 {
-		t.Fatalf("len(cursor.deferred) under malformed JSON = %d, want 1 (must defer, not skip)", len(cursor.deferred))
-	}
+			projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop()}
+			cursor := newProjectorCursor(0)
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); !errors.Is(err, errProjectionTargetUnverifiable) {
+				t.Fatalf("scan 1 under %s error = %v, want errProjectionTargetUnverifiable", tc.name, err)
+			}
+			if len(cursor.deferred) != 1 {
+				t.Fatalf("len(cursor.deferred) under %s = %d, want 1 (must defer, not skip)", tc.name, len(cursor.deferred))
+			}
 
-	// Restore valid Alice JSON; next scan must recover and project cleanly.
-	if err := legacy.UpsertConversation(&db.Conversation{
-		ConversationID: legacyID, Name: "Alice",
-		Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
-		LastMessageTS: nowMS + 2000, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("UpsertConversation(restored): %v", err)
-	}
-	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
-		t.Fatalf("scan 2 after restoring valid JSON error = %v, want nil", err)
-	}
-	if len(cursor.deferred) != 0 {
-		t.Fatalf("len(cursor.deferred) after recovery = %d, want 0", len(cursor.deferred))
-	}
-	if got, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(item.TransportRequestID)); err != nil || got == nil || got.ConversationID != legacyID {
-		t.Fatalf("recovered message after malformed JSON = (%+v, %v), want projected in %q", got, err, legacyID)
+			// Restore valid Alice JSON; next scan must recover and project cleanly.
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: legacyID, Name: "Alice",
+				Participants:  `[{"name":"Alice","number":"+15550001111"}]`,
+				LastMessageTS: nowMS + 2000, SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("UpsertConversation(restored): %v", err)
+			}
+			if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+				t.Fatalf("scan 2 after restoring valid JSON error = %v, want nil", err)
+			}
+			if len(cursor.deferred) != 0 {
+				t.Fatalf("len(cursor.deferred) after recovery = %d, want 0", len(cursor.deferred))
+			}
+			if got, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID(item.TransportRequestID)); err != nil || got == nil || got.ConversationID != legacyID {
+				t.Fatalf("recovered message after %s = (%+v, %v), want projected in %q", tc.name, got, err, legacyID)
+			}
+		})
 	}
 }
 

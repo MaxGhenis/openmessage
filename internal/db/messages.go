@@ -1688,3 +1688,27 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 	}
 	return res, nil
 }
+
+// GetMessageIDByConversationSourceID resolves the legacy message_id within
+// conversationID matching platform source_id (used when a migrated message's
+// legacy message_id differs from "<platform>:<source_id>").
+func (s *Store) GetMessageIDByConversationSourceID(conversationID, sourceID string) (string, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(sourceID) == "" {
+		return "", nil
+	}
+	var messageID string
+	err := s.db.QueryRow(`
+		SELECT message_id
+		FROM messages
+		WHERE conversation_id = ? AND source_id = ?
+		ORDER BY timestamp_ms ASC, message_id ASC
+		LIMIT 1
+	`, conversationID, sourceID).Scan(&messageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup legacy message by conversation %q and source_id %q: %w", conversationID, sourceID, err)
+	}
+	return messageID, nil
+}

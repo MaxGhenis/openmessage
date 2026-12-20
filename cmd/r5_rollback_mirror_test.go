@@ -120,7 +120,7 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 			name: "whatsapp", accountID: r5WhatsAppAccountID, legacyThread: r5WhatsAppConversation,
 			replyTo: "whatsapp:wa-r5-reply-target", wantQuotedID: "wa-r5-reply-src",
 			result: "wa-rollback-sent", wantLegacyID: "whatsapp:wa-rollback-sent",
-			wantLegacyReply: "whatsapp:wa-r5-reply-src",
+			wantLegacyReply: "whatsapp:wa-r5-reply-target",
 		},
 		{
 			name: "signal", accountID: r5SignalAccountID, legacyThread: r5SignalConversation,
@@ -171,6 +171,7 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 				t.Fatalf("v2 messages in the migrated thread = %d, want %d plus the sent message", got, messagesBefore)
 			}
 
+			var projectedRow *db.Message
 			waitR5(t, test.name+" legacy projection", func() bool {
 				rows, err := legacy.GetMessagesByConversation(test.legacyThread, 50)
 				if err != nil {
@@ -178,12 +179,19 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 				}
 				for _, row := range rows {
 					if row.Body == body {
-						return (test.wantLegacyID == "" || row.MessageID == test.wantLegacyID) &&
-							row.ReplyToID == test.wantLegacyReply && row.IsFromMe
+						if (test.wantLegacyID == "" || row.MessageID == test.wantLegacyID) &&
+							row.ReplyToID == test.wantLegacyReply && row.IsFromMe {
+							projectedRow = row
+							return true
+						}
 					}
 				}
 				return false
 			})
+			if target, err := legacy.GetMessageByID(projectedRow.ReplyToID); err != nil || target == nil || target.ConversationID != test.legacyThread {
+				t.Fatalf("projected %s ReplyToID %q resolved to (%+v, %v), want existing message in %q",
+					test.name, projectedRow.ReplyToID, target, err, test.legacyThread)
+			}
 			if stray, err := legacy.GetMessagesByConversation(v2ID, 10); err != nil || len(stray) != 0 {
 				t.Fatalf("legacy messages under the v2 hash %q = %+v, %v; want none", v2ID, stray, err)
 			}

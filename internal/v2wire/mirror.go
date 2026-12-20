@@ -467,16 +467,15 @@ func parseLegacyGooglePeerKeys(
 		if val == "" {
 			val = strings.TrimSpace(p.Email)
 		}
-		if val == "" {
-			val = strings.TrimSpace(p.ID)
-		}
-		if val == "" {
-			val = strings.TrimSpace(p.ContactID)
-		}
 		if strings.EqualFold(val, "me") {
 			continue
 		}
 		if val == "" {
+			if strings.EqualFold(strings.TrimSpace(p.ID), "me") || strings.EqualFold(strings.TrimSpace(p.ContactID), "me") {
+				continue
+			}
+			// Participant-only or contact-only rows (e.g. {"name":"Alice","number":"","id":"42"})
+			// lack an addressable phone/email and cannot verify or refute an E.164 target.
 			hasIncomplete = true
 			continue
 		}
@@ -657,8 +656,10 @@ func sameStringSet(a, b []string) bool {
 }
 
 // ResolveConversationIDForRead maps a legacy conversation ID to its adopted v2
-// conversation ID without mutating either store. Unknown, unmigrated,
-// displaced, or ambiguous IDs return the input unchanged.
+// conversation ID without mutating either store. Unknown or unmigrated IDs
+// return the input unchanged; ambiguous, displaced, or shadowing legacy IDs
+// return sqlite.ErrConversationIdentityConflict so callers do not fall through
+// to unfiltered direct-v2 lookups.
 func ResolveConversationIDForRead(
 	legacy *db.Store,
 	v2 *sqlite.Store,
@@ -674,9 +675,6 @@ func ResolveConversationIDForRead(
 		return conversationID, nil
 	}
 	_, adoptedID, err := mirrorNaturalKeyWithOptions(legacy, v2, accountID, conversationID, true)
-	if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-		return conversationID, nil
-	}
 	if err != nil {
 		return "", err
 	}

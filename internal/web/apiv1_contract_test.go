@@ -1248,6 +1248,14 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 			t.Fatalf("legacy.UpsertConversation(%s): %v", aliceV2Hash, err)
 		}
 
+		// Querying /api/v1/outbox with the shadowing legacy conversation ID (literally
+		// aliceV2Hash) must NOT bypass filtering or leak Alice's queued pending sends.
+		shadowPendingResp := h.request(t, http.MethodGet, "/api/v1/outbox?conversation_id="+aliceV2Hash, "", nil)
+		assertA3Status(t, shadowPendingResp, http.StatusOK)
+		if shadowPending := decodeA3JSON[[]v1PendingResponse](t, shadowPendingResp.body); len(shadowPending) != 0 {
+			t.Fatalf("GET /api/v1/outbox?conversation_id=%s (shadowing legacy hash) = %+v, want empty", aliceV2Hash, shadowPending)
+		}
+
 		// Replaying with the shadowing legacy conversation ID (literally aliceV2Hash)
 		// must fail with 409 for BOTH text and media.
 		assertA3Status(t, h.postTextToConversation(t, aliceV2Hash, "shadow-hash-text-key", "alice secret text"), http.StatusConflict)

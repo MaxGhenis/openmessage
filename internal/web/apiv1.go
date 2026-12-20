@@ -533,6 +533,10 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 	adoptedLegacyRead := false
 	if !a.primary && requestedConversationID != "" && a.legacy != nil && a.v2 != nil && a.v2.V2Store != nil {
 		resolved, err := v2wire.ResolveConversationIDForRead(a.legacy, a.v2.V2Store, requestedConversationID)
+		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			writeJSON(w, []v1PendingResponse{})
+			return
+		}
 		if err != nil {
 			a.writeError(w, err)
 			return

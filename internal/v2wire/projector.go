@@ -672,6 +672,7 @@ func (p *Projector) projectMessageRow(
 	if err != nil {
 		return err
 	}
+	legacyMessage.ReplyToID = p.resolveLegacyReplyID(row.AccountID, legacyConvID, message.ReplyToRemoteID)
 	if row.Kind == sqlite.OutboxKindMedia {
 		attachment, err := p.Outbox.GetOutboxAttachment(ctx, row.OutboxID)
 		if err != nil {
@@ -760,6 +761,21 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message, legacyConvI
 		)
 	}
 	return projected, nil
+}
+
+func (p *Projector) resolveLegacyReplyID(accountID, legacyConvID string, replyToRemoteID *string) string {
+	fallback := legacyReplyID(accountID, replyToRemoteID)
+	if fallback == "" || p == nil || p.Legacy == nil || replyToRemoteID == nil {
+		return fallback
+	}
+	remoteID := strings.TrimSpace(*replyToRemoteID)
+	if msg, err := p.Legacy.GetMessageByID(fallback); err == nil && msg != nil && msg.ConversationID == legacyConvID {
+		return fallback
+	}
+	if existingID, err := p.Legacy.GetMessageIDByConversationSourceID(legacyConvID, remoteID); err == nil && existingID != "" {
+		return existingID
+	}
+	return fallback
 }
 
 func legacyReplyID(accountID string, replyToRemoteID *string) string {
