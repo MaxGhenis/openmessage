@@ -537,13 +537,26 @@ func TestSignalDesktopIncrementalThenFullClearsLegacyReceivedReplyLink(t *testin
 	}
 
 	// Step 2: full import exports both rows; legacy row gets "received:" and stale
-	// link on the reply must be cleared.
+	// link on the reply must be cleared, counting as a message update.
 	fullDir := stubSignalDesktopExport(t, signalDesktopExport{
 		Conversations: convos,
 		Messages:      []signalDesktopMessageRow{replyRow, receivedRow},
 	})
-	if res, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
-		t.Fatalf("full ImportFromDB = %+v, %v", res, err)
+	fullRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(fullRes.Errors) != 0 {
+		t.Fatalf("full ImportFromDB = %+v, %v", fullRes, err)
+	}
+	if fullRes.MessagesUpdated != 1 {
+		t.Fatalf("full ImportFromDB MessagesUpdated = %d, want 1 for cleared reply link", fullRes.MessagesUpdated)
+	}
+
+	// Step 3: a second unchanged full import must report 0 updates.
+	repeatRes, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(repeatRes.Errors) != 0 {
+		t.Fatalf("repeat ImportFromDB = %+v, %v", repeatRes, err)
+	}
+	if repeatRes.MessagesUpdated != 0 {
+		t.Fatalf("repeat unchanged ImportFromDB MessagesUpdated = %d, want 0", repeatRes.MessagesUpdated)
 	}
 
 	rec, err := store.GetMessageByID(legacyID)
@@ -564,4 +577,179 @@ func TestSignalDesktopIncrementalThenFullClearsLegacyReceivedReplyLink(t *testin
 		return
 	}
 	t.Fatal("reply not stored")
+}
+
+// A rescan replaces a dangling speculative reply_to_id hash once the quoted
+// target is stored, counts the repair in MessagesUpdated, and stays silent on
+// subsequent unchanged rescans.
+func TestSignalDesktopRescanReplacesDanglingLegacyHashAndCountsUpdate(t *testing.T) {
+	const (
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		sent    = int64(1700000000000)
+		replied = sent + 60_000
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	replyID, replySourceID := signalDesktopMessageIDs(thread, taylor, replied, "", false)
+	if err := store.UpsertArchivedMessage(&db.Message{
+		MessageID:      replyID,
+		ConversationID: thread,
+		Body:           "reply",
+		TimestampMS:    replied,
+		SenderNumber:   taylor,
+		ReplyToID:      "signal:old-dangling-speculative-hash",
+		SourcePlatform: "signal",
+		SourceID:       replySourceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{
+			{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+			{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+		},
+		Messages: []signalDesktopMessageRow{
+			{ID: "mine", ConversationID: "peer", Type: "outgoing", Body: "mine", SentAt: sent},
+			{
+				ID:             "reply",
+				ConversationID: "peer",
+				Type:           "incoming",
+				Body:           "reply",
+				SentAt:         replied,
+				Source:         taylor,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, sent, myACI),
+			},
+		},
+	})
+
+	res1, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(res1.Errors) != 0 {
+		t.Fatalf("first rescan = %+v, %v", res1, err)
+	}
+	if res1.MessagesUpdated != 1 {
+		t.Fatalf("first rescan MessagesUpdated = %d, want 1", res1.MessagesUpdated)
+	}
+	mineID, _ := signalDesktopMessageIDs(thread, me, sent, "", true)
+	reply, err := store.GetMessageByID(replyID)
+	if err != nil || reply == nil || reply.ReplyToID != mineID {
+		t.Fatalf("reply after rescan = %+v, %v; want ReplyToID=%q", reply, err, mineID)
+	}
+
+	res2, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+	if err != nil || len(res2.Errors) != 0 {
+		t.Fatalf("second rescan = %+v, %v", res2, err)
+	}
+	if res2.MessagesUpdated != 0 {
+		t.Fatalf("second unchanged rescan MessagesUpdated = %d, want 0", res2.MessagesUpdated)
+	}
+}
+
+// SignalDuplicateWouldBeDropped and startup deduplication must keep received:
+// rows separate from genuine sends in both directions (shorter received: row vs
+// longer sent row, and shorter sent row vs longer received: row).
+func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
+	const (
+		me     = "+15551230000"
+		myACI  = "99999999-8888-7777-6666-555555555555"
+		taylor = "+15551234567"
+		thread = "signal:" + taylor
+		ts     = int64(1700000000000)
+	)
+
+	t.Run("shorter received-only candidate is not dropped against longer numeric send", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := db.New(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		numericID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: numericID, ConversationID: thread, Body: "much longer genuine numeric send",
+			TimestampMS: ts, SenderNumber: me, IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: ts},
+				{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+			},
+			Messages: []signalDesktopMessageRow{
+				{ID: "rec", ConversationID: "peer", Type: "outgoing", Body: "hi", SentAt: 0, ReceivedAt: ts},
+			},
+		})
+		res, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+		if err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+		if res.MessagesImported != 1 {
+			t.Fatalf("shorter received-only row dropped: MessagesImported=%d, want 1", res.MessagesImported)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		store, err = db.New(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		recID, _ := signalDesktopMessageIDs(thread, me, ts, "", true)
+		for _, id := range []string{numericID, recID} {
+			if m, err := store.GetMessageByID(id); err != nil || m == nil {
+				t.Fatalf("expected %s to survive reopen: %+v, %v", id, m, err)
+			}
+		}
+	})
+
+	t.Run("shorter genuine send is not dropped against longer existing received-only row", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := db.New(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recID, recSource := signalDesktopMessageIDs(thread, me, ts, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: recID, ConversationID: thread, Body: "much longer existing received-only body",
+			TimestampMS: ts, SenderNumber: me, IsFromMe: true, SourcePlatform: "signal", SourceID: "received:" + recSource,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		numericID := fmt.Sprintf("signal:%d", ts)
+		shortSend := &db.Message{
+			MessageID: numericID, ConversationID: thread, Body: "hi",
+			TimestampMS: ts, SenderNumber: me, IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}
+		dropped, err := store.SignalDuplicateWouldBeDropped(shortSend)
+		if err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(shortSend) = (%v, %v), want (false, nil)", dropped, err)
+		}
+		if err := store.UpsertMessage(shortSend); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		store, err = db.New(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{numericID, recID} {
+			if m, err := store.GetMessageByID(id); err != nil || m == nil {
+				t.Fatalf("expected %s to survive reopen: %+v, %v", id, m, err)
+			}
+		}
+	})
 }

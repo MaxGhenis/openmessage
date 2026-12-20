@@ -370,42 +370,65 @@ func TestSignalEditedReplyDoesNotSelfLinkOrAttachQuoteOnConfirmationCollision(t 
 }
 
 // Merging a missing-edit placeholder into an outgoing message matched by
-// heuristic body/timestamp dedup must never produce a self-link.
+// heuristic body/timestamp dedup must never produce a self-link or overwrite
+// the matched local message's own reply link with another send's quote.
 func TestSignalMissingEditPlaceholderMergeRejectsSelfLink(t *testing.T) {
 	const (
 		thread = "signal:" + chainTaylor
+		tPrev  = chainStart - 120_000
+		tThird = chainStart - 60_000
 		tLocal = chainStart
 		tReply = chainStart + 5_000
 		tEdit  = chainStart + 60_000
 	)
-	b := openChainBridge(t, t.TempDir())
-	localID := localOutgoingMessageID(thread, tLocal, "")
-	if err := b.store.UpsertMessage(&db.Message{
-		MessageID:      localID,
-		ConversationID: thread,
-		Body:           "edited reply",
-		TimestampMS:    tLocal,
-		Status:         "sent",
-		IsFromMe:       true,
-		SourcePlatform: "signal",
-		SourceID:       strings.TrimPrefix(localID, "signal:"),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name             string
+		initialReplyToID string
+		quote            map[string]any
+		wantReplyToID    string
+	}{
+		{
+			name:             "placeholder quoting matched local message does not self-link",
+			initialReplyToID: "",
+			quote:            quoteOf(0, chainMe),
+			wantReplyToID:    "",
+		},
+		{
+			name:             "placeholder quoting third message preserves heuristic match's own reply link",
+			initialReplyToID: "signal:" + signalIncomingSourceID(thread, chainTaylor, tPrev, ""),
+			quote:            map[string]any{"id": tThird, "author": chainTaylor, "authorNumber": chainTaylor, "text": "third"},
+			wantReplyToID:    "signal:" + signalIncomingSourceID(thread, chainTaylor, tPrev, ""),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			prevID := "signal:" + signalIncomingSourceID(thread, chainTaylor, tPrev, "")
+			thirdID := "signal:" + signalIncomingSourceID(thread, chainTaylor, tThird, "")
+			localID := localOutgoingMessageID(thread, tLocal, "")
+			for _, m := range []*db.Message{
+				{MessageID: prevID, ConversationID: thread, SenderNumber: chainTaylor, Body: "prev", TimestampMS: tPrev, Status: "received", SourcePlatform: "signal", SourceID: strings.TrimPrefix(prevID, "signal:")},
+				{MessageID: thirdID, ConversationID: thread, SenderNumber: chainTaylor, Body: "third", TimestampMS: tThird, Status: "received", SourcePlatform: "signal", SourceID: strings.TrimPrefix(thirdID, "signal:")},
+				{MessageID: localID, ConversationID: thread, Body: "edited reply", TimestampMS: tLocal, Status: "sent", IsFromMe: true, ReplyToID: tc.initialReplyToID, SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:")},
+			} {
+				if err := b.store.UpsertMessage(m); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	// Outgoing edit arrives before its original reply at tReply, quoting tLocal
-	// (which resolves to the senderless local outgoing row localID).
-	chainStep{at: tEdit - chainStart, target: tReply - chainStart, body: "edited reply", kind: "edit", mine: true, quote: quoteOf(0, chainMe)}.receive(b)
+			// Outgoing edit arrives before its original reply at tReply.
+			chainStep{at: tEdit - chainStart, target: tReply - chainStart, body: "edited reply", kind: "edit", mine: true, quote: tc.quote}.receive(b)
 
-	// Now the original outgoing sync arrives at tReply (within 15s of tLocal)
-	// with the same text, matching localID and merging the placeholder.
-	chainStep{at: tReply - chainStart, body: "edited reply", mine: true}.receive(b)
+			// Original outgoing sync arrives at tReply (within 15s of tLocal)
+			// with matching text, heuristically matching localID and merging the placeholder.
+			chainStep{at: tReply - chainStart, body: "edited reply", mine: true}.receive(b)
 
-	got, err := b.store.GetMessageByID(localID)
-	if err != nil || got == nil {
-		t.Fatalf("local outgoing row = %+v, %v", got, err)
-	}
-	if got.ReplyToID == got.MessageID {
-		t.Fatalf("merged message self-linked: ReplyToID = %q", got.ReplyToID)
+			got, err := b.store.GetMessageByID(localID)
+			if err != nil || got == nil {
+				t.Fatalf("local outgoing row = %+v, %v", got, err)
+			}
+			if got.ReplyToID != tc.wantReplyToID {
+				t.Fatalf("merged message ReplyToID = %q, want %q", got.ReplyToID, tc.wantReplyToID)
+			}
+		})
 	}
 }

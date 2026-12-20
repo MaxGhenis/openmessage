@@ -2970,7 +2970,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	}
 	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder)
+		mergeSignalMissingEditPlaceholder(msg, placeholder, true)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
@@ -3157,7 +3157,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	}
 	b.setSignalAttachment(msg, existingMsg, sent.Attachments)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		mergeSignalMissingEditPlaceholder(msg, placeholder)
+		mergeSignalMissingEditPlaceholder(msg, placeholder, existingMsg == nil)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
@@ -3395,16 +3395,18 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 	return alias
 }
 
-func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
+func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message, copyReplyTo bool) {
 	if target == nil || placeholder == nil {
 		return
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
-	placeholderReply := strings.TrimSpace(placeholder.ReplyToID)
-	if placeholderReply == strings.TrimSpace(target.MessageID) {
-		placeholderReply = ""
+	if copyReplyTo {
+		placeholderReply := strings.TrimSpace(placeholder.ReplyToID)
+		if placeholderReply == strings.TrimSpace(target.MessageID) {
+			placeholderReply = ""
+		}
+		target.ReplyToID = firstNonEmpty(placeholderReply, strings.TrimSpace(target.ReplyToID))
 	}
-	target.ReplyToID = firstNonEmpty(placeholderReply, strings.TrimSpace(target.ReplyToID))
 	if strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(target.MessageID) {
 		target.ReplyToID = ""
 	}

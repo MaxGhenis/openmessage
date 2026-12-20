@@ -271,7 +271,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	textBefore := map[string]string{} // existing message ID -> its text before this import
+	textBefore := map[string]string{}  // existing message ID -> its text before this import
+	replyBefore := map[string]string{} // existing message ID -> its reply_to_id before this import
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -319,6 +320,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if _, seen := textBefore[msg.MessageID]; !seen {
 				textBefore[msg.MessageID] = existing.Body
 			}
+			if _, seen := replyBefore[msg.MessageID]; !seen {
+				replyBefore[msg.MessageID] = existing.ReplyToID
+			}
 			if err := store.UpsertArchivedMessage(msg); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -328,8 +332,15 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 		}
 		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
-			if err := store.ClearSignalRepliesTo(msg.MessageID); err != nil {
+			clearedIDs, err := store.ClearSignalRepliesTo(msg.MessageID)
+			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s clear received replies: %v", row.ID, err))
+			} else {
+				for _, id := range clearedIDs {
+					if _, seen := replyBefore[id]; !seen {
+						replyBefore[id] = msg.MessageID
+					}
+				}
 			}
 		}
 		if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
@@ -344,26 +355,33 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	// Resolve all reply links after the batch has been imported/updated so that
 	// targets imported later—or legacy unmarked rows now marked "received:"—are
 	// up to date, and write only reply_to_id conditionally without overwriting
-	// concurrent live updates to other columns.
+	// valid links or concurrent live updates to other columns.
 	myAddress := strings.TrimSpace(s.MyAddress)
 	for _, pending := range deferredReplies {
 		replyToID := signalDesktopReplyToID(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, myAddress)
 		if replyToID == "" || replyToID == pending.messageID {
 			continue
 		}
-		if err := store.SetMessageReplyToIfEmpty(pending.messageID, replyToID); err != nil {
+		if _, err := store.SetSignalReplyToIfUnresolved(pending.messageID, replyToID); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
 		}
 	}
 
-	// A message counts as updated once, and only if its text ended up
-	// different. Two Desktop rows can share one message, and counting each
-	// write would report the same back-and-forth on every rescan.
+	// A message counts as updated once, and only if its text or reply link
+	// ended up different. Two Desktop rows can share one message, and counting
+	// each write would report the same back-and-forth on every rescan.
+	updatedIDs := map[string]bool{}
 	for messageID, before := range textBefore {
 		if after, _ := store.GetMessageByID(messageID); after != nil && after.Body != before {
-			result.MessagesUpdated++
+			updatedIDs[messageID] = true
 		}
 	}
+	for messageID, before := range replyBefore {
+		if after, _ := store.GetMessageByID(messageID); after != nil && after.ReplyToID != before {
+			updatedIDs[messageID] = true
+		}
+	}
+	result.MessagesUpdated += len(updatedIDs)
 	return result, nil
 }
 

@@ -40,6 +40,12 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		if m == nil || m.ConversationID != conversationID {
 			return false
 		}
+		// A Signal Desktop row with no sent timestamp keeps the hash of its
+		// received time, marked with "received:" in SourceID. Signal quotes
+		// name a message by its sent or edit time, never its received time.
+		if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+			return false
+		}
 		sender := strings.TrimSpace(m.SenderNumber)
 		if sender == "" {
 			return mine && m.IsFromMe
@@ -51,11 +57,7 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		if err != nil {
 			return "", err
 		}
-		// A Signal Desktop row with no sent timestamp keeps the incoming message
-		// ID hash of its received time, marked with "received:" in SourceID.
-		// Signal quotes name a message by its sent or edit time, never its
-		// received time, so skip received-only rows during direct ID lookup.
-		if quoted(m) && !strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+		if quoted(m) {
 			return m.MessageID, nil
 		}
 	}
@@ -73,33 +75,100 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 	return "", nil
 }
 
-// SetMessageReplyToIfEmpty sets reply_to_id on messageID only if it is empty
-// and distinct from messageID, without modifying any other columns.
-func (s *Store) SetMessageReplyToIfEmpty(messageID, replyToID string) error {
+// SetSignalReplyToIfUnresolved atomically sets reply_to_id on messageID when
+// its current reply_to_id is empty or does not point to an eligible stored
+// Signal message in the same conversation, and replyToID itself points to an
+// eligible stored Signal message in that conversation. It modifies only
+// reply_to_id so concurrent updates to other columns (such as reactions) are
+// preserved.
+func (s *Store) SetSignalReplyToIfUnresolved(messageID, replyToID string) (bool, error) {
 	messageID = strings.TrimSpace(messageID)
 	replyToID = strings.TrimSpace(replyToID)
 	if messageID == "" || replyToID == "" || messageID == replyToID {
-		return nil
+		return false, nil
 	}
-	_, err := s.db.Exec(
-		`UPDATE messages SET reply_to_id = ? WHERE message_id = ? AND reply_to_id = ''`,
-		replyToID, messageID,
+	res, err := s.db.Exec(`
+		UPDATE messages
+		SET reply_to_id = ?
+		WHERE message_id = ?
+			AND source_platform = 'signal'
+			AND reply_to_id != ?
+			AND (
+				reply_to_id = ''
+				OR NOT EXISTS (
+					SELECT 1 FROM messages AS cur
+					WHERE cur.message_id = messages.reply_to_id
+						AND cur.source_platform = 'signal'
+						AND cur.conversation_id = messages.conversation_id
+						AND trim(cur.source_id) NOT LIKE 'received:%'
+						AND cur.message_id NOT LIKE 'signal:missing-edit:%'
+				)
+			)
+			AND EXISTS (
+				SELECT 1 FROM messages AS target
+				WHERE target.message_id = ?
+					AND target.source_platform = 'signal'
+					AND target.conversation_id = messages.conversation_id
+					AND trim(target.source_id) NOT LIKE 'received:%'
+					AND target.message_id NOT LIKE 'signal:missing-edit:%'
+			)`,
+		replyToID, messageID, replyToID, replyToID,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ClearSignalRepliesTo clears reply_to_id on Signal messages that point to
-// messageID (e.g. when a previously unmarked row is reclassified as received:).
-func (s *Store) ClearSignalRepliesTo(messageID string) error {
+// messageID (e.g. when a previously unmarked row is reclassified as received:)
+// and returns the IDs of messages whose reply link was cleared.
+func (s *Store) ClearSignalRepliesTo(messageID string) ([]string, error) {
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" {
-		return nil
+		return nil, nil
 	}
-	_, err := s.db.Exec(
-		`UPDATE messages SET reply_to_id = '' WHERE source_platform = 'signal' AND reply_to_id = ?`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(
+		`SELECT message_id FROM messages WHERE source_platform = 'signal' AND reply_to_id = ?`,
 		messageID,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.Exec(
+		`UPDATE messages SET reply_to_id = '' WHERE source_platform = 'signal' AND reply_to_id = ?`,
+		messageID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if

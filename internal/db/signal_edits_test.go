@@ -109,7 +109,7 @@ func TestSignalQuotedMessageID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for id, at := range map[string]int64{"signal:0a": 61_000, "signal:missing-edit:0c": 71_000} {
+	for id, at := range map[string]int64{"signal:0a": 61_000, "signal:missing-edit:0c": 71_000, "signal:0r": 81_000} {
 		if err := store.AddSignalEditTime(id, at); err != nil {
 			t.Fatal(err)
 		}
@@ -133,6 +133,7 @@ func TestSignalQuotedMessageID(t *testing.T) {
 		{"mine, when Taylor edited then", nil, []string{me}, 61_000, ""},
 		{"Taylor's edit, whose message hasn't arrived", nil, []string{taylor}, 71_000, ""},
 		{"Taylor's, stored only with a received: source ID", []string{"signal:0r"}, []string{taylor}, 1_000, ""},
+		{"Taylor's, received: row with an edit time", nil, []string{taylor}, 81_000, ""},
 		{"Taylor's, by edit time even when a received: row collides on direct ID", []string{"signal:0r"}, []string{taylor}, 61_000, "signal:0a"},
 	} {
 		got, err := store.SignalQuotedMessageID(chat, tc.ids, tc.authors, tc.authors[0] == me, tc.at)
@@ -187,36 +188,40 @@ func TestSignalEditTimesColumnIsAddedToAnOldDatabase(t *testing.T) {
 	}
 }
 
-func TestSetMessageReplyToIfEmptyPreservesOtherColumns(t *testing.T) {
+func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
-	if err := store.UpsertMessage(&Message{
-		MessageID:      "signal:reply",
-		ConversationID: "signal:+1",
-		SenderNumber:   "+1",
-		Body:           "reply",
-		TimestampMS:    2_000,
-		Reactions:      `[{"emoji":"👍","count":1}]`,
-		SourcePlatform: "signal",
-	}); err != nil {
-		t.Fatal(err)
+	for _, m := range []*Message{
+		{MessageID: "signal:target", ConversationID: "signal:+1", SenderNumber: "+1", Body: "target", TimestampMS: 1_000, SourcePlatform: "signal", SourceID: "1000"},
+		{MessageID: "signal:other", ConversationID: "signal:+1", SenderNumber: "+1", Body: "other", TimestampMS: 1_500, SourcePlatform: "signal", SourceID: "1500"},
+		{MessageID: "signal:rec", ConversationID: "signal:+1", SenderNumber: "+1", Body: "received-only", TimestampMS: 1_600, SourcePlatform: "signal", SourceID: "received:rec"},
+		{MessageID: "signal:reply", ConversationID: "signal:+1", SenderNumber: "+1", Body: "reply", TimestampMS: 2_000, Reactions: `[{"emoji":"👍","count":1}]`, SourcePlatform: "signal"},
+		{MessageID: "signal:dangling", ConversationID: "signal:+1", SenderNumber: "+1", Body: "dangling", TimestampMS: 2_500, ReplyToID: "signal:nonexistent-legacy-hash", SourcePlatform: "signal"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Self-link must be rejected.
-	if err := store.SetMessageReplyToIfEmpty("signal:reply", "signal:reply"); err != nil {
-		t.Fatal(err)
+	if changed, err := store.SetSignalReplyToIfUnresolved("signal:reply", "signal:reply"); err != nil || changed {
+		t.Fatalf("self-link = (%v, %v), want (false, nil)", changed, err)
+	}
+	// Target marked received: must be rejected atomically even if resolved earlier.
+	if changed, err := store.SetSignalReplyToIfUnresolved("signal:reply", "signal:rec"); err != nil || changed {
+		t.Fatalf("received: target = (%v, %v), want (false, nil)", changed, err)
 	}
 	got, err := store.GetMessageByID("signal:reply")
 	if err != nil || got == nil || got.ReplyToID != "" {
-		t.Fatalf("after self-link attempt: %+v, %v", got, err)
+		t.Fatalf("after rejected attempts: %+v, %v", got, err)
 	}
 
 	// Intervening live reaction update before setting reply_to_id must survive,
-	// and SetMessageReplyToIfEmpty must not touch the reactions column at all.
+	// and SetSignalReplyToIfUnresolved must not touch the reactions column at all.
 	if _, err := store.UpdateMessageReactions("signal:reply", func(string) (string, bool, error) {
 		return `[{"emoji":"🔥","count":2}]`, true, nil
 	}); err != nil {
@@ -230,15 +235,16 @@ func TestSetMessageReplyToIfEmptyPreservesOtherColumns(t *testing.T) {
 		END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetMessageReplyToIfEmpty("signal:reply", "signal:target"); err != nil {
-		t.Fatalf("SetMessageReplyToIfEmpty touched reactions or failed: %v", err)
+	changed, err := store.SetSignalReplyToIfUnresolved("signal:reply", "signal:target")
+	if err != nil || !changed {
+		t.Fatalf("SetSignalReplyToIfUnresolved = (%v, %v), want (true, nil)", changed, err)
 	}
 	if _, err := store.db.Exec(`DROP TRIGGER no_touch_reactions`); err != nil {
 		t.Fatal(err)
 	}
 	got, err = store.GetMessageByID("signal:reply")
 	if err != nil || got == nil {
-		t.Fatalf("after SetMessageReplyToIfEmpty: %+v, %v", got, err)
+		t.Fatalf("after SetSignalReplyToIfUnresolved: %+v, %v", got, err)
 	}
 	if got.ReplyToID != "signal:target" {
 		t.Fatalf("ReplyToID = %q, want signal:target", got.ReplyToID)
@@ -247,13 +253,22 @@ func TestSetMessageReplyToIfEmptyPreservesOtherColumns(t *testing.T) {
 		t.Fatalf("Reactions = %q, want live update preserved", got.Reactions)
 	}
 
-	// Non-empty reply_to_id must not be overwritten.
-	if err := store.SetMessageReplyToIfEmpty("signal:reply", "signal:other"); err != nil {
-		t.Fatal(err)
+	// Valid existing reply_to_id must not be overwritten.
+	if changed, err := store.SetSignalReplyToIfUnresolved("signal:reply", "signal:other"); err != nil || changed {
+		t.Fatalf("overwrite valid link = (%v, %v), want (false, nil)", changed, err)
 	}
 	got, err = store.GetMessageByID("signal:reply")
 	if err != nil || got == nil || got.ReplyToID != "signal:target" {
-		t.Fatalf("after second SetMessageReplyToIfEmpty: %+v, %v", got, err)
+		t.Fatalf("after second SetSignalReplyToIfUnresolved: %+v, %v", got, err)
+	}
+
+	// Dangling legacy hash must be replaced when a valid target exists.
+	if changed, err := store.SetSignalReplyToIfUnresolved("signal:dangling", "signal:target"); err != nil || !changed {
+		t.Fatalf("replace dangling link = (%v, %v), want (true, nil)", changed, err)
+	}
+	got, err = store.GetMessageByID("signal:dangling")
+	if err != nil || got == nil || got.ReplyToID != "signal:target" {
+		t.Fatalf("dangling after repair = %+v, %v", got, err)
 	}
 }
 
