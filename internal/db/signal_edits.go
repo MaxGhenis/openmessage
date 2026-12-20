@@ -60,6 +60,32 @@ func (s *Store) SignalMessagesEditedAt(conversationID string, timeMS int64) ([]*
 // sent at timeMS, and authors are the author's number and account ID. If mine,
 // the author is this account, whose sends can be stored without a sender.
 func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []string, mine bool, timeMS int64) (string, error) {
+	return s.SignalQuotedMessageIDWithExplicitACI(conversationID, ids, authors, "", mine, timeMS)
+}
+
+// SignalQuotedMessageIDWithExplicitACI behaves like SignalQuotedMessageID while
+// keeping explicitACI separate from fallback phone aliases: candidates with
+// contradictory durable signal_message_author_acis are rejected before phone
+// matching, and all eligible authoritative IDs are collected before deciding
+// uniqueness.
+func (s *Store) SignalQuotedMessageIDWithExplicitACI(conversationID string, ids, authors []string, explicitACI string, mine bool, timeMS int64) (string, error) {
+	normExplicitACI := strings.ToLower(strings.TrimSpace(explicitACI))
+	if strings.HasPrefix(normExplicitACI, "+") {
+		normExplicitACI = ""
+	}
+	contradictsExplicitACI := func(m *Message) (bool, error) {
+		if normExplicitACI == "" || m == nil || m.IsFromMe {
+			return false, nil
+		}
+		storedACI, aErr := s.SignalMessageAuthorACI(m.MessageID)
+		if aErr != nil {
+			return false, aErr
+		}
+		if storedACI != "" && !strings.EqualFold(storedACI, normExplicitACI) {
+			return true, nil
+		}
+		return false, nil
+	}
 	numericConflict := false
 	if mine && timeMS > 0 {
 		if numRow, err := s.GetMessageByID("signal:" + strconv.FormatInt(timeMS, 10)); err == nil && numRow != nil {
@@ -90,13 +116,35 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		}
 		return slices.ContainsFunc(authors, func(author string) bool { return strings.EqualFold(author, sender) })
 	}
+	directMatches := make(map[string]struct{})
+	seenID := make(map[string]bool, len(ids))
 	for _, id := range ids {
+		if id == "" || seenID[id] {
+			continue
+		}
+		seenID[id] = true
 		m, err := s.GetMessageByID(id)
 		if err != nil {
 			return "", err
 		}
-		if quoted(m) {
-			return m.MessageID, nil
+		if !quoted(m) {
+			continue
+		}
+		contradicts, cErr := contradictsExplicitACI(m)
+		if cErr != nil {
+			return "", cErr
+		}
+		if contradicts {
+			continue
+		}
+		directMatches[m.MessageID] = struct{}{}
+	}
+	if len(directMatches) > 1 {
+		return "", nil
+	}
+	if len(directMatches) == 1 {
+		for id := range directMatches {
+			return id, nil
 		}
 	}
 	// If an incoming message arrived with both phone and explicit ACI before
@@ -107,7 +155,11 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		var aciMatch string
 		aciAmbiguous := false
 		seenACI := map[string]bool{}
-		for _, author := range authors {
+		aciCandidates := authors
+		if normExplicitACI != "" {
+			aciCandidates = []string{normExplicitACI}
+		}
+		for _, author := range aciCandidates {
 			normACI := strings.ToLower(strings.TrimSpace(author))
 			if normACI == "" || strings.HasPrefix(normACI, "+") || seenACI[normACI] {
 				continue
@@ -155,6 +207,13 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 			if !quoted(m) {
 				continue
 			}
+			contradicts, cErr := contradictsExplicitACI(m)
+			if cErr != nil {
+				return "", cErr
+			}
+			if contradicts {
+				continue
+			}
 			raw, ok := strings.CutPrefix(strings.TrimSpace(m.MessageID), "signal:")
 			if !ok || len(raw) != 40 || strings.Contains(raw, ":") {
 				continue
@@ -198,10 +257,21 @@ func (s *Store) SignalQuotedMessageID(conversationID string, ids, authors []stri
 		if _, already := editMatches[m.MessageID]; already {
 			return nil
 		}
+		contradicts, cErr := contradictsExplicitACI(m)
+		if cErr != nil {
+			return cErr
+		}
+		if contradicts {
+			return nil
+		}
 		ok := quoted(m)
 		if !ok {
 			var aciErr error
-			ok, aciErr = s.messageMatchesAuthorACI(s.db, m.MessageID, authors)
+			aciList := authors
+			if normExplicitACI != "" {
+				aciList = []string{normExplicitACI}
+			}
+			ok, aciErr = s.messageMatchesAuthorACI(s.db, m.MessageID, aciList)
 			if aciErr != nil {
 				return aciErr
 			}
@@ -319,6 +389,7 @@ func (s *Store) SetSignalReplyToIfUnresolved(messageID, replyToID string) (bool,
 // another account before commit.
 type SignalReplyTargetAuth struct {
 	Authors             []string
+	ExplicitAuthorACI   string
 	AllowSenderlessSelf bool
 }
 
@@ -467,6 +538,30 @@ func (s *Store) setSignalReplyToIfUnresolvedChecked(
 			return false, nil
 		}
 		tgtSender = strings.TrimSpace(tgtSender)
+		if !tgtIsFromMe {
+			var storedACI string
+			if aciErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, replyToID).Scan(&storedACI); aciErr == nil {
+				storedACI = strings.ToLower(strings.TrimSpace(storedACI))
+				if storedACI != "" {
+					hasExplicitACI := false
+					aciMatch := false
+					for _, cand := range expectedAuthors {
+						if trimmed := strings.TrimSpace(cand); trimmed != "" && !strings.HasPrefix(trimmed, "+") {
+							hasExplicitACI = true
+							if strings.EqualFold(trimmed, storedACI) {
+								aciMatch = true
+								break
+							}
+						}
+					}
+					if hasExplicitACI && !aciMatch {
+						return false, nil
+					}
+				}
+			} else if !errors.Is(aciErr, sql.ErrNoRows) {
+				return false, aciErr
+			}
+		}
 		if tgtSender == "" {
 			if !allowSenderlessSelf || !tgtIsFromMe {
 				return false, nil
@@ -672,6 +767,20 @@ func validateSignalReplyTargetForAuthorTx(tx *sql.Tx, conversationID, messageID,
 		return "", nil
 	}
 	targetSender = strings.TrimSpace(targetSender)
+	normExplicitACI := strings.ToLower(strings.TrimSpace(auth.ExplicitAuthorACI))
+	if strings.HasPrefix(normExplicitACI, "+") {
+		normExplicitACI = ""
+	}
+	if !targetIsFromMe && normExplicitACI != "" {
+		var storedACI string
+		if aciErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, replyToID).Scan(&storedACI); aciErr == nil {
+			if storedACI = strings.ToLower(strings.TrimSpace(storedACI)); storedACI != "" && !strings.EqualFold(storedACI, normExplicitACI) {
+				return "", nil
+			}
+		} else if !errors.Is(aciErr, sql.ErrNoRows) {
+			return "", aciErr
+		}
+	}
 	if targetSender == "" {
 		if !auth.AllowSenderlessSelf || !targetIsFromMe {
 			return "", nil
@@ -1778,6 +1887,35 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 			}
 		}
 	}
+	// Resolve conflicting incoming author ACI BEFORE received-only relocation
+	// and existing-row inspection so the redirected ACI-specific destination
+	// receives full relocation and ownership validation.
+	if !copyMsg.IsFromMe && copyMsg.TimestampMS > 0 {
+		if normACI := strings.ToLower(strings.TrimSpace(authorACI)); normACI != "" && !strings.HasPrefix(normACI, "+") {
+			var existingACI string
+			if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, copyMsg.MessageID).Scan(&existingACI); aErr == nil {
+				if existingACI = strings.ToLower(strings.TrimSpace(existingACI)); existingACI != "" && !strings.EqualFold(existingACI, normACI) {
+					aciSourceID := v2keys.SignalIncomingSourceID(copyMsg.ConversationID, normACI, copyMsg.TimestampMS)
+					copyMsg.SourceID = aciSourceID
+					copyMsg.MessageID = "signal:" + aciSourceID
+					var destACI string
+					if dErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, copyMsg.MessageID).Scan(&destACI); dErr == nil {
+						if destACI = strings.ToLower(strings.TrimSpace(destACI)); destACI != "" && !strings.EqualFold(destACI, normACI) {
+							return SignalDesktopUpsertResult{
+								FinalMessageID: copyMsg.MessageID,
+								FinalSourceID:  copyMsg.SourceID,
+								Skipped:        true,
+							}, nil
+						}
+					} else if !errors.Is(dErr, sql.ErrNoRows) {
+						return SignalDesktopUpsertResult{}, dErr
+					}
+				}
+			} else if !errors.Is(aErr, sql.ErrNoRows) {
+				return SignalDesktopUpsertResult{}, aErr
+			}
+		}
+	}
 	relocatedTo, err := s.relocateReceivedIncomingTx(tx, &copyMsg)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
@@ -1811,32 +1949,6 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 			FinalSourceID:  copyMsg.SourceID,
 			Skipped:        true,
 		}, nil
-	}
-	if existedInTx && !copyMsg.IsFromMe && copyMsg.TimestampMS > 0 {
-		if normACI := strings.ToLower(strings.TrimSpace(authorACI)); normACI != "" && !strings.HasPrefix(normACI, "+") {
-			var existingACI string
-			if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, copyMsg.MessageID).Scan(&existingACI); aErr == nil {
-				if existingACI = strings.ToLower(strings.TrimSpace(existingACI)); existingACI != "" && !strings.EqualFold(existingACI, normACI) {
-					aciSourceID := v2keys.SignalIncomingSourceID(copyMsg.ConversationID, normACI, copyMsg.TimestampMS)
-					copyMsg.SourceID = aciSourceID
-					copyMsg.MessageID = "signal:" + aciSourceID
-					existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
-					if err != nil {
-						return SignalDesktopUpsertResult{}, err
-					}
-					if existedInTx && (exConversationID != copyMsg.ConversationID ||
-						exSourcePlatform != copyMsg.SourcePlatform || exIsFromMe) {
-						return SignalDesktopUpsertResult{
-							FinalMessageID: copyMsg.MessageID,
-							FinalSourceID:  copyMsg.SourceID,
-							Skipped:        true,
-						}, nil
-					}
-				}
-			} else if !errors.Is(aErr, sql.ErrNoRows) {
-				return SignalDesktopUpsertResult{}, aErr
-			}
-		}
 	}
 	outgoingReceivedCollision := isGenuine && existedInTx && copyMsg.IsFromMe && exIsFromMe &&
 		exConversationID == copyMsg.ConversationID && exSourcePlatform == copyMsg.SourcePlatform &&
@@ -2392,13 +2504,7 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	m.MessageID = copyMsg.MessageID
-	m.SourceID = copyMsg.SourceID
-	m.Body = copyMsg.Body
-	return nil
+	return tx.Commit()
 }
 
 // AddSignalEditTime remembers that a stored message was edited at editedMS.

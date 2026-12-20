@@ -1324,7 +1324,6 @@ func (w *Worker) applyEvents(
 					expectedSenderID,
 					enforceSenderID,
 					explicitACI,
-					nil,
 					mutation.Body,
 					inboxID,
 					editAtMS,
@@ -1411,10 +1410,6 @@ func (w *Worker) applyEvents(
 					if target.SenderIdentityID != nil {
 						expectedOutSender = strings.TrimSpace(*target.SenderIdentityID)
 					}
-					outAliases, _, aliasErr := w.signalSenderAliases(accountID, seAccount)
-					if aliasErr != nil {
-						return false, aliasErr
-					}
 					updated, uErr := w.messages.ApplySignalEditMutation(
 						ctx,
 						accountID,
@@ -1425,7 +1420,6 @@ func (w *Worker) applyEvents(
 						expectedOutSender,
 						true,
 						seAccount,
-						outAliases,
 						seBody,
 						inboxID,
 						seEditAtMS,

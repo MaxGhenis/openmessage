@@ -1525,45 +1525,73 @@ func (r *MessageRepository) upsertMessage(
 			sender_identity_id = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.sender_identity_id
 				ELSE excluded.sender_identity_id
 			END,
 			direction = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.direction
 				ELSE excluded.direction
 			END,
 			body = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.body
 				ELSE excluded.body
 			END,
 			reply_to_remote_id = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.reply_to_remote_id
 				ELSE excluded.reply_to_remote_id
 			END,
 			legacy_send_status = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.legacy_send_status
 				ELSE excluded.legacy_send_status
 			END,
-			signal_author_aci = COALESCE(messages.signal_author_aci, excluded.signal_author_aci),
+			signal_author_aci = CASE
+				WHEN messages.direction = excluded.direction
+				  AND messages.direction = 'incoming'
+				  AND NOT (
+					messages.state = 'edited'
+					AND excluded.state = 'edited'
+					AND (
+						(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+						OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+					)
+				  )
+				THEN COALESCE(messages.signal_author_aci, excluded.signal_author_aci)
+				ELSE messages.signal_author_aci
+			END,
 			signal_last_edit_at_ms = CASE
+				WHEN messages.state = 'edited'
+				  AND excluded.state = 'edited'
+				  AND messages.signal_last_edit_at_ms IS NULL
+				  AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id))
+				THEN NULL
 				WHEN excluded.signal_last_edit_at_ms IS NULL THEN messages.signal_last_edit_at_ms
 				WHEN messages.signal_last_edit_at_ms IS NULL THEN excluded.signal_last_edit_at_ms
 				ELSE MAX(messages.signal_last_edit_at_ms, excluded.signal_last_edit_at_ms)
@@ -1572,8 +1600,10 @@ func (r *MessageRepository) upsertMessage(
 			occurred_at_ms = CASE
 				WHEN messages.state = 'edited'
 				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NOT NULL
-				  AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+				  AND (
+					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+				  )
 				THEN messages.occurred_at_ms
 				ELSE excluded.occurred_at_ms
 			END,
@@ -1584,8 +1614,10 @@ func (r *MessageRepository) upsertMessage(
 				NOT (
 					messages.state = 'edited'
 					AND excluded.state = 'edited'
-					AND messages.signal_last_edit_at_ms IS NOT NULL
-					AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms)
+					AND (
+						(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
+						OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
+					)
 				)
 				AND (
 					messages.sender_identity_id IS NOT excluded.sender_identity_id
@@ -1595,10 +1627,10 @@ func (r *MessageRepository) upsertMessage(
 					OR messages.legacy_send_status IS NOT excluded.legacy_send_status
 					OR messages.state IS NOT excluded.state
 					OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+					OR (messages.direction = excluded.direction AND messages.direction = 'incoming' AND messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
+					OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 				)
 			)
-			OR (messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
-			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 		  )
 	`,
 		message.MessageID,
@@ -1631,15 +1663,33 @@ func (r *MessageRepository) recordSignalEditTimes(
 	if len(editTimesMS) == 0 {
 		return nil
 	}
-	var actualMessageID string
+	var (
+		actualMessageID   string
+		existingDirection string
+		existingAuthorACI sql.NullString
+	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT message_id
+		SELECT message_id, direction, signal_author_aci
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
-	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&actualMessageID); err != nil {
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&actualMessageID,
+		&existingDirection,
+		&existingAuthorACI,
+	); err != nil {
 		return fmt.Errorf("lookup message for signal edit times: %w", err)
+	}
+	if existingDirection != string(message.Direction) {
+		return nil
+	}
+	if message.SignalAuthorACI != nil {
+		if inACI := strings.ToLower(strings.TrimSpace(*message.SignalAuthorACI)); inACI != "" &&
+			existingAuthorACI.Valid && strings.TrimSpace(existingAuthorACI.String) != "" &&
+			!strings.EqualFold(strings.TrimSpace(existingAuthorACI.String), inACI) {
+			return nil
+		}
 	}
 	for _, editAtMS := range editTimesMS {
 		if editAtMS <= 0 {
@@ -1741,9 +1791,14 @@ func (r *MessageRepository) recordProjectionAttachments(
 		attachmentMessageID string
 		existingState       string
 		existingEditAtMS    sql.NullInt64
+		hasExistingEdits    int
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT message_id, state, signal_last_edit_at_ms
+		SELECT
+			message_id,
+			state,
+			signal_last_edit_at_ms,
+			EXISTS(SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
@@ -1752,12 +1807,14 @@ func (r *MessageRepository) recordProjectionAttachments(
 		&attachmentMessageID,
 		&existingState,
 		&existingEditAtMS,
+		&hasExistingEdits,
 	); err != nil {
 		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
 	}
 	if existingState == string(MessageStateEdited) && (message.State == MessageStateActive ||
-		(message.State == MessageStateEdited && existingEditAtMS.Valid &&
-			(message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64))) {
+		(message.State == MessageStateEdited && ((existingEditAtMS.Valid &&
+			(message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64)) ||
+			(!existingEditAtMS.Valid && (message.SignalLastEditAtMS != nil || hasExistingEdits != 0))))) {
 		return nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}

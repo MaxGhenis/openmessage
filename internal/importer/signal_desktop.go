@@ -648,7 +648,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		desktopEditTS := row.DesktopEditTS
 		var upsertRes db.SignalDesktopUpsertResult
 		if existing == nil {
-			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivorWithEdited(msg, desktopEditTS)
+			survivorID, survivorSourceID, err := store.SignalDuplicateSurvivorWithEditedAndACI(msg, desktopEditTS, explicitACI)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 				continue
@@ -1589,7 +1589,7 @@ func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJ
 			}
 		}
 	}
-	stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID)
+	stored, err := store.SignalQuotedMessageIDWithExplicitACI(conversationID, ids, authors, quoteACI, mine, quote.ID)
 	if err != nil {
 		return "", nil, false
 	}

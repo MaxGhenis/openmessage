@@ -195,7 +195,6 @@ func (r *MessageRepository) ApplySignalEditMutation(
 	expectedSenderIdentityID string,
 	enforceSenderIdentity bool,
 	expectedAuthor string,
-	expectedAuthorAliases []string,
 	body string,
 	inboxID string,
 	editAtMS int64,
@@ -329,10 +328,101 @@ func (r *MessageRepository) ApplySignalEditMutation(
 				authorMatches = proven
 			}
 		} else if direction == string(MessageDirectionOutgoing) && trimmedExpectedAuthor != "" {
-			allowed := map[string]bool{strings.ToLower(trimmedExpectedAuthor): true}
-			for _, alias := range expectedAuthorAliases {
-				if norm := strings.ToLower(strings.TrimSpace(alias)); norm != "" {
-					allowed[norm] = true
+			// Derive current, unambiguous cross-kind (e164 <-> signal_aci)
+			// aliases and active self identities inside this write transaction
+			// rather than trusting caller-supplied pre-transaction aliases.
+			idRows, sErr := tx.QueryContext(ctx, `
+				SELECT kind, canonical_value, is_self, metadata_json
+				FROM identities
+				WHERE account_id = ?
+			`, accountID)
+			if sErr != nil {
+				return false, fmt.Errorf(
+					"apply signal edit mutation to message (%q, %q, %q): load account identities: %w",
+					accountID,
+					conversationID,
+					remoteMessageID,
+					sErr,
+				)
+			}
+			type identRec struct {
+				kind     string
+				canon    string
+				isSelf   bool
+				metaJSON string
+			}
+			var idents []identRec
+			for idRows.Next() {
+				var rec identRec
+				var isSelfInt int
+				if scanErr := idRows.Scan(&rec.kind, &rec.canon, &isSelfInt, &rec.metaJSON); scanErr != nil {
+					idRows.Close()
+					return false, fmt.Errorf(
+						"apply signal edit mutation to message (%q, %q, %q): scan account identity: %w",
+						accountID,
+						conversationID,
+						remoteMessageID,
+						scanErr,
+					)
+				}
+				rec.kind = strings.TrimSpace(rec.kind)
+				rec.canon = strings.TrimSpace(rec.canon)
+				rec.isSelf = isSelfInt != 0
+				if rec.canon != "" {
+					idents = append(idents, rec)
+				}
+			}
+			if rErr := idRows.Err(); rErr != nil {
+				idRows.Close()
+				return false, fmt.Errorf(
+					"apply signal edit mutation to message (%q, %q, %q): iterate account identities: %w",
+					accountID,
+					conversationID,
+					remoteMessageID,
+					rErr,
+				)
+			}
+			idRows.Close()
+
+			// Build bidirectional cross-kind alias graph (e164 <-> signal_aci)
+			// and accept only unambiguous 1:1 links.
+			edges := map[string]map[string]bool{}
+			addCrossKindEdge := func(a, b string) {
+				ak, bk := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+				if ak == "" || bk == "" || ak == bk {
+					return
+				}
+				aPhone := strings.HasPrefix(ak, "+")
+				bPhone := strings.HasPrefix(bk, "+")
+				if aPhone == bPhone {
+					return
+				}
+				if edges[ak] == nil {
+					edges[ak] = map[string]bool{}
+				}
+				edges[ak][bk] = true
+				if edges[bk] == nil {
+					edges[bk] = map[string]bool{}
+				}
+				edges[bk][ak] = true
+			}
+			for _, rec := range idents {
+				var meta struct {
+					SignalAliases []string `json:"signal_aliases"`
+				}
+				if json.Unmarshal([]byte(rec.metaJSON), &meta) == nil {
+					for _, alias := range meta.SignalAliases {
+						addCrossKindEdge(rec.canon, alias)
+					}
+				}
+			}
+			expKey := strings.ToLower(trimmedExpectedAuthor)
+			allowed := map[string]bool{expKey: true}
+			if peers := edges[expKey]; len(peers) == 1 {
+				for peerKey := range peers {
+					if len(edges[peerKey]) == 1 {
+						allowed[peerKey] = true
+					}
 				}
 			}
 			if senderCanonical.Valid && strings.TrimSpace(senderCanonical.String) != "" {
@@ -340,53 +430,18 @@ func (r *MessageRepository) ApplySignalEditMutation(
 			} else {
 				// Senderless outgoing row: affirmatively revalidate active self
 				// account ownership inside the write transaction.
-				selfRows, sErr := tx.QueryContext(ctx, `
-					SELECT canonical_value
-					FROM identities
-					WHERE account_id = ? AND is_self = 1
-				`, accountID)
-				if sErr != nil {
-					return false, fmt.Errorf(
-						"apply signal edit mutation to message (%q, %q, %q): load self identities: %w",
-						accountID,
-						conversationID,
-						remoteMessageID,
-						sErr,
-					)
-				}
 				selfMatched := false
 				selfConflict := false
-				for selfRows.Next() {
-					var val string
-					if scanErr := selfRows.Scan(&val); scanErr != nil {
-						selfRows.Close()
-						return false, fmt.Errorf(
-							"apply signal edit mutation to message (%q, %q, %q): scan self identity: %w",
-							accountID,
-							conversationID,
-							remoteMessageID,
-							scanErr,
-						)
+				for _, rec := range idents {
+					if !rec.isSelf {
+						continue
 					}
-					if norm := strings.ToLower(strings.TrimSpace(val)); norm != "" {
-						if allowed[norm] {
-							selfMatched = true
-						} else {
-							selfConflict = true
-						}
+					if allowed[strings.ToLower(rec.canon)] {
+						selfMatched = true
+					} else {
+						selfConflict = true
 					}
 				}
-				if rErr := selfRows.Err(); rErr != nil {
-					selfRows.Close()
-					return false, fmt.Errorf(
-						"apply signal edit mutation to message (%q, %q, %q): iterate self identities: %w",
-						accountID,
-						conversationID,
-						remoteMessageID,
-						rErr,
-					)
-				}
-				selfRows.Close()
 				if selfConflict || !selfMatched {
 					authorMatches = false
 				}
@@ -516,6 +571,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		remoteConvID string
 		direction    MessageDirection
 		authorKey    string
+		allKeys      []string
 		targetTS     int64
 		editTS       int64
 		body         string
@@ -787,10 +843,17 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 					remoteConv = "signal:" + candSource
 				}
 				authorKey := ""
+				var edgeKeys []string
 				if candACI != "" {
 					authorKey = "aci:" + candACI
-				} else if lowSrc := strings.ToLower(candSource); lowSrc != "" {
-					authorKey = "src:" + lowSrc
+					edgeKeys = append(edgeKeys, authorKey)
+				}
+				if lowSrc := strings.ToLower(candSource); lowSrc != "" {
+					srcKey := "src:" + lowSrc
+					if authorKey == "" {
+						authorKey = srcKey
+					}
+					edgeKeys = append(edgeKeys, srcKey)
 				}
 				if remoteConv != "" && authorKey != "" {
 					allEdges = append(allEdges, editEdge{
@@ -798,6 +861,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 						remoteConvID: remoteConv,
 						direction:    MessageDirectionIncoming,
 						authorKey:    authorKey,
+						allKeys:      edgeKeys,
 						targetTS:     env.EditMessage.TargetSentTimestamp,
 						editTS:       editTS,
 						body:         dataBlockDisplayBody(env.EditMessage.DataMessage),
@@ -847,11 +911,13 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 					remoteConv = "signal:" + dest
 				}
 				if remoteConv != "" && envAccount != "" {
+					acctKey := "acct:" + strings.ToLower(envAccount)
 					allEdges = append(allEdges, editEdge{
 						accountID:    accountID,
 						remoteConvID: remoteConv,
 						direction:    MessageDirectionOutgoing,
-						authorKey:    "acct:" + strings.ToLower(envAccount),
+						authorKey:    acctKey,
+						allKeys:      []string{acctKey},
 						targetTS:     eb.TargetSentTimestamp,
 						editTS:       editTS,
 						body:         dataBlockDisplayBody(eb.DataMessage),
@@ -1185,6 +1251,42 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			}
 		}
 	}
+	// Build order-independent sibling author-key map per (account, conv, dir)
+	// so ambiguous propagation always fans out across every applicable key of
+	// an author regardless of whether an edge first acquired a unique owner.
+	type siblingScope struct {
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+		authorKey    string
+	}
+	siblingAuthorKeys := make(map[siblingScope]map[string]bool)
+	linkSiblingKeys := func(accountID, remoteConvID string, dir MessageDirection, keys []string) {
+		if len(keys) <= 1 {
+			return
+		}
+		for _, k1 := range keys {
+			sc := siblingScope{accountID: accountID, remoteConvID: remoteConvID, direction: dir, authorKey: k1}
+			if siblingAuthorKeys[sc] == nil {
+				siblingAuthorKeys[sc] = make(map[string]bool)
+			}
+			for _, k2 := range keys {
+				siblingAuthorKeys[sc][k2] = true
+			}
+		}
+	}
+	for i := range msgs {
+		m := &msgs[i]
+		if len(msgAuthorKeys[i]) > 1 {
+			linkSiblingKeys(m.accountID, m.remoteConvID, m.direction, msgAuthorKeys[i])
+		}
+	}
+	for _, e := range allEdges {
+		if len(e.allKeys) > 1 {
+			linkSiblingKeys(e.accountID, e.remoteConvID, e.direction, e.allKeys)
+		}
+	}
+
 	applyEdgeOwner := func(edgeIdx int, owner int) {
 		prev := edgeOwner[edgeIdx]
 		if prev == ambiguousOwner || prev == owner {
@@ -1207,24 +1309,32 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 				}, nextOwner)
 			}
 		} else {
+			ambigKeys := map[string]bool{e.authorKey: true}
+			for _, ak := range e.allKeys {
+				ambigKeys[ak] = true
+			}
 			if prev >= 0 {
 				for _, ak := range msgAuthorKeys[prev] {
-					recordNodeOwner(nodeKey{
-						accountID:    e.accountID,
-						remoteConvID: e.remoteConvID,
-						direction:    e.direction,
-						authorKey:    ak,
-						ts:           e.editTS,
-					}, ambiguousOwner)
+					ambigKeys[ak] = true
 				}
 			}
-			recordNodeOwner(nodeKey{
+			for ak := range siblingAuthorKeys[siblingScope{
 				accountID:    e.accountID,
 				remoteConvID: e.remoteConvID,
 				direction:    e.direction,
 				authorKey:    e.authorKey,
-				ts:           e.editTS,
-			}, ambiguousOwner)
+			}] {
+				ambigKeys[ak] = true
+			}
+			for ak := range ambigKeys {
+				recordNodeOwner(nodeKey{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    ak,
+					ts:           e.editTS,
+				}, ambiguousOwner)
+			}
 		}
 	}
 	for idx, e := range allEdges {

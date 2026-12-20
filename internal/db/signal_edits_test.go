@@ -3003,4 +3003,57 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	if hasExcl, err := store.HasExclusiveSignalAuthorACIInConversation(phOnlyConv, aciA); err != nil || hasExcl {
 		t.Fatalf("HasExclusiveSignalAuthorACIInConversation(placeholder-only) = (%v, %v), want (false, nil)", hasExcl, err)
 	}
+
+	// Conflicting proven authors sharing a phone number and timestamp must
+	// survive startup deduplication (dedupeSignalMessages on reopen) with both
+	// messages, bodies, durable author ACIs, attachments, and reply links intact.
+	const sepConv = "signal:+15550007777"
+	const sepPhone = "+15550007777"
+	const sepTS = int64(1_700_000_120_000)
+	parentA := &Message{
+		MessageID: "signal:sep-parent-a", ConversationID: sepConv, SenderNumber: sepPhone,
+		Body: "parent A", TimestampMS: sepTS - 5_000, Status: "received",
+		SourcePlatform: "signal", SourceID: "sep-parent-a",
+	}
+	if err := store.UpsertSignalMessage(parentA); err != nil {
+		t.Fatal(err)
+	}
+	msgA := &Message{
+		MessageID: "signal:sep-shared-slot", ConversationID: sepConv, SenderNumber: sepPhone,
+		Body: "author A body", TimestampMS: sepTS, Status: "received",
+		MediaID: "signalatt:a.jpg", MimeType: "image/jpeg", ReplyToID: parentA.MessageID,
+		SourcePlatform: "signal", SourceID: "sep-shared-slot",
+	}
+	if err := store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(msgA, nil, "", false, nil, aciA); err != nil {
+		t.Fatalf("upsert sep msgA: %v", err)
+	}
+	msgB := &Message{
+		MessageID: "signal:sep-shared-slot", ConversationID: sepConv, SenderNumber: sepPhone,
+		Body: "author B body", TimestampMS: sepTS, Status: "received",
+		MediaID: "signalatt:b.jpg", MimeType: "image/jpeg",
+		SourcePlatform: "signal", SourceID: "sep-shared-slot",
+	}
+	if err := store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(msgB, nil, "", false, nil, aciB); err != nil {
+		t.Fatalf("upsert sep msgB: %v", err)
+	}
+	if msgB.MessageID == msgA.MessageID {
+		t.Fatalf("conflicting author B was not separated from A: both %q", msgA.MessageID)
+	}
+	if err := store.dedupeSignalMessages(); err != nil {
+		t.Fatalf("dedupeSignalMessages(conflicting authors): %v", err)
+	}
+	gotA, err := store.GetMessageByID(msgA.MessageID)
+	if err != nil || gotA == nil || gotA.Body != "author A body" || gotA.MediaID != "signalatt:a.jpg" || gotA.ReplyToID != parentA.MessageID {
+		t.Fatalf("post-dedupe msgA = (%+v, %v), want preserved body/media/reply", gotA, err)
+	}
+	gotB, err := store.GetMessageByID(msgB.MessageID)
+	if err != nil || gotB == nil || gotB.Body != "author B body" || gotB.MediaID != "signalatt:b.jpg" {
+		t.Fatalf("post-dedupe msgB = (%+v, %v), want preserved body/media", gotB, err)
+	}
+	if gotACIA, err := store.SignalMessageAuthorACI(msgA.MessageID); err != nil || gotACIA != aciA {
+		t.Fatalf("post-dedupe msgA author_aci = (%q, %v), want %q", gotACIA, err, aciA)
+	}
+	if gotACIB, err := store.SignalMessageAuthorACI(msgB.MessageID); err != nil || gotACIB != aciB {
+		t.Fatalf("post-dedupe msgB author_aci = (%q, %v), want %q", gotACIB, err, aciB)
+	}
 }

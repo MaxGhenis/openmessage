@@ -205,8 +205,29 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 		if err != nil || gotDesktopUnknown.Body != "desktop edited body not in inbox" || gotDesktopUnknown.SignalLastEditAtMS != nil {
 			t.Fatalf("post-upgrade msg-desktop-unknown = (%+v, %v), want preserved body with NULL watermark", gotDesktopUnknown, err)
 		}
-		if updatedDesk, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-600", MessageDirectionIncoming, "msg-desktop-unknown", "id-peer", true, "", nil, "older inbox edit 620", "in-desktop-620", 620); err != nil || updatedDesk {
+		if updatedDesk, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-600", MessageDirectionIncoming, "msg-desktop-unknown", "id-peer", true, "", "older inbox edit 620", "in-desktop-620", 620); err != nil || updatedDesk {
 			t.Fatalf("ApplySignalEditMutation(replay 620 on unknown-order Desktop edit) = (%v, %v), want (false, nil)", updatedDesk, err)
+		}
+		// Historical edited import with watermark 620 must also NOT overwrite
+		// the unknown-order Desktop edited body (NULL watermark).
+		deskWM := int64(620)
+		if err := repo.ImportMessage(context.Background(), MessageProjection{
+			Message: Message{
+				MessageID:          "msg-desktop-unknown",
+				ConversationID:     "conv-dm",
+				AccountID:          "sig",
+				RemoteMessageID:    "remote-600",
+				Direction:          MessageDirectionIncoming,
+				Body:               "stale imported edit 620 over desktop",
+				SignalLastEditAtMS: &deskWM,
+				State:              MessageStateEdited,
+				OccurredAtMS:       600,
+			},
+		}); err != nil {
+			t.Fatalf("ImportMessage(620 over unknown-order Desktop edit): %v", err)
+		}
+		if gotDeskAfterImport, err := repo.GetMessage(context.Background(), "msg-desktop-unknown"); err != nil || gotDeskAfterImport.Body != "desktop edited body not in inbox" || gotDeskAfterImport.SignalLastEditAtMS != nil {
+			t.Fatalf("post-import unknown-order Desktop edit = (%+v, %v), want preserved body with NULL watermark", gotDeskAfterImport, err)
 		}
 		found300, ok300, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionIncoming, "+15559997777", "", 300, false, nil)
 		if err != nil || !ok300 || found300.MessageID != "msg-1" {
@@ -217,7 +238,7 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			t.Fatalf("FindSignalTargetByEditTimestamp(outgoing filter on incoming row) = (%+v, %v, %v), want not found", foundOut, okOut, err)
 		}
 		// Replaying edit 200 after v14->v15 upgrade must refuse to overwrite body from edit 300.
-		updated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", nil, "body from edit 200", "in-e200", 200)
+		updated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", "body from edit 200", "in-e200", 200)
 		if err != nil || updated {
 			t.Fatalf("ApplySignalEditMutation(replayed edit 200) = (%v, %v), want (false, nil)", updated, err)
 		}
@@ -226,7 +247,7 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			t.Fatalf("post-replay message = (%+v, %v), want body='body from edit 300' watermark=300", got, err)
 		}
 		// Undated edit (editAtMS=0) must also be rejected once watermark 300 is established.
-		updatedUndated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", nil, "undated overwrite", "in-undated", 0)
+		updatedUndated, err := repo.ApplySignalEditMutation(context.Background(), "sig", "conv-dm", "remote-1", MessageDirectionIncoming, "msg-1", "id-peer", true, "", "undated overwrite", "in-undated", 0)
 		if err != nil || updatedUndated {
 			t.Fatalf("ApplySignalEditMutation(undated edit) = (%v, %v), want (false, nil)", updatedUndated, err)
 		}
@@ -285,6 +306,35 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 			gotAfterImport.OccurredAtMS != 90 ||
 			gotAfterImport.SignalLastEditAtMS == nil || *gotAfterImport.SignalLastEditAtMS != 500 {
 			t.Fatalf("post-stale-import message = (%+v, %v), want body/sender/reply/occurred/watermark preserved", gotAfterImport, err)
+		}
+		// Rejected stale incoming projection targeting an outgoing row must NOT
+		// populate signal_author_aci or record signal_message_edits.
+		staleInACI := "33333333-3333-3333-3333-333333333333"
+		staleInWM := int64(400)
+		if err := repo.ImportMessage(context.Background(), MessageProjection{
+			Message: Message{
+				MessageID:          "msg-out-1",
+				ConversationID:     "conv-dm",
+				AccountID:          "sig",
+				RemoteMessageID:    "100",
+				Direction:          MessageDirectionIncoming,
+				Body:               "wrong direction stale edit",
+				SignalAuthorACI:    &staleInACI,
+				SignalLastEditAtMS: &staleInWM,
+				State:              MessageStateEdited,
+				OccurredAtMS:       90,
+			},
+			SignalEditTimesMS: []int64{401},
+		}); err != nil {
+			t.Fatalf("ImportMessage(stale wrong-direction): %v", err)
+		}
+		gotAfterWrongDir, err := repo.GetMessage(context.Background(), "msg-out-1")
+		if err != nil || gotAfterWrongDir.SignalAuthorACI != nil || gotAfterWrongDir.Direction != MessageDirectionOutgoing {
+			t.Fatalf("post-wrong-direction message = (%+v, %v), want outgoing with NULL signal_author_aci", gotAfterWrongDir, err)
+		}
+		var wrongDirEditCnt int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_message_edits WHERE message_id = 'msg-out-1' AND edit_at_ms = 401`).Scan(&wrongDirEditCnt); err != nil || wrongDirEditCnt != 0 {
+			t.Fatalf("wrong-direction edit timestamp recorded = (%d, %v), want 0", wrongDirEditCnt, err)
 		}
 		// Conflicting non-empty SignalAuthorACI upsert must fail with
 		// ErrSignalAuthorConflict without altering body or ACI.

@@ -3075,6 +3075,20 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		// suppress unread count / incoming callbacks for the genuine message.
 		existingMsg = nil
 	}
+	if existingMsg != nil && !existingMsg.IsFromMe && explicitACI != "" && timestamp > 0 {
+		// If another ACI already owns this phone-keyed slot, resolve this
+		// author's distinct ACI-specific destination BEFORE computing unread
+		// count or inheriting attachment metadata.
+		if existingACI, aErr := b.store.SignalMessageAuthorACI(existingMsg.MessageID); aErr == nil &&
+			existingACI != "" && !strings.EqualFold(existingACI, explicitACI) {
+			sourceID = signalIncomingSourceID(conversationID, strings.ToLower(explicitACI), timestamp, "")
+			messageID = "signal:" + sourceID
+			existingMsg, _ = b.store.GetMessageByID(messageID)
+			if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
+				existingMsg = nil
+			}
+		}
+	}
 	if existingMsg == nil && explicitACI != "" && timestamp > 0 {
 		// If this message originally arrived when its phone was unambiguous
 		// (stored under the phone hash — and for direct chats, under the phone
@@ -3159,22 +3173,24 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	if placeholder := b.findSignalMissingEditAliasWithACI(conversationID, timestamp, source, explicitACI, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
 		placeholderID = placeholder.MessageID
 	}
+	preTxMessageID := msg.MessageID
 	if err := b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(msg, convo, placeholderID, true, replyAuth, explicitACI); err != nil {
 		return err
 	}
-	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	insertedNew := existingMsg == nil || msg.MessageID != preTxMessageID
+	b.recordHistorySyncProgress(existing == nil, insertedNew)
 	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
 		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
 		b.callbacks.OnReadReceiptCandidate(bridge.ReadReceiptCandidate{
 			Platform:             "signal",
 			RemoteConversationID: conversationID,
-			RemoteMessageID:      sourceID,
+			RemoteMessageID:      msg.SourceID,
 			SenderID:             source,
 			TimestampMS:          timestamp,
 			Client:               liveDaemon,
 		})
 	}
-	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
+	if insertedNew && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3277,9 +3293,6 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 	}
 	origBody := sent.displayBody()
 	body := origBody
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
-	}
 
 	var existingMsg *db.Message
 	var existing *db.Conversation
@@ -3932,8 +3945,8 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 	if explicitACI == "" && targetAuthor != "" && !strings.HasPrefix(targetAuthor, "+") {
 		explicitACI = normalizeSignalAddress(targetAuthor)
 	}
-	isSelfAuthor := account != "" && targetAuthor != "" && b.ownsAddressForAccount(targetAuthor, account)
 	aliasSnap := b.newSignalAliasSnapshot()
+	isSelfAuthor := account != "" && targetAuthor != "" && aliasSnap.ownsAddress(targetAuthor, account)
 	var authCandidates []*db.Message
 	if useEditTimes && targetAuthor != "" && targetTimestamp > 0 {
 		// For edits, prioritize authoritative verified send IDs ("signal:<T>"
@@ -3946,10 +3959,19 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 		authIDs := []string{"signal:" + tsStr}
 		seenAuthID := map[string]bool{"signal:" + tsStr: true}
 		for _, alias := range aliasSnap.aliases(targetAuthor) {
-			cid := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, alias, targetTimestamp, "")
-			if !seenAuthID[cid] {
-				seenAuthID[cid] = true
-				authIDs = append(authIDs, cid)
+			spellings := []string{alias}
+			if lower := strings.ToLower(alias); lower != alias {
+				spellings = append(spellings, lower)
+			}
+			if upper := strings.ToUpper(alias); upper != alias {
+				spellings = append(spellings, upper)
+			}
+			for _, seed := range spellings {
+				cid := "signal:" + tsStr + ":" + signalIncomingSourceID(conversationID, seed, targetTimestamp, "")
+				if !seenAuthID[cid] {
+					seenAuthID[cid] = true
+					authIDs = append(authIDs, cid)
+				}
 			}
 		}
 		var senderlessSelf []*db.Message
@@ -3968,14 +3990,18 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 			}
 		}
 		if isSelfAuthor {
-			ownedFB, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, targetTimestamp)
+			ownedFB, fbCount := b.findUniqueOwnedSignalFallbackWithSnap(conversationID, account, targetTimestamp, aliasSnap)
 			if fbCount > 1 {
 				// Multiple composite fallbacks owned by this account exist at
 				// targetTimestamp: fail closed instead of picking the first.
 				return nil, signalTargetNearby, nil
 			}
 			if fbCount == 1 && ownedFB != nil && !signalMessageSentAtConflicts(ownedFB, targetTimestamp) && !seenAuthID[ownedFB.MessageID] {
-				authCandidates = append(authCandidates, ownedFB)
+				if strings.TrimSpace(ownedFB.SenderNumber) == "" {
+					senderlessSelf = append(senderlessSelf, ownedFB)
+				} else {
+					authCandidates = append(authCandidates, ownedFB)
+				}
 			}
 		}
 		resolvedTarget := normalizeSignalAddress(aliasSnap.resolve(targetAuthor))
@@ -4143,8 +4169,7 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 				}
 				if !m.IsFromMe {
 					if m.ConversationID != conversationID || m.SourcePlatform != "signal" ||
-						strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
-						strings.HasPrefix(m.MessageID, "signal:missing-edit:") {
+						strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
 						continue
 					}
 					storedACI, aErr := b.store.SignalMessageAuthorACI(m.MessageID)
@@ -5287,6 +5312,35 @@ func (s *signalAliasSnapshot) resolve(addr string) string {
 	return norm
 }
 
+func (s *signalAliasSnapshot) ownsAddress(addr, account string) bool {
+	addr = strings.TrimSpace(addr)
+	account = strings.TrimSpace(account)
+	if addr == "" || account == "" {
+		return false
+	}
+	resolved := s.resolve(addr)
+	for _, alias := range s.aliases(account) {
+		if addressesMatch(addr, alias) || (resolved != "" && addressesMatch(resolved, alias)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *signalAliasSnapshot) messageOwnedByAccount(m *db.Message, account string) bool {
+	if m == nil {
+		return false
+	}
+	sender := strings.TrimSpace(m.SenderNumber)
+	account = strings.TrimSpace(account)
+	if sender == "" || account == "" {
+		return true
+	}
+	resolvedSender := s.resolve(sender)
+	resolvedAccount := s.resolve(account)
+	return addressesMatch(resolvedSender, resolvedAccount)
+}
+
 // accountAliases returns account along with any unambiguous verified ACI/phone
 // aliases known to the bridge (from the contact cache or persisted
 // signal_account_aliases) in deterministic order.
@@ -5434,6 +5488,10 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 // without truncation or contact RPCs, returning (row, 1) when uniquely owned
 // by non-empty account, (nil, 0) when none match, or (nil, 2) when ambiguous.
 func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, timestamp int64) (*db.Message, int) {
+	return b.findUniqueOwnedSignalFallbackWithSnap(conversationID, account, timestamp, b.newSignalAliasSnapshot())
+}
+
+func (b *Bridge) findUniqueOwnedSignalFallbackWithSnap(conversationID, account string, timestamp int64, snap *signalAliasSnapshot) (*db.Message, int) {
 	if b == nil || b.store == nil || timestamp <= 0 {
 		return nil, 0
 	}
@@ -5441,22 +5499,38 @@ func (b *Bridge) findUniqueOwnedSignalFallback(conversationID, account string, t
 	if account == "" {
 		return nil, 0
 	}
+	if snap == nil {
+		snap = b.newSignalAliasSnapshot()
+	}
 	candidates, err := b.store.GetSignalCompositeFallbacksBySentTimestamp(conversationID, timestamp)
 	if err != nil {
 		return nil, 0
 	}
+	accountAliases := snap.aliases(account)
 	tsStr := strconv.FormatInt(timestamp, 10)
 	var ownedFallback *db.Message
 	for _, candidate := range candidates {
 		if candidate == nil || !candidate.IsFromMe || candidate.SourcePlatform != "signal" {
 			continue
 		}
-		if strings.TrimSpace(candidate.SenderNumber) == "" ||
-			!b.signalMessageOwnedByAccountAtCapture(candidate, account) {
-			continue
-		}
 		fbTS, suffix, ok := signalFallbackTimestamp(candidate.SourceID)
 		if !ok || fbTS != timestamp || candidate.MessageID != "signal:"+tsStr+":"+suffix {
+			continue
+		}
+		if strings.TrimSpace(candidate.SenderNumber) == "" {
+			// Accept senderless composite fallbacks only when their suffix
+			// cryptographically matches an account alias (checking case variants).
+			hashMatches := false
+			for _, alias := range accountAliases {
+				if v2keys.SignalCompositeHashMatchesSeed(conversationID, alias, timestamp, suffix) {
+					hashMatches = true
+					break
+				}
+			}
+			if !hashMatches {
+				continue
+			}
+		} else if !snap.messageOwnedByAccount(candidate, account) {
 			continue
 		}
 		if ownedFallback != nil {
@@ -5684,7 +5758,7 @@ func (b *Bridge) signalQuoteReplyTarget(conversationID string, quote *signalQuot
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
-	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
+	id, err := b.store.SignalQuotedMessageIDWithExplicitACI(conversationID, ids, authors, explicitACI, mine, quote.SentAtMS)
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("Failed to look up the message a Signal reply quotes")
 	}
@@ -5693,6 +5767,7 @@ func (b *Bridge) signalQuoteReplyTarget(conversationID string, quote *signalQuot
 	}
 	return id, &db.SignalReplyTargetAuth{
 		Authors:             authors,
+		ExplicitAuthorACI:   explicitACI,
 		AllowSenderlessSelf: mine,
 	}
 }

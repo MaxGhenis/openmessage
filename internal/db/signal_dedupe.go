@@ -35,10 +35,36 @@ const signalDuplicateEditRankExpr = `CASE WHEN edited != 0 THEN 2 WHEN EXISTS (S
 // while Desktop-only edited rows use signal_desktop_edited.edit_ts.
 const signalDuplicateMaxEditTSExpr = `CASE WHEN edited != 0 THEN (CASE WHEN signal_edit_times LIKE ',%,%' THEN CAST(substr(signal_edit_times, 2, instr(substr(signal_edit_times, 2), ',') - 1) AS INTEGER) ELSE 0 END) ELSE COALESCE((SELECT d.edit_ts FROM signal_desktop_edited d WHERE d.message_id = messages.message_id), 0) END`
 
-// signalDuplicateRanks ranks the Signal rows that share a conversation, sender
-// and timestamp, best first: live-edited rows first, then Desktop-edited rows,
-// then latest edit timestamp, then most reactions, then longest body, then
-// lowest message_id. kept_id is the best one's message_id.
+// signalDuplicateAuthorPartitionExpr keeps rows with conflicting proven author
+// ACIs at the same (conversation_id, sender_number, timestamp_ms) in separate
+// deduplication partitions so startup cleanup never deletes or conflates two
+// distinct authors separated during ingestion, while continuing to fold copies
+// of a single author (0 or 1 distinct ACI across the slot).
+const signalDuplicateAuthorPartitionExpr = `CASE
+	WHEN (
+		SELECT COUNT(DISTINCT lower(a2.author_aci))
+		FROM messages AS m2
+		INNER JOIN signal_message_author_acis AS a2 ON a2.message_id = m2.message_id
+		WHERE m2.conversation_id = messages.conversation_id
+		  AND m2.sender_number = messages.sender_number
+		  AND m2.timestamp_ms = messages.timestamp_ms
+		  AND m2.source_platform = 'signal'
+		  AND m2.timestamp_ms > 0
+		  AND m2.message_id NOT LIKE 'signal:missing-edit:%'
+		  AND trim(m2.source_id) NOT LIKE 'received:%'
+	) > 1
+	THEN COALESCE(
+		(SELECT 'aci:' || lower(a.author_aci) FROM signal_message_author_acis AS a WHERE a.message_id = messages.message_id),
+		'unproven:' || messages.message_id
+	)
+	ELSE ''
+END`
+
+// signalDuplicateRanks ranks the Signal rows that share a conversation, sender,
+// timestamp, and compatible author provenance, best first: live-edited rows
+// first, then Desktop-edited rows, then latest edit timestamp, then most
+// reactions, then longest body, then lowest message_id. kept_id is the best
+// one's message_id.
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id, reply_to_id,
@@ -49,7 +75,7 @@ const signalDuplicateRanks = `
 	FROM messages
 	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
-		PARTITION BY conversation_id, sender_number, timestamp_ms
+		PARTITION BY conversation_id, sender_number, timestamp_ms, ` + signalDuplicateAuthorPartitionExpr + `
 		ORDER BY ` + signalDuplicateEditRankExpr + ` DESC, ` + signalDuplicateMaxEditTSExpr + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
 
@@ -407,10 +433,51 @@ func (s *Store) SignalDuplicateSurvivor(m *Message) (string, string, error) {
 // account Signal Desktop edit provenance and timestamp (stored in
 // signal_desktop_edited rather than messages.edited).
 func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int64) (string, string, error) {
+	return s.SignalDuplicateSurvivorWithEditedAndACI(m, desktopEditTS, "")
+}
+
+// SignalDuplicateSurvivorWithEditedAndACI behaves like
+// SignalDuplicateSurvivorWithEdited while ensuring conflicting proven author
+// ACIs at the same (conversation_id, sender_number, timestamp_ms) are never
+// folded into the same duplicate group.
+func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditTS int64, authorACI string) (string, string, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
 		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 		signalMessageHasIncompatibleNumericSendID(m.MessageID, m.TimestampMS) {
 		return "", "", nil
+	}
+	normACI := strings.ToLower(strings.TrimSpace(authorACI))
+	if strings.HasPrefix(normACI, "+") {
+		normACI = ""
+	}
+	if normACI == "" && !m.IsFromMe {
+		if sender := strings.ToLower(strings.TrimSpace(m.SenderNumber)); sender != "" && !strings.HasPrefix(sender, "+") {
+			normACI = sender
+		}
+	}
+	// If the slot already holds multiple distinct proven author ACIs, an
+	// unproven incoming row must stay separate instead of folding into either
+	// author's group.
+	if normACI == "" {
+		var distinctACIs int
+		if err := s.db.QueryRow(`
+			SELECT COUNT(DISTINCT lower(a.author_aci))
+			FROM messages AS m2
+			INNER JOIN signal_message_author_acis AS a ON a.message_id = m2.message_id
+			WHERE m2.conversation_id = ?
+			  AND m2.sender_number = ?
+			  AND m2.timestamp_ms = ?
+			  AND m2.source_platform = 'signal'
+			  AND m2.timestamp_ms > 0
+			  AND m2.message_id NOT LIKE 'signal:missing-edit:%'
+			  AND trim(m2.source_id) NOT LIKE 'received:%'`,
+			m.ConversationID, m.SenderNumber, m.TimestampMS,
+		).Scan(&distinctACIs); err != nil {
+			return "", "", err
+		}
+		if distinctACIs > 1 {
+			return "", "", nil
+		}
 	}
 	editedRank := 0
 	if m.Edited {
@@ -425,6 +492,34 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int6
 			AND message_id NOT LIKE 'signal:missing-edit:%'
 			AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 			AND message_id != ?
+			AND (
+				? = ''
+				OR NOT EXISTS (
+					SELECT 1 FROM signal_message_author_acis AS a
+					WHERE a.message_id = messages.message_id
+					  AND lower(a.author_aci) != ?
+				)
+			)
+			AND (
+				? = ''
+				OR EXISTS (
+					SELECT 1 FROM signal_message_author_acis AS a
+					WHERE a.message_id = messages.message_id
+					  AND lower(a.author_aci) = ?
+				)
+				OR (
+					SELECT COUNT(DISTINCT lower(a2.author_aci))
+					FROM messages AS m2
+					INNER JOIN signal_message_author_acis AS a2 ON a2.message_id = m2.message_id
+					WHERE m2.conversation_id = messages.conversation_id
+					  AND m2.sender_number = messages.sender_number
+					  AND m2.timestamp_ms = messages.timestamp_ms
+					  AND m2.source_platform = 'signal'
+					  AND m2.timestamp_ms > 0
+					  AND m2.message_id NOT LIKE 'signal:missing-edit:%'
+					  AND trim(m2.source_id) NOT LIKE 'received:%'
+				) <= 1
+			)
 			AND (`+signalDuplicateEditRankExpr+` > ?
 				OR (`+signalDuplicateEditRankExpr+` = ?
 					AND (`+signalDuplicateMaxEditTSExpr+` > ?
@@ -437,6 +532,8 @@ func (s *Store) SignalDuplicateSurvivorWithEdited(m *Message, desktopEditTS int6
 		LIMIT 1`,
 		m.ConversationID, m.SenderNumber, m.TimestampMS,
 		m.MessageID,
+		normACI, normACI,
+		normACI, normACI,
 		editedRank, editedRank,
 		desktopEditTS, desktopEditTS,
 		m.Reactions, m.Reactions,
