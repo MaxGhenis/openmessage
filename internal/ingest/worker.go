@@ -1896,28 +1896,37 @@ func (w *Worker) resolveReactionTarget(
 			return sqlite.Message{}, false, aErr
 		}
 		for _, candidateAuthor := range authorCandidates {
-			expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, candidateAuthor, ts)
-			if fallback, ferr := w.messages.GetMessageByRemote(
-				ctx,
-				accountID,
-				conversation.ConversationID,
-				expectedFallbackID,
-			); ferr == nil {
-				if fallback.Direction != sqlite.MessageDirectionOutgoing {
-					continue
+			spellings := []string{candidateAuthor}
+			if lower := strings.ToLower(candidateAuthor); lower != candidateAuthor {
+				spellings = append(spellings, lower)
+			}
+			if upper := strings.ToUpper(candidateAuthor); upper != candidateAuthor {
+				spellings = append(spellings, upper)
+			}
+			for _, seed := range spellings {
+				expectedFallbackID := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, ts)
+				if fallback, ferr := w.messages.GetMessageByRemote(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					expectedFallbackID,
+				); ferr == nil {
+					if fallback.Direction != sqlite.MessageDirectionOutgoing {
+						continue
+					}
+					if requireKnownOwner && !targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
+						continue
+					}
+					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
+					if oerr != nil {
+						return sqlite.Message{}, false, oerr
+					}
+					if owned {
+						return fallback, true, nil
+					}
+				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+					return sqlite.Message{}, false, ferr
 				}
-				if requireKnownOwner && !targetAuthorIsSelf && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
-					continue
-				}
-				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
-				if oerr != nil {
-					return sqlite.Message{}, false, oerr
-				}
-				if owned {
-					return fallback, true, nil
-				}
-			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-				return sqlite.Message{}, false, ferr
 			}
 		}
 		displacedNumeric := false
@@ -2489,23 +2498,32 @@ func (w *Worker) signalOutgoingRemoteID(
 		var ownedFallbacks []sqlite.Message
 		seenFallback := map[string]bool{}
 		for _, candidate := range senderCandidates {
-			candidateFallbackID := remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, candidate, timestamp)
-			if seenFallback[candidateFallbackID] {
-				continue
+			spellings := []string{candidate}
+			if lower := strings.ToLower(candidate); lower != candidate {
+				spellings = append(spellings, lower)
 			}
-			seenFallback[candidateFallbackID] = true
-			if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, candidateFallbackID); ferr == nil {
-				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, sender)
-				if oerr != nil {
-					return "", nil, oerr
+			if upper := strings.ToUpper(candidate); upper != candidate {
+				spellings = append(spellings, upper)
+			}
+			for _, seed := range spellings {
+				candidateFallbackID := remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, timestamp)
+				if seenFallback[candidateFallbackID] {
+					continue
 				}
-				if fallback.Direction == sqlite.MessageDirectionOutgoing && owned {
-					ownedFallbacks = append(ownedFallbacks, fallback)
-				} else if candidateFallbackID == expectedFallbackID {
-					fallbackOccupiedByOther = true
+				seenFallback[candidateFallbackID] = true
+				if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, candidateFallbackID); ferr == nil {
+					owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, sender)
+					if oerr != nil {
+						return "", nil, oerr
+					}
+					if fallback.Direction == sqlite.MessageDirectionOutgoing && owned {
+						ownedFallbacks = append(ownedFallbacks, fallback)
+					} else if candidateFallbackID == expectedFallbackID {
+						fallbackOccupiedByOther = true
+					}
+				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+					return "", nil, ferr
 				}
-			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-				return "", nil, ferr
 			}
 		}
 		if len(ownedFallbacks) == 1 {

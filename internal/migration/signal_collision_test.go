@@ -796,11 +796,11 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 		ConversationID: thread, Name: "Taylor", SourcePlatform: "signal",
 		LastMessageTS: aciOnlyTS, Participants: `[{"name":"Taylor","number":"` + taylor + `"}]`,
 	}))
-	aciOnlyComp := "1700000105000:" + v2keys.SignalIncomingSourceID(thread, aciOnlySelf, aciOnlyTS)
+	aciOnlyCompUpper := "1700000105000:" + v2keys.SignalIncomingSourceID(thread, aciOnlySelfUpper, aciOnlyTS)
 	mustNoError(t, legacy7.UpsertMessage(&legacydb.Message{
-		MessageID: "signal:" + aciOnlyComp, ConversationID: thread, SenderName: "Me", SenderNumber: aciOnlySelf,
+		MessageID: "signal:" + aciOnlyCompUpper, ConversationID: thread, SenderName: "Me", SenderNumber: aciOnlySelfUpper,
 		Body: "aci-only composite send", TimestampMS: aciOnlyTS, Status: "sent", IsFromMe: true,
-		SourcePlatform: "signal", SourceID: aciOnlyComp,
+		SourcePlatform: "signal", SourceID: aciOnlyCompUpper,
 	}))
 	// Supply the SAME ACI in UPPERCASE via signal_account_aliases and lowercase
 	// via unified_contacts: mixed-case evidence for one peer must deduplicate
@@ -826,5 +826,11 @@ func TestMigratedSignalNormalizedACIFallbackCanonicalizesRemoteID(t *testing.T) 
 	mustNoError(t, target7.QueryRow(`SELECT is_self, metadata_json FROM identities WHERE canonical_value = ?`, phoneOnlySelf).Scan(&phoneSelf, &phoneMeta))
 	if phoneSelf != 1 || phoneMeta != `{"signal_aliases":["`+aciOnlySelf+`"]}` {
 		t.Fatalf("materialized phone alias endpoint = (is_self=%d, meta=%q), want (1, alias=%s)", phoneSelf, phoneMeta, aciOnlySelf)
+	}
+	wantCanonACIComp := "1700000105000:" + v2keys.SignalIncomingSourceID(thread, aciOnlySelf, aciOnlyTS)
+	var gotACIComp string
+	mustNoError(t, target7.QueryRow(`SELECT remote_message_id FROM messages WHERE body = 'aci-only composite send'`).Scan(&gotACIComp))
+	if gotACIComp != wantCanonACIComp {
+		t.Fatalf("uppercase ACI composite migrated as %q, want canonical lowercase %q", gotACIComp, wantCanonACIComp)
 	}
 }

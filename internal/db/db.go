@@ -793,6 +793,7 @@ func (s *Store) migrate() error {
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN emoji TEXT NOT NULL DEFAULT ''`)
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN removed INTEGER NOT NULL DEFAULT 0`)
 	s.db.Exec(`ALTER TABLE signal_nearby_reaction_targets ADD COLUMN last_server_ts INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_nearby_reaction_targets_msg ON signal_nearby_reaction_targets(message_id)`)
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_desktop_edited (
 			message_id TEXT PRIMARY KEY,

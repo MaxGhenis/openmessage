@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -1544,17 +1545,17 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 	// out-of-order removals) against an existing or retired per-actor record so
 	// an older event cannot reactivate removed=0, re-plant a removed reaction,
 	// or overwrite a newer reaction. Also resolve any recorded redirect target
-	// inside the transaction when recordNearby is true so a concurrent redirect
-	// move never splits reactions across two messages.
+	// inside the transaction for both nearby adds AND direct removals so a
+	// concurrent redirect write never splits or strands reactions.
 	if targetTS != 0 {
-		var prevMsgID string
+		var prevMsgID, prevEmoji string
 		var prevRemoved int
 		var prevLastTS int64
 		rErr := tx.QueryRow(`
-			SELECT message_id, removed, last_server_ts FROM signal_nearby_reaction_targets
+			SELECT message_id, emoji, removed, last_server_ts FROM signal_nearby_reaction_targets
 			WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
 			redirectConv, targetTS, targetAuthor, actorID,
-		).Scan(&prevMsgID, &prevRemoved, &prevLastTS)
+		).Scan(&prevMsgID, &prevEmoji, &prevRemoved, &prevLastTS)
 		if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
 			return false, rErr
 		}
@@ -1569,8 +1570,34 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 				if recordNearby && strings.TrimSpace(prevMsgID) != "" {
 					messageID = strings.TrimSpace(prevMsgID)
 				}
-			} else if prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
-				return false, nil
+			} else {
+				// Direct removal path: if a concurrent add recorded a redirect
+				// after the caller's initial lookup, resolve it transactionally.
+				if prevRemoved != 0 {
+					if serverTS > prevLastTS {
+						if _, err := tx.Exec(`
+							UPDATE signal_nearby_reaction_targets
+							SET last_server_ts = MAX(last_server_ts, ?)
+							WHERE conversation_id = ? AND target_timestamp = ? AND target_author = ? AND actor_id = ?`,
+							serverTS, redirectConv, targetTS, targetAuthor, actorID,
+						); err != nil {
+							return false, err
+						}
+						if err := tx.Commit(); err != nil {
+							return false, err
+						}
+					}
+					return false, nil
+				}
+				if prevLastTS > 0 && serverTS > 0 && serverTS < prevLastTS {
+					return false, nil
+				}
+				if strings.TrimSpace(prevMsgID) != "" {
+					if reqEmoji := strings.TrimSpace(emoji); reqEmoji != "" && strings.TrimSpace(prevEmoji) != "" && reqEmoji != strings.TrimSpace(prevEmoji) {
+						return false, nil
+					}
+					messageID = strings.TrimSpace(prevMsgID)
+				}
 			}
 		}
 	}
@@ -1662,9 +1689,11 @@ func (s *Store) UpdateSignalMessageReactionsAndRedirect(
 					return false, err
 				}
 			}
-		} else if serverTS > 0 {
+		} else if serverTS > 0 && (changed || !signalStoredReactionsContainActor(stored, actorID)) {
 			// Direct removal with no prior redirect: persist a per-actor
-			// removal tombstone so a delayed older add cannot resurrect it.
+			// removal tombstone when the removal applied OR when the actor has
+			// no active reaction on messageID (removal-before-add), while never
+			// tombstoning an active reaction whose emoji did not match.
 			if _, err := tx.Exec(`
 				INSERT INTO signal_nearby_reaction_targets (conversation_id, target_timestamp, target_author, actor_id, message_id, emoji, removed, last_server_ts)
 				VALUES (?, ?, ?, ?, ?, ?, 1, ?)
@@ -1869,6 +1898,28 @@ func parseSignalEditTimes(stored string) []int64 {
 		}
 	}
 	return times
+}
+
+func signalStoredReactionsContainActor(stored, actorID string) bool {
+	actorID = strings.TrimSpace(actorID)
+	stored = strings.TrimSpace(stored)
+	if actorID == "" || stored == "" || stored == "null" || stored == "[]" {
+		return false
+	}
+	var items []struct {
+		Actors []string `json:"actors"`
+	}
+	if err := json.Unmarshal([]byte(stored), &items); err != nil {
+		return false
+	}
+	for _, item := range items {
+		for _, a := range item.Actors {
+			if strings.EqualFold(strings.TrimSpace(a), actorID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func formatSignalEditTimes(times []int64) string {

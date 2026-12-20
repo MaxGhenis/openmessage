@@ -4950,6 +4950,7 @@ func (b *Bridge) signalQuoteReplyID(conversationID string, quote *signalQuotedMe
 			seenFB[strings.ToLower(author)] = true
 			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
 		}
+		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
 	id, err := b.store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.SentAtMS)
 	if err != nil {

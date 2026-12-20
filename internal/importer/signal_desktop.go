@@ -1272,6 +1272,8 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 			seenFB[strings.ToLower(candidate)] = true
 			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
 		}
+		localOutID, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", true)
+		ids = append(ids, localOutID)
 	}
 	if len(skippedToSurvivor) > 0 {
 		for _, cand := range append([]string(nil), ids...) {

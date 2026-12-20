@@ -1657,13 +1657,27 @@ func deriveRemoteMessageIDForAliases(message legacyMessage, verifiedAliases map[
 	if message.IsFromMe && normalizeLegacyPlatform(message.Platform) == "signal" {
 		if rawTS, suffix, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok &&
 			isPositiveDecimalTimestamp(rawTS) && v2keys.IsSignalIncomingSourceID(suffix) {
-			if sender := strings.TrimSpace(message.SenderNumber); isE164(sender) {
+			if sender := strings.TrimSpace(message.SenderNumber); sender != "" {
 				if parsedTS, err := strconv.ParseInt(rawTS, 10, 64); err == nil && parsedTS > 0 {
-					for _, alias := range verifiedAliases[strings.ToLower(sender)] {
-						if isSignalACI(alias) && (v2keys.SignalIncomingSourceID(message.ConversationID, alias, parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToLower(alias), parsedTS) == suffix ||
-							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToUpper(alias), parsedTS) == suffix) {
-							if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
+					if isE164(sender) {
+						for _, alias := range verifiedAliases[strings.ToLower(sender)] {
+							if isSignalACI(alias) && (v2keys.SignalIncomingSourceID(message.ConversationID, alias, parsedTS) == suffix ||
+								v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToLower(alias), parsedTS) == suffix ||
+								v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToUpper(alias), parsedTS) == suffix) {
+								if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS); canonHash != suffix {
+									return rawTS + ":" + canonHash
+								}
+							}
+						}
+					} else if isSignalACI(sender) {
+						// Canonicalize an uppercase/mixed-case ACI-hashed composite
+						// to lowercase ACI (or verified E.164 hash if linked) so
+						// post-migration phone/ACI replays always match in place.
+						if v2keys.SignalIncomingSourceID(message.ConversationID, sender, parsedTS) == suffix ||
+							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToUpper(sender), parsedTS) == suffix ||
+							v2keys.SignalIncomingSourceID(message.ConversationID, strings.ToLower(sender), parsedTS) == suffix {
+							canonSeed := strings.ToLower(sender)
+							if canonHash := v2keys.SignalIncomingSourceID(message.ConversationID, canonSeed, parsedTS); canonHash != suffix {
 								return rawTS + ":" + canonHash
 							}
 						}

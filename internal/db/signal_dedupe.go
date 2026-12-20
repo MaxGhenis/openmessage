@@ -457,16 +457,16 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 		ts    int64
 	}
 	actorChoices := map[string]actorChoice{}
-	var actorlessFallback []signalDedupeReactionItem
-	actorlessChosen := false
+	unattributedByEmoji := map[string]int{}
+	unattributedLocked := false
 	hasAnyActor := false
 	for _, c := range ordered {
 		raw := strings.TrimSpace(c.reactions)
 		if raw == "" || raw == "null" || raw == "[]" {
-			if !actorlessChosen && len(actorChoices) == 0 && c.serverTS > 0 {
+			if !unattributedLocked && len(actorChoices) == 0 && c.serverTS > 0 {
 				// A strictly newer empty reaction state supersedes older
-				// actorless-only reactions (e.g. a newer removal).
-				actorlessChosen = true
+				// unattributed-only reactions (e.g. a newer removal).
+				unattributedLocked = true
 			}
 			continue
 		}
@@ -474,63 +474,76 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 		if err := json.Unmarshal([]byte(raw), &items); err != nil {
 			continue
 		}
-		rowHasActor := false
+		rowHasUnattributed := false
 		for _, item := range items {
 			emoji := strings.TrimSpace(item.Emoji)
 			if emoji == "" {
 				continue
 			}
-			if len(item.Actors) > 0 {
-				rowHasActor = true
+			validActors := 0
+			for _, actor := range item.Actors {
+				actorTrim := strings.TrimSpace(actor)
+				if actorTrim == "" {
+					continue
+				}
+				validActors++
 				hasAnyActor = true
-				for _, actor := range item.Actors {
-					actorTrim := strings.TrimSpace(actor)
-					if actorTrim == "" {
-						continue
-					}
-					key := strings.ToLower(actorTrim)
-					if _, exists := actorChoices[key]; !exists {
-						actorChoices[key] = actorChoice{raw: actorTrim, emoji: emoji, ts: c.serverTS}
+				key := strings.ToLower(actorTrim)
+				if _, exists := actorChoices[key]; !exists {
+					actorChoices[key] = actorChoice{raw: actorTrim, emoji: emoji, ts: c.serverTS}
+				}
+			}
+			unattr := item.Count - validActors
+			if unattr > 0 {
+				rowHasUnattributed = true
+				if !unattributedLocked {
+					if unattr > unattributedByEmoji[emoji] {
+						unattributedByEmoji[emoji] = unattr
 					}
 				}
 			}
 		}
-		if !rowHasActor && !actorlessChosen {
-			actorlessFallback = items
-			actorlessChosen = true
+		if rowHasUnattributed && !unattributedLocked {
+			unattributedLocked = true
 		}
 	}
 
-	if !hasAnyActor {
-		if len(actorlessFallback) == 0 {
-			return "", maxServTS, nil
-		}
-		encoded, err := json.Marshal(actorlessFallback)
-		if err != nil {
-			return "", 0, err
-		}
-		return string(encoded), maxServTS, nil
+	if !hasAnyActor && len(unattributedByEmoji) == 0 {
+		return "", maxServTS, nil
 	}
 
-	// Reconcile per-actor choices against durable tombstones/ordering records.
+	// Reconcile per-actor choices against durable per-actor ordering records.
+	// Durable per-actor tombstones/updates take strict precedence over
+	// message-level timestamps (an unrelated actor reacting on a stale copy
+	// advances that copy's message-level timestamp without re-adding another
+	// actor's removed reaction).
 	byEmoji := map[string][]string{}
 	for key, choice := range actorChoices {
 		emoji := choice.emoji
 		if meta, ok := tombstones[key]; ok {
-			if meta.removed && (meta.lastTS == 0 || choice.ts <= meta.lastTS) {
+			if meta.removed {
 				continue
 			}
-			if !meta.removed && meta.emoji != "" && meta.lastTS >= choice.ts {
+			if meta.emoji != "" {
 				emoji = meta.emoji
 			}
 		}
 		byEmoji[emoji] = append(byEmoji[emoji], choice.raw)
 	}
-	if len(byEmoji) == 0 {
+	emojiSet := map[string]struct{}{}
+	for emoji := range byEmoji {
+		emojiSet[emoji] = struct{}{}
+	}
+	for emoji, cnt := range unattributedByEmoji {
+		if cnt > 0 {
+			emojiSet[emoji] = struct{}{}
+		}
+	}
+	if len(emojiSet) == 0 {
 		return "", maxServTS, nil
 	}
-	emojis := make([]string, 0, len(byEmoji))
-	for emoji := range byEmoji {
+	emojis := make([]string, 0, len(emojiSet))
+	for emoji := range emojiSet {
 		emojis = append(emojis, emoji)
 	}
 	sort.Strings(emojis)
@@ -538,11 +551,18 @@ func mergeSignalDuplicateReactionsTx(tx *sql.Tx, copies []signalReactionCopy) (s
 	for _, emoji := range emojis {
 		actors := byEmoji[emoji]
 		sort.Strings(actors)
-		result = append(result, signalDedupeReactionItem{
-			Emoji:  emoji,
-			Count:  len(actors),
-			Actors: actors,
-		})
+		count := len(actors) + unattributedByEmoji[emoji]
+		if count <= 0 {
+			continue
+		}
+		item := signalDedupeReactionItem{
+			Emoji: emoji,
+			Count: count,
+		}
+		if len(actors) > 0 {
+			item.Actors = actors
+		}
+		result = append(result, item)
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {

@@ -1803,4 +1803,44 @@ func TestSignalReclassifiedReceivedLocalRowNotMergedByLiveSync(t *testing.T) {
 	if foundPrevQuote == nil || foundPrevQuote.ReplyToID != prevID {
 		t.Fatalf("reply quoting previous account = %+v, want ReplyToID=%q", foundPrevQuote, prevID)
 	}
+	// Historical Desktop local send with positive sender attribution also resolves,
+	// while a senderless local send does NOT resolve for a non-current author.
+	const prevLocalTS = chainStart + 95_000
+	prevLocalID := localOutgoingMessageID(thread, prevLocalTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: prevLocalID, ConversationID: thread, SenderName: "Old Me", SenderNumber: prevAcct,
+		Body: "previous account desktop local", TimestampMS: prevLocalTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(prevLocalID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 96_000, body: "reply quoting previous desktop local", quote: quoteOf(95_000, prevAcct)}.receive(b)
+	const senderlessPrevTS = chainStart + 97_000
+	senderlessPrevID := localOutgoingMessageID(thread, senderlessPrevTS, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID: senderlessPrevID, ConversationID: thread, SenderNumber: "",
+		Body: "senderless desktop local", TimestampMS: senderlessPrevTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(senderlessPrevID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chainStep{at: 98_000, body: "reply quoting senderless local", quote: quoteOf(97_000, prevAcct)}.receive(b)
+	allAfterLocal, err := b.store.GetMessagesByConversation(thread, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotHistLocal, gotSenderlessLocal *db.Message
+	for _, msg := range allAfterLocal {
+		if msg.Body == "reply quoting previous desktop local" {
+			gotHistLocal = msg
+		} else if msg.Body == "reply quoting senderless local" {
+			gotSenderlessLocal = msg
+		}
+	}
+	if gotHistLocal == nil || gotHistLocal.ReplyToID != prevLocalID {
+		t.Fatalf("reply quoting historical Desktop local = %+v, want ReplyToID=%q", gotHistLocal, prevLocalID)
+	}
+	if gotSenderlessLocal == nil || gotSenderlessLocal.ReplyToID != "" {
+		t.Fatalf("reply quoting non-current author matched senderless local = %+v, want empty", gotSenderlessLocal)
+	}
 }

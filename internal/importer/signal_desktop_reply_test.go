@@ -1894,5 +1894,53 @@ func TestSignalDuplicatePredictionSeparatesReceivedAndSentRows(t *testing.T) {
 		if gotPrevRep, err := store.GetMessageByID(repPrevID); err != nil || gotPrevRep == nil || gotPrevRep.ReplyToID != prevAcctID {
 			t.Fatalf("Desktop reply quoting previous account = %+v, %v; want ReplyToID=%q", gotPrevRep, err, prevAcctID)
 		}
+		// Historical Desktop local row with positive sender resolves too, while
+		// a senderless local row stays unlinked for a non-current author.
+		const tPrevLocal = ts + 105_000
+		prevLocalDeskID, _ := signalDesktopMessageIDs(thread, oldAcct, tPrevLocal, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: prevLocalDeskID, ConversationID: thread, SenderNumber: oldAcct,
+			Body: "previous account desktop local row", TimestampMS: tPrevLocal, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(prevLocalDeskID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const tSenderlessLocal = ts + 107_000
+		senderlessLocalDeskID, _ := signalDesktopMessageIDs(thread, oldAcct, tSenderlessLocal, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: senderlessLocalDeskID, ConversationID: thread, SenderNumber: "",
+			Body: "senderless local row", TimestampMS: tSenderlessLocal, IsFromMe: true,
+			Status: "sent", SourcePlatform: "signal", SourceID: strings.TrimPrefix(senderlessLocalDeskID, "signal:"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		support10 := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{
+				{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: tSenderlessLocal + 2_000},
+			},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "reply-to-prev-local", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "desktop reply to prev local", SentAt: tPrevLocal + 1_000, ReceivedAt: tPrevLocal + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tPrevLocal, oldAcct),
+				},
+				{
+					ID: "reply-to-senderless-local", ConversationID: "peer", Type: "incoming", Source: taylor,
+					Body: "desktop reply to senderless local", SentAt: tSenderlessLocal + 1_000, ReceivedAt: tSenderlessLocal + 1_000,
+					QuoteJSON: fmt.Sprintf(`{"id":%d,"author":%q}`, tSenderlessLocal, oldAcct),
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{SupportDir: support10, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("previous local quote ImportFromDB = %+v, %v", res, err)
+		}
+		repPrevLocalID, _ := signalDesktopMessageIDs(thread, taylor, tPrevLocal+1_000, "", false)
+		if gotRepLocal, err := store.GetMessageByID(repPrevLocalID); err != nil || gotRepLocal == nil || gotRepLocal.ReplyToID != prevLocalDeskID {
+			t.Fatalf("Desktop reply quoting historical local = %+v, %v; want %q", gotRepLocal, err, prevLocalDeskID)
+		}
+		repSenderlessID, _ := signalDesktopMessageIDs(thread, taylor, tSenderlessLocal+1_000, "", false)
+		if gotRepSL, err := store.GetMessageByID(repSenderlessID); err != nil || gotRepSL == nil || gotRepSL.ReplyToID != "" {
+			t.Fatalf("Desktop reply quoting non-current author matched senderless local = %+v, %v; want empty", gotRepSL, err)
+		}
 	})
 }

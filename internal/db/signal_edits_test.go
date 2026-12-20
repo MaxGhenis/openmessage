@@ -1213,6 +1213,60 @@ func TestSetSignalReplyToIfUnresolved(t *testing.T) {
 		t.Fatalf("raced nearby write did not update moved redirect target: %+v, %v", gotMovedExact, err)
 	}
 
+	// Mismatched direct removal (no prior redirect) against an active
+	// Desktop-imported reaction must NOT write a removed=1 tombstone that
+	// blocks a subsequent valid removal of the actual emoji.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:rm-mismatch-22600", ConversationID: "signal:+1", SenderNumber: "+1",
+		Body: "desktop reaction target", TimestampMS: 22_600,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["+7"]}]`,
+		SourcePlatform: "signal", SourceID: "rm-mismatch-22600",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-mismatch-22600", 100, "signal:+1", 22_600, "+1", "+7", "🔥", false, false,
+		func(stored string) (string, bool, error) { return stored, false, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-mismatch-22600", 150, "signal:+1", 22_600, "+1", "+7", "👍", false, false,
+		func(string) (string, bool, error) { return "", true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("valid removal after mismatched removal = (%v, %v), want (true, nil)", changed, err)
+	}
+	if gotAfterValidRm, err := store.GetMessageByID("signal:rm-mismatch-22600"); err != nil || gotAfterValidRm == nil || gotAfterValidRm.Reactions != "" {
+		t.Fatalf("mismatched removal blocked valid removal: %+v, %v", gotAfterValidRm, err)
+	}
+
+	// Concurrent direct removal racing an add that just recorded a redirect to
+	// signal:rm-race-b must resolve signal:rm-race-b inside tx instead of
+	// stranding the reaction on B while writing a tombstone on A.
+	for _, m := range []*Message{
+		{MessageID: "signal:rm-race-a", ConversationID: "signal:+1", SenderNumber: "+1", Body: "race A", TimestampMS: 22_700, SourcePlatform: "signal", SourceID: "rm-race-a"},
+		{MessageID: "signal:rm-race-b", ConversationID: "signal:+1", SenderNumber: "+1", Body: "race B", TimestampMS: 22_750, Reactions: `[{"emoji":"👍","count":1,"actors":["+8"]}]`, SourcePlatform: "signal", SourceID: "rm-race-b"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-race-b", 100, "signal:+1", 22_700, "+1", "+8", "👍", true, false,
+		func(stored string) (string, bool, error) { return stored, true, nil }, nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.UpdateSignalMessageReactionsAndRedirect(
+		"signal:rm-race-a", 200, "signal:+1", 22_700, "+1", "+8", "👍", false, false,
+		func(string) (string, bool, error) { return "", true, nil }, nil,
+	); err != nil || !changed {
+		t.Fatalf("raced direct removal = (%v, %v), want (true, nil)", changed, err)
+	}
+	if gotRaceB, err := store.GetMessageByID("signal:rm-race-b"); err != nil || gotRaceB == nil || gotRaceB.Reactions != "" {
+		t.Fatalf("raced direct removal stranded reaction on B: %+v, %v", gotRaceB, err)
+	}
+
 	// Surviving pre-v0.2.9 legacy body-hashed message sent at T must beat
 	// another message edited at T by the same author in SignalQuotedMessageID.
 	if err := store.UpsertSignalEdit(&Message{
@@ -1464,16 +1518,18 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	}
 
 	// Startup dedupe must merge independent actor reactions across duplicate
-	// copies while respecting per-actor removal tombstones.
+	// copies while giving per-actor removal tombstones strict precedence even
+	// when an unrelated actor advances the stale copy's message-level serverTS,
+	// and while preserving unattributed reaction counts.
 	if err := store.UpsertMessage(&Message{
 		MessageID: "signal:7000", ConversationID: "signal:+1", SenderNumber: "+1",
 		Body: "longer survivor 7000", TimestampMS: 7_000,
-		Reactions:      `[{"emoji":"👍","count":2,"actors":["+111","+333"]}]`,
+		Reactions:      `[{"emoji":"👍","count":3,"actors":["+111","+333"]},{"emoji":"🎉","count":1}]`,
 		SourcePlatform: "signal", SourceID: "7000",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 100 WHERE message_id = 'signal:7000'`); err != nil {
+	if _, err := store.db.Exec(`UPDATE messages SET signal_reaction_server_ts = 300 WHERE message_id = 'signal:7000'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpsertMessage(&Message{
@@ -1507,7 +1563,9 @@ func TestSignalStartupCleanupKeepsALiveEditOverDesktopsCopy(t *testing.T) {
 	if err != nil || got7k == nil {
 		t.Fatalf("merged reaction survivor = %+v, %v", got7k, err)
 	}
-	if !strings.Contains(got7k.Reactions, "+111") || !strings.Contains(got7k.Reactions, "+222") || strings.Contains(got7k.Reactions, "+333") {
-		t.Fatalf("per-actor merged reactions = %q, want +111 and +222 without removed +333", got7k.Reactions)
+	if !strings.Contains(got7k.Reactions, "+111") || !strings.Contains(got7k.Reactions, "+222") ||
+		strings.Contains(got7k.Reactions, "+333") || !strings.Contains(got7k.Reactions, `"count":2`) ||
+		!strings.Contains(got7k.Reactions, "🎉") {
+		t.Fatalf("per-actor merged reactions = %q, want +111, +222, unattributed count=2 on 👍 and 🎉 without removed +333", got7k.Reactions)
 	}
 }
