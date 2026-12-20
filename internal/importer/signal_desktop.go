@@ -254,6 +254,13 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	type deferredReply struct {
+		messageID      string
+		conversationID string
+		quoteJSON      string
+	}
+	var deferredReplies []deferredReply
+
 	for _, row := range exported.Messages {
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
@@ -295,6 +302,34 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		if err := store.UpsertArchivedMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
+		}
+		if quote := strings.TrimSpace(row.QuoteJSON); msg.ReplyToID == "" && quote != "" && quote != "null" {
+			deferredReplies = append(deferredReplies, deferredReply{
+				messageID:      msg.MessageID,
+				conversationID: msg.ConversationID,
+				quoteJSON:      row.QuoteJSON,
+			})
+		}
+	}
+
+	myAddress := strings.TrimSpace(s.MyAddress)
+	for _, pending := range deferredReplies {
+		replyToID := signalDesktopReplyToID(store, pending.conversationID, pending.quoteJSON, byServiceID, byE164, myAddress)
+		if replyToID == "" {
+			continue
+		}
+		cur, err := store.GetMessageByID(pending.messageID)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
+			continue
+		}
+		if cur == nil || cur.ReplyToID != "" {
+			continue
+		}
+		cur.ReplyToID = replyToID
+		if err := store.UpsertArchivedMessage(cur); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s reply link: %v", pending.messageID, err))
 		}
 	}
 
@@ -702,9 +737,10 @@ func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 	return row.ReceivedAt
 }
 
-// signalDesktopReplyToID returns the ID of the message that a reply quotes, or
-// the ID this import gives it if that ID isn't already occupied by another
-// message in store.
+// signalDesktopReplyToID returns the ID of the stored message that a reply
+// quotes, or "" if no matching target is stored yet. Callers defer unresolved
+// replies until the rest of the batch is imported so speculative IDs never bind
+// to later received-only or cross-account rows.
 func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, byServiceID, byE164 map[string]signalDesktopIdentity, myAddress string) string {
 	quoteJSON = strings.TrimSpace(quoteJSON)
 	if quoteJSON == "" || quoteJSON == "null" {
@@ -735,16 +771,7 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 	if err != nil {
 		return ""
 	}
-	if stored != "" {
-		return stored
-	}
-	// If the deterministic candidate ID is already occupied by a message that
-	// SignalQuotedMessageID rejected (e.g. a previous account's outgoing message
-	// in the same conversation at the same timestamp), do not link to it.
-	if existing, err := store.GetMessageByID(id); err != nil || existing != nil {
-		return ""
-	}
-	return id
+	return stored
 }
 
 func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[string]signalDesktopIdentity) (string, error) {

@@ -127,7 +127,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				{MessageID: "signal:1700000004000", Body: "longer newer send", TimestampMS: t2, IsFromMe: true},
 			},
 			replyTarget:  "signal:1700000000000",
-			wantRedirect: "signal:1700000000000",
+			wantRedirect: "",
 		},
 		{
 			name: "newer send loses to earlier confirmed send at same stored timestamp",
@@ -136,7 +136,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				{MessageID: "signal:1700000004000", Body: "short", TimestampMS: t2, IsFromMe: true},
 			},
 			replyTarget:  "signal:1700000004000",
-			wantRedirect: "signal:1700000004000",
+			wantRedirect: "",
 		},
 		{
 			name: "received-only row loses to sent row at same stored timestamp",
@@ -145,7 +145,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 				{MessageID: "signal:1700000004000", Body: "longer real send", TimestampMS: t2, IsFromMe: true},
 			},
 			replyTarget:  "signal:local:rec",
-			wantRedirect: "signal:local:rec",
+			wantRedirect: "",
 		},
 		{
 			name: "compatible local hash copy redirects to matching numeric send ID",

@@ -182,12 +182,15 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCaptureQuote(t *testing.T) {
 		replied = sent + 120_000
 	)
 	for _, tc := range []struct {
-		name      string
-		hasEdited bool
-		wantBody  string
+		name       string
+		hasEdited  bool
+		replyFirst bool
+		wantBody   string
 	}{
-		{"without edited match, stays unlinked", false, ""},
-		{"with edited match at same timestamp, links to edited message", true, "edited mine"},
+		{"without edited match, stays unlinked", false, false, ""},
+		{"without edited match, reply imported first, stays unlinked", false, true, ""},
+		{"with edited match at same timestamp, links to edited message", true, false, "edited mine"},
+		{"with edited match at same timestamp, reply imported first, links to edited message", true, true, "edited mine"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
@@ -212,66 +215,76 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCaptureQuote(t *testing.T) {
 				}
 			}
 
+			outgoingReceivedOnly := signalDesktopMessageRow{
+				ID:             "outgoing-received-only",
+				ConversationID: "peer",
+				Type:           "outgoing",
+				Body:           "outgoing received only",
+				SentAt:         0,
+				ReceivedAt:     edited,
+			}
+			replyRow := signalDesktopMessageRow{
+				ID:             "reply",
+				ConversationID: "peer",
+				Type:           "incoming",
+				Body:           "reply",
+				SentAt:         replied,
+				Source:         taylor,
+				QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, edited, myACI),
+			}
+			rows := []signalDesktopMessageRow{outgoingReceivedOnly, replyRow}
+			if tc.replyFirst {
+				rows = []signalDesktopMessageRow{replyRow, outgoingReceivedOnly}
+			}
+
 			supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 				Conversations: []signalDesktopConversationRow{
 					{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
 					{ID: "self", Type: "private", E164: me, ServiceID: myACI},
 				},
-				Messages: []signalDesktopMessageRow{
-					{
-						ID:             "outgoing-received-only",
-						ConversationID: "peer",
-						Type:           "outgoing",
-						Body:           "outgoing received only",
-						SentAt:         0,
-						ReceivedAt:     edited,
-					},
-					{
-						ID:             "reply",
-						ConversationID: "peer",
-						Type:           "incoming",
-						Body:           "reply",
-						SentAt:         replied,
-						Source:         taylor,
-						QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, edited, myACI),
-					},
-				},
+				Messages: rows,
 			})
-			result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
-			if err != nil || len(result.Errors) != 0 {
-				t.Fatalf("ImportFromDB = %+v, %v", result, err)
-			}
-
-			receivedOnlyID, _ := signalDesktopMessageIDs(thread, me, edited, "", true)
-			recMsg, err := store.GetMessageByID(receivedOnlyID)
-			if err != nil || recMsg == nil {
-				t.Fatalf("outgoing received-only row = %+v, %v", recMsg, err)
-			}
-			if !strings.HasPrefix(recMsg.SourceID, "received:") {
-				t.Fatalf("outgoing received-only SourceID = %q, want received: prefix", recMsg.SourceID)
-			}
-
-			messages, err := store.GetMessagesByConversation(thread, 10)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, message := range messages {
-				if message.Body != "reply" {
-					continue
+			for pass := 1; pass <= 2; pass++ {
+				result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store)
+				if err != nil || len(result.Errors) != 0 {
+					t.Fatalf("pass %d ImportFromDB = %+v, %v", pass, result, err)
 				}
-				if tc.wantBody == "" {
-					if message.ReplyToID != "" {
-						t.Fatalf("reply linked to %q, want empty ReplyToID", message.ReplyToID)
+
+				receivedOnlyID, _ := signalDesktopMessageIDs(thread, me, edited, "", true)
+				recMsg, err := store.GetMessageByID(receivedOnlyID)
+				if err != nil || recMsg == nil {
+					t.Fatalf("pass %d outgoing received-only row = %+v, %v", pass, recMsg, err)
+				}
+				if !strings.HasPrefix(recMsg.SourceID, "received:") {
+					t.Fatalf("pass %d outgoing received-only SourceID = %q, want received: prefix", pass, recMsg.SourceID)
+				}
+
+				messages, err := store.GetMessagesByConversation(thread, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, message := range messages {
+					if message.Body != "reply" {
+						continue
 					}
-					return
+					found = true
+					if tc.wantBody == "" {
+						if message.ReplyToID != "" {
+							t.Fatalf("pass %d reply linked to %q, want empty ReplyToID", pass, message.ReplyToID)
+						}
+						break
+					}
+					quoted, err := store.GetMessageByID(message.ReplyToID)
+					if err != nil || quoted == nil || quoted.Body != tc.wantBody {
+						t.Fatalf("pass %d reply linked to %q (%+v), want %q", pass, message.ReplyToID, quoted, tc.wantBody)
+					}
+					break
 				}
-				quoted, err := store.GetMessageByID(message.ReplyToID)
-				if err != nil || quoted == nil || quoted.Body != tc.wantBody {
-					t.Fatalf("reply linked to %q (%+v), want %q", message.ReplyToID, quoted, tc.wantBody)
+				if !found {
+					t.Fatalf("pass %d: the reply isn't stored", pass)
 				}
-				return
 			}
-			t.Fatal("the reply isn't stored")
 		})
 	}
 }

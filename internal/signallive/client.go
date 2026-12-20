@@ -4198,6 +4198,9 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 		if !strings.HasPrefix(msg.MessageID, "signal:local:") {
 			continue
 		}
+		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+			continue
+		}
 		trimmed := strings.TrimSpace(msg.Body)
 		drift := absInt64(msg.TimestampMS - timestamp)
 		if trimmed != body {

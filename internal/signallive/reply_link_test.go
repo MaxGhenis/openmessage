@@ -1,9 +1,15 @@
 package signallive
 
 import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/rs/zerolog"
 )
 
 // quoteOf is how signal-cli 0.14 describes the message that a reply quotes:
@@ -168,5 +174,135 @@ func TestSignalMessageWithoutAQuoteHasNoReplyLink(t *testing.T) {
 		if got := b.signalQuoteReplyID("signal:"+chainTaylor, quote, chainMe); got != "" {
 			t.Errorf("reply link for %+v = %q, want none", quote, got)
 		}
+	}
+}
+
+// A same-body outgoing sync arriving within 15s of a received-only Desktop row
+// must not heuristically match that row and erase its "received:" marker.
+func TestSignalOutgoingSyncDoesNotEraseReceivedMarkerAndCaptureQuote(t *testing.T) {
+	const (
+		m      = int64(60_000)
+		thread = "signal:" + chainTaylor
+	)
+	b := openChainBridge(t, t.TempDir())
+	receivedID := localOutgoingMessageID(thread, chainStart+m, "")
+	if err := b.store.UpsertMessage(&db.Message{
+		MessageID:      receivedID,
+		ConversationID: thread,
+		Body:           "ping",
+		TimestampMS:    chainStart + m,
+		SenderNumber:   chainMe,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "received:" + strings.TrimPrefix(receivedID, "signal:"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliver original send + edit at T = chainStart + m, then a same-body
+	// outgoing sync at T + 1s, then a reply quoting T.
+	chainStep{body: "mine", mine: true}.receive(b)
+	chainStep{at: m, body: "mine 2", kind: "edit", mine: true}.receive(b)
+	chainStep{at: m + 1_000, body: "ping", mine: true}.receive(b)
+	chainStep{at: 3 * m, body: "reply", quote: quoteOf(m, chainMe)}.receive(b)
+
+	rec, err := b.store.GetMessageByID(receivedID)
+	if err != nil || rec == nil {
+		t.Fatalf("received-only row = %+v, %v", rec, err)
+	}
+	if !strings.HasPrefix(rec.SourceID, "received:") {
+		t.Fatalf("received-only SourceID = %q, want received: prefix preserved", rec.SourceID)
+	}
+
+	messages, err := b.store.GetMessagesByConversation(thread, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range messages {
+		if message.Body != "reply" {
+			continue
+		}
+		quoted, err := b.store.GetMessageByID(message.ReplyToID)
+		if err != nil || quoted == nil || quoted.Body != "mine 2" {
+			t.Fatalf("reply points at %q (%+v), want edited message \"mine 2\"", message.ReplyToID, quoted)
+		}
+		return
+	}
+	t.Fatal("the reply isn't stored")
+}
+
+// When startup cleanup drops an incompatible duplicate send, any outgoing reply
+// that linked to the deleted row has its dangling reply_to_id cleared so it can
+// still be edited after restart without ErrReplyTargetNotFound.
+func TestSignalOutgoingReplyRemainsEditableAfterIncompatibleDedupeRestart(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		t1     = int64(1700000000000)
+		t2     = int64(1700000004000)
+		tReply = int64(1700000010000)
+	)
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: thread,
+		Name:           "Taylor",
+		SourcePlatform: "signal",
+		LastMessageTS:  tReply,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Earlier send confirmed at t2 (shorter body so cleanup deletes it) colliding
+	// with a distinct send sent at t2.
+	for _, m := range []*db.Message{
+		{MessageID: "signal:1700000000000", ConversationID: thread, SenderNumber: chainMe, Body: "short", TimestampMS: t2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000000000"},
+		{MessageID: "signal:1700000004000", ConversationID: thread, SenderNumber: chainMe, Body: "longer newer send", TimestampMS: t2, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000004000"},
+		{MessageID: "signal:1700000010000", ConversationID: thread, SenderNumber: chainMe, Body: "my reply", TimestampMS: tReply, Status: "sent", IsFromMe: true, ReplyToID: "signal:1700000000000", SourcePlatform: "signal", SourceID: "1700000010000"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen runs startup dedupeSignalMessages().
+	store, err = db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	reply, err := store.GetMessageByID("signal:1700000010000")
+	if err != nil || reply == nil {
+		t.Fatalf("reply after restart = %+v, %v", reply, err)
+	}
+	if reply.ReplyToID != "" {
+		t.Fatalf("reply.ReplyToID after incompatible dedupe = %q, want cleared", reply.ReplyToID)
+	}
+
+	origNow := now
+	defer func() { now = origNow }()
+	now = func() time.Time { return time.UnixMilli(tReply + 60_000) }
+
+	bridge := &Bridge{
+		account:   chainMe,
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"timestamp":1700000070000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
+	updated, err := bridge.EditMessage(thread, "signal:1700000010000", "my edited reply")
+	if err != nil {
+		t.Fatalf("EditMessage after incompatible dedupe restart = %v, want nil", err)
+	}
+	if updated.Body != "my edited reply" || !updated.Edited {
+		t.Fatalf("updated reply = %+v, want edited body", updated)
 	}
 }

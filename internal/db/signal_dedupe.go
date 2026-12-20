@@ -74,6 +74,12 @@ func (s *Store) dedupeSignalMessages() error {
 				OR copy.kept_id = 'signal:' || copy.timestamp_ms)`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`
+		UPDATE messages SET reply_to_id = ''
+		WHERE source_platform = 'signal'
+			AND reply_to_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
 		return err
 	}
