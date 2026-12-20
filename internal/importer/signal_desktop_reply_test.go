@@ -290,7 +290,8 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCaptureQuote(t *testing.T) {
 }
 
 // An outgoing received-only Desktop row must not canonicalize onto a distinct
-// numeric signal:<T> send sharing its timestamp (which would drop "received:").
+// numeric signal:<T> send sharing its timestamp (which would drop "received:"),
+// nor win startup deduplication and delete the real send on reopen.
 func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(t *testing.T) {
 	const (
 		me     = "+15551230000"
@@ -299,11 +300,11 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(
 		thread = "signal:" + taylor
 		ts     = int64(1700000000000)
 	)
-	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { store.Close() })
 
 	numericID := fmt.Sprintf("signal:%d", ts)
 	if err := store.UpsertMessage(&db.Message{
@@ -318,6 +319,17 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:reply-to-numeric",
+		ConversationID: thread,
+		Body:           "reply to numeric",
+		TimestampMS:    ts + 60_000,
+		SenderNumber:   taylor,
+		ReplyToID:      numericID,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 		Conversations: []signalDesktopConversationRow{
@@ -329,7 +341,7 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(
 				ID:             "outgoing-received-only",
 				ConversationID: "peer",
 				Type:           "outgoing",
-				Body:           "unrelated received-only row",
+				Body:           "much longer unrelated received-only row",
 				SentAt:         0,
 				ReceivedAt:     ts,
 			},
@@ -340,20 +352,35 @@ func TestSignalDesktopOutgoingWithoutSentTimeDoesNotCanonicalizeOntoNumericSend(
 		t.Fatalf("ImportFromDB = %+v, %v", result, err)
 	}
 
+	// Reopen runs startup dedupeSignalMessages(); both the real numeric send and
+	// the longer received-only row must survive, and replies to numericID stay intact.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
 	numeric, err := store.GetMessageByID(numericID)
 	if err != nil || numeric == nil {
-		t.Fatalf("numeric send = %+v, %v", numeric, err)
+		t.Fatalf("numeric send after reopen = %+v, %v", numeric, err)
 	}
 	if numeric.Body != "real numeric send" || numeric.SourceID != fmt.Sprintf("%d", ts) {
 		t.Fatalf("numeric send mutated = %+v, want untouched", numeric)
 	}
+	reply, err := store.GetMessageByID("signal:reply-to-numeric")
+	if err != nil || reply == nil || reply.ReplyToID != numericID {
+		t.Fatalf("reply to numeric send after reopen = %+v, %v; want ReplyToID=%q", reply, err, numericID)
+	}
 
-	// If the received-only row was stored separately (not dropped as a dedupe
-	// tie), it must keep its received: marker.
 	recID, _ := signalDesktopMessageIDs(thread, me, ts, "", true)
-	if rec, err := store.GetMessageByID(recID); err != nil {
-		t.Fatal(err)
-	} else if rec != nil && !strings.HasPrefix(rec.SourceID, "received:") {
+	rec, err := store.GetMessageByID(recID)
+	if err != nil || rec == nil {
+		t.Fatalf("received-only row after reopen = %+v, %v", rec, err)
+	}
+	if !strings.HasPrefix(rec.SourceID, "received:") {
 		t.Fatalf("received-only row SourceID = %q, want received: prefix", rec.SourceID)
 	}
 }
@@ -444,4 +471,97 @@ func TestSignalDesktopUpgradeDoesNotBindReplyToLegacyUnmarkedReceivedRow(t *test
 			t.Fatalf("pass %d: reply not stored", pass)
 		}
 	}
+}
+
+// If an incremental import runs before a full rescan and temporarily binds a
+// reply to a legacy unmarked outgoing received-only row, the subsequent full
+// rescan marks that row "received:" and clears (or repairs) the stale link.
+func TestSignalDesktopIncrementalThenFullClearsLegacyReceivedReplyLink(t *testing.T) {
+	const (
+		me      = "+15551230000"
+		myACI   = "99999999-8888-7777-6666-555555555555"
+		taylor  = "+15551234567"
+		thread  = "signal:" + taylor
+		when    = int64(1700000060000)
+		replied = when + 60_000
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	legacyID, legacySourceID := signalDesktopMessageIDs(thread, me, when, "", true)
+	if err := store.UpsertArchivedMessage(&db.Message{
+		MessageID:      legacyID,
+		ConversationID: thread,
+		Body:           "legacy unmarked outgoing",
+		TimestampMS:    when,
+		SenderNumber:   me,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       legacySourceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	replyRow := signalDesktopMessageRow{
+		ID:             "reply",
+		ConversationID: "peer",
+		Type:           "incoming",
+		Body:           "reply",
+		SentAt:         replied,
+		Source:         taylor,
+		QuoteJSON:      fmt.Sprintf(`{"id":%d,"authorAci":%q}`, when, myACI),
+	}
+	receivedRow := signalDesktopMessageRow{
+		ID:             "outgoing-received-only",
+		ConversationID: "peer",
+		Type:           "outgoing",
+		Body:           "legacy unmarked outgoing",
+		SentAt:         0,
+		ReceivedAt:     when,
+	}
+	convos := []signalDesktopConversationRow{
+		{ID: "peer", Type: "private", ProfileFullName: "Taylor", E164: taylor, ActiveAt: replied},
+		{ID: "self", Type: "private", E164: me, ServiceID: myACI},
+	}
+
+	// Step 1: incremental import includes only the reply (not the older legacy row).
+	incDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: convos,
+		Messages:      []signalDesktopMessageRow{replyRow},
+	})
+	if res, err := (&SignalDesktop{SupportDir: incDir, MyAddress: me, SinceMS: when + 1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+		t.Fatalf("incremental ImportFromDB = %+v, %v", res, err)
+	}
+
+	// Step 2: full import exports both rows; legacy row gets "received:" and stale
+	// link on the reply must be cleared.
+	fullDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: convos,
+		Messages:      []signalDesktopMessageRow{replyRow, receivedRow},
+	})
+	if res, err := (&SignalDesktop{SupportDir: fullDir, MyAddress: me, SinceMS: -1}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+		t.Fatalf("full ImportFromDB = %+v, %v", res, err)
+	}
+
+	rec, err := store.GetMessageByID(legacyID)
+	if err != nil || rec == nil || !strings.HasPrefix(rec.SourceID, "received:") {
+		t.Fatalf("legacy row after full import = %+v, %v; want received: SourceID", rec, err)
+	}
+	messages, err := store.GetMessagesByConversation(thread, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range messages {
+		if m.Body != "reply" {
+			continue
+		}
+		if m.ReplyToID != "" {
+			t.Fatalf("reply kept stale ReplyToID = %q after full rescan, want empty", m.ReplyToID)
+		}
+		return
+	}
+	t.Fatal("reply not stored")
 }

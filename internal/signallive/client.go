@@ -3400,7 +3400,14 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 		return
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
-	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
+	placeholderReply := strings.TrimSpace(placeholder.ReplyToID)
+	if placeholderReply == strings.TrimSpace(target.MessageID) {
+		placeholderReply = ""
+	}
+	target.ReplyToID = firstNonEmpty(placeholderReply, strings.TrimSpace(target.ReplyToID))
+	if strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(target.MessageID) {
+		target.ReplyToID = ""
+	}
 	if placeholder.Edited {
 		target.Edited = true
 	}
@@ -3481,7 +3488,13 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 	if err != nil {
 		return nil, signalTargetNearby, err
 	}
-	if target := pickReactionTargetMessage(messages, targetAuthor, targetTimestamp); target != nil {
+	exactCandidates := make([]*db.Message, 0, len(messages))
+	for _, m := range messages {
+		if !signalMessageSentAtConflicts(m, targetTimestamp) {
+			exactCandidates = append(exactCandidates, m)
+		}
+	}
+	if target := pickReactionTargetMessage(exactCandidates, targetAuthor, targetTimestamp); target != nil {
 		return target, signalTargetSent, nil
 	}
 	if useEditTimes && targetAuthor != "" {
@@ -3499,6 +3512,24 @@ func (b *Bridge) findTimestampTarget(conversationID string, targetTimestamp int6
 		return nil, signalTargetNearby, err
 	}
 	return pickReactionTargetMessage(messages, targetAuthor, targetTimestamp), signalTargetNearby, nil
+}
+
+// signalMessageSentAtConflicts reports whether m cannot have been sent at
+// targetTimestamp: either it only records a received timestamp, or its numeric
+// "signal:<T>" send ID names a different timestamp.
+func signalMessageSentAtConflicts(m *db.Message, targetTimestamp int64) bool {
+	if m == nil {
+		return true
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
+		return true
+	}
+	if raw, ok := strings.CutPrefix(strings.TrimSpace(m.MessageID), "signal:"); ok && raw != "" {
+		if ts, err := strconv.ParseInt(raw, 10, 64); err == nil && ts > 0 && ts != targetTimestamp {
+			return true
+		}
+	}
+	return false
 }
 
 func pickReactionTargetMessage(messages []*db.Message, targetAuthor string, targetTimestamp int64) *db.Message {

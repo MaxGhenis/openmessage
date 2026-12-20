@@ -308,37 +308,104 @@ func TestSignalOutgoingReplyRemainsEditableAfterIncompatibleDedupeRestart(t *tes
 }
 
 // If an earlier send signal:T1 has its confirmation time stored as TimestampMS=T2
-// and an edit targeting a missing reply sent at T2 quotes T1, applying the edit
-// must not create a self-link (signal:T1 pointing at signal:T1).
-func TestSignalEditedReplyDoesNotSelfLinkOnConfirmationCollision(t *testing.T) {
+// and an edit targeting a missing reply sent at T2 quotes either T1 or a third
+// message T0, applying the edit must not treat signal:T1 as an exact sent-time
+// match for T2 and must neither self-link nor overwrite signal:T1's ReplyToID.
+func TestSignalEditedReplyDoesNotSelfLinkOrAttachQuoteOnConfirmationCollision(t *testing.T) {
 	const (
 		thread = "signal:" + chainTaylor
+		t0     = chainStart - 60_000
 		t2     = chainStart + 4_000
 		tEdit  = chainStart + 60_000
 	)
+	for _, tc := range []struct {
+		name  string
+		quote map[string]any
+	}{
+		{"quotes T1 itself", quoteOf(0, chainMe)},
+		{"quotes third stored message T0", map[string]any{"id": t0, "author": chainTaylor, "authorNumber": chainTaylor, "text": "third"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			thirdID := "signal:" + signalIncomingSourceID(thread, chainTaylor, t0, "")
+			for _, m := range []*db.Message{
+				{
+					MessageID:      thirdID,
+					ConversationID: thread,
+					SenderNumber:   chainTaylor,
+					Body:           "third",
+					TimestampMS:    t0,
+					Status:         "received",
+					SourcePlatform: "signal",
+					SourceID:       strings.TrimPrefix(thirdID, "signal:"),
+				},
+				{
+					MessageID:      "signal:1700000000000",
+					ConversationID: thread,
+					SenderNumber:   chainMe,
+					Body:           "original send",
+					TimestampMS:    t2, // confirmation time collides with missing reply's sent time
+					Status:         "sent",
+					IsFromMe:       true,
+					SourcePlatform: "signal",
+					SourceID:       "1700000000000",
+				},
+			} {
+				if err := b.store.UpsertMessage(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			chainStep{at: tEdit - chainStart, target: t2 - chainStart, body: "edited reply", kind: "edit", mine: true, quote: tc.quote}.receive(b)
+
+			got, err := b.store.GetMessageByID("signal:1700000000000")
+			if err != nil || got == nil {
+				t.Fatalf("signal:1700000000000 = %+v, %v", got, err)
+			}
+			if got.ReplyToID != "" {
+				t.Fatalf("confirmation-colliding message gained ReplyToID = %q, want empty", got.ReplyToID)
+			}
+		})
+	}
+}
+
+// Merging a missing-edit placeholder into an outgoing message matched by
+// heuristic body/timestamp dedup must never produce a self-link.
+func TestSignalMissingEditPlaceholderMergeRejectsSelfLink(t *testing.T) {
+	const (
+		thread = "signal:" + chainTaylor
+		tLocal = chainStart
+		tReply = chainStart + 5_000
+		tEdit  = chainStart + 60_000
+	)
 	b := openChainBridge(t, t.TempDir())
+	localID := localOutgoingMessageID(thread, tLocal, "")
 	if err := b.store.UpsertMessage(&db.Message{
-		MessageID:      "signal:1700000000000",
+		MessageID:      localID,
 		ConversationID: thread,
-		SenderNumber:   chainMe,
-		Body:           "original send",
-		TimestampMS:    t2, // confirmation time collides with missing reply's sent time
+		Body:           "edited reply",
+		TimestampMS:    tLocal,
 		Status:         "sent",
 		IsFromMe:       true,
 		SourcePlatform: "signal",
-		SourceID:       "1700000000000",
+		SourceID:       strings.TrimPrefix(localID, "signal:"),
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Edit targeting missing reply sent at t2 (4000ms after chainStart) that quotes t1.
-	chainStep{at: tEdit - chainStart, target: t2 - chainStart, body: "edited reply", kind: "edit", mine: true, quote: quoteOf(0, chainMe)}.receive(b)
+	// Outgoing edit arrives before its original reply at tReply, quoting tLocal
+	// (which resolves to the senderless local outgoing row localID).
+	chainStep{at: tEdit - chainStart, target: tReply - chainStart, body: "edited reply", kind: "edit", mine: true, quote: quoteOf(0, chainMe)}.receive(b)
 
-	got, err := b.store.GetMessageByID("signal:1700000000000")
+	// Now the original outgoing sync arrives at tReply (within 15s of tLocal)
+	// with the same text, matching localID and merging the placeholder.
+	chainStep{at: tReply - chainStart, body: "edited reply", mine: true}.receive(b)
+
+	got, err := b.store.GetMessageByID(localID)
 	if err != nil || got == nil {
-		t.Fatalf("signal:1700000000000 = %+v, %v", got, err)
+		t.Fatalf("local outgoing row = %+v, %v", got, err)
 	}
 	if got.ReplyToID == got.MessageID {
-		t.Fatalf("message self-linked: ReplyToID = %q", got.ReplyToID)
+		t.Fatalf("merged message self-linked: ReplyToID = %q", got.ReplyToID)
 	}
 }

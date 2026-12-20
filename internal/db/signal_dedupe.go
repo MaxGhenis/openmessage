@@ -1,8 +1,12 @@
 package db
 
+import "strings"
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then most reactions, then
 // longest body, then lowest message_id. kept_id is the best one's message_id.
+// Rows marked with a "received:" source_id only have a received timestamp (not
+// a Signal send timestamp), so they are excluded from sent-time deduplication.
 const signalDuplicateRanks = `
 	SELECT
 		message_id, conversation_id, sender_number, timestamp_ms, media_id, mime_type, decryption_key, source_id,
@@ -10,7 +14,7 @@ const signalDuplicateRanks = `
 		FIRST_VALUE(message_id) OVER ranked AS kept_id,
 		FIRST_VALUE(source_id) OVER ranked AS kept_source_id
 	FROM messages
-	WHERE source_platform = 'signal' AND timestamp_ms > 0
+	WHERE source_platform = 'signal' AND timestamp_ms > 0 AND trim(source_id) NOT LIKE 'received:%'
 	WINDOW ranked AS (
 		PARTITION BY conversation_id, sender_number, timestamp_ms
 		ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
@@ -31,7 +35,7 @@ func (s *Store) dedupeSignalMessages() error {
 	if err := s.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal' AND timestamp_ms > 0
+			WHERE source_platform = 'signal' AND timestamp_ms > 0 AND trim(source_id) NOT LIKE 'received:%'
 			GROUP BY conversation_id, sender_number, timestamp_ms
 			HAVING count(*) > 1
 		)`).Scan(&found); err != nil {
@@ -52,7 +56,7 @@ func (s *Store) dedupeSignalMessages() error {
 		)
 		UPDATE messages SET media_id = attachment.media_id, mime_type = attachment.mime_type, decryption_key = attachment.decryption_key
 		FROM attachment
-		WHERE messages.source_platform = 'signal' AND messages.timestamp_ms > 0 AND messages.media_id = ''
+		WHERE messages.source_platform = 'signal' AND messages.timestamp_ms > 0 AND trim(messages.source_id) NOT LIKE 'received:%' AND messages.media_id = ''
 			AND messages.conversation_id = attachment.conversation_id
 			AND messages.sender_number = attachment.sender_number
 			AND messages.timestamp_ms = attachment.timestamp_ms`); err != nil {
@@ -99,7 +103,7 @@ func (s *Store) dedupeSignalMessages() error {
 // periodic full rescan from inserting rows that the next store open deletes
 // again.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
-	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 {
+	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 || strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") {
 		return false, nil
 	}
 	editedInt := 0
@@ -110,7 +114,7 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 	err := s.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal'
+			WHERE source_platform = 'signal' AND trim(source_id) NOT LIKE 'received:%'
 				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 				AND message_id != ?
 				AND ((edited != 0) > ?

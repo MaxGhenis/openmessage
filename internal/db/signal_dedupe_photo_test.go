@@ -119,6 +119,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 		rows         []Message
 		replyTarget  string
 		wantRedirect string
+		wantSurvive  []string
 	}{
 		{
 			name: "earlier confirmed send loses to newer send at same stored timestamp",
@@ -128,6 +129,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			},
 			replyTarget:  "signal:1700000000000",
 			wantRedirect: "",
+			wantSurvive:  []string{"signal:1700000004000"},
 		},
 		{
 			name: "newer send loses to earlier confirmed send at same stored timestamp",
@@ -137,15 +139,17 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			},
 			replyTarget:  "signal:1700000004000",
 			wantRedirect: "",
+			wantSurvive:  []string{"signal:1700000000000"},
 		},
 		{
-			name: "received-only row loses to sent row at same stored timestamp",
+			name: "received-only row does not compete with or delete sent row at same timestamp",
 			rows: []Message{
-				{MessageID: "signal:local:rec", SourceID: "received:local:rec", Body: "short", TimestampMS: t2, IsFromMe: true},
-				{MessageID: "signal:1700000004000", Body: "longer real send", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:local:rec", SourceID: "received:local:rec", Body: "much longer received-only body", TimestampMS: t2, IsFromMe: true},
+				{MessageID: "signal:1700000004000", Body: "short real send", TimestampMS: t2, IsFromMe: true},
 			},
-			replyTarget:  "signal:local:rec",
-			wantRedirect: "",
+			replyTarget:  "signal:1700000004000",
+			wantRedirect: "signal:1700000004000",
+			wantSurvive:  []string{"signal:local:rec", "signal:1700000004000"},
 		},
 		{
 			name: "compatible local hash copy redirects to matching numeric send ID",
@@ -155,6 +159,7 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			},
 			replyTarget:  "signal:local:same",
 			wantRedirect: "signal:1700000004000",
+			wantSurvive:  []string{"signal:1700000004000"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,6 +202,11 @@ func TestStartupDoesNotRedirectRepliesAcrossIncompatibleSignalSends(t *testing.T
 			}
 			if reply.ReplyToID != tc.wantRedirect {
 				t.Fatalf("reply.ReplyToID = %q, want %q", reply.ReplyToID, tc.wantRedirect)
+			}
+			for _, id := range tc.wantSurvive {
+				if got, err := store.GetMessageByID(id); err != nil || got == nil {
+					t.Fatalf("expected %s to survive startup dedupe: got=%+v, err=%v", id, got, err)
+				}
 			}
 		})
 	}

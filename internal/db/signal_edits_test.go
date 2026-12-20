@@ -215,13 +215,25 @@ func TestSetMessageReplyToIfEmptyPreservesOtherColumns(t *testing.T) {
 		t.Fatalf("after self-link attempt: %+v, %v", got, err)
 	}
 
-	// Intervening live reaction update before setting reply_to_id must survive.
+	// Intervening live reaction update before setting reply_to_id must survive,
+	// and SetMessageReplyToIfEmpty must not touch the reactions column at all.
 	if _, err := store.UpdateMessageReactions("signal:reply", func(string) (string, bool, error) {
 		return `[{"emoji":"🔥","count":2}]`, true, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.Exec(`
+		CREATE TEMP TRIGGER no_touch_reactions
+		BEFORE UPDATE OF reactions ON messages
+		BEGIN
+			SELECT RAISE(ABORT, 'reactions column updated');
+		END`); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SetMessageReplyToIfEmpty("signal:reply", "signal:target"); err != nil {
+		t.Fatalf("SetMessageReplyToIfEmpty touched reactions or failed: %v", err)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER no_touch_reactions`); err != nil {
 		t.Fatal(err)
 	}
 	got, err = store.GetMessageByID("signal:reply")

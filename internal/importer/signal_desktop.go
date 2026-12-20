@@ -327,6 +327,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s reactions: %v", row.ID, err))
 			}
 		}
+		if strings.HasPrefix(strings.TrimSpace(msg.SourceID), "received:") {
+			if err := store.ClearSignalRepliesTo(msg.MessageID); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s clear received replies: %v", row.ID, err))
+			}
+		}
 		if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
 			deferredReplies = append(deferredReplies, deferredReply{
 				messageID:      msg.MessageID,

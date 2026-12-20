@@ -88,6 +88,20 @@ func (s *Store) SetMessageReplyToIfEmpty(messageID, replyToID string) error {
 	return err
 }
 
+// ClearSignalRepliesTo clears reply_to_id on Signal messages that point to
+// messageID (e.g. when a previously unmarked row is reclassified as received:).
+func (s *Store) ClearSignalRepliesTo(messageID string) error {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE messages SET reply_to_id = '' WHERE source_platform = 'signal' AND reply_to_id = ?`,
+		messageID,
+	)
+	return err
+}
+
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if
 // keepTime, remembers that time. If the message already has a later edit, an
 // edit that arrives late doesn't replace its text, and only adds its time, so
