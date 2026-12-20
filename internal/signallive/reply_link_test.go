@@ -600,6 +600,44 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	if _, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, oldMe, nil); err == nil {
 		t.Fatal("QuoteArgsForConversation(wrong account) succeeded, want error")
 	}
+
+	// Legacy store quote lookup (SentAt zero, resolved via signalQuoteSpec)
+	// must also enforce fallback ownership on (conversationID, account).
+	var capturedQuoteTS int64
+	var capturedQuoteAuthor string
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "send" {
+			if ts, ok := params["quoteTimestamp"].(int64); ok {
+				capturedQuoteTS = ts
+			}
+			if author, ok := params["quoteAuthor"].(string); ok {
+				capturedQuoteAuthor = author
+			}
+		}
+		return json.RawMessage(`{"timestamp":1700000010000,"results":[{"type":"SUCCESS"}]}`), nil
+	})
+	if _, err := b.SendTextRequest(thread, "replying to fallback", ReplyTarget{RemoteID: currentMsg.MessageID}); err != nil {
+		t.Fatalf("SendTextRequest(legacy fallback quote) = %v, want nil", err)
+	}
+	if capturedQuoteTS != chainStart || capturedQuoteAuthor != chainMe {
+		t.Fatalf("legacy fallback quote params = (%d, %q), want (%d, %q)", capturedQuoteTS, capturedQuoteAuthor, chainStart, chainMe)
+	}
+	capturedQuoteTS = 0
+	if _, err := b.SendTextRequest("signal:+15558887777", "wrong chat quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
+		t.Fatal("SendTextRequest(legacy fallback quote in wrong chat) succeeded, want error")
+	}
+	b.mu.Lock()
+	b.account = oldMe
+	b.mu.Unlock()
+	if _, err := b.SendTextRequest(thread, "wrong account quote", ReplyTarget{RemoteID: currentMsg.MessageID}); err == nil {
+		t.Fatal("SendTextRequest(legacy fallback quote under wrong account) succeeded, want error")
+	}
+	if capturedQuoteTS != 0 {
+		t.Fatalf("rejected legacy fallback quote dispatched RPC quoteTimestamp=%d", capturedQuoteTS)
+	}
+	b.mu.Lock()
+	b.account = chainMe
+	b.mu.Unlock()
 }
 
 // Same-account outgoing sends at the same timestamp in two different chats must

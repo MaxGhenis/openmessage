@@ -5,11 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // MessageDirection is the persisted direction of a normalized message.
@@ -303,56 +300,6 @@ func (r *MessageRepository) GetMessageByRemote(
 		)
 	}
 	return message, nil
-}
-
-// FindSignalOutgoingFallbackByTimestamp locates a uniquely matching migrated
-// Signal outgoing collision-fallback row ("<timestamp>:<40-lowercase-hex>")
-// in (accountID, conversationID).
-func (r *MessageRepository) FindSignalOutgoingFallbackByTimestamp(
-	ctx context.Context,
-	accountID string,
-	conversationID string,
-	timestamp int64,
-) (Message, error) {
-	if timestamp <= 0 {
-		return Message{}, ErrNotFound
-	}
-	prefix := strconv.FormatInt(timestamp, 10) + ":"
-	rows, err := r.store.db.QueryContext(ctx, `
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE account_id = ?
-		  AND conversation_id = ?
-		  AND direction = 'outgoing'
-		  AND sender_identity_id IS NULL
-		  AND remote_message_id GLOB ?
-		  AND length(remote_message_id) = ?
-		LIMIT 2
-	`, accountID, conversationID, prefix+"*", len(prefix)+40)
-	if err != nil {
-		return Message{}, fmt.Errorf(
-			"find Signal fallback message for account %q, conversation %q, and timestamp %d: %w",
-			accountID, conversationID, timestamp, err,
-		)
-	}
-	defer rows.Close()
-	var matched []Message
-	for rows.Next() {
-		msg, scanErr := scanMessage(rows)
-		if scanErr != nil {
-			return Message{}, scanErr
-		}
-		if suffix, ok := strings.CutPrefix(msg.RemoteMessageID, prefix); ok && v2keys.IsSignalIncomingSourceID(suffix) {
-			matched = append(matched, msg)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return Message{}, err
-	}
-	if len(matched) != 1 {
-		return Message{}, ErrNotFound
-	}
-	return matched[0], nil
 }
 
 // Keyset pages compare (occurred_at_ms, message_id) as one row value, which

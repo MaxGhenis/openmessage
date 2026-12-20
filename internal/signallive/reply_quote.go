@@ -151,7 +151,7 @@ func resolveQuoteSpec(conversationID string, target ReplyTarget, account string,
 // better source there, exactly as before.
 func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
-		return b.signalQuoteSpec(reply.RemoteID, account)
+		return b.signalQuoteSpec(conversationID, reply.RemoteID, account)
 	}
 	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)
 	if err != nil {
@@ -162,7 +162,7 @@ func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, accoun
 		return signalQuoteSpec{}, err
 	}
 	if held {
-		return b.signalQuoteSpec(reply.RemoteID, account)
+		return b.signalQuoteSpec(conversationID, reply.RemoteID, account)
 	}
 	return resolveQuoteSpec(conversationID, reply, account, b.resolveContactAddress)
 }
@@ -212,6 +212,8 @@ func legacyReplyTarget(target *db.Message) ReplyTarget {
 		authorID = ""
 		if _, rawID, ok := legacySignalOutgoingTimestamp(target); ok {
 			remoteID = rawID
+		} else if _, _, ok := signalFallbackTimestamp(target.SourceID); ok {
+			remoteID = strings.TrimSpace(target.SourceID)
 		}
 	}
 	var sentAt time.Time

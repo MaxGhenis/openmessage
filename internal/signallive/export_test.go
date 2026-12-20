@@ -190,7 +190,7 @@ func ReplyQuoteArgsForTest(
 }
 
 func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
-	spec, err := b.signalQuoteSpec(replyToID, account)
+	spec, err := b.signalQuoteSpec("", replyToID, account)
 	if err != nil {
 		return nil, err
 	}

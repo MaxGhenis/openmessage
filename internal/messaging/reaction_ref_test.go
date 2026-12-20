@@ -381,3 +381,46 @@ func checkReactionTargetRefInvariants(t *testing.T, seed int64) {
 func targetRefEqual(got, want bridge.MessageRef) bool {
 	return got.Outgoing == want.Outgoing && messageRefEqual(&got, &want)
 }
+
+// A displaced previous-account outgoing message preserves a non-self sender
+// identity. Reaction dispatch must not mark it Outgoing=true so transport
+// adapters (e.g. Signal) do not target the current account's message at the
+// same timestamp.
+func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testing.T) {
+	clock := newManualClock(messagingTestTime)
+	store := openMessagingTestStore(t, clock.Now())
+	oldIdentityID := "identity-old-me"
+	seedDispatchIdentity(t, store, oldIdentityID, "+15559990000", clock.Now())
+	displaced := mustProjectDispatchMessage(t, store, clock, sqlite.Message{
+		MessageID:        "message-displaced-outgoing",
+		ConversationID:   "conversation-1",
+		AccountID:        "account-1",
+		RemoteMessageID:  "1700000000555",
+		SenderIdentityID: &oldIdentityID,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             "previous account message",
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     1_700_000_000_555,
+	})
+	reactions := &scriptedReactionSender{steps: []sendStep{{}}}
+	registry := newScriptedRegistry("reaction-displaced", &scriptedTextSender{})
+	registry.setReactionSender(reactions)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+
+	mustSendDispatchReaction(t, service, SendReactionCommand{
+		CommonCommand:   testCommonCommand("reaction-displaced-1"),
+		TargetMessageID: displaced.MessageID,
+		Emoji:           "🔥",
+	})
+	if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(displaced reaction) = %d, %v; want 1, nil", processed, err)
+	}
+	reqs := reactions.snapshotRequests()
+	if len(reqs) != 1 {
+		t.Fatalf("reaction requests = %d, want 1", len(reqs))
+	}
+	if reqs[0].Target.Outgoing || reqs[0].Target.AuthorID != "+15559990000" {
+		t.Fatalf("displaced reaction target = %+v, want Outgoing=false AuthorID=+15559990000", reqs[0].Target)
+	}
+}

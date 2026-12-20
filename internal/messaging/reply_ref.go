@@ -152,7 +152,7 @@ func (s *MessageService) replyRefForLease(
 		}
 		resolvedRemoteID = aliasID
 	}
-	authorID, err := s.messageAuthorID(item, target)
+	authorID, isSelf, err := s.messageAuthor(item, target)
 	if err != nil {
 		return nil, "load_reply_target_author", err
 	}
@@ -163,7 +163,7 @@ func (s *MessageService) replyRefForLease(
 	return &bridge.MessageRef{
 		RemoteID:       resolvedRemoteID,
 		AuthorID:       authorID,
-		Outgoing:       target.Direction == sqlite.MessageDirectionOutgoing,
+		Outgoing:       target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
 		SentAt:         time.UnixMilli(target.OccurredAtMS),
 		Text:           target.Body,
 		HasAttachment:  hasAttachment,
@@ -235,26 +235,29 @@ func (s *MessageService) ownSendRow(
 	return row, true, nil
 }
 
-// messageAuthorID returns the canonical identity of a stored message's
-// author. A nil sender marks an outgoing message authored by self, so an empty
-// transport-neutral AuthorID preserves that distinction for adapter shims.
-func (s *MessageService) messageAuthorID(
+// messageAuthor returns the canonical identity of a stored message's author
+// and whether that author belongs to this account. A nil sender marks an
+// outgoing message authored by self, so an empty transport-neutral AuthorID
+// preserves that distinction for adapter shims. A non-self sender on an
+// outgoing row (such as a migrated previous-account Signal message) reports
+// isSelf=false so adapters do not attribute it to the active account.
+func (s *MessageService) messageAuthor(
 	item sqlite.OutboxItem,
 	target sqlite.Message,
-) (string, error) {
+) (string, bool, error) {
 	if target.SenderIdentityID == nil {
-		return "", nil
+		return "", target.Direction == sqlite.MessageDirectionOutgoing, nil
 	}
 	identity, err := s.store.GetIdentity(*target.SenderIdentityID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if identity.AccountID != item.AccountID {
-		return "", fmt.Errorf(
+		return "", false, fmt.Errorf(
 			"target author %q belongs to account %q",
 			identity.IdentityID,
 			identity.AccountID,
 		)
 	}
-	return identity.CanonicalValue, nil
+	return identity.CanonicalValue, identity.IsSelf, nil
 }

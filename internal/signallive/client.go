@@ -5010,7 +5010,7 @@ func (b *Bridge) downloadSignalAttachment(
 	return data, nil
 }
 
-func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, error) {
+func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (signalQuoteSpec, error) {
 	replyToID = strings.TrimSpace(replyToID)
 	if replyToID == "" {
 		return signalQuoteSpec{}, nil
@@ -5034,7 +5034,11 @@ func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, er
 	if target.TimestampMS == 0 {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
-	return resolveQuoteSpec(target.ConversationID, legacyReplyTarget(target), account, b.resolveContactAddress)
+	quoteConv := strings.TrimSpace(conversationID)
+	if quoteConv == "" {
+		quoteConv = target.ConversationID
+	}
+	return resolveQuoteSpec(quoteConv, legacyReplyTarget(target), account, b.resolveContactAddress)
 }
 
 func (b *Bridge) writeLocalAttachmentReader(content io.Reader, size int64, filename string) (string, error) {

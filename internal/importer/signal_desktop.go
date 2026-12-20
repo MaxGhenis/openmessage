@@ -302,12 +302,31 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 		// Outgoing Desktop IDs hash (conversationID, "me", timestamp) without the
 		// account, so a previous Signal account's outgoing row can occupy the same
-		// ID. Do not overwrite its sender or merge into it, while treating aliases
-		// (ACI vs phone number) of the same account as compatible.
+		// ID. Do not overwrite its sender or merge into it; instead store this
+		// account's distinct message under an account-specific collision fallback
+		// ID while treating aliases (ACI vs phone number) of the same account as
+		// compatible.
 		if existing != nil && existing.IsFromMe && msg.IsFromMe &&
 			!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
-			result.MessagesDuplicate++
-			continue
+			fallbackAddr := firstNonEmpty(strings.TrimSpace(msg.SenderNumber), strings.TrimSpace(s.MyAddress))
+			if fallbackAddr == "" {
+				result.MessagesDuplicate++
+				continue
+			}
+			fallbackHash := v2keys.SignalIncomingSourceID(msg.ConversationID, fallbackAddr, msg.TimestampMS)
+			if row.SentAt > 0 {
+				msg.MessageID = "signal:" + fallbackHash
+				msg.SourceID = strconv.FormatInt(msg.TimestampMS, 10) + ":" + fallbackHash
+			} else {
+				msg.MessageID = "signal:received:" + fallbackHash
+				msg.SourceID = "received:" + fallbackHash
+			}
+			existing, _ = store.GetMessageByID(msg.MessageID)
+			if existing != nil && existing.IsFromMe &&
+				!signalDesktopSameAccount(existing.SenderNumber, msg.SenderNumber, byServiceID, byE164) {
+				result.MessagesDuplicate++
+				continue
+			}
 		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)

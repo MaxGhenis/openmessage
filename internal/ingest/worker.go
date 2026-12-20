@@ -13,6 +13,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -1892,15 +1893,19 @@ func (w *Worker) resolveReactionTarget(
 	if platform == bridge.PlatformSignal {
 		if timestamp, parseErr := strconv.ParseInt(targetRemoteID, 10, 64); parseErr == nil &&
 			timestamp > 0 && strconv.FormatInt(timestamp, 10) == targetRemoteID {
-			if fallback, ferr := w.messages.FindSignalOutgoingFallbackByTimestamp(
-				ctx,
-				accountID,
-				conversation.ConversationID,
-				timestamp,
-			); ferr == nil {
-				return fallback, true, nil
-			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-				return sqlite.Message{}, false, ferr
+			targetAuthor := strings.TrimSpace(reaction.TargetAuthor)
+			if targetAuthor != "" {
+				expectedFallbackID := targetRemoteID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, targetAuthor, timestamp)
+				if fallback, ferr := w.messages.GetMessageByRemote(
+					ctx,
+					accountID,
+					conversation.ConversationID,
+					expectedFallbackID,
+				); ferr == nil {
+					return fallback, true, nil
+				} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+					return sqlite.Message{}, false, ferr
+				}
 			}
 			target, err := w.messages.GetMessageByRemote(
 				ctx,
@@ -1909,11 +1914,11 @@ func (w *Worker) resolveReactionTarget(
 				targetRemoteID,
 			)
 			if err == nil {
-				displaced, derr := w.isDisplacedNonSelfSender(target.SenderIdentityID)
+				owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 				if derr != nil {
 					return sqlite.Message{}, false, derr
 				}
-				if !displaced {
+				if owned {
 					return target, true, nil
 				}
 			} else if !errors.Is(err, sqlite.ErrNotFound) {
@@ -2175,11 +2180,19 @@ func (w *Worker) messageProjection(
 				return sqlite.MessageProjection{}, nil, err
 			}
 		}
-	} else if !history && conversation.Kind == sqlite.ConversationKindDirect {
-		if err := w.ensureDirectPeerFromRemoteID(
-			accountID, platform, conversation, remoteConversationID,
-		); err != nil {
-			return sqlite.MessageProjection{}, nil, err
+	} else {
+		if existingSignalOutgoing != nil && existingSignalOutgoing.SenderIdentityID != nil {
+			preservedSender := strings.TrimSpace(*existingSignalOutgoing.SenderIdentityID)
+			if preservedSender != "" {
+				senderIdentityID = &preservedSender
+			}
+		}
+		if !history && conversation.Kind == sqlite.ConversationKindDirect {
+			if err := w.ensureDirectPeerFromRemoteID(
+				accountID, platform, conversation, remoteConversationID,
+			); err != nil {
+				return sqlite.MessageProjection{}, nil, err
+			}
 		}
 	}
 
@@ -2259,18 +2272,24 @@ func (w *Worker) messageProjection(
 	}, nil, nil
 }
 
-func (w *Worker) isDisplacedNonSelfSender(identityID *string) (bool, error) {
+func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (bool, error) {
 	if identityID == nil || strings.TrimSpace(*identityID) == "" || w.store == nil {
-		return false, nil
+		return true, nil
 	}
 	identity, err := w.store.GetIdentity(strings.TrimSpace(*identityID))
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return false, nil
+		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return !identity.IsSelf, nil
+	if identity.IsSelf {
+		return true, nil
+	}
+	if sender := strings.TrimSpace(senderRaw); sender != "" && signallive.AddressesMatch(identity.CanonicalValue, sender) {
+		return true, nil
+	}
+	return false, nil
 }
 
 func (w *Worker) signalOutgoingRemoteID(
@@ -2291,18 +2310,23 @@ func (w *Worker) signalOutgoingRemoteID(
 			return "", nil, getErr
 		}
 	}
-	if fallback, ferr := w.messages.FindSignalOutgoingFallbackByTimestamp(ctx, accountID, conversationID, timestamp); ferr == nil {
-		return fallback.RemoteMessageID, &fallback, nil
-	} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-		return "", nil, ferr
+	sender := strings.TrimSpace(senderRaw)
+	var expectedFallbackID string
+	if sender != "" {
+		expectedFallbackID = remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
+		if fallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, expectedFallbackID); ferr == nil {
+			return fallback.RemoteMessageID, &fallback, nil
+		} else if !errors.Is(ferr, sqlite.ErrNotFound) {
+			return "", nil, ferr
+		}
 	}
 	displacedNumeric := false
 	if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, remoteMessageID); getErr == nil {
-		displaced, derr := w.isDisplacedNonSelfSender(existing.SenderIdentityID)
+		owned, derr := w.signalRowOwnedBySender(existing.SenderIdentityID, sender)
 		if derr != nil {
 			return "", nil, derr
 		}
-		if !displaced {
+		if owned {
 			return remoteMessageID, &existing, nil
 		}
 		displacedNumeric = true
@@ -2316,14 +2340,8 @@ func (w *Worker) signalOutgoingRemoteID(
 		return "", nil, aerr
 	}
 	if displacedNumeric {
-		if sender := strings.TrimSpace(senderRaw); sender != "" {
-			fallbackID := remoteMessageID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sender, timestamp)
-			if existingFallback, ferr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, fallbackID); ferr == nil {
-				return fallbackID, &existingFallback, nil
-			} else if !errors.Is(ferr, sqlite.ErrNotFound) {
-				return "", nil, ferr
-			}
-			return fallbackID, nil, nil
+		if expectedFallbackID != "" {
+			return expectedFallbackID, nil, nil
 		}
 		return alias, nil, nil
 	}

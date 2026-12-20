@@ -454,8 +454,10 @@ func decodeSignalReaction(
 	}
 	targetAuthor := strings.TrimSpace(signallive.ReactionTargetAuthor(reaction, account))
 	targetRemoteID := v2keys.SignalIncomingSourceID(conversationID, targetAuthor, targetTimestamp)
+	reactionTargetAuthor := ""
 	if signallive.AddressesMatch(targetAuthor, account) {
 		targetRemoteID = strconv.FormatInt(targetTimestamp, 10)
+		reactionTargetAuthor = targetAuthor
 	}
 	action := bridge.ReactionAdd
 	if reaction.IsRemove {
@@ -472,6 +474,7 @@ func decodeSignalReaction(
 		Reaction: &bridge.ReactionEvent{
 			RemoteConversationID:  conversationID,
 			TargetRemoteMessageID: targetRemoteID,
+			TargetAuthor:          reactionTargetAuthor,
 			Actor: bridge.IdentityRef{
 				Raw:    strings.TrimSpace(actor),
 				Name:   strings.TrimSpace(actorName),

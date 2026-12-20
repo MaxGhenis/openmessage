@@ -94,6 +94,7 @@ const (
 type ReactionEvent struct {
 	RemoteConversationID  string
 	TargetRemoteMessageID string
+	TargetAuthor          string
 	Actor                 IdentityRef
 	Emoji                 string
 	Action                ReactionAction

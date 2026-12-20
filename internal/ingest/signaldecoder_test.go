@@ -285,6 +285,7 @@ func TestSignalDecoderGoldenEnvelopes(t *testing.T) {
 				Reaction: &bridge.ReactionEvent{
 					RemoteConversationID:  directConversation,
 					TargetRemoteMessageID: "1700000000999",
+					TargetAuthor:          signalSelf,
 					Actor:                 bridge.IdentityRef{Raw: signalSelf, IsSelf: true},
 					Emoji:                 "🔥",
 					Action:                bridge.ReactionAdd,
@@ -774,6 +775,50 @@ func TestSignalOutgoingCollisionFallbackResolvesReplayAndInboundReactions(t *tes
 	}
 	if displacedMsg.Body != "previous account message" || displacedMsg.SenderIdentityID == nil || *displacedMsg.SenderIdentityID != displacedIdentityID {
 		t.Fatalf("displaced previous-account row was mutated: %+v", displacedMsg)
+	}
+
+	// Switching back to the previous account must resolve its own numeric row
+	// for both reactions and replay, leaving the other account's fallback intact.
+	oldReactLine := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+16505550100","sourceName":"Peer","timestamp":1700000006600,"dataMessage":{"timestamp":1700000006600,"reaction":{"emoji":"🎉","target":{"timestamp":1700000006000,"authorNumber":"+15559990000"}}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, oldReactLine)); err != nil {
+		t.Fatalf("AppendIngress(oldMe reaction): %v", err)
+	}
+	waitSignalCondition(t, "Signal inbound reaction after switching back to oldMe", func() bool {
+		return harness.counters.Snapshot(signalDecoderAccountID).ReactionsApplied == 2
+	})
+	assertSingleActiveReaction(t, harness.reactions, displacedMessageID, "🎉", "+16505550100", false)
+
+	oldSyncLine := []byte(`{"account":"+15559990000","envelope":{"sourceNumber":"+15559990000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationServiceId":"7a81fd95-20f1-4437-86e2-d5c93ba18851","message":"old account replay"}}}}`)
+	oldRecord := mustBuildSignalRecordWithResolutions(t, oldSyncLine, "", "+16505550100")
+	if err := harness.sink.AppendIngress(context.Background(), oldRecord); err != nil {
+		t.Fatalf("AppendIngress(oldMe sync): %v", err)
+	}
+	waitSignalCondition(t, "Signal oldMe numeric row convergence", func() bool {
+		message, err := harness.messages.GetMessageByRemote(
+			context.Background(), signalDecoderAccountID, conversationID, "1700000006000",
+		)
+		return err == nil && message.Body == "old account replay"
+	})
+	if got := countSignalRows(t, harness.path, "messages"); got != 2 {
+		t.Fatalf("message rows after oldMe replay = %d, want 2", got)
+	}
+	fallbackAfter, err := harness.messages.GetMessageByRemote(
+		context.Background(), signalDecoderAccountID, conversationID, fallbackRemoteID,
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(fallback after oldMe replay): %v", err)
+	}
+	if fallbackAfter.Body != "outgoing sync replay" || fallbackAfter.ReplyToRemoteID == nil || *fallbackAfter.ReplyToRemoteID != replyTarget {
+		t.Fatalf("other account fallback was overwritten by oldMe replay: %+v", fallbackAfter)
+	}
+	displacedAfter, err := harness.messages.GetMessageByRemote(
+		context.Background(), signalDecoderAccountID, conversationID, "1700000006000",
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(displaced after oldMe replay): %v", err)
+	}
+	if displacedAfter.SenderIdentityID == nil || *displacedAfter.SenderIdentityID != displacedIdentityID {
+		t.Fatalf("displaced row lost sender_identity_id after oldMe replay: %+v", displacedAfter)
 	}
 }
 

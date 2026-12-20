@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // A reply in Signal Desktop's history links to the message it quotes, whichever
@@ -180,6 +181,17 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				t.Fatalf("previous account row was overwritten: %+v", prev)
 			}
 
+			wantFallbackID := "signal:" + v2keys.SignalIncomingSourceID(thread, me, sent)
+			if tc.includeNewOutgoing {
+				current, err := store.GetMessageByID(wantFallbackID)
+				if err != nil || current == nil {
+					t.Fatalf("current account fallback row %q = %+v, %v; want preserved message", wantFallbackID, current, err)
+				}
+				if current.SenderNumber != me || current.Body != "current account message" || current.SourceID != fmt.Sprintf("%d:%s", sent, v2keys.SignalIncomingSourceID(thread, me, sent)) {
+					t.Fatalf("current account fallback row = %+v, want sender=%q body=%q composite source_id", current, me, "current account message")
+				}
+			}
+
 			messages, err := store.GetMessagesByConversation(thread, 10)
 			if err != nil {
 				t.Fatal(err)
@@ -188,8 +200,12 @@ func TestSignalDesktopReplyDoesNotLinkToPreviousAccountOutgoingID(t *testing.T) 
 				if message.Body != "reply" {
 					continue
 				}
-				if message.ReplyToID != "" {
-					t.Fatalf("reply linked to %q (previous account ID %q), want empty ReplyToID", message.ReplyToID, outgoingID)
+				wantReplyTo := ""
+				if tc.includeNewOutgoing {
+					wantReplyTo = wantFallbackID
+				}
+				if message.ReplyToID != wantReplyTo {
+					t.Fatalf("reply linked to %q, want %q", message.ReplyToID, wantReplyTo)
 				}
 				return
 			}
