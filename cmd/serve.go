@@ -263,7 +263,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		publishOverallStatus()
 	}
 	identityName := app.LocalIdentityName()
-	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 	var receiptTracker *web.ReadReceiptTracker
 	var googleReceipts *web.GoogleReadReceipts
 	if opts.web && !isDemo {
@@ -283,6 +282,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	var signalControl *signalSupervisorControl
 	var stack *v2Stack
 	var stopV2Stack func()
+
+	if isDemo || !transports {
+		// The page can still connect WhatsApp, whose bridge copies this handler.
+		configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName, v2Primary, stack)
+	}
 
 	// Google has one lifecycle owner. Transient retry, liveness probes,
 	// credential repair, and terminal parking all flow through this supervisor;
@@ -311,6 +315,8 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		// Pull health compares empty Google pulls against what readers see;
 		// install the count before the supervisor can start a backfill.
 		installGooglePullCounter(a, v2Primary, stack)
+		// The bridges copy this handler when they start, so it goes in first.
+		configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName, v2Primary, stack)
 		repairer := newGoogleCredentialRepairer(
 			a.SessionPath,
 			canRefreshGoogleCookies,
@@ -1281,21 +1287,36 @@ func withEnvOverride(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
-func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string) *notify.MacOSNotifier {
-	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, a.Store, identityName)
+// configureIncomingMessages reads mute and archive state, and brings a chat
+// back from Archive, in the store the page shows: v2 on a v2-primary install,
+// else the legacy store. The messages carry legacy conversation IDs, which the
+// v2 reads accept.
+func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string, v2Primary bool, stack *v2Stack) *notify.MacOSNotifier {
+	conversation, unarchive := a.Store.GetConversation, a.Store.UnarchiveConversation
+	if v2Primary && stack != nil {
+		conversation = v2read.New(stack.Store).GetConversation
+		unarchive = func(id string) (bool, error) {
+			found, err := conversation(id)
+			if err != nil || found.Tab != db.TabArchive {
+				return false, err
+			}
+			return true, stack.Store.SetConversationArchived(found.ConversationID, false)
+		}
+	}
+	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, conversation, identityName)
 	if macNotifier.Enabled() {
 		a.Logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
 	}
-	installIncomingMessageHandler(a, macNotifier)
+	installIncomingMessageHandler(a, macNotifier, unarchive)
 	return macNotifier
 }
 
-func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier) {
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier, unarchive func(id string) (bool, error)) {
 	a.OnIncomingMessage = func(message *db.Message) {
 		if !notifier.Accept(message) {
 			return
 		}
-		changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+		changed, err := unarchive(message.ConversationID)
 		if err != nil {
 			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
 		} else if changed && a.OnConversationsChange != nil {

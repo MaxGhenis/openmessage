@@ -517,19 +517,27 @@ v2-primary daemon:
     The stdio client in "MCP config" below writes no such row: it submits
     through the app's outbox API, and the app itself (`serve --web`) serves no
     MCP.
-- **The web UI's per-conversation writes change nothing it shows.** The
-  conversation list on v2-primary carries v2 conversation IDs and reads
-  favorites and notification modes from v2. The favorite, notification-mode,
-  tab, move and mark-read handlers write the legacy row with the ID the UI
-  sends (`internal/web/api.go`). On Max's install no legacy conversation ID
-  matches a v2 one, so favorite answers 404, notification mode and tab answer
-  500, and move and mark-read answer 200 and change nothing. The UI never
-  posts mark-read there anyway, since v2 reads always report an unread count
-  of 0. On v2-primary, `/api/mark-read` writes only to the legacy store.
-  Before PR #217, the v2 mirror rewrote the account's bridge key and display
-  name before failing. That made Google threads read as `google` instead of
-  `sms` and caused the Google echo-duplicate repair
-  (`RepairUncorrelatedEchoDuplicates`) to skip the account.
+- **Favorites, notification modes and Archive are v2-only on v2-primary.** The
+  favorite, notification-mode, tab and move handlers (`v2ConversationState` in
+  `internal/web/conversation_state.go`) write v2 and leave the legacy row
+  alone. They take a v2 or an older remote ID, answer 404 for an unknown one,
+  and a bulk move changes every chat or none. v2 stores Archive but no custom
+  tabs, so a move into a custom tab answers 409, although `/api/tabs` still
+  creates them. A new message brings an archived chat back unless its mode
+  silences the message, and the server's own macOS notifications follow the
+  mode; both use v2 (`configureIncomingMessages` in `cmd/serve.go`). Only the
+  setters in `internal/storage/sqlite/repositories.go` change these three
+  columns on an existing row: `UpsertConversation` sets them when it inserts
+  and keeps them when it updates, since ingest writes back a row it read
+  earlier.
+- **Mark-read still changes nothing the web UI shows.** On v2-primary,
+  `/api/mark-read` writes only to the legacy store, with the v2 ID the UI
+  would send, and answers 200. The UI never posts it there, since v2 reads
+  always report an unread count of 0. Before PR #217, the v2 mirror rewrote
+  the account's bridge key and display name before failing. That made Google
+  threads read as `google` instead of `sms` and caused the Google
+  echo-duplicate repair (`RepairUncorrelatedEchoDuplicates`) to skip the
+  account.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo

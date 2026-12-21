@@ -768,9 +768,6 @@ const upsertConversationSQL = `
 			kind = excluded.kind,
 			title = excluded.title,
 			remote_revision = excluded.remote_revision,
-			notification_mode = excluded.notification_mode,
-			is_favorite = excluded.is_favorite,
-			archived_at_ms = excluded.archived_at_ms,
 			last_message_at_ms = excluded.last_message_at_ms,
 			metadata_json = excluded.metadata_json,
 			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
@@ -778,7 +775,9 @@ const upsertConversationSQL = `
 
 // UpsertConversation inserts a conversation or updates the row with the same
 // account and remote conversation ID. A natural-key conflict retains the
-// existing conversation ID and creation timestamp.
+// existing conversation ID and creation timestamp, and the notification mode,
+// favorite flag and archive state: the person sets those through the setters
+// below, and a caller's copy of the row can be older than their last change.
 func (s *Store) UpsertConversation(conversation Conversation) error {
 	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
 		return err
@@ -791,8 +790,7 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 // key only when that row has the same conversation ID. If the natural key
 // belongs to a different conversation it writes nothing and fails with
 // ErrConversationIdentityConflict; UpsertConversation would instead rewrite
-// that row's title, kind, archive state, notification mode, favorite flag,
-// and recency in place.
+// that row's title, kind, and recency in place.
 func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
 	affected, err := s.execConversationUpsert(
 		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
@@ -842,6 +840,63 @@ func (s *Store) execConversationUpsert(statement string, conversation Conversati
 		return 0, fmt.Errorf("upsert conversation %q: rows affected: %w", conversation.ConversationID, err)
 	}
 	return affected, nil
+}
+
+// SetConversationNotificationMode stores which messages may notify.
+func (s *Store) SetConversationNotificationMode(conversationID string, mode NotificationMode) error {
+	return s.setConversationColumn("notification_mode", mode, conversationID)
+}
+
+// SetConversationFavorite adds the conversation to the favorites or removes it.
+func (s *Store) SetConversationFavorite(conversationID string, favorite bool) error {
+	return s.setConversationColumn("is_favorite", favorite, conversationID)
+}
+
+// SetConversationArchived archives the conversation or brings it back.
+func (s *Store) SetConversationArchived(conversationID string, archived bool) error {
+	return s.SetConversationsArchived([]string{conversationID}, archived)
+}
+
+// SetConversationsArchived archives the conversations or brings them back, all
+// or none.
+func (s *Store) SetConversationsArchived(conversationIDs []string, archived bool) error {
+	var archivedAtMS *int64
+	if archived {
+		nowMS := time.Now().UnixMilli()
+		archivedAtMS = &nowMS
+	}
+	return s.setConversationColumn("archived_at_ms", archivedAtMS, conversationIDs...)
+}
+
+// setConversationColumn writes one column of every listed conversation, or
+// writes nothing and returns ErrNotFound when one of them doesn't exist.
+func (s *Store) setConversationColumn(column string, value any, conversationIDs ...string) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("set conversation %s: begin: %w", column, err)
+	}
+	defer tx.Rollback()
+	for _, conversationID := range conversationIDs {
+		result, err := tx.ExecContext(ctx,
+			"UPDATE conversations SET "+column+" = ?, updated_at_ms = MAX(updated_at_ms, ?) WHERE conversation_id = ?",
+			value, time.Now().UnixMilli(), conversationID,
+		)
+		if err != nil {
+			return fmt.Errorf("set conversation %q %s: %w", conversationID, column, mapConstraintError(err))
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("set conversation %q %s: rows affected: %w", conversationID, column, err)
+		}
+		if affected == 0 {
+			return notFound("conversation", conversationID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("set conversation %s: commit: %w", column, err)
+	}
+	return nil
 }
 
 // GetConversation returns the conversation with conversationID.

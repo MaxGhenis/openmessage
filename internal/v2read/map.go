@@ -97,6 +97,9 @@ func (s *Source) mapConversation(
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
 	}
+	if conversation.ArchivedAtMS != nil {
+		mapped.Tab = db.TabArchive
+	}
 	if mapped.SourcePlatform == "sms" {
 		// IdentityKey can strip the domain from a plus-prefixed email.
 		for _, info := range infos {
