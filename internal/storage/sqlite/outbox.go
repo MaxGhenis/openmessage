@@ -3282,63 +3282,73 @@ func (r *OutboxRepository) repointLocalMessage(
 	}
 
 	targetRemoteID := realID
+	type confirmCandidate struct {
+		messageID string
+		remoteID  string
+		direction MessageDirection
+		senderID  sql.NullString
+		authorACI sql.NullString
+		state     MessageState
+		editAtMS  sql.NullInt64
+	}
 	var (
-		collisionMessageID string
-		collisionDirection MessageDirection
-		collisionSenderID  sql.NullString
-		collisionAuthorACI sql.NullString
+		numericRow        confirmCandidate
+		numericFound      bool
+		numericCompatible bool
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT message_id, direction, sender_identity_id, signal_author_aci
+		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
 	`, accountID, localConversationID, realID).Scan(
-		&collisionMessageID,
-		&collisionDirection,
-		&collisionSenderID,
-		&collisionAuthorACI,
+		&numericRow.messageID,
+		&numericRow.direction,
+		&numericRow.senderID,
+		&numericRow.authorACI,
+		&numericRow.state,
+		&numericRow.editAtMS,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("repoint local message %q: read remote-ID collision: %w", localMessageID, err)
 	}
-	if err == nil && collisionMessageID != localMessageID {
-		compatible, compErr := messageAuthorsCompatibleForMergeTx(
+	if err == nil && numericRow.messageID != localMessageID {
+		numericFound = true
+		numericRow.remoteID = realID
+		comp, compErr := messageAuthorsCompatibleForMergeTx(
 			ctx,
 			tx,
 			accountID,
 			localDirection,
 			localSenderID,
 			localAuthorACI,
-			collisionDirection,
-			collisionSenderID,
-			collisionAuthorACI,
+			numericRow.direction,
+			numericRow.senderID,
+			numericRow.authorACI,
 		)
 		if compErr != nil {
 			return fmt.Errorf("repoint local message %q: check remote-ID collision ownership: %w", localMessageID, compErr)
 		}
-		if !compatible && isSignalBridgeKey(accountBridgeKey) {
-			if ts, ok := parsePositiveSignalTimestamp(realID); ok {
-				seeds, seedErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, localSenderID)
-				if seedErr != nil {
-					return fmt.Errorf("repoint local message %q: resolve Signal sender seeds: %w", localMessageID, seedErr)
-				}
-				if len(seeds) == 0 || strings.TrimSpace(remoteConversationID) == "" {
-					return fmt.Errorf(
-						"repoint local message %q: signal remote ID %q belongs to incompatible row %q and no verified dispatching sender identity exists",
-						localMessageID,
-						realID,
-						collisionMessageID,
-					)
-				}
-				primaryCompositeID := realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seeds[0], ts)
-				type matchedComposite struct {
-					messageID string
-					remoteID  string
-				}
-				var compatibleMatches []matchedComposite
-				primaryOccupiedByOther := false
+		numericCompatible = comp
+	}
+
+	var duplicatesToMerge []confirmCandidate
+	var retiredRemotes []string
+
+	if isSignalBridgeKey(accountBridgeKey) {
+		if ts, ok := parsePositiveSignalTimestamp(realID); ok {
+			seeds, seedErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, localSenderID)
+			if seedErr != nil {
+				return fmt.Errorf("repoint local message %q: resolve Signal sender seeds: %w", localMessageID, seedErr)
+			}
+			var (
+				primaryCompositeID     string
+				compatibleComposites   []confirmCandidate
+				primaryOccupiedByOther bool
+			)
+			if len(seeds) > 0 && strings.TrimSpace(remoteConversationID) != "" {
+				primaryCompositeID = realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seeds[0], ts)
 				seenComposite := map[string]bool{}
 				for _, seed := range seeds {
 					spellings := []string{seed}
@@ -3354,28 +3364,26 @@ func (r *OutboxRepository) repointLocalMessage(
 							continue
 						}
 						seenComposite[candRemoteID] = true
-						var (
-							fbID        string
-							fbDirection MessageDirection
-							fbSenderID  sql.NullString
-							fbAuthorACI sql.NullString
-						)
+						var fb confirmCandidate
 						fbErr := tx.QueryRowContext(ctx, `
-							SELECT message_id, direction, sender_identity_id, signal_author_aci
+							SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
 							FROM messages
 							WHERE account_id = ?
 							  AND conversation_id = ?
 							  AND remote_message_id = ?
 						`, accountID, localConversationID, candRemoteID).Scan(
-							&fbID,
-							&fbDirection,
-							&fbSenderID,
-							&fbAuthorACI,
+							&fb.messageID,
+							&fb.direction,
+							&fb.senderID,
+							&fb.authorACI,
+							&fb.state,
+							&fb.editAtMS,
 						)
 						if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
-							return fmt.Errorf("repoint local message %q: read fallback collision: %w", localMessageID, fbErr)
+							return fmt.Errorf("repoint local message %q: read composite collision: %w", localMessageID, fbErr)
 						}
-						if fbErr == nil && fbID != localMessageID {
+						if fbErr == nil && fb.messageID != localMessageID {
+							fb.remoteID = candRemoteID
 							fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
 								ctx,
 								tx,
@@ -3383,17 +3391,17 @@ func (r *OutboxRepository) repointLocalMessage(
 								localDirection,
 								localSenderID,
 								localAuthorACI,
-								fbDirection,
-								fbSenderID,
-								fbAuthorACI,
+								fb.direction,
+								fb.senderID,
+								fb.authorACI,
 							)
 							if fbCompErr != nil {
-								return fmt.Errorf("repoint local message %q: check fallback collision ownership: %w", localMessageID, fbCompErr)
+								return fmt.Errorf("repoint local message %q: check composite collision ownership: %w", localMessageID, fbCompErr)
 							}
-							if !fbCompat && localDirection == MessageDirectionOutgoing && fbDirection == MessageDirectionOutgoing &&
+							if !fbCompat && localDirection == MessageDirectionOutgoing && fb.direction == MessageDirectionOutgoing &&
 								localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" &&
-								(!fbSenderID.Valid || strings.TrimSpace(fbSenderID.String) == "") &&
-								(!fbAuthorACI.Valid || strings.TrimSpace(fbAuthorACI.String) == "") {
+								(!fb.senderID.Valid || strings.TrimSpace(fb.senderID.String) == "") &&
+								(!fb.authorACI.Valid || strings.TrimSpace(fb.authorACI.String) == "") {
 								// candRemoteID was already verified against
 								// localSenderID's bidirectional alias seeds;
 								// allow merging a senderless outgoing echo even
@@ -3401,26 +3409,36 @@ func (r *OutboxRepository) repointLocalMessage(
 								fbCompat = true
 							}
 							if fbCompat {
-								compatibleMatches = append(compatibleMatches, matchedComposite{
-									messageID: fbID,
-									remoteID:  candRemoteID,
-								})
+								compatibleComposites = append(compatibleComposites, fb)
 							} else if candRemoteID == primaryCompositeID {
 								primaryOccupiedByOther = true
 							}
 						}
 					}
 				}
-				if len(compatibleMatches) > 1 {
+			}
+
+			if len(compatibleComposites) > 1 {
+				return fmt.Errorf(
+					"repoint local message %q: ambiguous compatible signal fallback rows for %q",
+					localMessageID,
+					realID,
+				)
+			}
+
+			switch {
+			case numericFound && !numericCompatible:
+				if len(seeds) == 0 || strings.TrimSpace(remoteConversationID) == "" {
 					return fmt.Errorf(
-						"repoint local message %q: ambiguous compatible signal fallback rows for %q",
+						"repoint local message %q: signal remote ID %q belongs to incompatible row %q and no verified dispatching sender identity exists",
 						localMessageID,
 						realID,
+						numericRow.messageID,
 					)
 				}
-				if len(compatibleMatches) == 1 {
-					targetRemoteID = compatibleMatches[0].remoteID
-					collisionMessageID = compatibleMatches[0].messageID
+				if len(compatibleComposites) == 1 {
+					targetRemoteID = compatibleComposites[0].remoteID
+					duplicatesToMerge = append(duplicatesToMerge, compatibleComposites[0])
 				} else {
 					if primaryOccupiedByOther {
 						return fmt.Errorf(
@@ -3430,152 +3448,144 @@ func (r *OutboxRepository) repointLocalMessage(
 						)
 					}
 					targetRemoteID = primaryCompositeID
-					collisionMessageID = ""
+				}
+			case numericFound && numericCompatible:
+				if len(compatibleComposites) == 1 {
+					// Both the numeric representation and a verified composite
+					// representation exist and are compatible with the local
+					// outgoing message. Verify mutual compatibility and
+					// reconcile both proven duplicate representations
+					// transactionally into the single confirmed row at realID.
+					comp := compatibleComposites[0]
+					mutual, mErr := messageAuthorsCompatibleForMergeTx(
+						ctx,
+						tx,
+						accountID,
+						numericRow.direction,
+						numericRow.senderID,
+						numericRow.authorACI,
+						comp.direction,
+						comp.senderID,
+						comp.authorACI,
+					)
+					if mErr != nil {
+						return fmt.Errorf("repoint local message %q: check numeric/composite mutual ownership: %w", localMessageID, mErr)
+					}
+					if !mutual && numericRow.direction == MessageDirectionOutgoing && comp.direction == MessageDirectionOutgoing &&
+						localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" &&
+						(!comp.senderID.Valid || strings.TrimSpace(comp.senderID.String) == "") &&
+						(!comp.authorACI.Valid || strings.TrimSpace(comp.authorACI.String) == "") {
+						mutual = true
+					}
+					if !mutual {
+						return fmt.Errorf(
+							"repoint local message %q: ambiguous numeric (%q) and composite (%q) signal candidates for %q",
+							localMessageID,
+							numericRow.messageID,
+							comp.messageID,
+							realID,
+						)
+					}
+					// Order newest edit watermark first so merging establishes
+					// the latest version deterministically before folding older rows.
+					numRank := int64(-1)
+					if numericRow.state == MessageStateEdited {
+						numRank = 0
+						if numericRow.editAtMS.Valid {
+							numRank = numericRow.editAtMS.Int64
+						}
+					}
+					compRank := int64(-1)
+					if comp.state == MessageStateEdited {
+						compRank = 0
+						if comp.editAtMS.Valid {
+							compRank = comp.editAtMS.Int64
+						}
+					}
+					if compRank > numRank {
+						duplicatesToMerge = append(duplicatesToMerge, comp, numericRow)
+					} else {
+						duplicatesToMerge = append(duplicatesToMerge, numericRow, comp)
+					}
+					retiredRemotes = append(retiredRemotes, comp.remoteID)
+					targetRemoteID = realID
+				} else {
+					duplicatesToMerge = append(duplicatesToMerge, numericRow)
+					targetRemoteID = realID
+				}
+			default:
+				// Numeric slot is empty.
+				if len(compatibleComposites) == 1 {
+					targetRemoteID = compatibleComposites[0].remoteID
+					duplicatesToMerge = append(duplicatesToMerge, compatibleComposites[0])
+				} else {
+					targetRemoteID = realID
 				}
 			}
+		} else if numericFound {
+			duplicatesToMerge = append(duplicatesToMerge, numericRow)
 		}
-		if collisionMessageID != "" && collisionMessageID != localMessageID {
-			if err := mergeDuplicateMessage(
+	} else if numericFound {
+		duplicatesToMerge = append(duplicatesToMerge, numericRow)
+	}
+
+	if len(duplicatesToMerge) > 0 {
+		for _, dup := range duplicatesToMerge {
+			if err := mergeDuplicateRows(
 				ctx,
 				tx,
-				collisionMessageID,
+				dup.messageID,
 				localMessageID,
 				nowMS,
 			); err != nil {
 				return fmt.Errorf(
 					"repoint local message %q: merge echo duplicate %q: %w",
 					localMessageID,
-					collisionMessageID,
-					mapConstraintError(err),
-				)
-			}
-			if _, err := tx.ExecContext(ctx, `
-				DELETE FROM messages
-				WHERE message_id = ?
-			`, collisionMessageID); err != nil {
-				return fmt.Errorf(
-					"repoint local message %q: delete echo duplicate %q: %w",
-					localMessageID,
-					collisionMessageID,
+					dup.messageID,
 					mapConstraintError(err),
 				)
 			}
 		}
-	} else if errors.Is(err, sql.ErrNoRows) && isSignalBridgeKey(accountBridgeKey) {
-		// Even when the numeric slot is empty, an outgoing composite echo may
-		// already exist (e.g., created during a prior local-alias collision).
-		// Probe verified composite IDs before publishing realID so confirmation
-		// merges a unique compatible composite instead of duplicating it.
-		if ts, ok := parsePositiveSignalTimestamp(realID); ok && strings.TrimSpace(remoteConversationID) != "" {
-			seeds, seedErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, localSenderID)
-			if seedErr != nil {
-				return fmt.Errorf("repoint local message %q: resolve Signal sender seeds: %w", localMessageID, seedErr)
-			}
-			type matchedComposite struct {
-				messageID string
-				remoteID  string
-			}
-			var compatibleMatches []matchedComposite
-			seenComposite := map[string]bool{}
-			for _, seed := range seeds {
-				spellings := []string{seed}
-				if lower := strings.ToLower(seed); lower != seed {
-					spellings = append(spellings, lower)
-				}
-				if upper := strings.ToUpper(seed); upper != seed {
-					spellings = append(spellings, upper)
-				}
-				for _, sp := range spellings {
-					candRemoteID := realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sp, ts)
-					if seenComposite[candRemoteID] {
-						continue
-					}
-					seenComposite[candRemoteID] = true
-					var (
-						fbID        string
-						fbDirection MessageDirection
-						fbSenderID  sql.NullString
-						fbAuthorACI sql.NullString
-					)
-					fbErr := tx.QueryRowContext(ctx, `
-						SELECT message_id, direction, sender_identity_id, signal_author_aci
-						FROM messages
-						WHERE account_id = ?
-						  AND conversation_id = ?
-						  AND remote_message_id = ?
-					`, accountID, localConversationID, candRemoteID).Scan(
-						&fbID,
-						&fbDirection,
-						&fbSenderID,
-						&fbAuthorACI,
-					)
-					if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
-						return fmt.Errorf("repoint local message %q: read existing composite: %w", localMessageID, fbErr)
-					}
-					if fbErr == nil && fbID != localMessageID {
-						fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
-							ctx,
-							tx,
-							accountID,
-							localDirection,
-							localSenderID,
-							localAuthorACI,
-							fbDirection,
-							fbSenderID,
-							fbAuthorACI,
-						)
-						if fbCompErr != nil {
-							return fmt.Errorf("repoint local message %q: check existing composite ownership: %w", localMessageID, fbCompErr)
-						}
-						if !fbCompat && localDirection == MessageDirectionOutgoing && fbDirection == MessageDirectionOutgoing &&
-							localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" &&
-							(!fbSenderID.Valid || strings.TrimSpace(fbSenderID.String) == "") &&
-							(!fbAuthorACI.Valid || strings.TrimSpace(fbAuthorACI.String) == "") {
-							fbCompat = true
-						}
-						if fbCompat {
-							compatibleMatches = append(compatibleMatches, matchedComposite{
-								messageID: fbID,
-								remoteID:  candRemoteID,
-							})
-						}
-					}
-				}
-			}
-			if len(compatibleMatches) > 1 {
+		if err := tombstoneReactionsBelowFence(ctx, tx, localMessageID, nowMS); err != nil {
+			return fmt.Errorf(
+				"repoint local message %q: reconcile merged reactions: %w",
+				localMessageID,
+				mapConstraintError(err),
+			)
+		}
+		for _, dup := range duplicatesToMerge {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM messages
+				WHERE message_id = ?
+			`, dup.messageID); err != nil {
 				return fmt.Errorf(
-					"repoint local message %q: ambiguous compatible signal fallback rows for %q",
+					"repoint local message %q: delete echo duplicate %q: %w",
 					localMessageID,
-					realID,
+					dup.messageID,
+					mapConstraintError(err),
 				)
 			}
-			if len(compatibleMatches) == 1 {
-				targetRemoteID = compatibleMatches[0].remoteID
-				if err := mergeDuplicateMessage(
-					ctx,
-					tx,
-					compatibleMatches[0].messageID,
+		}
+		for _, retired := range retiredRemotes {
+			if retired == "" || retired == targetRemoteID {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET reply_to_remote_id = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE account_id = ?
+				  AND conversation_id = ?
+				  AND reply_to_remote_id = ?
+				  AND message_id != ?
+				  AND remote_message_id != ?
+			`, targetRemoteID, nowMS, accountID, localConversationID, retired, localMessageID, targetRemoteID); err != nil {
+				return fmt.Errorf(
+					"repoint local message %q: repoint replies from retired composite %q: %w",
 					localMessageID,
-					nowMS,
-				); err != nil {
-					return fmt.Errorf(
-						"repoint local message %q: merge existing composite %q: %w",
-						localMessageID,
-						compatibleMatches[0].messageID,
-						mapConstraintError(err),
-					)
-				}
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM messages
-					WHERE message_id = ?
-				`, compatibleMatches[0].messageID); err != nil {
-					return fmt.Errorf(
-						"repoint local message %q: delete existing composite %q: %w",
-						localMessageID,
-						compatibleMatches[0].messageID,
-						mapConstraintError(err),
-					)
-				}
+					retired,
+					mapConstraintError(err),
+				)
 			}
 		}
 	}
@@ -3583,9 +3593,13 @@ func (r *OutboxRepository) repointLocalMessage(
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE messages
 		SET remote_message_id = ?,
+			reply_to_remote_id = CASE
+				WHEN reply_to_remote_id = ? THEN NULL
+				ELSE reply_to_remote_id
+			END,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ?
-	`, targetRemoteID, nowMS, localMessageID); err != nil {
+	`, targetRemoteID, targetRemoteID, nowMS, localMessageID); err != nil {
 		return fmt.Errorf(
 			"repoint local message %q: update remote ID: %w",
 			localMessageID,

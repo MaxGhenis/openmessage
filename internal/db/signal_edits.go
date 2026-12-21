@@ -1110,7 +1110,9 @@ func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string
 	if incomingEditTS > baseMaxEditTS {
 		baseMaxEditTS = incomingEditTS
 	}
-	applyEdits := baseMaxEditTS == 0 || (len(phTimes) > 0 && phTimes[0] >= baseMaxEditTS)
+	phStrictlyNewer := baseMaxEditTS == 0 || (len(phTimes) > 0 && phTimes[0] > baseMaxEditTS)
+	phEqualWatermark := baseMaxEditTS > 0 && len(phTimes) > 0 && phTimes[0] == baseMaxEditTS
+	applyEdits := phStrictlyNewer
 	if applyEdits {
 		if body := strings.TrimSpace(ph.Body); body != "" {
 			target.Body = body
@@ -1131,11 +1133,30 @@ func loadAndMergePlaceholderTx(tx *sql.Tx, target *Message, placeholderID string
 			target.Edited = true
 		}
 		target.MentionsMe = ph.MentionsMe
-	}
-	if strings.TrimSpace(target.MediaID) == "" && strings.TrimSpace(ph.MediaID) != "" {
-		target.MediaID = strings.TrimSpace(ph.MediaID)
-		target.MimeType = strings.TrimSpace(ph.MimeType)
-		target.DecryptionKey = strings.TrimSpace(ph.DecryptionKey)
+		if strings.TrimSpace(target.MediaID) == "" && strings.TrimSpace(ph.MediaID) != "" {
+			target.MediaID = strings.TrimSpace(ph.MediaID)
+			target.MimeType = strings.TrimSpace(ph.MimeType)
+			target.DecryptionKey = strings.TrimSpace(ph.DecryptionKey)
+		}
+	} else if phEqualWatermark {
+		// At an equal watermark, preserve the existing content version on
+		// conflict and permit only non-conflicting missing-field enrichment.
+		if copyReplyTo && strings.TrimSpace(target.ReplyToID) == "" {
+			phReply := strings.TrimSpace(ph.ReplyToID)
+			if phReply != "" && phReply != strings.TrimSpace(target.MessageID) {
+				target.ReplyToID = phReply
+			}
+		}
+		if strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(target.MessageID) {
+			target.ReplyToID = ""
+		}
+		if strings.TrimSpace(target.Body) == strings.TrimSpace(ph.Body) &&
+			strings.TrimSpace(target.MediaID) == "" &&
+			strings.TrimSpace(ph.MediaID) != "" {
+			target.MediaID = strings.TrimSpace(ph.MediaID)
+			target.MimeType = strings.TrimSpace(ph.MimeType)
+			target.DecryptionKey = strings.TrimSpace(ph.DecryptionKey)
+		}
 	}
 	return true, applyEdits, phEditTimes, phReactionServerTS, strings.TrimSpace(ph.Reactions), nil
 }
@@ -1791,13 +1812,13 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 	if _, err := s.relocateReceivedIncomingTx(tx, &copyMsg); err != nil {
 		return false, err
 	}
-	var exBody, exReactions, exEditTimes string
+	var exBody, exReactions, exEditTimes, exMediaID, exMimeType, exDecryptionKey, exThumbnailMediaID string
 	var exReactionServerTS int64
 	var exEdited, exMentionsMe bool
 	exErr := tx.QueryRow(
-		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts, edited, mentions_me FROM messages WHERE message_id = ?`,
+		`SELECT body, reactions, signal_edit_times, signal_reaction_server_ts, edited, mentions_me, media_id, mime_type, decryption_key, thumbnail_media_id FROM messages WHERE message_id = ?`,
 		copyMsg.MessageID,
-	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS, &exEdited, &exMentionsMe)
+	).Scan(&exBody, &exReactions, &exEditTimes, &exReactionServerTS, &exEdited, &exMentionsMe, &exMediaID, &exMimeType, &exDecryptionKey, &exThumbnailMediaID)
 	if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
 		return false, exErr
 	}
@@ -1835,8 +1856,18 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 			copyMsg.Body = exBody
 			if exDesktopEdited {
 				copyMsg.MentionsMe = exMentionsMe
+				copyMsg.MediaID = exMediaID
+				copyMsg.MimeType = exMimeType
+				copyMsg.DecryptionKey = exDecryptionKey
+				copyMsg.ThumbnailMediaID = exThumbnailMediaID
 			}
 		}
+	}
+	if existedInTx && !phApplied && !copyMsg.Edited && exEdited && strings.TrimSpace(exMediaID) != "" {
+		copyMsg.MediaID = exMediaID
+		copyMsg.MimeType = exMimeType
+		copyMsg.DecryptionKey = exDecryptionKey
+		copyMsg.ThumbnailMediaID = exThumbnailMediaID
 	}
 	if !existedInTx && phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
 		copyMsg.Reactions = phReactions
@@ -2023,20 +2054,20 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
-	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, convID, platform, senderNum, sourceID, body, reactions, editTimes string, rxTS, deskRxTS int64, err error) {
+	loadExisting := func(id string) (existed, isFromMe, mentionsMe, edited bool, convID, platform, senderNum, sourceID, body, reactions, editTimes, mediaID, mimeType, decryptionKey, thumbnailMediaID string, rxTS, deskRxTS int64, err error) {
 		qErr := tx.QueryRow(
-			`SELECT conversation_id, source_platform, is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
+			`SELECT conversation_id, source_platform, is_from_me, sender_number, source_id, body, mentions_me, edited, reactions, signal_edit_times, media_id, mime_type, decryption_key, thumbnail_media_id, signal_reaction_server_ts, signal_desktop_reaction_server_ts FROM messages WHERE message_id = ?`,
 			id,
-		).Scan(&convID, &platform, &isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &rxTS, &deskRxTS)
+		).Scan(&convID, &platform, &isFromMe, &senderNum, &sourceID, &body, &mentionsMe, &edited, &reactions, &editTimes, &mediaID, &mimeType, &decryptionKey, &thumbnailMediaID, &rxTS, &deskRxTS)
 		if errors.Is(qErr, sql.ErrNoRows) {
-			return false, false, false, false, "", "", "", "", "", "", "", 0, 0, nil
+			return false, false, false, false, "", "", "", "", "", "", "", "", "", "", "", 0, 0, nil
 		}
 		if qErr != nil {
-			return false, false, false, false, "", "", "", "", "", "", "", 0, 0, qErr
+			return false, false, false, false, "", "", "", "", "", "", "", "", "", "", "", 0, 0, qErr
 		}
-		return true, isFromMe, mentionsMe, edited, convID, platform, senderNum, sourceID, body, reactions, editTimes, rxTS, deskRxTS, nil
+		return true, isFromMe, mentionsMe, edited, convID, platform, senderNum, sourceID, body, reactions, editTimes, mediaID, mimeType, decryptionKey, thumbnailMediaID, rxTS, deskRxTS, nil
 	}
-	existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err := loadExisting(copyMsg.MessageID)
+	existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exMediaID, exMimeType, exDecryptionKey, exThumbnailMediaID, exReactionServerTS, exDesktopReactionServerTS, err := loadExisting(copyMsg.MessageID)
 	if err != nil {
 		return SignalDesktopUpsertResult{}, err
 	}
@@ -2068,7 +2099,7 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 		if targetFallback != "" && targetFallback != copyMsg.MessageID {
 			copyMsg.MessageID = targetFallback
 			copyMsg.SourceID = strings.TrimPrefix(targetFallback, "signal:")
-			existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
+			existedInTx, exIsFromMe, exMentionsMe, exEdited, exConversationID, exSourcePlatform, exSenderNumber, exSourceID, exBody, exReactions, exEditTimes, exMediaID, exMimeType, exDecryptionKey, exThumbnailMediaID, exReactionServerTS, exDesktopReactionServerTS, err = loadExisting(copyMsg.MessageID)
 			if err != nil {
 				return SignalDesktopUpsertResult{}, err
 			}
@@ -2118,13 +2149,49 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 		return SignalDesktopUpsertResult{}, err
 	}
 	if !phApplied && existedInTx {
-		// An older or equal-watermark Desktop snapshot must never overwrite a
-		// newer or conflicting Desktop edit on a row whose messages.edited flag
-		// remains false, even when the newer edit removed a caption and left a
-		// placeholder body like "[Photo]".
-		if !exEdited && exDesktopEditTS > 0 && (desktopEditTS < exDesktopEditTS || (desktopEditTS == exDesktopEditTS && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body))) && strings.TrimSpace(exBody) != "" {
-			copyMsg.Body = exBody
+		// Preserve the entire existing content version (body, mentions, and
+		// media) whenever a Desktop snapshot is strictly older than or
+		// conflicts at an equal watermark with an existing edit. Only pure
+		// missing-media enrichment with matching body at equal watermark is
+		// permitted.
+		exLiveTimes := parseSignalEditTimes(exEditTimes)
+		var exLiveMaxTS int64
+		if len(exLiveTimes) > 0 {
+			exLiveMaxTS = exLiveTimes[0]
+		}
+		preserveExistingMedia := func() {
+			copyMsg.MediaID = exMediaID
+			copyMsg.MimeType = exMimeType
+			copyMsg.DecryptionKey = exDecryptionKey
+			copyMsg.ThumbnailMediaID = exThumbnailMediaID
+		}
+		if exEdited {
+			if strings.TrimSpace(exMediaID) != "" ||
+				(exLiveMaxTS > 0 && desktopEditTS < exLiveMaxTS) ||
+				strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body) {
+				preserveExistingMedia()
+			}
 			copyMsg.MentionsMe = exMentionsMe
+		} else if exDesktopEditTS > 0 && desktopEditTS < exDesktopEditTS {
+			if strings.TrimSpace(exBody) != "" {
+				copyMsg.Body = exBody
+			}
+			copyMsg.MentionsMe = exMentionsMe
+			preserveExistingMedia()
+		} else if exDesktopEditTS > 0 && desktopEditTS == exDesktopEditTS {
+			bodyConflicts := strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body)
+			if bodyConflicts {
+				if strings.TrimSpace(exBody) != "" {
+					copyMsg.Body = exBody
+				}
+				copyMsg.MentionsMe = exMentionsMe
+				preserveExistingMedia()
+			} else if strings.TrimSpace(exMediaID) != "" {
+				copyMsg.MentionsMe = exMentionsMe
+				preserveExistingMedia()
+			} else {
+				copyMsg.MentionsMe = exMentionsMe || copyMsg.MentionsMe
+			}
 		} else {
 			copyMsg.MentionsMe = exMentionsMe || (copyMsg.MentionsMe && !exEdited)
 		}

@@ -187,6 +187,7 @@ func (s *Source) mapMessages(
 	}
 	messageIDs := make([]string, 0, len(messages))
 	localIDByRemote := make(map[string]string, len(messages))
+	pendingParentByKey := make(map[string]pendingParentCacheEntry)
 	for _, message := range messages {
 		messageIDs = append(messageIDs, message.MessageID)
 		if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, message.RemoteMessageID); key != "" {
@@ -199,13 +200,19 @@ func (s *Source) mapMessages(
 	}
 	mapped := make([]*db.Message, 0, len(messages))
 	for _, message := range messages {
-		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID], localIDByRemote)
+		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID], localIDByRemote, pendingParentByKey)
 		if err != nil {
 			return nil, err
 		}
 		mapped = append(mapped, dto)
 	}
 	return mapped, nil
+}
+
+type pendingParentCacheEntry struct {
+	found     bool
+	messageID string
+	remoteID  string
 }
 
 func replyRemoteLookupKey(accountID, conversationID, remoteMessageID string) string {
@@ -223,6 +230,7 @@ func (s *Source) mapMessage(
 	accounts map[string]sqlite.Account,
 	reactionRows []sqlite.ReactionRow,
 	localIDByRemote map[string]string,
+	pendingParentByKey map[string]pendingParentCacheEntry,
 ) (*db.Message, error) {
 	account, ok := accounts[message.AccountID]
 	if !ok {
@@ -263,11 +271,14 @@ func (s *Source) mapMessage(
 	if message.ReplyToRemoteID != nil {
 		replyRemote := *message.ReplyToRemoteID
 		trimmedRemote := strings.TrimSpace(replyRemote)
-		if pendingACI, pendingTS, isPendingACI := sqlite.ParseSignalPendingACIReply(trimmedRemote); isPendingACI {
+		isSignal := dto.SourcePlatform == "signal"
+		if pendingACI, pendingTS, isPendingACI := sqlite.ParseSignalPendingACIReply(trimmedRemote); isSignal && isPendingACI {
 			dto.ReplyToID = ""
 			if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, trimmedRemote); key != "" {
-				if localID, ok := localIDByRemote[key]; ok {
-					dto.ReplyToID = localID
+				if entry, ok := pendingParentByKey[key]; ok && (!entry.found || (entry.messageID != message.MessageID && entry.remoteID != message.RemoteMessageID)) {
+					if entry.found {
+						dto.ReplyToID = entry.messageID
+					}
 				} else if s.messages != nil {
 					parent, found, pErr := s.messages.ResolveSignalPendingACIParent(
 						context.Background(),
@@ -275,17 +286,22 @@ func (s *Source) mapMessage(
 						message.ConversationID,
 						pendingACI,
 						pendingTS,
+						message.RemoteMessageID,
 					)
 					if pErr != nil {
 						return nil, fmt.Errorf("map message %q pending signal ACI reply %q: %w", message.MessageID, replyRemote, pErr)
 					}
-					if found {
+					if found && parent.MessageID != message.MessageID && parent.RemoteMessageID != message.RemoteMessageID {
 						dto.ReplyToID = parent.MessageID
-						if localIDByRemote != nil {
-							localIDByRemote[key] = parent.MessageID
+						if pendingParentByKey != nil && !ok {
+							pendingParentByKey[key] = pendingParentCacheEntry{
+								found:     true,
+								messageID: parent.MessageID,
+								remoteID:  parent.RemoteMessageID,
+							}
 						}
-					} else if localIDByRemote != nil {
-						localIDByRemote[key] = ""
+					} else if pendingParentByKey != nil && !ok {
+						pendingParentByKey[key] = pendingParentCacheEntry{found: false}
 					}
 				}
 			}
@@ -328,6 +344,9 @@ func (s *Source) mapMessage(
 					}
 				}
 			}
+		}
+		if dto.ReplyToID == message.MessageID || (strings.TrimSpace(message.RemoteMessageID) != "" && dto.ReplyToID == message.RemoteMessageID) {
+			dto.ReplyToID = ""
 		}
 	}
 	if dto.IsFromMe {

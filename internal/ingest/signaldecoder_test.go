@@ -3023,7 +3023,7 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ImportMessage(late contradictory B): %v", err)
 	}
-	if _, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS); err != nil || found {
+	if _, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS, ""); err != nil || found {
 		t.Fatalf("ResolveSignalPendingACIParent(only contradictory B) = (found=%v, err=%v), want false", found, err)
 	}
 	aciAVal := aciA
@@ -3043,7 +3043,7 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ImportMessage(late legit A): %v", err)
 	}
-	if parent, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS); err != nil || !found || parent.MessageID != "msg-late-legit-phone-a" {
+	if parent, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS, ""); err != nil || !found || parent.MessageID != "msg-late-legit-phone-a" {
 		t.Fatalf("ResolveSignalPendingACIParent(legit A phone hash) = (%+v, found=%v, err=%v), want msg-late-legit-phone-a", parent, found, err)
 	}
 
@@ -3106,5 +3106,216 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	}
 	if gotEdited.ReplyToRemoteID == nil || *gotEdited.ReplyToRemoteID != phoneHashA {
 		t.Fatalf("edited message ReplyToRemoteID = %v, want %q", gotEdited.ReplyToRemoteID, phoneHashA)
+	}
+
+	// Round 77 P2-1 + P2-6:
+	// 1) Phone-only incoming edit quoting its own original sender + timestamp
+	//    must NOT establish a self-reply (reply_to_remote_id == remote_message_id).
+	// 2) Equal-watermark reply-only edit enrichment must notify worker.Changes().
+	selfQuoteTargetTS := editTargetTS + 20_000
+	origSelfQuoteLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    selfQuoteTargetTS,
+			"dataMessage": map[string]any{
+				"timestamp": selfQuoteTargetTS,
+				"message":   "phone-only original",
+				"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, origSelfQuoteLine)); err != nil {
+		t.Fatalf("AppendIngress(origSelfQuote): %v", err)
+	}
+	selfQuoteRID := v2keys.SignalIncomingSourceID(remoteConvID, senderC, selfQuoteTargetTS)
+	waitSignalCondition(t, "phone-only original projected", func() bool {
+		_, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, selfQuoteRID)
+		return gErr == nil
+	})
+	selfEditTS := selfQuoteTargetTS + 1_000
+	selfEditLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    selfEditTS,
+			"editMessage": map[string]any{
+				"targetSentTimestamp": selfQuoteTargetTS,
+				"dataMessage": map[string]any{
+					"timestamp": selfEditTS,
+					"message":   "edited with self quote",
+					"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+					"quote": map[string]any{
+						"id":     selfQuoteTargetTS,
+						"author": senderC,
+						"text":   "phone-only original",
+					},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, selfEditLine)); err != nil {
+		t.Fatalf("AppendIngress(selfEdit): %v", err)
+	}
+	waitSignalCondition(t, "phone-only self-quote edit applied", func() bool {
+		got, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, selfQuoteRID)
+		return gErr == nil && got.Body == "edited with self quote"
+	})
+	gotSelfEdit, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, selfQuoteRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(selfEdit): %v", err)
+	}
+	if gotSelfEdit.ReplyToRemoteID != nil {
+		t.Fatalf("phone-only edit established self-reply ReplyToRemoteID=%q, want nil", *gotSelfEdit.ReplyToRemoteID)
+	}
+	// Drain any prior change notification, then deliver an equal-watermark
+	// replay carrying a validated quote to absentTS (aciA) and verify Changes() fires.
+	select {
+	case <-h.worker.Changes():
+	default:
+	}
+	enrichEditLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    selfEditTS + 1,
+			"editMessage": map[string]any{
+				"targetSentTimestamp": selfQuoteTargetTS,
+				"dataMessage": map[string]any{
+					"timestamp": selfEditTS,
+					"message":   "conflicting replay text ignored",
+					"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+					"quote": map[string]any{
+						"id":         absentTS,
+						"authorUuid": aciA,
+						"text":       "late legitimate A via phone hash",
+					},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, enrichEditLine)); err != nil {
+		t.Fatalf("AppendIngress(enrichEdit): %v", err)
+	}
+	select {
+	case <-h.worker.Changes():
+	case <-time.After(3 * time.Second):
+		t.Fatalf("equal-watermark reply-only edit enrichment did not notify worker.Changes()")
+	}
+	gotEnriched, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, selfQuoteRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(enriched): %v", err)
+	}
+	if gotEnriched.Body != "edited with self quote" || gotEnriched.ReplyToRemoteID == nil || *gotEnriched.ReplyToRemoteID != phoneHashA {
+		t.Fatalf("equal-watermark enrichment state = %+v, want body='edited with self quote' reply=%q", gotEnriched, phoneHashA)
+	}
+
+	// Synced outgoing equal-watermark reply-only enrichment must also notify worker.Changes().
+	selfIdentID := "ident-r77-signal-self"
+	if err := h.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     selfIdentID,
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: signalSelf,
+		DisplayName:    "Me",
+		IsSelf:         true,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(signalSelf): %v", err)
+	}
+	sentOrigTS := selfQuoteTargetTS + 30_000
+	sentOrigRID := strconv.FormatInt(sentOrigTS, 10)
+	if err := h.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:        "msg-r77-sent-orig",
+			ConversationID:   convID,
+			AccountID:        signalDecoderAccountID,
+			RemoteMessageID:  sentOrigRID,
+			SenderIdentityID: &selfIdentID,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             "outgoing original",
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     sentOrigTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(sentOrig): %v", err)
+	}
+	sentEditTS := sentOrigTS + 1_000
+	sentEdit1 := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       signalSelf,
+			"sourceNumber": signalSelf,
+			"timestamp":    sentEditTS,
+			"syncMessage": map[string]any{
+				"sentMessage": map[string]any{
+					"timestamp": sentEditTS,
+					"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+					"editMessage": map[string]any{
+						"targetSentTimestamp": sentOrigTS,
+						"dataMessage": map[string]any{
+							"timestamp": sentEditTS,
+							"message":   "synced outgoing edit v1",
+							"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, sentEdit1)); err != nil {
+		t.Fatalf("AppendIngress(sentEdit1): %v", err)
+	}
+	waitSignalCondition(t, "synced outgoing edit v1 applied", func() bool {
+		got, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, sentOrigRID)
+		return gErr == nil && got.Body == "synced outgoing edit v1"
+	})
+	select {
+	case <-h.worker.Changes():
+	default:
+	}
+	sentEdit2 := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       signalSelf,
+			"sourceNumber": signalSelf,
+			"timestamp":    sentEditTS + 1,
+			"syncMessage": map[string]any{
+				"sentMessage": map[string]any{
+					"timestamp": sentEditTS + 1,
+					"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+					"editMessage": map[string]any{
+						"targetSentTimestamp": sentOrigTS,
+						"dataMessage": map[string]any{
+							"timestamp": sentEditTS,
+							"message":   "conflicting synced replay ignored",
+							"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+							"quote": map[string]any{
+								"id":         absentTS,
+								"authorUuid": aciA,
+								"text":       "late legitimate A via phone hash",
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, sentEdit2)); err != nil {
+		t.Fatalf("AppendIngress(sentEdit2): %v", err)
+	}
+	select {
+	case <-h.worker.Changes():
+	case <-time.After(3 * time.Second):
+		t.Fatalf("synced outgoing equal-watermark reply-only enrichment did not notify worker.Changes()")
+	}
+	gotSentEnriched, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, sentOrigRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(sentEnriched): %v", err)
+	}
+	if gotSentEnriched.Body != "synced outgoing edit v1" || gotSentEnriched.ReplyToRemoteID == nil || *gotSentEnriched.ReplyToRemoteID != phoneHashA {
+		t.Fatalf("synced outgoing enrichment state = %+v, want body='synced outgoing edit v1' reply=%q", gotSentEnriched, phoneHashA)
 	}
 }

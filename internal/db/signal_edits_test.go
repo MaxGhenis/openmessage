@@ -3382,6 +3382,56 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	if gotEq, err := store.GetMessageByID("signal:eq-legacy-edit"); err != nil || gotEq == nil || gotEq.Body != "before" || gotEq.MediaID != "old-media" {
 		t.Fatalf("equal-ts legacy edit overwrote content: (%+v, %v), want body='before' media='old-media'", gotEq, err)
 	}
+
+	// Round 77 P2-7: Equal-watermark Desktop snapshot replay must preserve
+	// existing media fields (not just body), and equal-watermark placeholder
+	// completion must preserve conflicting body and must not copy media.
+	const deskEqID = "signal:desk-eq-media"
+	const deskEqTS = int64(1_700_000_142_000)
+	const deskEqEditTS = int64(1_700_000_142_500)
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: deskEqID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "before", MediaID: "old-desk-media", MimeType: "image/jpeg",
+		TimestampMS: deskEqTS, IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "desk-eq-media",
+	}, newAcctB, []string{newAcctB}, true, "", "", "", "", "", 0, deskEqEditTS); err != nil {
+		t.Fatalf("UpsertSignalDesktopMessage(seed): %v", err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: deskEqID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "before", MediaID: "new-desk-media", MimeType: "image/png",
+		TimestampMS: deskEqTS, IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "desk-eq-media",
+	}, newAcctB, []string{newAcctB}, true, "", "", "", "", "", 0, deskEqEditTS); err != nil {
+		t.Fatalf("UpsertSignalDesktopMessage(equal-ts replay): %v", err)
+	}
+	if gotDeskEq, err := store.GetMessageByID(deskEqID); err != nil || gotDeskEq == nil || gotDeskEq.Body != "before" || gotDeskEq.MediaID != "old-desk-media" || gotDeskEq.MimeType != "image/jpeg" {
+		t.Fatalf("equal-ts Desktop replay overwrote media: (%+v, %v), want body='before' media='old-desk-media' mime='image/jpeg'", gotDeskEq, err)
+	}
+
+	const phEqTargetID = "signal:1700000143000"
+	const phEqTS = int64(1_700_000_143_000)
+	const phEqEditTS = int64(1_700_000_143_500)
+	phEq := &Message{
+		MessageID: fmt.Sprintf("signal:missing-edit:%d", phEqTS), ConversationID: sepConv,
+		SenderNumber: newAcctB, Body: "ph conflicting body", MediaID: "ph-media", MimeType: "image/webp",
+		TimestampMS: phEqTS, IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("missing-edit:%d", phEqTS),
+	}
+	if existingID, err := store.UpsertSignalMissingEditPlaceholder(phEq, phEqEditTS, true, []string{newAcctB}); err != nil || existingID != "" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(phEq) = (%q, %v), want \"\"", existingID, err)
+	}
+	if _, err := store.UpsertSignalDesktopMessage(&Message{
+		MessageID: phEqTargetID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "desktop winning body", TimestampMS: phEqTS, IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000143000",
+	}, newAcctB, []string{newAcctB}, true, "", "", "", "", "", 0, phEqEditTS); err != nil {
+		t.Fatalf("UpsertSignalDesktopMessage(equal-ts placeholder): %v", err)
+	}
+	if gotPHEq, err := store.GetMessageByID(phEqTargetID); err != nil || gotPHEq == nil || gotPHEq.Body != "desktop winning body" || gotPHEq.MediaID != "" {
+		t.Fatalf("equal-ts placeholder overwrote body or copied media: (%+v, %v), want body='desktop winning body' media=''", gotPHEq, err)
+	}
+
 	if err := store.DeleteMessageByID(ambDeskID); err != nil {
 		t.Fatalf("DeleteMessageByID(ambDeskID): %v", err)
 	}

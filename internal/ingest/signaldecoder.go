@@ -552,29 +552,33 @@ func decodeSignalEdit(
 		targetAuthor = source
 		targetTimestampMS = edit.TargetSentTimestamp
 	}
+	remoteMessageID := v2keys.SignalIncomingSourceID(
+		conversationID,
+		source,
+		edit.TargetSentTimestamp,
+	)
 	replyToRemoteID, replyToAuthor, replyToTS := decodeSignalQuoteReply(
 		account,
 		conversationID,
 		edit.DataMessage.Quote,
 		resolvedQuoteAuthor,
 	)
+	if replyToRemoteID == remoteMessageID {
+		replyToRemoteID, replyToAuthor, replyToTS = "", "", 0
+	}
 	return &bridge.Event{
 		Kind: bridge.EventMessageMutation,
 		MessageMutation: &bridge.MessageMutationEvent{
 			RemoteConversationID: conversationID,
-			RemoteMessageID: v2keys.SignalIncomingSourceID(
-				conversationID,
-				source,
-				edit.TargetSentTimestamp,
-			),
-			TargetAuthor:       targetAuthor,
-			TargetTimestampMS:  targetTimestampMS,
-			Kind:               "edit",
-			Body:               edit.DataMessage.DisplayBody(),
-			ReplyToRemoteID:    replyToRemoteID,
-			ReplyToAuthor:      replyToAuthor,
-			ReplyToTimestampMS: replyToTS,
-			OccurredAt:         time.UnixMilli(occurredAt),
+			RemoteMessageID:      remoteMessageID,
+			TargetAuthor:         targetAuthor,
+			TargetTimestampMS:    targetTimestampMS,
+			Kind:                 "edit",
+			Body:                 edit.DataMessage.DisplayBody(),
+			ReplyToRemoteID:      replyToRemoteID,
+			ReplyToAuthor:        replyToAuthor,
+			ReplyToTimestampMS:   replyToTS,
+			OccurredAt:           time.UnixMilli(occurredAt),
 		},
 	}, nil
 }

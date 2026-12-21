@@ -1737,4 +1737,109 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 			t.Fatalf("shared-ts independent chain %d suppressed: got %d, want %d", i, gotIso[4+2*i+1], 3+i)
 		}
 	}
+
+	// 7. Round 77 P2-11 (Case A): 4 originals sharing phone P with A,B,C
+	// converging at 300, P editing 300->400, D editing 130->400 followed by
+	// 71 consecutive D-only edits. All 71 D-only edits must stay uniquely owned
+	// by D (index 3) with linear work.
+	chainKeys := [][]string{
+		{"aci:a", "src:p"},
+		{"aci:b", "src:p"},
+		{"aci:c", "src:p"},
+		{"aci:d", "src:p"},
+	}
+	chainSeeds := make(map[signalEditGraphNodeKey][]int)
+	chainOv := make(map[signalEditGraphNodeKey]bool)
+	for o, ts := range []int64{100, 110, 120, 130} {
+		appendSignalEditBackfillOriginal(chainSeeds, chainOv, "acc", "conv", MessageDirectionIncoming, ts, chainKeys[o], o)
+	}
+	chainEdges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:b", targetTS: 110, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: 300, editTS: 400},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:d", targetTS: 130, editTS: 400},
+	}
+	for step := 0; step < 71; step++ {
+		chainEdges = append(chainEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "aci:d", targetTS: int64(400 + step), editTS: int64(401 + step),
+		})
+	}
+	gotChain, chainWork := resolveSignalEditBackfillGraph(chainKeys, chainSeeds, chainOv, chainEdges)
+	if chainWork > 8*len(chainEdges) {
+		t.Fatalf("71-edit shared-phone chain work = %d, want <= %d (8*E)", chainWork, 8*len(chainEdges))
+	}
+	for step := 0; step < 71; step++ {
+		if gotChain[5+step] != 3 {
+			t.Fatalf("71-edit chain step %d owner = %d, want 3", step, gotChain[5+step])
+		}
+	}
+
+	// 8. Round 77 P2-11 (Case B): Scaled K=200 independent ACI chains sharing
+	// historical phone P reaching overflowed ts=400. ZERO final edits may be
+	// suppressed and total work must stay strictly linear.
+	spKeys := [][]string{
+		{"aci:a", "src:p"},
+		{"aci:b", "src:p"},
+		{"aci:c", "src:p"},
+	}
+	spSeeds := make(map[signalEditGraphNodeKey][]int)
+	spOv := make(map[signalEditGraphNodeKey]bool)
+	for o, ts := range []int64{100, 110, 120} {
+		appendSignalEditBackfillOriginal(spSeeds, spOv, "acc", "conv", MessageDirectionIncoming, ts, spKeys[o], o)
+	}
+	spEdges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:b", targetTS: 110, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: 300, editTS: 400},
+	}
+	for i := 0; i < K; i++ {
+		oIdx := 3 + i
+		di := fmt.Sprintf("aci:d%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{di, "src:p"}
+		spKeys = append(spKeys, aks)
+		appendSignalEditBackfillOriginal(spSeeds, spOv, "acc", "conv", MessageDirectionIncoming, ts, aks, oIdx)
+		spEdges = append(spEdges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: di, targetTS: ts, editTS: 400},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: di, targetTS: 400, editTS: int64(5000 + i)},
+		)
+	}
+	gotSP, spWork := resolveSignalEditBackfillGraph(spKeys, spSeeds, spOv, spEdges)
+	if spWork > 8*len(spEdges) {
+		t.Fatalf("scaled shared-phone work = %d, want <= %d (8*E)", spWork, 8*len(spEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotSP[4+2*i+1] != 3+i {
+			t.Fatalf("scaled shared-phone chain %d suppressed: got %d, want %d", i, gotSP[4+2*i+1], 3+i)
+		}
+	}
+
+	// 9. Round 77 P2-12: Registering K=400 colliding originals on one (key, ts)
+	// via appendSignalEditBackfillOriginal must do O(K) work, not K(K-1)/2.
+	const regK = 400
+	regSeeds := make(map[signalEditGraphNodeKey][]int)
+	regOv := make(map[signalEditGraphNodeKey]bool)
+	totalRegWork := 0
+	for i := 0; i < regK; i++ {
+		_, w := appendSignalEditBackfillOriginal(
+			regSeeds,
+			regOv,
+			"acc",
+			"conv",
+			MessageDirectionIncoming,
+			777,
+			[]string{"src:p", "src:p"},
+			i,
+		)
+		totalRegWork += w
+	}
+	if totalRegWork > 3*regK {
+		t.Fatalf("registration work for %d colliding originals = %d, want <= %d", regK, totalRegWork, 3*regK)
+	}
+	if gotLen := len(regSeeds[mkNode("src:p", 777)]); gotLen != regK {
+		t.Fatalf("registered colliding originals = %d, want %d", gotLen, regK)
+	}
 }

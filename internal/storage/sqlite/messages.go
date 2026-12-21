@@ -920,21 +920,170 @@ func FormatSignalPendingACIReply(authorACI string, targetTS int64) string {
 }
 
 // ResolveSignalPendingACIParent resolves an explicit-ACI reply reference
-// ("signal-pending-aci:<aci>:<ts>") against the full conversation in SQLite,
-// enforcing affirmative non-contradictory ACI provenance and strict uniqueness
-// across both original send timestamps and recorded edit timestamps.
+// ("signal-pending-aci:<aci>:<ts>") against the full conversation in SQLite
+// using separate indexed lookups (messages_conversation_time_idx and
+// signal_message_edits_lookup_idx) and the same four-tier precedence as
+// immediate ingestion resolution:
+//  1. Incoming originals at targetTS owned by authorACI
+//  2. Incoming edits at targetTS owned by authorACI
+//  3. Outgoing originals at targetTS owned by authorACI
+//  4. Outgoing edits at targetTS owned by authorACI
+//
+// Excludes deleted rows, received:/missing-edit: placeholders, and
+// excludeRemoteID (to prevent self-replies), and returns false on ambiguity at
+// any tier without falling through.
 func (r *MessageRepository) ResolveSignalPendingACIParent(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
 	authorACI string,
 	targetTS int64,
+	excludeRemoteID string,
 ) (Message, bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	conversationID = strings.TrimSpace(conversationID)
 	normACI := strings.ToLower(strings.TrimSpace(authorACI))
-	if normACI == "" || strings.HasPrefix(normACI, "+") || targetTS <= 0 {
+	excludeRemoteID = strings.TrimSpace(excludeRemoteID)
+	if r == nil || r.store == nil || r.store.db == nil ||
+		accountID == "" || conversationID == "" ||
+		normACI == "" || strings.HasPrefix(normACI, "+") || targetTS <= 0 {
 		return Message{}, false, nil
 	}
-	rows, err := r.store.db.QueryContext(ctx, `
+
+	var bridgeKey string
+	if err := r.store.db.QueryRowContext(ctx, `
+		SELECT bridge_key
+		FROM accounts
+		WHERE account_id = ?
+	`, accountID).Scan(&bridgeKey); errors.Is(err, sql.ErrNoRows) {
+		return Message{}, false, nil
+	} else if err != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: load account: %w", err)
+	}
+	if !isSignalBridgeKey(bridgeKey) {
+		return Message{}, false, nil
+	}
+
+	var remoteConversationID string
+	if err := r.store.db.QueryRowContext(ctx, `
+		SELECT remote_conversation_id
+		FROM conversations
+		WHERE account_id = ?
+		  AND conversation_id = ?
+	`, accountID, conversationID).Scan(&remoteConversationID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: load conversation: %w", err)
+	}
+	remoteConversationID = strings.TrimSpace(remoteConversationID)
+
+	type pendingCandidate struct {
+		msg         Message
+		senderKind  string
+		senderCanon string
+	}
+	scanPendingRows := func(rows *sql.Rows) ([]pendingCandidate, error) {
+		var out []pendingCandidate
+		seen := make(map[string]bool)
+		for rows.Next() {
+			var (
+				msg             Message
+				senderID        sql.NullString
+				replyTo         sql.NullString
+				legacyStatus    sql.NullString
+				signalAuthorACI sql.NullString
+				signalLastEdit  sql.NullInt64
+				direction       string
+				state           string
+				senderKind      string
+				senderCanon     string
+			)
+			if err := rows.Scan(
+				&msg.MessageID,
+				&msg.ConversationID,
+				&msg.AccountID,
+				&msg.RemoteMessageID,
+				&senderID,
+				&direction,
+				&msg.Body,
+				&replyTo,
+				&legacyStatus,
+				&signalAuthorACI,
+				&signalLastEdit,
+				&state,
+				&msg.OccurredAtMS,
+				&msg.CreatedAtMS,
+				&msg.UpdatedAtMS,
+				&senderKind,
+				&senderCanon,
+			); err != nil {
+				return nil, err
+			}
+			if seen[msg.MessageID] {
+				continue
+			}
+			seen[msg.MessageID] = true
+			if senderID.Valid {
+				v := senderID.String
+				msg.SenderIdentityID = &v
+			}
+			msg.Direction = MessageDirection(direction)
+			if replyTo.Valid {
+				v := replyTo.String
+				msg.ReplyToRemoteID = &v
+			}
+			if legacyStatus.Valid {
+				v := legacyStatus.String
+				msg.LegacySendStatus = &v
+			}
+			if signalAuthorACI.Valid {
+				v := signalAuthorACI.String
+				msg.SignalAuthorACI = &v
+			}
+			if signalLastEdit.Valid {
+				v := signalLastEdit.Int64
+				msg.SignalLastEditAtMS = &v
+			}
+			msg.State = MessageState(state)
+			if excludeRemoteID != "" && msg.RemoteMessageID == excludeRemoteID {
+				continue
+			}
+			out = append(out, pendingCandidate{
+				msg:         msg,
+				senderKind:  strings.TrimSpace(senderKind),
+				senderCanon: strings.TrimSpace(senderCanon),
+			})
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	incomingMatchesACI := func(c pendingCandidate) (bool, error) {
+		if c.msg.SignalAuthorACI != nil && strings.TrimSpace(*c.msg.SignalAuthorACI) != "" {
+			return strings.EqualFold(strings.TrimSpace(*c.msg.SignalAuthorACI), normACI), nil
+		}
+		if strings.EqualFold(c.senderCanon, normACI) {
+			return true, nil
+		}
+		if c.senderCanon != "" && c.senderKind != "e164" {
+			return false, nil
+		}
+		if remoteConversationID != "" && c.msg.OccurredAtMS > 0 {
+			for _, sp := range []string{normACI, strings.ToUpper(normACI)} {
+				if c.msg.RemoteMessageID == v2keys.SignalIncomingSourceID(remoteConversationID, sp, c.msg.OccurredAtMS) {
+					return true, nil
+				}
+			}
+			if c.senderKind == "e164" && c.senderCanon != "" &&
+				c.msg.RemoteMessageID == v2keys.SignalIncomingSourceID(remoteConversationID, c.senderCanon, c.msg.OccurredAtMS) {
+				return r.signalInboxProvesAuthorACI(ctx, accountID, remoteConversationID, c.senderCanon, normACI, c.msg.OccurredAtMS)
+			}
+		}
+		return false, nil
+	}
+
+	// Query 1: indexed original-send-time lookup via messages_conversation_time_idx.
+	origRows, err := r.store.db.QueryContext(ctx, `
 		SELECT
 			m.message_id,
 			m.conversation_id,
@@ -951,109 +1100,231 @@ func (r *MessageRepository) ResolveSignalPendingACIParent(
 			m.occurred_at_ms,
 			m.created_at_ms,
 			m.updated_at_ms,
+			COALESCE(i.kind, ''),
 			COALESCE(i.canonical_value, '')
 		FROM messages AS m
 		LEFT JOIN identities AS i
 			ON i.identity_id = m.sender_identity_id
 			AND i.account_id = m.account_id
-		WHERE m.account_id = ?
-		  AND m.conversation_id = ?
-		  AND m.direction = 'incoming'
+		WHERE m.conversation_id = ?
+		  AND m.occurred_at_ms = ?
+		  AND m.account_id = ?
 		  AND m.state != 'deleted'
-		  AND (
-			m.occurred_at_ms = ?
-			OR EXISTS (
-				SELECT 1
-				FROM signal_message_edits AS e
-				WHERE e.account_id = m.account_id
-				  AND e.conversation_id = m.conversation_id
-				  AND e.message_id = m.message_id
-				  AND e.edit_at_ms = ?
-			)
-		  )
-	`, accountID, conversationID, targetTS, targetTS)
+		  AND m.remote_message_id NOT LIKE 'missing-edit:%'
+		  AND trim(m.remote_message_id) NOT LIKE 'received:%'
+		ORDER BY m.message_id ASC
+	`, conversationID, targetTS, accountID)
 	if err != nil {
-		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: %w", err)
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (originals): %w", err)
 	}
-	defer rows.Close()
+	origCandidates, scanErr := scanPendingRows(origRows)
+	origRows.Close()
+	if scanErr != nil {
+		return Message{}, false, fmt.Errorf("scan signal pending ACI parent (originals): %w", scanErr)
+	}
 
-	var matched []Message
-	for rows.Next() {
-		var (
-			msg             Message
-			senderID        sql.NullString
-			replyTo         sql.NullString
-			legacyStatus    sql.NullString
-			signalAuthorACI sql.NullString
-			signalLastEdit  sql.NullInt64
-			direction       string
-			state           string
-			senderCanon     string
-		)
-		if err := rows.Scan(
-			&msg.MessageID,
-			&msg.ConversationID,
-			&msg.AccountID,
-			&msg.RemoteMessageID,
-			&senderID,
-			&direction,
-			&msg.Body,
-			&replyTo,
-			&legacyStatus,
-			&signalAuthorACI,
-			&signalLastEdit,
-			&state,
-			&msg.OccurredAtMS,
-			&msg.CreatedAtMS,
-			&msg.UpdatedAtMS,
-			&senderCanon,
-		); err != nil {
-			return Message{}, false, fmt.Errorf("scan signal pending ACI parent: %w", err)
+	var incomingOrigs, outgoingOrigs []pendingCandidate
+	for _, c := range origCandidates {
+		switch c.msg.Direction {
+		case MessageDirectionIncoming:
+			incomingOrigs = append(incomingOrigs, c)
+		case MessageDirectionOutgoing:
+			outgoingOrigs = append(outgoingOrigs, c)
 		}
-		if senderID.Valid {
-			v := senderID.String
-			msg.SenderIdentityID = &v
-		}
-		msg.Direction = MessageDirection(direction)
-		if replyTo.Valid {
-			v := replyTo.String
-			msg.ReplyToRemoteID = &v
-		}
-		if legacyStatus.Valid {
-			v := legacyStatus.String
-			msg.LegacySendStatus = &v
-		}
-		if signalAuthorACI.Valid {
-			v := signalAuthorACI.String
-			msg.SignalAuthorACI = &v
-		}
-		if signalLastEdit.Valid {
-			v := signalLastEdit.Int64
-			msg.SignalLastEditAtMS = &v
-		}
-		msg.State = MessageState(state)
+	}
 
-		if msg.SignalAuthorACI != nil && strings.TrimSpace(*msg.SignalAuthorACI) != "" {
-			if !strings.EqualFold(strings.TrimSpace(*msg.SignalAuthorACI), normACI) {
-				continue
-			}
-		} else {
-			if !strings.EqualFold(strings.TrimSpace(senderCanon), normACI) {
-				continue
+	// Tier 1: Incoming originals.
+	var tier1 []Message
+	for _, c := range incomingOrigs {
+		ok, mErr := incomingMatchesACI(c)
+		if mErr != nil {
+			return Message{}, false, mErr
+		}
+		if ok {
+			tier1 = append(tier1, c.msg)
+			if len(tier1) > 1 {
+				return Message{}, false, nil
 			}
 		}
-		matched = append(matched, msg)
-		if len(matched) > 1 {
-			return Message{}, false, nil
+	}
+	if len(tier1) == 1 {
+		return tier1[0], true, nil
+	}
+
+	// Query 2: indexed edit-time lookup via signal_message_edits_lookup_idx.
+	editRows, err := r.store.db.QueryContext(ctx, `
+		SELECT
+			m.message_id,
+			m.conversation_id,
+			m.account_id,
+			m.remote_message_id,
+			m.sender_identity_id,
+			m.direction,
+			m.body,
+			m.reply_to_remote_id,
+			m.legacy_send_status,
+			m.signal_author_aci,
+			m.signal_last_edit_at_ms,
+			m.state,
+			m.occurred_at_ms,
+			m.created_at_ms,
+			m.updated_at_ms,
+			COALESCE(i.kind, ''),
+			COALESCE(i.canonical_value, '')
+		FROM signal_message_edits AS e
+		CROSS JOIN messages AS m
+			ON m.message_id = e.message_id
+		LEFT JOIN identities AS i
+			ON i.identity_id = m.sender_identity_id
+			AND i.account_id = m.account_id
+		WHERE e.account_id = ?
+		  AND e.conversation_id = ?
+		  AND e.edit_at_ms = ?
+		  AND m.state != 'deleted'
+		  AND m.remote_message_id NOT LIKE 'missing-edit:%'
+		  AND trim(m.remote_message_id) NOT LIKE 'received:%'
+		ORDER BY e.message_id ASC
+	`, accountID, conversationID, targetTS)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (edits): %w", err)
+	}
+	editCandidates, scanErr := scanPendingRows(editRows)
+	editRows.Close()
+	if scanErr != nil {
+		return Message{}, false, fmt.Errorf("scan signal pending ACI parent (edits): %w", scanErr)
+	}
+
+	var incomingEdits, outgoingEdits []pendingCandidate
+	for _, c := range editCandidates {
+		switch c.msg.Direction {
+		case MessageDirectionIncoming:
+			incomingEdits = append(incomingEdits, c)
+		case MessageDirectionOutgoing:
+			outgoingEdits = append(outgoingEdits, c)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return Message{}, false, fmt.Errorf("iterate signal pending ACI parents: %w", err)
+
+	// Tier 2: Incoming edits.
+	var tier2 []Message
+	for _, c := range incomingEdits {
+		ok, mErr := incomingMatchesACI(c)
+		if mErr != nil {
+			return Message{}, false, mErr
+		}
+		if ok {
+			tier2 = append(tier2, c.msg)
+			if len(tier2) > 1 {
+				return Message{}, false, nil
+			}
+		}
 	}
-	if len(matched) != 1 {
+	if len(tier2) == 1 {
+		return tier2[0], true, nil
+	}
+
+	if len(outgoingOrigs) == 0 && len(outgoingEdits) == 0 {
 		return Message{}, false, nil
 	}
-	return matched[0], true, nil
+
+	verifiedAlias, aliasErr := r.store.VerifiedSignalCrossKindAlias(accountID, normACI)
+	if aliasErr != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: load alias: %w", aliasErr)
+	}
+	selfIdents, selfErr := r.store.ListSelfIdentities(accountID)
+	if selfErr != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: list self identities: %w", selfErr)
+	}
+	allowSenderless := false
+	for _, ident := range selfIdents {
+		if strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), normACI) ||
+			(verifiedAlias != "" && strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), verifiedAlias)) {
+			allowSenderless = true
+			break
+		}
+	}
+	outgoingOwnedByACI := func(c pendingCandidate) bool {
+		if c.msg.SenderIdentityID != nil && strings.TrimSpace(*c.msg.SenderIdentityID) != "" {
+			if strings.EqualFold(c.senderCanon, normACI) {
+				return true
+			}
+			if verifiedAlias != "" && strings.EqualFold(c.senderCanon, verifiedAlias) {
+				return true
+			}
+			return false
+		}
+		return allowSenderless
+	}
+
+	// Tier 3: Outgoing originals (authoritative composite/numeric before local alias).
+	if len(outgoingOrigs) > 0 {
+		tsStr := strconv.FormatInt(targetTS, 10)
+		compositeRemotes := make(map[string]bool)
+		if remoteConversationID != "" {
+			authorSeeds := []string{normACI}
+			if verifiedAlias != "" {
+				authorSeeds = append(authorSeeds, verifiedAlias)
+			}
+			for _, seed := range authorSeeds {
+				for _, sp := range []string{seed, strings.ToLower(seed), strings.ToUpper(seed)} {
+					compositeRemotes[tsStr+":"+v2keys.SignalIncomingSourceID(remoteConversationID, sp, targetTS)] = true
+				}
+			}
+		}
+		localAlias := ""
+		if remoteConversationID != "" {
+			localAlias = v2keys.SignalLocalAlias(remoteConversationID, targetTS)
+		}
+		var (
+			matchedAuth      []Message
+			displacedNumeric bool
+			aliasCandidate   *pendingCandidate
+		)
+		for i := range outgoingOrigs {
+			c := outgoingOrigs[i]
+			switch {
+			case compositeRemotes[c.msg.RemoteMessageID]:
+				if outgoingOwnedByACI(c) {
+					matchedAuth = append(matchedAuth, c.msg)
+				}
+			case c.msg.RemoteMessageID == tsStr:
+				if outgoingOwnedByACI(c) {
+					matchedAuth = append(matchedAuth, c.msg)
+				} else {
+					displacedNumeric = true
+				}
+			case localAlias != "" && c.msg.RemoteMessageID == localAlias:
+				candCopy := c
+				aliasCandidate = &candCopy
+			}
+		}
+		if len(matchedAuth) > 1 {
+			return Message{}, false, nil
+		}
+		if len(matchedAuth) == 1 {
+			return matchedAuth[0], true, nil
+		}
+		if aliasCandidate != nil {
+			hasSender := aliasCandidate.msg.SenderIdentityID != nil && strings.TrimSpace(*aliasCandidate.msg.SenderIdentityID) != ""
+			if (hasSender || (!displacedNumeric && allowSenderless)) && outgoingOwnedByACI(*aliasCandidate) {
+				return aliasCandidate.msg, true, nil
+			}
+		}
+	}
+
+	// Tier 4: Outgoing edits.
+	var tier4 []Message
+	for _, c := range outgoingEdits {
+		if outgoingOwnedByACI(c) {
+			tier4 = append(tier4, c.msg)
+			if len(tier4) > 1 {
+				return Message{}, false, nil
+			}
+		}
+	}
+	if len(tier4) == 1 {
+		return tier4[0], true, nil
+	}
+	return Message{}, false, nil
 }
 
 // VerifiedSignalCrossKindAlias returns the unique unambiguous bidirectional 1:1
@@ -1969,6 +2240,11 @@ func (r *MessageRepository) upsertMessage(
 		}
 	}
 
+	replyToRemote := message.ReplyToRemoteID
+	if replyToRemote != nil && strings.TrimSpace(*replyToRemote) == strings.TrimSpace(message.RemoteMessageID) {
+		replyToRemote = nil
+	}
+
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
@@ -2029,7 +2305,7 @@ func (r *MessageRepository) upsertMessage(
 		message.SenderIdentityID,
 		message.Direction,
 		message.Body,
-		message.ReplyToRemoteID,
+		replyToRemote,
 		nullableTrimmedString(message.LegacySendStatus),
 		nullableLowerTrimmedString(message.SignalAuthorACI),
 		nullablePositiveInt64(message.SignalLastEditAtMS),

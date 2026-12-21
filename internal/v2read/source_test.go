@@ -830,4 +830,43 @@ func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
 	if len(window) != 1 || window[0].ReplyToID != parent.MessageID {
 		t.Fatalf("narrow-window ReplyToID = %+v, want %q", window, parent.MessageID)
 	}
+
+	// Round 77 P2-4: A message whose raw remote ID equals a Signal pending-ACI
+	// token must NOT poison the validated pending-reference cache, and non-Signal
+	// accounts must treat that string as an ordinary remote ID.
+	const aciA = "11111111-1111-4111-8111-111111111111"
+	const aciB = "22222222-2222-4222-8222-222222222222"
+	aciBVal := aciB
+	pendingToken := sqlite.FormatSignalPendingACIReply(aciA, 777)
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "msg-spoof-literal-token",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: pendingToken,
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "contradictory author B under literal token",
+		SignalAuthorACI: &aciBVal,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    777,
+	})
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "msg-pending-aci-reply",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-pending-reply",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "replying to pending ACI A",
+		ReplyToRemoteID: &pendingToken,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    778,
+	})
+	rowsAfterToken, err := source.GetMessagesByConversation("conv-signal-dm", 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(pending token collision): %v", err)
+	}
+	for _, r := range rowsAfterToken {
+		if r.MessageID == "msg-pending-aci-reply" && r.ReplyToID != "" {
+			t.Fatalf("pending-ACI reply bypassed validation via raw remote-ID cache: ReplyToID = %q, want \"\"", r.ReplyToID)
+		}
+	}
 }

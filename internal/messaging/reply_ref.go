@@ -99,9 +99,13 @@ func (s *MessageService) replyRefForLease(
 		return nil, "", nil
 	}
 	remoteID := *message.ReplyToRemoteID
-	target, found, err := s.replyTarget(ctx, item, remoteID)
+	target, found, err := s.replyTarget(ctx, item, remoteID, message.RemoteMessageID)
 	if err != nil {
 		return nil, "load_reply_target", err
+	}
+	if found && (target.MessageID == message.MessageID ||
+		(strings.TrimSpace(message.RemoteMessageID) != "" && target.RemoteMessageID == message.RemoteMessageID)) {
+		found = false
 	}
 	if !found {
 		return &bridge.MessageRef{RemoteID: remoteID}, "", nil
@@ -177,13 +181,42 @@ func (s *MessageService) replyRefForLease(
 // replyTarget finds the message a reply's stored remote ID names in the
 // outbox item's conversation: the message held under that remote ID, else the
 // local message of the outbox row whose transport request ID it is.
+func (s *MessageService) isSignalAccount(accountID string) (bool, error) {
+	if s == nil || s.store == nil || strings.TrimSpace(accountID) == "" {
+		return false, nil
+	}
+	account, err := s.store.GetAccount(accountID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	k := strings.ToLower(strings.TrimSpace(account.BridgeKey))
+	return k == "signal_cli" || k == "signal", nil
+}
+
 func (s *MessageService) replyTarget(
 	ctx context.Context,
 	item sqlite.OutboxItem,
 	remoteID string,
+	excludeRemoteID string,
 ) (sqlite.Message, bool, error) {
 	if pendingACI, pendingTS, ok := sqlite.ParseSignalPendingACIReply(remoteID); ok {
-		return s.messages.ResolveSignalPendingACIParent(ctx, item.AccountID, item.ConversationID, pendingACI, pendingTS)
+		isSignal, sigErr := s.isSignalAccount(item.AccountID)
+		if sigErr != nil {
+			return sqlite.Message{}, false, sigErr
+		}
+		if isSignal {
+			return s.messages.ResolveSignalPendingACIParent(
+				ctx,
+				item.AccountID,
+				item.ConversationID,
+				pendingACI,
+				pendingTS,
+				excludeRemoteID,
+			)
+		}
 	}
 	target, err := s.messages.GetMessageByRemote(ctx, item.AccountID, item.ConversationID, remoteID)
 	if err == nil {

@@ -118,6 +118,7 @@ func mergeDuplicateRows(
 		survivorState      MessageState
 		survivorEditAtMS   sql.NullInt64
 		survivorBody       string
+		survivorReplyTo    sql.NullString
 		duplicateDirection MessageDirection
 		duplicateRemoteID  string
 		duplicateSender    sql.NullString
@@ -125,24 +126,73 @@ func mergeDuplicateRows(
 		duplicateState     MessageState
 		duplicateEditAtMS  sql.NullInt64
 		duplicateBody      string
+		duplicateReplyTo   sql.NullString
 	)
-	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorRemoteID, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS, &survivorBody); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body, reply_to_remote_id FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorRemoteID, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS, &survivorBody, &survivorReplyTo); err != nil {
 		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS, &duplicateBody); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body, reply_to_remote_id FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS, &duplicateBody, &duplicateReplyTo); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
 	}
 	allowConflictingAttachmentReplace := true
+	duplicateStrictlyOlderEdit := false
 	if survivorState == MessageStateEdited {
 		if duplicateState == MessageStateActive {
 			allowConflictingAttachmentReplace = false
 		} else if duplicateState == MessageStateEdited {
 			if !survivorEditAtMS.Valid || !duplicateEditAtMS.Valid || duplicateEditAtMS.Int64 <= survivorEditAtMS.Int64 {
 				allowConflictingAttachmentReplace = false
+				if survivorEditAtMS.Valid && duplicateEditAtMS.Valid && duplicateEditAtMS.Int64 < survivorEditAtMS.Int64 {
+					duplicateStrictlyOlderEdit = true
+				}
 			}
 		}
 	}
-	allowMoveUnoccupiedAttachments := allowConflictingAttachmentReplace || survivorBody == duplicateBody
+	allowMoveUnoccupiedAttachments := allowConflictingAttachmentReplace
+	if !allowConflictingAttachmentReplace && !duplicateStrictlyOlderEdit && survivorBody == duplicateBody {
+		// Align with the projection guard: at equal/unorderable watermarks,
+		// admit duplicate attachments only when the survivor currently holds
+		// no attachments, preventing mixed attachment sets across versions.
+		var survivorAttCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_attachments WHERE message_id = ?`, survivorID).Scan(&survivorAttCount); err != nil {
+			return fmt.Errorf("check survivor attachment count %q: %w", survivorID, err)
+		}
+		allowMoveUnoccupiedAttachments = survivorAttCount == 0
+	}
+	transferReplyTo := ""
+	if survivorConversationID == duplicateConversationID &&
+		(!survivorReplyTo.Valid || strings.TrimSpace(survivorReplyTo.String) == "") &&
+		duplicateReplyTo.Valid {
+		candReply := strings.TrimSpace(duplicateReplyTo.String)
+		if candReply != "" &&
+			candReply != strings.TrimSpace(survivorRemoteID) &&
+			candReply != strings.TrimSpace(duplicateRemoteID) {
+			validCand := true
+			if strings.HasPrefix(candReply, "signal-pending-aci:") {
+				if _, _, ok := ParseSignalPendingACIReply(candReply); !ok {
+					validCand = false
+				}
+			}
+			if validCand {
+				var targetMsgID string
+				qErr := tx.QueryRowContext(ctx, `
+					SELECT message_id
+					FROM messages
+					WHERE account_id = ?
+					  AND conversation_id = ?
+					  AND remote_message_id = ?
+				`, survivorAccountID, survivorConversationID, candReply).Scan(&targetMsgID)
+				if qErr == nil && (targetMsgID == survivorID || targetMsgID == duplicateID) {
+					validCand = false
+				} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+					return fmt.Errorf("validate duplicate reply target %q: %w", candReply, qErr)
+				}
+			}
+			if validCand {
+				transferReplyTo = candReply
+			}
+		}
+	}
 	compatible, err := messageAuthorsCompatibleForMergeTx(
 		ctx,
 		tx,
@@ -210,6 +260,7 @@ func mergeDuplicateRows(
 		sql.Named("duplicate_id", duplicateID),
 		sql.Named("survivor_id", survivorID),
 		sql.Named("now_ms", nowMS),
+		sql.Named("transfer_reply_to", transferReplyTo),
 	}
 	steps := []struct {
 		name  string
@@ -307,6 +358,13 @@ func mergeDuplicateRows(
 					sender_identity_id = COALESCE(sender_identity_id, (
 						SELECT d.sender_identity_id FROM messages AS d WHERE d.message_id = :duplicate_id
 					)),
+					reply_to_remote_id = CASE
+						WHEN (reply_to_remote_id IS NULL OR trim(reply_to_remote_id) = '')
+							AND :transfer_reply_to != ''
+							AND :transfer_reply_to != remote_message_id
+						THEN :transfer_reply_to
+						ELSE reply_to_remote_id
+					END,
 					signal_author_aci = COALESCE(signal_author_aci, (
 						SELECT d.signal_author_aci FROM messages AS d WHERE d.message_id = :duplicate_id
 					)),

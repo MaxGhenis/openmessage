@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestMarkInboxProcessedIsIdempotentAndRetainsPayload(t *testing.T) {
@@ -549,5 +551,387 @@ func TestProjectAndImportPreserveEditedState(t *testing.T) {
 	}
 	if afterNewer.State != MessageStateEdited || afterNewer.Body != "newer edited text" {
 		t.Fatalf("after newer edit = %+v, want state=%q body=\"newer edited text\"", afterNewer, MessageStateEdited)
+	}
+}
+
+func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
+	ctx := context.Background()
+	clock := newMessageTestClock(messageTestTimeMS)
+	store, repo := openMessageTestRepository(t, clock.Now)
+	seedMessageAccount(t, store, "sig-acct", "signal_cli")
+	if err := store.UpsertConversation(Conversation{
+		ConversationID:       "conv-sig",
+		AccountID:            "sig-acct",
+		RemoteConversationID: "signal-group:r77",
+		Kind:                 ConversationKindGroup,
+		Title:                "R77",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	const aciA = "11111111-1111-4111-8111-111111111111"
+	const aciSelf = "22222222-2222-4222-8222-222222222222"
+	if err := store.UpsertIdentity(Identity{
+		IdentityID:     "ident-a",
+		AccountID:      "sig-acct",
+		Kind:           IdentityKind("signal_aci"),
+		CanonicalValue: aciA,
+		DisplayName:    "Alice",
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Alice): %v", err)
+	}
+	if err := store.UpsertIdentity(Identity{
+		IdentityID:     "ident-self",
+		AccountID:      "sig-acct",
+		Kind:           IdentityKind("signal_aci"),
+		CanonicalValue: aciSelf,
+		DisplayName:    "Me",
+		IsSelf:         true,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Self): %v", err)
+	}
+
+	// P2-2: Placeholders (received: and missing-edit:) with matching canonical
+	// ACI and NULL signal_author_aci must be excluded from pending resolution.
+	identA := "ident-a"
+	for _, ph := range []struct {
+		id  string
+		rid string
+	}{
+		{"msg-ph-received", "received:r77-1"},
+		{"msg-ph-missing", "missing-edit:r77-1"},
+	} {
+		if err := repo.ImportMessage(ctx, MessageProjection{
+			Message: Message{
+				MessageID:        ph.id,
+				ConversationID:   "conv-sig",
+				AccountID:        "sig-acct",
+				RemoteMessageID:  ph.rid,
+				SenderIdentityID: &identA,
+				Direction:        MessageDirectionIncoming,
+				Body:             "placeholder",
+				State:            MessageStateActive,
+				OccurredAtMS:     1_700_000_010_000,
+			},
+		}); err != nil {
+			t.Fatalf("ImportMessage(%s): %v", ph.id, err)
+		}
+	}
+	if _, found, err := repo.ResolveSignalPendingACIParent(ctx, "sig-acct", "conv-sig", aciA, 1_700_000_010_000, ""); err != nil || found {
+		t.Fatalf("ResolveSignalPendingACIParent(placeholders only) = (found=%v, err=%v), want false", found, err)
+	}
+
+	// P2-3 + P2-1: Incoming original takes precedence over another message's
+	// edit at the same timestamp, and excludeRemoteID rejects self-references.
+	aciAVal := aciA
+	const sharedTS = int64(1_700_000_020_000)
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-a-orig",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  "remote-a-orig",
+			SenderIdentityID: &identA,
+			Direction:        MessageDirectionIncoming,
+			Body:             "original at T",
+			SignalAuthorACI:  &aciAVal,
+			State:            MessageStateActive,
+			OccurredAtMS:     sharedTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-a-orig): %v", err)
+	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-a-edited-at-t",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  "remote-a-edited",
+			SenderIdentityID: &identA,
+			Direction:        MessageDirectionIncoming,
+			Body:             "edited at T",
+			SignalAuthorACI:  &aciAVal,
+			State:            MessageStateEdited,
+			OccurredAtMS:     sharedTS - 5000,
+		},
+		SignalEditTimesMS: []int64{sharedTS},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-a-edited-at-t): %v", err)
+	}
+	parent, found, err := repo.ResolveSignalPendingACIParent(ctx, "sig-acct", "conv-sig", aciA, sharedTS, "")
+	if err != nil || !found || parent.MessageID != "msg-a-orig" {
+		t.Fatalf("ResolveSignalPendingACIParent(orig vs edit tie) = (%+v, found=%v, err=%v), want msg-a-orig", parent, found, err)
+	}
+	// Excluding msg-a-orig's remote ID prevents self-reference and resolves to
+	// the next eligible tier (or not found when none exists).
+	if gotSelf, okSelf, err := repo.ResolveSignalPendingACIParent(ctx, "sig-acct", "conv-sig", aciA, sharedTS, "remote-a-orig"); err != nil || (okSelf && gotSelf.RemoteMessageID == "remote-a-orig") {
+		t.Fatalf("ResolveSignalPendingACIParent(exclude self) returned self: (%+v, %v, %v)", gotSelf, okSelf, err)
+	}
+
+	// P2-3 (outgoing): Late historical outgoing parent owned by aciSelf resolves
+	// through ResolveSignalPendingACIParent.
+	identSelf := "ident-self"
+	const outTS = int64(1_700_000_030_000)
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-out-self",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  "1700000030000",
+			SenderIdentityID: &identSelf,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "my late outgoing parent",
+			State:            MessageStateActive,
+			OccurredAtMS:     outTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-out-self): %v", err)
+	}
+	outParent, outFound, err := repo.ResolveSignalPendingACIParent(ctx, "sig-acct", "conv-sig", aciSelf, outTS, "")
+	if err != nil || !outFound || outParent.MessageID != "msg-out-self" {
+		t.Fatalf("ResolveSignalPendingACIParent(late outgoing self) = (%+v, found=%v, err=%v), want msg-out-self", outParent, outFound, err)
+	}
+
+	// P2-5: Verify EXPLAIN QUERY PLAN uses messages_conversation_time_idx after ANALYZE.
+	if _, err := store.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatalf("ANALYZE: %v", err)
+	}
+	var planDetail string
+	rows, err := store.db.QueryContext(ctx, `
+		EXPLAIN QUERY PLAN
+		SELECT m.message_id
+		FROM messages AS m
+		LEFT JOIN identities AS i ON i.identity_id = m.sender_identity_id AND i.account_id = m.account_id
+		WHERE m.conversation_id = ? AND m.occurred_at_ms = ? AND m.account_id = ?
+		  AND m.state != 'deleted'
+		  AND m.remote_message_id NOT LIKE 'missing-edit:%'
+		  AND trim(m.remote_message_id) NOT LIKE 'received:%'
+		ORDER BY m.message_id ASC
+	`, "conv-sig", outTS, "sig-acct")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	for rows.Next() {
+		var id, parentID, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parentID, &notUsed, &detail); err != nil {
+			rows.Close()
+			t.Fatalf("scan plan: %v", err)
+		}
+		planDetail += detail + "\n"
+	}
+	rows.Close()
+	if !strings.Contains(planDetail, "messages_conversation_time_idx") || strings.Contains(planDetail, "SCAN m") {
+		t.Fatalf("pending-parent query plan = %q, want messages_conversation_time_idx without SCAN m", planDetail)
+	}
+
+	// P2-6 + P2-1: Equal-watermark reply-only edit enrichment returns updated=true
+	// and rejects self-references.
+	inbox1 := messageTestInbox("inbox-r77-eq1", "sig-acct", "frame-r77-eq1", []byte("e1"))
+	if _, err := repo.AppendInbox(ctx, inbox1); err != nil {
+		t.Fatalf("AppendInbox(eq1): %v", err)
+	}
+	updated, err := repo.ApplySignalEditMutationWithReply(
+		ctx, "sig-acct", "conv-sig", "remote-a-orig",
+		MessageDirectionIncoming, "msg-a-orig", identA, true, aciA,
+		"edited v1", "", inbox1.InboxID, sharedTS+1000,
+	)
+	if err != nil || !updated {
+		t.Fatalf("ApplySignalEditMutationWithReply(v1) = (%v, %v), want (true, nil)", updated, err)
+	}
+	inbox2 := messageTestInbox("inbox-r77-eq2", "sig-acct", "frame-r77-eq2", []byte("e2"))
+	if _, err := repo.AppendInbox(ctx, inbox2); err != nil {
+		t.Fatalf("AppendInbox(eq2): %v", err)
+	}
+	// Self-reply must be ignored (updated=false).
+	updatedSelf, err := repo.ApplySignalEditMutationWithReply(
+		ctx, "sig-acct", "conv-sig", "remote-a-orig",
+		MessageDirectionIncoming, "msg-a-orig", identA, true, aciA,
+		"edited v1", "remote-a-orig", inbox2.InboxID, sharedTS+1000,
+	)
+	if err != nil || updatedSelf {
+		t.Fatalf("ApplySignalEditMutationWithReply(self reply) = (%v, %v), want (false, nil)", updatedSelf, err)
+	}
+	inbox3 := messageTestInbox("inbox-r77-eq3", "sig-acct", "frame-r77-eq3", []byte("e3"))
+	if _, err := repo.AppendInbox(ctx, inbox3); err != nil {
+		t.Fatalf("AppendInbox(eq3): %v", err)
+	}
+	updatedEnrich, err := repo.ApplySignalEditMutationWithReply(
+		ctx, "sig-acct", "conv-sig", "remote-a-orig",
+		MessageDirectionIncoming, "msg-a-orig", identA, true, aciA,
+		"conflicting text ignored", "1700000030000", inbox3.InboxID, sharedTS+1000,
+	)
+	if err != nil || !updatedEnrich {
+		t.Fatalf("ApplySignalEditMutationWithReply(equal-ts reply enrich) = (%v, %v), want (true, nil)", updatedEnrich, err)
+	}
+	enriched, err := repo.GetMessage(ctx, "msg-a-orig")
+	if err != nil {
+		t.Fatalf("GetMessage(msg-a-orig): %v", err)
+	}
+	if enriched.Body != "edited v1" || enriched.ReplyToRemoteID == nil || *enriched.ReplyToRemoteID != "1700000030000" {
+		t.Fatalf("after equal-ts enrich = %+v, want body='edited v1' reply='1700000030000'", enriched)
+	}
+
+	// P2-8: Equal-watermark duplicate merge must NOT mix incompatible attachment
+	// sets even when captions match.
+	eqWM := int64(1_700_000_040_500)
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:          "msg-att-surv",
+			ConversationID:     "conv-sig",
+			AccountID:          "sig-acct",
+			RemoteMessageID:    "att-surv-remote",
+			SenderIdentityID:   &identSelf,
+			Direction:          MessageDirectionOutgoing,
+			Body:               "same caption",
+			State:              MessageStateEdited,
+			SignalLastEditAtMS: &eqWM,
+			OccurredAtMS:       1_700_000_040_000,
+		},
+		Attachments: []MessageAttachment{{
+			Ordinal:  0,
+			RemoteID: "old-att",
+			Filename: "old.jpg",
+			MIME:     "image/jpeg",
+			State:    "pending",
+		}},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-att-surv): %v", err)
+	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:          "msg-att-dup",
+			ConversationID:     "conv-sig",
+			AccountID:          "sig-acct",
+			RemoteMessageID:    "att-dup-remote",
+			SenderIdentityID:   &identSelf,
+			Direction:          MessageDirectionOutgoing,
+			Body:               "same caption",
+			State:              MessageStateEdited,
+			SignalLastEditAtMS: &eqWM,
+			OccurredAtMS:       1_700_000_040_000,
+		},
+		Attachments: []MessageAttachment{
+			{Ordinal: 0, RemoteID: "new-att", Filename: "new.jpg", MIME: "image/jpeg", State: "pending"},
+			{Ordinal: 1, RemoteID: "extra-att", Filename: "extra.jpg", MIME: "image/jpeg", State: "pending"},
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-att-dup): %v", err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(P2-8): %v", err)
+	}
+	if err := mergeDuplicateMessage(ctx, tx, "msg-att-dup", "msg-att-surv", clock.Now().UnixMilli()); err != nil {
+		tx.Rollback()
+		t.Fatalf("mergeDuplicateMessage(P2-8): %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(P2-8): %v", err)
+	}
+	var survAttCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_attachments WHERE message_id = 'msg-att-surv'`).Scan(&survAttCount); err != nil || survAttCount != 1 {
+		t.Fatalf("survivor attachment count after equal-watermark merge = (%d, %v), want 1 (no extra ordinal mixed in)", survAttCount, err)
+	}
+
+	// P2-9 + P2-10: Confirmation with BOTH a compatible numeric echo (901) AND
+	// a compatible verified composite echo (901:<hash>) carrying a validated
+	// reply must reconcile both into the single confirmed local row, transfer
+	// the echo's reply link, and leave ZERO duplicate remote representations.
+	outboxRepo, err := NewOutboxRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	const confirmTS = int64(1_700_000_050_000)
+	const confirmRealID = "1700000050000"
+	compRemoteID := confirmRealID + ":" + v2keys.SignalIncomingSourceID("signal-group:r77", aciSelf, confirmTS)
+	reply120 := "1700000030000"
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-num-echo",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  confirmRealID,
+			SenderIdentityID: &identSelf,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "echo body",
+			State:            MessageStateActive,
+			OccurredAtMS:     confirmTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(numeric echo): %v", err)
+	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-comp-echo",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  compRemoteID,
+			SenderIdentityID: &identSelf,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "echo body",
+			ReplyToRemoteID:  &reply120,
+			State:            MessageStateActive,
+			OccurredAtMS:     confirmTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(composite echo): %v", err)
+	}
+	if _, _, err := outboxRepo.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-r77-confirm",
+		AccountID:          "sig-acct",
+		ConversationID:     "conv-sig",
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-r77-confirm",
+		PayloadHash:        "hash-r77-confirm",
+		Operation:          "send_text",
+		LocalMessageID:     "msg-local-confirm",
+		TransportRequestID: "req-r77-confirm",
+	}, Message{
+		MessageID:        "msg-local-confirm",
+		ConversationID:   "conv-sig",
+		AccountID:        "sig-acct",
+		RemoteMessageID:  "req-r77-confirm",
+		SenderIdentityID: &identSelf,
+		Direction:        MessageDirectionOutgoing,
+		Body:             "echo body",
+		State:            MessageStateActive,
+		OccurredAtMS:     confirmTS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(): %v", err)
+	}
+	leases, err := outboxRepo.LeaseDue(ctx, LeaseRequest{
+		Owner:    "test",
+		Now:      clock.Now(),
+		Duration: time.Minute,
+		Limit:    1,
+	})
+	if err != nil || len(leases) != 1 || leases[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue() = (%+v, %v), want 1 leased item", leases, err)
+	}
+	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{
+		OutboxID:   "ob-r77-confirm",
+		LeaseToken: *leases[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(): %v", err)
+	}
+	if err := outboxRepo.Confirm(ctx, Confirmation{
+		OutboxID:       "ob-r77-confirm",
+		LeaseToken:     *leases[0].LeaseToken,
+		ResultRemoteID: confirmRealID,
+	}); err != nil {
+		t.Fatalf("Confirm(numeric+composite): %v", err)
+	}
+	confirmed, err := repo.GetMessage(ctx, "msg-local-confirm")
+	if err != nil {
+		t.Fatalf("GetMessage(msg-local-confirm): %v", err)
+	}
+	if confirmed.RemoteMessageID != confirmRealID {
+		t.Fatalf("confirmed RemoteMessageID = %q, want %q", confirmed.RemoteMessageID, confirmRealID)
+	}
+	if confirmed.ReplyToRemoteID == nil || *confirmed.ReplyToRemoteID != reply120 {
+		t.Fatalf("confirmed ReplyToRemoteID = %v, want %q", confirmed.ReplyToRemoteID, reply120)
+	}
+	if _, err := repo.GetMessageByRemote(ctx, "sig-acct", "conv-sig", compRemoteID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("composite duplicate %q still exists after confirmation: err=%v", compRemoteID, err)
 	}
 }

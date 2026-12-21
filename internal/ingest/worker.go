@@ -2488,6 +2488,10 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 ) (string, error) {
 	reply = strings.TrimSpace(reply)
 	replyAuthor := strings.TrimSpace(rawReplyAuthor)
+	selfRemoteMessageID = strings.TrimSpace(selfRemoteMessageID)
+	if reply != "" && selfRemoteMessageID != "" && reply == selfRemoteMessageID {
+		return "", nil
+	}
 	if reply == "" || replyTimestampMS <= 0 || replyAuthor == "" {
 		return reply, nil
 	}
@@ -2665,11 +2669,14 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 			// ownership and uniqueness regardless of remote-ID representation.
 			return sqlite.FormatSignalPendingACIReply(explicitQuoteACI, replyTimestampMS), nil
 		}
+		if selfRemoteMessageID != "" && resolvedReply == selfRemoteMessageID {
+			return "", nil
+		}
 		return resolvedReply, nil
 	}
 
 	if w.messages != nil {
-		if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
+		if existing, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
 			ambiguous := false
 			if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
 				ctx,
@@ -2726,7 +2733,12 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 			}
 		} else if getErr != nil {
 			return "", getErr
+		} else if selfRemoteMessageID != "" && existing.RemoteMessageID == selfRemoteMessageID {
+			resolvedReply = ""
 		}
+	}
+	if selfRemoteMessageID != "" && resolvedReply == selfRemoteMessageID {
+		return "", nil
 	}
 	return resolvedReply, nil
 }

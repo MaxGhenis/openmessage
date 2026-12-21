@@ -197,6 +197,12 @@ type messageRepository interface {
 		ctx context.Context,
 		accountID, conversationID, remoteMessageID string,
 	) (sqlite.Message, error)
+	ResolveSignalPendingACIParent(
+		ctx context.Context,
+		accountID, conversationID, authorACI string,
+		targetTS int64,
+		excludeRemoteID string,
+	) (sqlite.Message, bool, error)
 	FirstAttachmentMIME(ctx context.Context, messageID string) (string, bool, error)
 }
 
