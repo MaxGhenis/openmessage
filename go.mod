@@ -1,6 +1,6 @@
 module github.com/maxghenis/openmessage
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/google/uuid v1.6.0
@@ -10,8 +10,8 @@ require (
 	go.mau.fi/mautrix-gmessages v0.2611.0
 	go.mau.fi/util v0.11.1
 	go.mau.fi/whatsmeow v0.0.0-20261116172437-19d61352436f
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.62.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
@@ -24,7 +24,7 @@ require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/beeper/argo-go v1.1.2 // indirect
-	github.com/buger/jsonparser v1.1.1 // indirect
+	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/elliotchance/orderedmap/v3 v3.1.0 // indirect
