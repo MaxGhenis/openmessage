@@ -169,7 +169,21 @@ echo "==> Creating DMG..."
 # (and vice versa) — uploading a stale DMG is the exact mistake this whole
 # bundle-identity scheme exists to prevent.
 rm -f "$BUILD_DIR/$APP_NAME.dmg" "$BUILD_DIR/$APP_NAME-dev.dmg"
-hdiutil create -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1 | tail -1
+app_kb=$(du -A -s -k "$APP_BUNDLE" | cut -f1)
+echo "PROBE before: disk use $(du -s -k "$APP_BUNDLE" | cut -f1) KB, file sizes $app_kb KB"
+old_way() {
+    if hdiutil create -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$BUILD_DIR/probe-old.dmg" >"$BUILD_DIR/probe-old.txt" 2>&1; then
+        echo "PROBE old $1 ok"
+    else
+        echo "PROBE old $1 failed: $(tail -1 "$BUILD_DIR/probe-old.txt")"
+    fi
+    rm -f "$BUILD_DIR/probe-old.dmg" "$BUILD_DIR/probe-old.txt"
+}
+if [ "${PROBE_OLD_FIRST:-0}" = 1 ]; then old_way first; fi
+hdiutil create -size "$((app_kb + 65536))k" -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1
+echo "PROBE new ok, dmg $(du -A -k "$DMG_PATH" | cut -f1) KB"
+if [ "${PROBE_OLD_FIRST:-0}" != 1 ]; then old_way second; fi
+echo "PROBE after: disk use $(du -s -k "$APP_BUNDLE" | cut -f1) KB, file sizes $(du -A -s -k "$APP_BUNDLE" | cut -f1) KB"
 echo "   DMG: $(du -h "$DMG_PATH" | cut -f1)"
 
 # ── Sign the DMG itself ──
