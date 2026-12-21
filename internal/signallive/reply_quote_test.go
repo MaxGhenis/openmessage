@@ -703,4 +703,54 @@ func TestQuoteAndReactionRejectMissingEditPlaceholderAndPreferDurableAuthorACIWi
 	if gotAuthor, _ := capturedReactionParams["targetAuthor"].(string); gotAuthor != aciA {
 		t.Fatalf("SendReactionRequest targetAuthor = %q, want durable ACI %q", gotAuthor, aciA)
 	}
+
+	// P2-10: Legacy SendReaction must also reject missing-edit placeholders,
+	// and legacy quote + reaction dispatch on a cold cache must prefer durable
+	// signal_message_author_acis over an unverified phone number.
+	if err := bridgeWithStore.SendReaction("signal:+15551234567", "signal:missing-edit:deadbeef", "👍", "add"); err == nil || !strings.Contains(err.Error(), "timestamp is unavailable") {
+		t.Fatalf("legacy SendReaction(missing-edit placeholder) = %v, want timestamp unavailable", err)
+	}
+	const legacyGroupConv = "signal-group:grp-cold-legacy"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: legacyGroupConv,
+		Name:           "Cold Group",
+		IsGroup:        true,
+		LastMessageTS:  1_700_000_000_888,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(legacyGroupConv): %v", err)
+	}
+	const legacyGroupMsgID = "signal:f48818f15483f503bb133d92360ca8e2fbd8287e"
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      legacyGroupMsgID,
+		ConversationID: legacyGroupConv,
+		SenderNumber:   sharedPhone,
+		Body:           "legacy cold-cache group message",
+		TimestampMS:    1_700_000_000_888,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "f48818f15483f503bb133d92360ca8e2fbd8287e",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(legacyGroupMsgID): %v", err)
+	}
+	if err := store.RecordSignalMessageAuthorACI(legacyGroupMsgID, legacyGroupConv, 1_700_000_000_888, aciA); err != nil {
+		t.Fatalf("RecordSignalMessageAuthorACI(legacyGroupMsgID): %v", err)
+	}
+	legacySpec, err := bridgeWithStore.signalQuoteSpec(legacyGroupConv, legacyGroupMsgID, replyQuoteTestAccount)
+	if err != nil || legacySpec.author != aciA || legacySpec.timestampMS != 1_700_000_000_888 {
+		t.Fatalf("legacy signalQuoteSpec(cold-cache durable ACI) = (%+v, %v), want author=%q", legacySpec, err, aciA)
+	}
+	var capturedLegacyReaction map[string]any
+	installDaemonCallForTest(bridgeWithStore, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			capturedLegacyReaction = maps.Clone(params)
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := bridgeWithStore.SendReaction(legacyGroupConv, legacyGroupMsgID, "👍", "add"); err != nil {
+		t.Fatalf("legacy SendReaction(cold-cache durable ACI): %v", err)
+	}
+	if gotAuthor, _ := capturedLegacyReaction["targetAuthor"].(string); gotAuthor != aciA {
+		t.Fatalf("legacy SendReaction targetAuthor = %q, want durable ACI %q", gotAuthor, aciA)
+	}
 }

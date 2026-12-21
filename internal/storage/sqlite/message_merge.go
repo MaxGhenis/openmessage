@@ -133,7 +133,7 @@ func mergeDuplicateRows(
 		if duplicateState == MessageStateActive {
 			allowConflictingAttachmentReplace = false
 		} else if duplicateState == MessageStateEdited {
-			if !survivorEditAtMS.Valid || !duplicateEditAtMS.Valid || duplicateEditAtMS.Int64 < survivorEditAtMS.Int64 {
+			if !survivorEditAtMS.Valid || !duplicateEditAtMS.Valid || duplicateEditAtMS.Int64 <= survivorEditAtMS.Int64 {
 				allowConflictingAttachmentReplace = false
 			}
 		}

@@ -384,6 +384,9 @@ type Attempt struct {
 	ConnectionGeneration         uint64
 	StartedAt                    time.Time
 	ExpectedRemoteConversationID string
+	EnforceSignalSenderOwnership bool
+	ExpectedSignalSenderID       string
+	BindSignalSenderID           string
 }
 
 // Confirmation records a known remote result for the active lease.
@@ -2125,6 +2128,19 @@ func (r *OutboxRepository) MarkTransportCalled(
 				)
 			}
 		}
+		if attempt.EnforceSignalSenderOwnership {
+			if err := verifyAndBindSignalDispatchSenderTx(
+				ctx,
+				tx,
+				attempt.OutboxID,
+				accountID,
+				attempt.ExpectedSignalSenderID,
+				attempt.BindSignalSenderID,
+				nowMS,
+			); err != nil {
+				return err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mark transport called for outbox item %q: commit: %w", attempt.OutboxID, err)
 		}
@@ -3486,28 +3502,124 @@ func parsePositiveSignalTimestamp(raw string) (int64, bool) {
 	return ts, err == nil && ts > 0
 }
 
-// BindLocalMessageSenderIfUnset atomically binds senderIdentityID onto an
-// unbound local outgoing message before transport dispatch.
-func (r *OutboxRepository) BindLocalMessageSenderIfUnset(
+func verifyAndBindSignalDispatchSenderTx(
 	ctx context.Context,
-	accountID, localMessageID, senderIdentityID string,
+	tx *sql.Tx,
+	outboxID, accountID, expectedSenderID, bindSenderID string,
+	nowMS int64,
 ) error {
-	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(localMessageID) == "" || strings.TrimSpace(senderIdentityID) == "" {
+	expectedSenderID = strings.TrimSpace(expectedSenderID)
+	bindSenderID = strings.TrimSpace(bindSenderID)
+	var (
+		localMessageID sql.NullString
+		direction      MessageDirection
+		storedSenderID sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT o.local_message_id, COALESCE(m.direction, ''), m.sender_identity_id
+		FROM outbox AS o
+		LEFT JOIN messages AS m
+		  ON m.message_id = o.local_message_id AND m.account_id = o.account_id
+		WHERE o.outbox_id = ? AND o.account_id = ?
+	`, outboxID, accountID).Scan(&localMessageID, &direction, &storedSenderID)
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: read signal sender ownership: %w", outboxID, err)
+	}
+	if !localMessageID.Valid || strings.TrimSpace(localMessageID.String) == "" {
 		return nil
 	}
-	nowMS, err := r.nowMS("bind local message sender")
-	if err != nil {
-		return err
+	if direction != MessageDirectionOutgoing {
+		return fmt.Errorf(
+			"mark transport called for outbox item %q: local message %q direction %q is not outgoing: %w",
+			outboxID,
+			localMessageID.String,
+			direction,
+			ErrSignalAccountSwitched,
+		)
 	}
-	if _, err := r.store.db.ExecContext(ctx, `
-		UPDATE messages
-		SET sender_identity_id = ?,
-			updated_at_ms = MAX(updated_at_ms, ?)
-		WHERE message_id = ?
-		  AND account_id = ?
-		  AND sender_identity_id IS NULL
-	`, senderIdentityID, nowMS, localMessageID, accountID); err != nil {
-		return fmt.Errorf("bind local message sender %q: %w", localMessageID, mapConstraintError(err))
+	verifySelf := func(identityID string) (bool, error) {
+		var isSelf int
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT is_self
+			FROM identities
+			WHERE identity_id = ? AND account_id = ?
+		`, identityID, accountID).Scan(&isSelf)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return false, nil
+		}
+		if qErr != nil {
+			return false, qErr
+		}
+		return isSelf != 0, nil
+	}
+	if !storedSenderID.Valid || strings.TrimSpace(storedSenderID.String) == "" {
+		if expectedSenderID != "" {
+			return fmt.Errorf(
+				"mark transport called for outbox item %q: expected sender %q missing on local message: %w",
+				outboxID,
+				expectedSenderID,
+				ErrSignalAccountSwitched,
+			)
+		}
+		if bindSenderID != "" {
+			isSelf, sErr := verifySelf(bindSenderID)
+			if sErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: verify bind sender %q: %w", outboxID, bindSenderID, sErr)
+			}
+			if !isSelf {
+				return fmt.Errorf(
+					"mark transport called for outbox item %q: bind sender %q is not an active self identity: %w",
+					outboxID,
+					bindSenderID,
+					ErrSignalAccountSwitched,
+				)
+			}
+			res, uErr := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET sender_identity_id = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE message_id = ?
+				  AND account_id = ?
+				  AND direction = 'outgoing'
+				  AND sender_identity_id IS NULL
+			`, bindSenderID, nowMS, localMessageID.String, accountID)
+			if uErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: bind sender %q: %w", outboxID, bindSenderID, mapConstraintError(uErr))
+			}
+			if aff, aErr := res.RowsAffected(); aErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: check bind rows: %w", outboxID, aErr)
+			} else if aff != 1 {
+				return fmt.Errorf(
+					"mark transport called for outbox item %q: concurrent sender mutation while binding %q: %w",
+					outboxID,
+					bindSenderID,
+					ErrSignalAccountSwitched,
+				)
+			}
+		}
+		return nil
+	}
+	curSender := strings.TrimSpace(storedSenderID.String)
+	if expectedSenderID != "" && curSender != expectedSenderID {
+		return fmt.Errorf(
+			"mark transport called for outbox item %q: stored sender %q != expected %q: %w",
+			outboxID,
+			curSender,
+			expectedSenderID,
+			ErrSignalAccountSwitched,
+		)
+	}
+	isSelf, sErr := verifySelf(curSender)
+	if sErr != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: verify sender %q: %w", outboxID, curSender, sErr)
+	}
+	if !isSelf {
+		return fmt.Errorf(
+			"mark transport called for outbox item %q: stored sender %q is no longer an active self identity: %w",
+			outboxID,
+			curSender,
+			ErrSignalAccountSwitched,
+		)
 	}
 	return nil
 }
@@ -3570,21 +3682,22 @@ func resolveSignalDispatchSenderSeedsTx(
 			return nil, err
 		}
 		rows.Close()
-		return seeds, nil
 	}
-	// Late confirmation after a post-dispatch account switch: expand only
-	// through unambiguous 1:1 cross-kind aliases of the recorded dispatching
-	// sender identity.
+	// Expand verified bidirectional 1:1 signal_aliases metadata for BOTH active
+	// and displaced senders so metadata-only ACI/phone aliases match ingestion.
 	if len(seeds) > 0 {
 		edges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
 		if err != nil {
 			return nil, err
 		}
-		key := strings.ToLower(seeds[0])
-		if peers := edges[key]; len(peers) == 1 {
-			for peerKey := range peers {
-				if len(edges[peerKey]) == 1 {
-					addSeed(peerKey)
+		baseSeeds := append([]string(nil), seeds...)
+		for _, base := range baseSeeds {
+			key := strings.ToLower(base)
+			if peers := edges[key]; len(peers) == 1 {
+				for peerKey := range peers {
+					if len(edges[peerKey]) == 1 {
+						addSeed(peerKey)
+					}
 				}
 			}
 		}

@@ -1629,9 +1629,11 @@ func (r *MessageRepository) upsertMessage(
 				}
 
 				// For an already-identified incoming Signal row, require
-				// affirmative compatible sender or ACI evidence before allowing
-				// a projection to replace content or advance the watermark, and
-				// preserve the existing sender_identity_id if omitted.
+				// symmetric affirmative ownership proof before allowing a
+				// projection to replace content, attach files, or advance the
+				// watermark, and preserve the existing sender_identity_id if
+				// omitted.
+				hasAffirmativeCrossRep := false
 				if exDirection == MessageDirectionIncoming && (exSenderID.Valid || exAuthorACI.Valid) {
 					hasAffirmativeSender := exSenderID.Valid && inSender.Valid &&
 						strings.TrimSpace(exSenderID.String) != "" &&
@@ -1643,10 +1645,44 @@ func (r *MessageRepository) upsertMessage(
 						return projectionDisposition{}, nil
 					}
 					if !hasAffirmativeSender && !hasAffirmativeACI {
-						// When existing row has sender_identity_id (no ACI yet)
-						// and incoming omits sender_identity_id, refuse to
-						// overwrite without affirmative ownership proof.
-						if !inSender.Valid {
+						// Cross-representation match (one side supplies only
+						// sender_identity_id and the other supplies only
+						// signal_author_aci): permit only when the identity's
+						// canonical value directly matches the ACI or has an
+						// unambiguous bidirectional 1:1 cross-kind alias edge.
+						var checkSenderID, checkACI string
+						if exAuthorACI.Valid && inSender.Valid && !inACI.Valid {
+							checkSenderID = strings.TrimSpace(inSender.String)
+							checkACI = strings.ToLower(strings.TrimSpace(exAuthorACI.String))
+						} else if exSenderID.Valid && inACI.Valid && !inSender.Valid {
+							checkSenderID = strings.TrimSpace(exSenderID.String)
+							checkACI = strings.ToLower(strings.TrimSpace(inACI.String))
+						}
+						if checkSenderID != "" && checkACI != "" {
+							var senderCanon string
+							if cErr := tx.QueryRowContext(ctx, `
+								SELECT canonical_value
+								FROM identities
+								WHERE identity_id = ? AND account_id = ?
+							`, checkSenderID, message.AccountID).Scan(&senderCanon); cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+								return projectionDisposition{}, fmt.Errorf("upsert message %q: load sender canonical value: %w", message.MessageID, cErr)
+							}
+							lowCanon := strings.ToLower(strings.TrimSpace(senderCanon))
+							if lowCanon != "" {
+								if lowCanon == checkACI {
+									hasAffirmativeCrossRep = true
+								} else if strings.HasPrefix(lowCanon, "+") {
+									aliasEdges, aErr := loadSignalCrossKindAliasEdgesTx(ctx, tx, message.AccountID)
+									if aErr != nil {
+										return projectionDisposition{}, fmt.Errorf("upsert message %q: load signal alias graph: %w", message.MessageID, aErr)
+									}
+									if peers := aliasEdges[lowCanon]; len(peers) == 1 && peers[checkACI] && len(aliasEdges[checkACI]) == 1 {
+										hasAffirmativeCrossRep = true
+									}
+								}
+							}
+						}
+						if !hasAffirmativeCrossRep {
 							return projectionDisposition{}, nil
 						}
 					}
@@ -1659,8 +1695,8 @@ func (r *MessageRepository) upsertMessage(
 				// Determine whether sender ownership is affirmatively proven for
 				// historical timestamp enrichment when content is rejected as
 				// stale or unknown-order (requiring matching populated ACI,
-				// matching populated sender_identity_id, or both self outgoing
-				// identities).
+				// matching populated sender_identity_id, verified 1:1 cross-rep
+				// alias, or both self outgoing identities).
 				affirmativeSameSender := false
 				if exDirection == message.Direction {
 					if exAuthorACI.Valid && inACI.Valid &&
@@ -1670,6 +1706,8 @@ func (r *MessageRepository) upsertMessage(
 					} else if exSenderID.Valid && inSender.Valid &&
 						strings.TrimSpace(exSenderID.String) != "" &&
 						strings.TrimSpace(exSenderID.String) == strings.TrimSpace(inSender.String) {
+						affirmativeSameSender = true
+					} else if hasAffirmativeCrossRep {
 						affirmativeSameSender = true
 					} else if exDirection == MessageDirectionOutgoing && exSenderID.Valid && inSender.Valid && compatible {
 						affirmativeSameSender = true

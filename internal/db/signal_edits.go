@@ -131,29 +131,32 @@ func (s *Store) SignalQuotedMessageIDWithExplicitACI(conversationID string, ids,
 			}
 		}
 	}
-	signalMessageIsVerifiedCompositeForAuthors := func(m *Message) bool {
-		if m == nil || !m.IsFromMe || m.SourcePlatform != "signal" {
-			return false
+	signalMessageCompositeOwnershipForAuthors := func(m *Message) (isComposite bool, verified bool) {
+		if m == nil || m.SourcePlatform != "signal" {
+			return false, false
 		}
 		raw, ok := strings.CutPrefix(strings.TrimSpace(m.MessageID), "signal:")
 		if !ok {
-			return false
+			return false, false
 		}
 		before, suffix, hasSep := strings.Cut(raw, ":")
 		if !hasSep || before == "" || suffix == "" || !v2keys.IsSignalIncomingSourceID(suffix) {
-			return false
+			return false, false
 		}
 		fbTS, parseErr := strconv.ParseInt(before, 10, 64)
 		if parseErr != nil || fbTS <= 0 || strconv.FormatInt(fbTS, 10) != before {
-			return false
+			return false, false
+		}
+		if !m.IsFromMe {
+			return true, false
 		}
 		for _, author := range authors {
 			if author = strings.TrimSpace(author); author != "" &&
 				v2keys.SignalCompositeHashMatchesSeed(conversationID, author, fbTS, suffix) {
-				return true
+				return true, true
 			}
 		}
-		return false
+		return true, false
 	}
 	quoted := func(m *Message) bool {
 		if m == nil || m.ConversationID != conversationID {
@@ -167,8 +170,8 @@ func (s *Store) SignalQuotedMessageIDWithExplicitACI(conversationID string, ids,
 		}
 		sender := strings.TrimSpace(m.SenderNumber)
 		if sender == "" {
-			if mine && m.IsFromMe && signalMessageIsVerifiedCompositeForAuthors(m) {
-				return true
+			if isComposite, verified := signalMessageCompositeOwnershipForAuthors(m); isComposite {
+				return mine && m.IsFromMe && verified
 			}
 			if numericConflict {
 				return false
@@ -2223,6 +2226,29 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 			}
 		}
 	}
+	// Preserve validated historical Desktop edit timestamps (both any prior
+	// signal_desktop_edited watermark being superseded and the incoming
+	// desktopEditTS, even when a live-edited row rejects Desktop's body) in
+	// signal_desktop_edit_history without promoting the applied-content
+	// watermark in signal_desktop_edited.
+	if !strings.HasPrefix(strings.TrimSpace(copyMsg.SourceID), "received:") {
+		if exDesktopEditTS > 0 {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts) VALUES (?, ?)`,
+				copyMsg.MessageID, exDesktopEditTS,
+			); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+		}
+		if desktopEditTS > 0 {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts) VALUES (?, ?)`,
+				copyMsg.MessageID, desktopEditTS,
+			); err != nil {
+				return SignalDesktopUpsertResult{}, err
+			}
+		}
+	}
 	// Persist Desktop edit provenance and timestamp in signal_desktop_edited
 	// only when Desktop's edit is actually represented on the row (never when
 	// an already live-edited row rejected Desktop's body) so migration marks
@@ -2281,6 +2307,26 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 		RelocatedTo:    relocatedTo,
 		ClearedReplies: clearedReplies,
 	}, nil
+}
+
+// RecordSignalDesktopEditHistory preserves a validated historical Signal
+// Desktop edit timestamp for an existing non-received Signal message without
+// promoting its applied-content watermark in signal_desktop_edited.
+func (s *Store) RecordSignalDesktopEditHistory(messageID string, editTS int64) error {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" || editTS <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts)
+		SELECT message_id, ?
+		FROM messages
+		WHERE message_id = ?
+		  AND source_platform = 'signal'
+		  AND source_id NOT LIKE 'received:%'`,
+		editTS, messageID,
+	)
+	return err
 }
 
 // UpsertSignalEdit stores m, the result of an edit made at editedMS, and, if
@@ -2381,7 +2427,27 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 				return false
 			}
 			if candSender == "" {
-				return candIsFromMe && (candID == exactNumID || matchesEditTime)
+				if !candIsFromMe {
+					return false
+				}
+				if raw, ok := strings.CutPrefix(strings.TrimSpace(candID), "signal:"); ok {
+					if before, suffix, hasSep := strings.Cut(raw, ":"); hasSep && before != "" && suffix != "" && v2keys.IsSignalIncomingSourceID(suffix) {
+						if fbTS, parseErr := strconv.ParseInt(before, 10, 64); parseErr == nil && fbTS > 0 && strconv.FormatInt(fbTS, 10) == before {
+							if s := strings.TrimSpace(placeholder.SenderNumber); s != "" &&
+								v2keys.SignalCompositeHashMatchesSeed(placeholder.ConversationID, s, fbTS, suffix) {
+								return true
+							}
+							for _, alias := range senderAliases {
+								if a := strings.TrimSpace(alias); a != "" &&
+									v2keys.SignalCompositeHashMatchesSeed(placeholder.ConversationID, a, fbTS, suffix) {
+									return true
+								}
+							}
+							return false
+						}
+					}
+				}
+				return candID == exactNumID || matchesEditTime
 			}
 			return signalSenderMatchesAliases(candSender, placeholder.SenderNumber, senderAliases)
 		}
@@ -2421,13 +2487,17 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 			return "", err
 		}
 		var existingID string
+		matchCount := 0
 		for _, r := range candRows {
 			if checkCandidate(r.id, r.sender, r.source, r.editTimes, r.isFromMe) {
 				existingID = r.id
-				break
+				matchCount++
+				if matchCount > 1 {
+					break
+				}
 			}
 		}
-		if existingID != "" {
+		if matchCount == 1 {
 			return existingID, nil
 		}
 	}

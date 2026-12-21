@@ -885,6 +885,15 @@ func (s *MessageService) SendAgain(
 	}
 	if item.State == sqlite.OutboxRejected &&
 		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
+		stringValue(item.ErrorCode) == "signal_account_switched" {
+		return Submission{}, fmt.Errorf(
+			"%w: cannot send again outbox item %q rejected for signal_account_switched; submit a fresh send under the active account",
+			ErrInvalidState,
+			outboxID,
+		)
+	}
+	if item.State == sqlite.OutboxRejected &&
+		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
 		expectedTarget == nil &&
 		(stringValue(item.ErrorCode) == "google_roster_changed" || stringValue(item.ErrorCode) == "google_missing_peer_roster") {
 		return Submission{}, fmt.Errorf(
@@ -912,16 +921,21 @@ func (s *MessageService) SendAgain(
 		SendAgainOfOutboxID: item.OutboxID,
 		ExpectedTarget:      expectedTarget,
 	}
+	senderIdentityID, err := s.signalDispatchSenderIdentityID(item.AccountID)
+	if err != nil {
+		return Submission{}, fmt.Errorf("send again: resolve sender identity: %w", err)
+	}
 	newMessage := sqlite.Message{
-		MessageID:       newLocalMessageID,
-		ConversationID:  item.ConversationID,
-		AccountID:       item.AccountID,
-		RemoteMessageID: newRequestID,
-		Direction:       sqlite.MessageDirectionOutgoing,
-		Body:            message.Body,
-		ReplyToRemoteID: message.ReplyToRemoteID,
-		State:           sqlite.MessageStateActive,
-		OccurredAtMS:    now.UnixMilli(),
+		MessageID:        newLocalMessageID,
+		ConversationID:   item.ConversationID,
+		AccountID:        item.AccountID,
+		RemoteMessageID:  newRequestID,
+		SenderIdentityID: senderIdentityID,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             message.Body,
+		ReplyToRemoteID:  message.ReplyToRemoteID,
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     now.UnixMilli(),
 	}
 	replyToRemoteID := stringValue(message.ReplyToRemoteID)
 

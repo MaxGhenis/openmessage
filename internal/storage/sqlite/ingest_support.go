@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -1575,20 +1576,19 @@ func loadSignalCrossKindAliasEdgesTx(
 }
 
 // resolveSignalEditBackfillGraph resolves edit-chain ownership in strict
-// O(N + E) time and space using bounded 2-witness + overflow propagation.
-// Each node and edge records up to 2 concrete reaching originals plus a single
-// bounded overflow state when 3+ distinct witnesses reach a node or edge:
-//   - While <= 2 distinct witnesses arrive, propagation flows strictly through
-//     each concrete witness's own author keys (isolating unrelated authors).
-//   - If a 3rd witness overflows a node, an overflow token propagates forward
-//     along outgoing edges from that node; when an overflowed edge lands on a
-//     phone timestamp, it also conservatively marks linked ACI target nodes
-//     actually present in edgesByTarget at that timestamp.
-//
-// Because each node enters the queue at most 4 times (2 witnesses + node
-// overflow + edge overflow) and only reachable targets in edgesByTarget (plus
-// their linked phone keys) are allocated, work and memory stay O(N + E) and
-// results are order-independent even with 3+ witnesses.
+// O(N + E) time and space using a two-phase bounded 2-witness propagation:
+//   - Phase 1 runs global 2-witness + overflow propagation strictly through
+//     each concrete witness's own author keys (never materializing any
+//     historical ACI-by-phone or phone-by-timestamp product). Whenever an
+//     overflowed edge lands at an edit timestamp, that (account, conv,
+//     direction, ts) is recorded before send-time precedence filtering so an
+//     unrelated original at the phone key never hides overflow from other
+//     author keys at that timestamp.
+//   - Phase 2 runs only for non-overflowed edges whose target timestamp
+//     received an overflowed edge, performing exact 2-witness propagation
+//     restricted to originals carrying that edge's authorKey (bounded by a
+//     strict linear expansion budget with conservative order-independent
+//     fallback if ever exceeded).
 func resolveSignalEditBackfillGraph(
 	msgAuthorKeys [][]string,
 	origSeeds map[signalEditGraphNodeKey][]int,
@@ -1597,68 +1597,10 @@ func resolveSignalEditBackfillGraph(
 ) ([]int, int) {
 	const (
 		ambiguousOwner = -2
-		overflowNode   = -3 // 3+ witnesses arrived at a node: forward to outgoing edges only
-		overflowEdge   = -4 // an overflowed edge landed here: forward to outgoing edges and linked ACI targets
+		overflowToken  = -3
 	)
 
-	type aciPhoneScope struct {
-		accountID    string
-		remoteConvID string
-		direction    MessageDirection
-		aciKey       string
-	}
-	aciToPhones := make(map[aciPhoneScope]map[string]bool)
-	linkACIPhones := func(accountID, remoteConvID string, dir MessageDirection, keys []string) {
-		if len(keys) <= 1 {
-			return
-		}
-		for _, a := range keys {
-			if !strings.HasPrefix(a, "aci:") {
-				continue
-			}
-			sc := aciPhoneScope{accountID: accountID, remoteConvID: remoteConvID, direction: dir, aciKey: a}
-			for _, p := range keys {
-				if !strings.HasPrefix(p, "src:") {
-					continue
-				}
-				if aciToPhones[sc] == nil {
-					aciToPhones[sc] = make(map[string]bool)
-				}
-				aciToPhones[sc][p] = true
-			}
-		}
-	}
-	// Derive ACI -> phone links from originals and multi-key edges (in Signal
-	// each ACI has O(1) associated phones).
-	msgScopes := make(map[int]struct {
-		accountID    string
-		remoteConvID string
-		direction    MessageDirection
-	})
-	for k, owners := range origSeeds {
-		for _, owner := range owners {
-			if _, ok := msgScopes[owner]; !ok {
-				msgScopes[owner] = struct {
-					accountID    string
-					remoteConvID string
-					direction    MessageDirection
-				}{accountID: k.accountID, remoteConvID: k.remoteConvID, direction: k.direction}
-			}
-		}
-	}
-	for owner, sc := range msgScopes {
-		if owner >= 0 && owner < len(msgAuthorKeys) {
-			linkACIPhones(sc.accountID, sc.remoteConvID, sc.direction, msgAuthorKeys[owner])
-		}
-	}
-	for _, e := range edges {
-		if len(e.allKeys) > 1 {
-			linkACIPhones(e.accountID, e.remoteConvID, e.direction, e.allKeys)
-		}
-	}
-
 	edgesByTarget := make(map[signalEditGraphNodeKey][]int, len(edges))
-	aciTargetsByPhoneTS := make(map[signalEditGraphNodeKey][]signalEditGraphNodeKey)
 	for idx, e := range edges {
 		tk := signalEditGraphNodeKey{
 			accountID:    e.accountID,
@@ -1667,26 +1609,6 @@ func resolveSignalEditBackfillGraph(
 			authorKey:    e.authorKey,
 			ts:           e.targetTS,
 		}
-		if _, seen := edgesByTarget[tk]; !seen {
-			if strings.HasPrefix(e.authorKey, "aci:") {
-				sc := aciPhoneScope{
-					accountID:    e.accountID,
-					remoteConvID: e.remoteConvID,
-					direction:    e.direction,
-					aciKey:       e.authorKey,
-				}
-				for phoneKey := range aciToPhones[sc] {
-					pk := signalEditGraphNodeKey{
-						accountID:    e.accountID,
-						remoteConvID: e.remoteConvID,
-						direction:    e.direction,
-						authorKey:    phoneKey,
-						ts:           e.targetTS,
-					}
-					aciTargetsByPhoneTS[pk] = append(aciTargetsByPhoneTS[pk], tk)
-				}
-			}
-		}
 		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
 	}
 
@@ -1694,10 +1616,9 @@ func resolveSignalEditBackfillGraph(
 	edgeWitnessCount := make([]int, len(edges))
 	edgeOverflowed := make([]bool, len(edges))
 	type nodeWitness struct {
-		owners           [2]int
-		count            int
-		nodeOverflowSent bool
-		edgeOverflowSent bool
+		owners       [2]int
+		count        int
+		overflowSent bool
 	}
 	editWitnesses := make(map[signalEditGraphNodeKey]*nodeWitness)
 	type queueItem struct {
@@ -1706,15 +1627,21 @@ func resolveSignalEditBackfillGraph(
 	}
 	var queue []queueItem
 
+	type timeScope struct {
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+		ts           int64
+	}
+	overflowedTS := make(map[timeScope]bool)
+
 	deliverNode := func(k signalEditGraphNodeKey, token int) {
 		// Authoritative send-time precedence: never expand edits whose target
-		// timestamp belongs to an authoritative original send.
+		// timestamp belongs to an authoritative original send on this key.
 		if _, isOrig := origSeeds[k]; isOrig {
 			return
 		}
-		// Only allocate and expand nodes that have outgoing edges or linked
-		// reachable ACI targets at this timestamp.
-		if len(edgesByTarget[k]) == 0 && len(aciTargetsByPhoneTS[k]) == 0 {
+		if len(edgesByTarget[k]) == 0 {
 			return
 		}
 		w := editWitnesses[k]
@@ -1722,21 +1649,12 @@ func resolveSignalEditBackfillGraph(
 			w = &nodeWitness{}
 			editWitnesses[k] = w
 		}
-		if token == overflowEdge {
-			if w.edgeOverflowSent {
+		if token == overflowToken {
+			if w.overflowSent {
 				return
 			}
-			w.edgeOverflowSent = true
-			w.nodeOverflowSent = true
-			queue = append(queue, queueItem{key: k, token: overflowEdge})
-			return
-		}
-		if token == overflowNode {
-			if w.nodeOverflowSent {
-				return
-			}
-			w.nodeOverflowSent = true
-			queue = append(queue, queueItem{key: k, token: overflowNode})
+			w.overflowSent = true
+			queue = append(queue, queueItem{key: k, token: overflowToken})
 			return
 		}
 		if (w.count >= 1 && w.owners[0] == token) || (w.count >= 2 && w.owners[1] == token) {
@@ -1746,44 +1664,36 @@ func resolveSignalEditBackfillGraph(
 			w.owners[w.count] = token
 			w.count++
 			queue = append(queue, queueItem{key: k, token: token})
-		} else if !w.nodeOverflowSent {
-			w.nodeOverflowSent = true
-			queue = append(queue, queueItem{key: k, token: overflowNode})
+		} else if !w.overflowSent {
+			w.overflowSent = true
+			queue = append(queue, queueItem{key: k, token: overflowToken})
 		}
 	}
 
 	var deliverEdge func(edgeIdx int, token int)
 	deliverEdge = func(edgeIdx int, token int) {
 		e := edges[edgeIdx]
-		if token == overflowNode || token == overflowEdge {
+		if token == overflowToken {
 			if edgeOverflowed[edgeIdx] {
 				return
 			}
 			edgeOverflowed[edgeIdx] = true
+			// Record overflow at e.editTS before send-time precedence filtering
+			// so an authoritative original on one author key (e.g. a shared
+			// phone) cannot mask dropped witnesses for other author keys.
+			overflowedTS[timeScope{
+				accountID:    e.accountID,
+				remoteConvID: e.remoteConvID,
+				direction:    e.direction,
+				ts:           e.editTS,
+			}] = true
 			deliverNode(signalEditGraphNodeKey{
 				accountID:    e.accountID,
 				remoteConvID: e.remoteConvID,
 				direction:    e.direction,
 				authorKey:    e.authorKey,
 				ts:           e.editTS,
-			}, overflowEdge)
-			if strings.HasPrefix(e.authorKey, "aci:") {
-				sc := aciPhoneScope{
-					accountID:    e.accountID,
-					remoteConvID: e.remoteConvID,
-					direction:    e.direction,
-					aciKey:       e.authorKey,
-				}
-				for phoneKey := range aciToPhones[sc] {
-					deliverNode(signalEditGraphNodeKey{
-						accountID:    e.accountID,
-						remoteConvID: e.remoteConvID,
-						direction:    e.direction,
-						authorKey:    phoneKey,
-						ts:           e.editTS,
-					}, overflowEdge)
-				}
-			}
+			}, overflowToken)
 			return
 		}
 		cnt := edgeWitnessCount[edgeIdx]
@@ -1803,7 +1713,7 @@ func resolveSignalEditBackfillGraph(
 				}, token)
 			}
 		} else {
-			deliverEdge(edgeIdx, overflowEdge)
+			deliverEdge(edgeIdx, overflowToken)
 		}
 	}
 
@@ -1819,7 +1729,7 @@ func resolveSignalEditBackfillGraph(
 			deliverEdge(idx, owner)
 		}
 		if origOverflow[tk] {
-			deliverEdge(idx, overflowEdge)
+			deliverEdge(idx, overflowToken)
 		}
 	}
 
@@ -1830,9 +1740,235 @@ func resolveSignalEditBackfillGraph(
 		for _, nextEdgeIdx := range edgesByTarget[item.key] {
 			deliverEdge(nextEdgeIdx, item.token)
 		}
-		if item.token == overflowEdge {
-			for _, aciTK := range aciTargetsByPhoneTS[item.key] {
-				deliverNode(aciTK, overflowEdge)
+	}
+
+	// Phase 2: targeted exact per-authorKey 2-witness verification for any
+	// non-overflowed edge whose target timestamp received an overflowed edge.
+	type authorScope struct {
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+		authorKey    string
+	}
+	suspectScopes := make(map[authorScope]bool)
+	if len(overflowedTS) > 0 {
+		for idx, e := range edges {
+			if edgeOverflowed[idx] || edgeWitnessCount[idx] >= 2 {
+				continue
+			}
+			if overflowedTS[timeScope{
+				accountID:    e.accountID,
+				remoteConvID: e.remoteConvID,
+				direction:    e.direction,
+				ts:           e.targetTS,
+			}] {
+				suspectScopes[authorScope{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    e.authorKey,
+				}] = true
+			}
+		}
+	}
+
+	if len(suspectScopes) > 0 {
+		type origSeedEntry struct {
+			owner int
+			ts    int64
+		}
+		origsByScope := make(map[authorScope][]origSeedEntry, len(suspectScopes))
+		for k, owners := range origSeeds {
+			sc := authorScope{
+				accountID:    k.accountID,
+				remoteConvID: k.remoteConvID,
+				direction:    k.direction,
+				authorKey:    k.authorKey,
+			}
+			if !suspectScopes[sc] {
+				continue
+			}
+			for _, owner := range owners {
+				origsByScope[sc] = append(origsByScope[sc], origSeedEntry{owner: owner, ts: k.ts})
+			}
+		}
+
+		sortedScopes := make([]authorScope, 0, len(suspectScopes))
+		for sc := range suspectScopes {
+			sortedScopes = append(sortedScopes, sc)
+		}
+		sort.Slice(sortedScopes, func(i, j int) bool {
+			if sortedScopes[i].accountID != sortedScopes[j].accountID {
+				return sortedScopes[i].accountID < sortedScopes[j].accountID
+			}
+			if sortedScopes[i].remoteConvID != sortedScopes[j].remoteConvID {
+				return sortedScopes[i].remoteConvID < sortedScopes[j].remoteConvID
+			}
+			if sortedScopes[i].direction != sortedScopes[j].direction {
+				return sortedScopes[i].direction < sortedScopes[j].direction
+			}
+			return sortedScopes[i].authorKey < sortedScopes[j].authorKey
+		})
+
+		budget := 32 * (len(msgAuthorKeys) + len(edges) + 1)
+		budgetExceeded := false
+		unverifiedScopes := make(map[authorScope]bool)
+
+		for scopeIdx, sc := range sortedScopes {
+			origList := origsByScope[sc]
+			if len(origList) == 0 {
+				continue
+			}
+			if expansions > budget {
+				budgetExceeded = true
+				for _, rem := range sortedScopes[scopeIdx:] {
+					unverifiedScopes[rem] = true
+				}
+				break
+			}
+
+			type pairWitness struct {
+				owners [2]int
+				count  int
+			}
+			rEdgeW := make(map[int]*pairWitness)
+			rNodeW := make(map[signalEditGraphNodeKey]*pairWitness)
+			var rQueue []queueItem
+
+			rDeliverNode := func(k signalEditGraphNodeKey, owner int) {
+				if _, isOrig := origSeeds[k]; isOrig {
+					return
+				}
+				if len(edgesByTarget[k]) == 0 {
+					return
+				}
+				w := rNodeW[k]
+				if w == nil {
+					w = &pairWitness{}
+					rNodeW[k] = w
+				}
+				if (w.count >= 1 && w.owners[0] == owner) || (w.count >= 2 && w.owners[1] == owner) || w.count >= 2 {
+					return
+				}
+				w.owners[w.count] = owner
+				w.count++
+				rQueue = append(rQueue, queueItem{key: k, token: owner})
+			}
+
+			rDeliverEdge := func(edgeIdx int, owner int) {
+				w := rEdgeW[edgeIdx]
+				if w == nil {
+					w = &pairWitness{}
+					rEdgeW[edgeIdx] = w
+				}
+				if (w.count >= 1 && w.owners[0] == owner) || (w.count >= 2 && w.owners[1] == owner) || w.count >= 2 {
+					return
+				}
+				w.owners[w.count] = owner
+				w.count++
+
+				if !edgeOverflowed[edgeIdx] {
+					cnt := edgeWitnessCount[edgeIdx]
+					seen := (cnt >= 1 && edgeWitnesses[edgeIdx][0] == owner) || (cnt >= 2 && edgeWitnesses[edgeIdx][1] == owner)
+					if !seen {
+						if cnt < 2 {
+							edgeWitnesses[edgeIdx][cnt] = owner
+							edgeWitnessCount[edgeIdx] = cnt + 1
+						} else {
+							edgeOverflowed[edgeIdx] = true
+						}
+					}
+				}
+
+				e := edges[edgeIdx]
+				for _, ak := range msgAuthorKeys[owner] {
+					rDeliverNode(signalEditGraphNodeKey{
+						accountID:    e.accountID,
+						remoteConvID: e.remoteConvID,
+						direction:    e.direction,
+						authorKey:    ak,
+						ts:           e.editTS,
+					}, owner)
+				}
+			}
+
+			for _, entry := range origList {
+				for _, ak := range msgAuthorKeys[entry.owner] {
+					tk := signalEditGraphNodeKey{
+						accountID:    sc.accountID,
+						remoteConvID: sc.remoteConvID,
+						direction:    sc.direction,
+						authorKey:    ak,
+						ts:           entry.ts,
+					}
+					for _, edgeIdx := range edgesByTarget[tk] {
+						rDeliverEdge(edgeIdx, entry.owner)
+					}
+				}
+			}
+
+			for rHead := 0; rHead < len(rQueue); rHead++ {
+				if expansions > budget {
+					budgetExceeded = true
+					for _, rem := range sortedScopes[scopeIdx:] {
+						unverifiedScopes[rem] = true
+					}
+					break
+				}
+				item := rQueue[rHead]
+				expansions++
+				for _, nextEdgeIdx := range edgesByTarget[item.key] {
+					rDeliverEdge(nextEdgeIdx, item.token)
+				}
+			}
+			if budgetExceeded {
+				break
+			}
+		}
+
+		if budgetExceeded {
+			var fQueue []signalEditGraphNodeKey
+			fSeen := make(map[signalEditGraphNodeKey]bool)
+			for idx, e := range edges {
+				sc := authorScope{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    e.authorKey,
+				}
+				if !unverifiedScopes[sc] {
+					continue
+				}
+				edgeOverflowed[idx] = true
+				nk := signalEditGraphNodeKey{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    e.authorKey,
+					ts:           e.editTS,
+				}
+				if _, isOrig := origSeeds[nk]; !isOrig && !fSeen[nk] {
+					fSeen[nk] = true
+					fQueue = append(fQueue, nk)
+				}
+			}
+			for fHead := 0; fHead < len(fQueue); fHead++ {
+				k := fQueue[fHead]
+				for _, nextEdgeIdx := range edgesByTarget[k] {
+					edgeOverflowed[nextEdgeIdx] = true
+					e := edges[nextEdgeIdx]
+					nk := signalEditGraphNodeKey{
+						accountID:    e.accountID,
+						remoteConvID: e.remoteConvID,
+						direction:    e.direction,
+						authorKey:    e.authorKey,
+						ts:           e.editTS,
+					}
+					if _, isOrig := origSeeds[nk]; !isOrig && !fSeen[nk] {
+						fSeen[nk] = true
+						fQueue = append(fQueue, nk)
+					}
+				}
 			}
 		}
 	}

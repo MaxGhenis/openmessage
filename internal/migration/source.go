@@ -93,6 +93,7 @@ type legacyDataset struct {
 	scheduled                 []legacyScheduledMessage
 	signalDesktopEdited       map[string]bool
 	signalDesktopEditTS       map[string]int64
+	signalDesktopEditHistory  map[string][]int64
 	signalMessageAuthorACIs   map[string]string
 	signalAccountAliases      [][2]string
 	signalObservedPhoneACIs   [][2]string
@@ -452,6 +453,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 
 	dataset.signalDesktopEdited = map[string]bool{}
 	dataset.signalDesktopEditTS = map[string]int64{}
+	dataset.signalDesktopEditHistory = map[string][]int64{}
 	dataset.signalMessageAuthorACIs = map[string]string{}
 	var hasDesktopEdited int
 	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_desktop_edited'`).Scan(&hasDesktopEdited); err == nil && hasDesktopEdited > 0 {
@@ -483,6 +485,30 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		}
 		if err := closeRows(edRows); err != nil {
 			return fmt.Errorf("read signal_desktop_edited: %w", err)
+		}
+	}
+	var hasDesktopEditHistory int
+	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'signal_desktop_edit_history'`).Scan(&hasDesktopEditHistory); err == nil && hasDesktopEditHistory > 0 {
+		histRows, err := database.QueryContext(ctx, `SELECT message_id, edit_ts FROM signal_desktop_edit_history WHERE edit_ts > 0 ORDER BY message_id, edit_ts`)
+		if err != nil {
+			return fmt.Errorf("read signal_desktop_edit_history: %w", err)
+		}
+		for histRows.Next() {
+			var (
+				id     string
+				editTS int64
+			)
+			if err := histRows.Scan(&id, &editTS); err != nil {
+				histRows.Close()
+				return fmt.Errorf("scan signal_desktop_edit_history: %w", err)
+			}
+			id = strings.TrimSpace(id)
+			if id != "" && editTS > 0 {
+				dataset.signalDesktopEditHistory[id] = append(dataset.signalDesktopEditHistory[id], editTS)
+			}
+		}
+		if err := closeRows(histRows); err != nil {
+			return fmt.Errorf("read signal_desktop_edit_history: %w", err)
 		}
 	}
 	var hasSignalAuthorACIs int

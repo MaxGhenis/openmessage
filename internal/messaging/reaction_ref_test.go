@@ -463,13 +463,14 @@ func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testin
 // A Signal send scheduled while account A is active must be rejected before
 // calling the transport if account B replaces A as the active self identity
 // before dispatch, preventing B's send from colliding with and deleting A's
-// historical message.
+// historical message. SendAgain must also reject signal_account_switched items
+// and bind the active Signal sender on both text and media retries.
 func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(t *testing.T) {
 	clock := newManualClock(messagingTestTime)
 	store := openMessagingTestStore(t, clock.Now())
 	nowMS := clock.Now().UnixMilli()
 	if err := store.UpsertAccount(sqlite.Account{
-		AccountID:   "account-signal-switch",
+		AccountID:   "account-1",
 		BridgeKey:   "signal_cli",
 		DisplayName: "Signal",
 		Mode:        sqlite.AccountModeLive,
@@ -482,10 +483,12 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 	}
 	if err := store.UpsertConversation(sqlite.Conversation{
 		ConversationID:       "conv-signal-switch",
-		AccountID:            "account-signal-switch",
+		AccountID:            "account-1",
 		RemoteConversationID: "signal:+15557770000",
 		Kind:                 sqlite.ConversationKindDirect,
 		Title:                "Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
 		CreatedAtMS:          nowMS,
 		UpdatedAtMS:          nowMS,
 	}); err != nil {
@@ -494,7 +497,7 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 	// Seed active self identity A at enqueue time.
 	if err := store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     "ident-self-a",
-		AccountID:      "account-signal-switch",
+		AccountID:      "account-1",
 		Kind:           "e164",
 		CanonicalValue: "+15551110000",
 		RawValue:       "+15551110000",
@@ -507,28 +510,79 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 		t.Fatalf("UpsertIdentity(A): %v", err)
 	}
 
-	text := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "1700000005000"}}}}
+	blobs, _ := newMessagingTestBlobStore(t)
+	text := &scriptedTextSender{steps: []sendStep{
+		sendAgainStepForState(OutboxRejected),
+		{result: bridge.SendResult{RemoteMessageID: "1700000005000"}},
+	}}
+	media := &scriptedMediaSender{steps: []sendStep{
+		sendAgainStepForState(OutboxRejected),
+		{result: bridge.SendResult{RemoteMessageID: "1700000005001"}},
+	}}
 	registry := newScriptedRegistry(bridge.PlatformSignal, text)
+	registry.setMediaSender(media)
 	registry.setAvailable(true)
-	service := newMessagingTestService(t, store, registry, clock)
+	service := newMessagingTestServiceWithBlobs(t, store, registry, blobs, clock)
 
-	sub, err := service.SendText(context.Background(), SendTextCommand{
+	// 1. Scheduled text send under A, plus a rejected text & media send retried
+	// via SendAgain under A before the A -> B account switch.
+	schedSub, err := service.SendText(context.Background(), SendTextCommand{
 		CommonCommand: CommonCommand{
-			AccountID:      "account-signal-switch",
+			AccountID:      "account-1",
 			ConversationID: "conv-signal-switch",
 			IdempotencyKey: "sched-switch-1",
+			NotBefore:      clock.Now().Add(time.Minute),
 		},
-		Body:      "scheduled under A",
-		NotBefore: clock.Now().Add(time.Minute),
+		Body: "scheduled under A",
 	})
 	if err != nil {
-		t.Fatalf("SendText(): %v", err)
+		t.Fatalf("SendText(scheduled): %v", err)
 	}
+	origTextSub, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: CommonCommand{
+			AccountID:      "account-1",
+			ConversationID: "conv-signal-switch",
+			IdempotencyKey: "orig-text-for-retry",
+		},
+		Body: "text for SendAgain under A",
+	})
+	if err != nil {
+		t.Fatalf("SendText(origText): %v", err)
+	}
+	origMediaSub, err := service.SendMedia(context.Background(), SendMediaCommand{
+		CommonCommand: CommonCommand{
+			AccountID:      "account-1",
+			ConversationID: "conv-signal-switch",
+			IdempotencyKey: "orig-media-for-retry",
+		},
+		Content:  bytes.NewReader([]byte("png-bytes")),
+		Filename: "pic.png",
+		MIME:     "image/png",
+		Caption:  "media for SendAgain under A",
+	})
+	if err != nil {
+		t.Fatalf("SendMedia(origMedia): %v", err)
+	}
+	// Dispatch the two immediate items once so they become OutboxRejected, then
+	// reconstruct both via SendAgain while A is still active.
+	if processed, err := service.DispatchDue(context.Background(), 2); err != nil || processed != 2 {
+		t.Fatalf("DispatchDue(initial rejected) = (%d, %v), want (2, nil)", processed, err)
+	}
+	retryTextSub, err := service.SendAgain(context.Background(), origTextSub.OutboxID, "retry-text-under-a")
+	if err != nil {
+		t.Fatalf("SendAgain(text): %v", err)
+	}
+	retryMediaSub, err := service.SendAgain(context.Background(), origMediaSub.OutboxID, "retry-media-under-a")
+	if err != nil {
+		t.Fatalf("SendAgain(media): %v", err)
+	}
+	textCallsBeforeSwitch := len(text.snapshotRequests())
+	mediaCallsBeforeSwitch := len(media.snapshotRequests())
 
-	// Switch active Signal account from A -> B before dispatch becomes due.
+	// Switch active Signal account from A -> B before dispatch runs.
 	if err := store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     "ident-self-a",
-		AccountID:      "account-signal-switch",
+		AccountID:      "account-1",
 		Kind:           "e164",
 		CanonicalValue: "+15551110000",
 		RawValue:       "+15551110000",
@@ -542,7 +596,7 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 	}
 	if err := store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     "ident-self-b",
-		AccountID:      "account-signal-switch",
+		AccountID:      "account-1",
 		Kind:           "e164",
 		CanonicalValue: "+15552220000",
 		RawValue:       "+15552220000",
@@ -556,21 +610,29 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 	}
 
 	clock.Advance(2 * time.Minute)
-	if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
-		t.Fatalf("DispatchDue() = (%d, %v), want (1, nil)", processed, err)
+	if processed, err := service.DispatchDue(context.Background(), 5); err != nil || processed != 3 {
+		t.Fatalf("DispatchDue(after switch) = (%d, %v), want (3, nil)", processed, err)
 	}
-	if gotCalls := len(text.snapshotRequests()); gotCalls != 0 {
-		t.Fatalf("transport text calls after account switch = %d, want 0", gotCalls)
+	if got := len(text.snapshotRequests()); got != textCallsBeforeSwitch {
+		t.Fatalf("transport text calls after account switch = %d (before=%d), want 0 new calls", got, textCallsBeforeSwitch)
+	}
+	if got := len(media.snapshotRequests()); got != mediaCallsBeforeSwitch {
+		t.Fatalf("transport media calls after account switch = %d (before=%d), want 0 new calls", got, mediaCallsBeforeSwitch)
 	}
 	outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
 	}
-	row, err := outboxRepo.FindByID(context.Background(), sub.OutboxID)
-	if err != nil {
-		t.Fatalf("FindByID(): %v", err)
+	for _, id := range []string{schedSub.OutboxID, retryTextSub.OutboxID, retryMediaSub.OutboxID} {
+		row, err := outboxRepo.FindByID(context.Background(), id)
+		if err != nil {
+			t.Fatalf("FindByID(%q): %v", id, err)
+		}
+		if row.State != sqlite.OutboxRejected || row.ErrorCode == nil || *row.ErrorCode != "signal_account_switched" {
+			t.Fatalf("outbox row %q after switch = (state=%q code=%v), want rejected/signal_account_switched", id, row.State, row.ErrorCode)
+		}
 	}
-	if row.State != sqlite.OutboxRejected || row.ErrorCode == nil || *row.ErrorCode != "signal_account_switched" {
-		t.Fatalf("outbox row after account switch = (state=%q code=%v), want rejected/signal_account_switched", row.State, row.ErrorCode)
+	if _, err := service.SendAgain(context.Background(), schedSub.OutboxID, "retry-after-switch-rejection"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("SendAgain(signal_account_switched) = %v, want ErrInvalidState", err)
 	}
 }

@@ -657,16 +657,24 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.MessagesDuplicate++
 				skippedToSurvivor[msg.MessageID] = survivorID
 				surv, _ := store.GetMessageByID(survivorID)
-				if surv != nil && !surv.IsFromMe && !msg.IsFromMe && !incomingReceived && explicitACI != "" &&
-					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") &&
+				survCompatible := surv != nil && surv.IsFromMe == msg.IsFromMe &&
 					(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
-						signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)) {
+						signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx))
+				if survCompatible && !surv.IsFromMe && explicitACI != "" {
+					if survACI, aErr := store.SignalMessageAuthorACI(survivorID); aErr != nil || (survACI != "" && !strings.EqualFold(survACI, explicitACI)) {
+						survCompatible = false
+					}
+				}
+				if survCompatible && !surv.IsFromMe && !msg.IsFromMe && !incomingReceived && explicitACI != "" &&
+					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") {
 					_ = store.RecordSignalMessageAuthorACI(survivorID, surv.ConversationID, surv.TimestampMS, explicitACI)
 				}
+				if survCompatible && desktopEditTS > 0 && !incomingReceived &&
+					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") {
+					_ = store.RecordSignalDesktopEditHistory(survivorID, desktopEditTS)
+				}
 				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
-					if surv != nil && surv.IsFromMe == msg.IsFromMe &&
-						(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
-							signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)) {
+					if survCompatible {
 						if !insertedIDs[survivorID] {
 							if _, seen := replyBefore[survivorID]; !seen {
 								replyBefore[survivorID] = surv.ReplyToID

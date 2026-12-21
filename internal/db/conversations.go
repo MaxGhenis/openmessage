@@ -410,6 +410,9 @@ func (s *Store) DeleteConversation(id string) error {
 	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?)`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edit_history WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id = ?)`, id); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, `conversation_id = ?`, id); err != nil {
 		return err
 	}

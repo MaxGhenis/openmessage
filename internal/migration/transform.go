@@ -952,10 +952,29 @@ func writeHistory(
 			signalLastEditAtMS *int64
 		)
 		if conversation.Account.Platform == "signal" && !isPlaceholderSignal {
-			signalEditTimesMS = collectLegacySignalEditTimes(legacy.SignalEditTimes, dataset.signalDesktopEditTS[legacy.ID])
-			if len(signalEditTimesMS) > 0 {
-				last := signalEditTimesMS[len(signalEditTimesMS)-1]
+			appliedEditTimes := collectLegacySignalEditTimes(legacy.SignalEditTimes, dataset.signalDesktopEditTS[legacy.ID])
+			if len(appliedEditTimes) > 0 {
+				last := appliedEditTimes[len(appliedEditTimes)-1]
 				signalLastEditAtMS = &last
+			}
+			signalEditTimesMS = appliedEditTimes
+			if hist := dataset.signalDesktopEditHistory[legacy.ID]; len(hist) > 0 {
+				seen := make(map[int64]bool, len(signalEditTimesMS)+len(hist))
+				merged := make([]int64, 0, len(signalEditTimesMS)+len(hist))
+				for _, ts := range signalEditTimesMS {
+					if ts > 0 && !seen[ts] {
+						seen[ts] = true
+						merged = append(merged, ts)
+					}
+				}
+				for _, ts := range hist {
+					if ts > 0 && !seen[ts] {
+						seen[ts] = true
+						merged = append(merged, ts)
+					}
+				}
+				sort.Slice(merged, func(i, j int) bool { return merged[i] < merged[j] })
+				signalEditTimesMS = merged
 			}
 		}
 		projection := sqlite.MessageProjection{

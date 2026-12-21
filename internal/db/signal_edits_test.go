@@ -2,9 +2,12 @@ package db
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestSignalMessagesEditedAtUsesItsIndex(t *testing.T) {
@@ -3218,5 +3221,68 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	}
 	if gotACIB, err := store.SignalMessageAuthorACI(msgB.MessageID); err != nil || gotACIB != aciB {
 		t.Fatalf("post-dedupe msgB author_aci = (%q, %v), want %q", gotACIB, err, aciB)
+	}
+
+	// P2-3 + P2-4: Unverified senderless composite (owned by oldAcctA) edited at
+	// editE with NO numeric row at editE must be rejected by BOTH
+	// SignalQuotedMessageID (for newAcctB) AND UpsertSignalMissingEditPlaceholder
+	// (preserving the missing-edit placeholder instead of returning the
+	// displaced composite).
+	const (
+		oldAcctA = "+15551110001"
+		newAcctB = "+15552220002"
+		compT    = int64(1_700_000_130_000)
+		compE    = int64(1_700_000_135_000)
+	)
+	oldCompID := fmt.Sprintf("signal:%d:%s", compT, v2keys.SignalIncomingSourceID(sepConv, oldAcctA, compT))
+	if err := store.UpsertMessage(&Message{
+		MessageID:      oldCompID,
+		ConversationID: sepConv,
+		SenderNumber:   "",
+		Body:           "old account composite",
+		TimestampMS:    compT,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(oldCompID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed old composite: %v", err)
+	}
+	if err := store.AddSignalEditTime(oldCompID, compE); err != nil {
+		t.Fatalf("AddSignalEditTime(old composite): %v", err)
+	}
+	if gotQuote, err := store.SignalQuotedMessageID(sepConv, nil, []string{newAcctB}, true, compE); err != nil || gotQuote != "" {
+		t.Fatalf("SignalQuotedMessageID(unverified senderless composite at editE) = (%q, %v), want \"\"", gotQuote, err)
+	}
+	phMsg := &Message{
+		MessageID:      fmt.Sprintf("signal:missing-edit:%d", compE),
+		ConversationID: sepConv,
+		SenderNumber:   newAcctB,
+		Body:           "new account edit",
+		TimestampMS:    compE,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("missing-edit:%d", compE),
+	}
+	if existingID, err := store.UpsertSignalMissingEditPlaceholder(phMsg, compE+500, true, []string{newAcctB}); err != nil || existingID != "" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(displaced composite) = (%q, %v), want \"\" (preserve placeholder)", existingID, err)
+	}
+	if gotPH, err := store.GetMessageByID(phMsg.MessageID); err != nil || gotPH == nil {
+		t.Fatalf("missing-edit placeholder was not preserved: (%+v, %v)", gotPH, err)
+	}
+
+	// P2-5 + P2-6: RecordSignalDesktopEditHistory preserves historical Desktop
+	// edit timestamps and DeleteMessageByID cleans them up transactionally.
+	if err := store.RecordSignalDesktopEditHistory(liveSurvID, tsDeskHist+250); err != nil {
+		t.Fatalf("RecordSignalDesktopEditHistory(): %v", err)
+	}
+	if byDesk2, err := store.SignalMessagesDesktopEditedAt(convID, tsDeskHist+250); err != nil || len(byDesk2) != 1 || byDesk2[0].MessageID != liveSurvID {
+		t.Fatalf("SignalMessagesDesktopEditedAt(250) = (%+v, %v), want %q", byDesk2, err, liveSurvID)
+	}
+	if err := store.DeleteMessageByID(liveSurvID); err != nil {
+		t.Fatalf("DeleteMessageByID(liveSurvID): %v", err)
+	}
+	var leftoverHist int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edit_history WHERE message_id = ?`, liveSurvID).Scan(&leftoverHist); err != nil || leftoverHist != 0 {
+		t.Fatalf("signal_desktop_edit_history rows after DeleteMessageByID = (%d, %v), want 0", leftoverHist, err)
 	}
 }

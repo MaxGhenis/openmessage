@@ -94,4 +94,5 @@ var (
 	// active peer roster no longer matches an outbox item's persisted
 	// expected_target_json.
 	ErrExpectedTargetChanged = errors.New("conversation expected target changed")
+	ErrSignalAccountSwitched = errors.New("signal dispatching account switched")
 )

@@ -1402,6 +1402,9 @@ func (s *Store) DeleteMessageByID(messageID string) error {
 	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id = ?`, messageID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edit_history WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
 	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
 		!strings.HasPrefix(trimmed, "tmp_") &&
 		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
@@ -1794,6 +1797,9 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM signal_message_author_acis WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edit_history WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 		return nil, err
 	}
 	var hasIngestSeq bool

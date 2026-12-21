@@ -363,7 +363,8 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
-	if handled, err := s.ensureSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities); handled {
+	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities)
+	if handled {
 		return err
 	}
 	var googlePeerIDs []string
@@ -373,11 +374,12 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		googleKind = conversation.Kind
 	}
 
-	if handled, err := s.markTransportCalledForConversation(
+	if handled, err := s.markTransportCalledForConversationWithSender(
 		ctx,
 		item,
 		uint64(dispatchLease.Generation),
 		conversation.RemoteConversationID,
+		signalSenderCheck,
 	); handled {
 		return err
 	}
@@ -575,7 +577,8 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
-	if handled, err := s.ensureSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities); handled {
+	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities)
+	if handled {
 		return err
 	}
 	var googlePeerIDs []string
@@ -625,11 +628,12 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		}
 	}()
 
-	if handled, err := s.markTransportCalledForConversation(
+	if handled, err := s.markTransportCalledForConversationWithSender(
 		ctx,
 		item,
 		uint64(dispatchLease.Generation),
 		conversation.RemoteConversationID,
+		signalSenderCheck,
 	); handled {
 		return err
 	}
@@ -1939,11 +1943,27 @@ func asOpError(err error) (bridge.OpError, bool) {
 	return bridge.OpError{}, false
 }
 
+type signalDispatchSenderCheck struct {
+	enforce    bool
+	expectedID string
+	bindID     string
+}
+
 func (s *MessageService) markTransportCalledForConversation(
 	ctx context.Context,
 	item sqlite.OutboxItem,
 	generation uint64,
 	remoteConversationID string,
+) (bool, error) {
+	return s.markTransportCalledForConversationWithSender(ctx, item, generation, remoteConversationID, signalDispatchSenderCheck{})
+}
+
+func (s *MessageService) markTransportCalledForConversationWithSender(
+	ctx context.Context,
+	item sqlite.OutboxItem,
+	generation uint64,
+	remoteConversationID string,
+	signalSender signalDispatchSenderCheck,
 ) (bool, error) {
 	if err := s.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
 		OutboxID:                     item.OutboxID,
@@ -1952,7 +1972,19 @@ func (s *MessageService) markTransportCalledForConversation(
 		ConnectionGeneration:         generation,
 		StartedAt:                    s.clock.Now(),
 		ExpectedRemoteConversationID: remoteConversationID,
+		EnforceSignalSenderOwnership: signalSender.enforce,
+		ExpectedSignalSenderID:       signalSender.expectedID,
+		BindSignalSenderID:           signalSender.bindID,
 	}); err != nil {
+		if errors.Is(err, sqlite.ErrSignalAccountSwitched) {
+			return true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"signal_account_switched",
+				err,
+			)
+		}
 		if errors.Is(err, sqlite.ErrDisplacedConversation) {
 			return true, s.rejectPreCall(
 				ctx,
@@ -2007,28 +2039,30 @@ func (s *MessageService) alreadyRejectedByRosterGuard(ctx context.Context, outbo
 		stringValue(row.ErrorCode) == "google_roster_changed"
 }
 
-// ensureSignalDispatchSender binds the verified Signal dispatching identity to
-// the local outgoing message before calling the transport and rejects a
-// scheduled send whose recorded sender is no longer an active self identity
-// (for example after an account switch between scheduling and dispatch).
-func (s *MessageService) ensureSignalDispatchSender(
+// prepareSignalDispatchSender validates a Signal send's recorded sender
+// against the current self roster and returns the lease-checked sender binding
+// instructions to execute atomically inside MarkTransportCalled.
+func (s *MessageService) prepareSignalDispatchSender(
 	ctx context.Context,
 	item sqlite.OutboxItem,
 	platform bridge.Platform,
 	message *sqlite.Message,
 	selfIdentities []sqlite.Identity,
-) (bool, error) {
-	if platform != bridge.PlatformSignal || len(selfIdentities) == 0 || message == nil {
-		return false, nil
+) (signalDispatchSenderCheck, bool, error) {
+	if platform != bridge.PlatformSignal || message == nil {
+		return signalDispatchSenderCheck{}, false, nil
 	}
 	if message.SenderIdentityID != nil && strings.TrimSpace(*message.SenderIdentityID) != "" {
 		recordedID := strings.TrimSpace(*message.SenderIdentityID)
 		for _, ident := range selfIdentities {
 			if ident.IdentityID == recordedID {
-				return false, nil
+				return signalDispatchSenderCheck{
+					enforce:    true,
+					expectedID: recordedID,
+				}, false, nil
 			}
 		}
-		return true, s.rejectPreCall(
+		return signalDispatchSenderCheck{}, true, s.rejectPreCall(
 			ctx,
 			item,
 			string(bridge.FailureRecipientMismatch),
@@ -2055,22 +2089,11 @@ func (s *MessageService) ensureSignalDispatchSender(
 			}
 		}
 	}
-	if chosenID == "" {
+	if chosenID == "" && len(selfIdentities) > 0 {
 		chosenID = selfIdentities[0].IdentityID
 	}
-	if chosenID == "" {
-		return false, nil
-	}
-	if err := s.outbox.BindLocalMessageSenderIfUnset(ctx, item.AccountID, message.MessageID, chosenID); err != nil {
-		return true, s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"bind_signal_sender",
-			err,
-			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	message.SenderIdentityID = &chosenID
-	return false, nil
+	return signalDispatchSenderCheck{
+		enforce: true,
+		bindID:  chosenID,
+	}, false, nil
 }
