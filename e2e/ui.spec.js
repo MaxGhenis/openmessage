@@ -20,9 +20,6 @@ const primaryRegressionSpecs = new Set([
   'forwards text and media messages',
   'lets you mute a thread from the header notification menu',
   'supports mentions-only notifications from the conversation context menu',
-  // Draft display/deletion still use the legacy fixture successfully, but the
-  // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
-  'sends an AI draft from the thread banner',
 ]);
 
 async function openConversation(page, name) {
@@ -121,7 +118,6 @@ test.beforeEach(async ({ page, request }, testInfo) => {
     data: {
       body: hikingDraft,
       conversation_id: 'conv1',
-      draft_id: 'draft1',
     },
   });
   await page.goto('/');

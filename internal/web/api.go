@@ -3144,10 +3144,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "method not allowed", 405)
 			return
 		}
-		if opts.V2Primary {
-			httpError(w, "v2 primary: use /api/v1/outbox", http.StatusConflict)
-			return
-		}
 		var req struct {
 			DraftID string `json:"draft_id"`
 			Body    string `json:"body"`
@@ -3158,6 +3154,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		if req.DraftID == "" || req.Body == "" {
 			httpError(w, "draft_id and body are required", 400)
+			return
+		}
+		if opts.V2Primary {
+			if convID, ok := v1.sendDraft(w, r, req.DraftID, req.Body); ok {
+				publishMessages(convID)
+				publishDrafts(convID)
+				publishConversations()
+			}
 			return
 		}
 
