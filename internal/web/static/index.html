@@ -81,6 +81,7 @@
   --accent-strong: #84a2ff;
   --accent-dim: rgba(92, 124, 255, 0.16);
   --accent-glow: rgba(92, 124, 255, 0.08);
+  --notif-active-bg: rgba(79, 108, 255, 0.28);
   --good-text: #8fddb1;
   --bad-text: #ff9b8c;
   --cream: #edf2fb;
@@ -3098,6 +3099,7 @@ body::after {
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
     --accent-glow: rgba(49, 92, 255, 0.05);
+    --notif-active-bg: rgba(49, 92, 255, 0.18);
     --good-text: #17663f;
     --bad-text: #a83f30;
     --cream: #111827;
@@ -3192,6 +3194,7 @@ body::after {
   --accent-strong: #1841c9;
   --accent-dim: rgba(49, 92, 255, 0.1);
   --accent-glow: rgba(49, 92, 255, 0.05);
+  --notif-active-bg: rgba(49, 92, 255, 0.18);
   --good-text: #17663f;
   --bad-text: #a83f30;
   --cream: #111827;
@@ -3452,13 +3455,17 @@ body.sidebar-resizing {
 }
 
 .notif-btn.active {
-  border-color: rgba(61, 110, 240, 0.26);
-  background: rgba(61, 110, 240, 0.14);
+  border: 1.5px solid var(--accent);
+  background: var(--notif-active-bg);
   color: var(--accent-strong);
 }
 
-.notif-btn.blocked {
-  color: #b96f55;
+.notif-btn .toggle-icon-slash {
+  display: none;
+}
+
+.notif-btn:not(.active):not(:disabled) .toggle-icon-slash {
+  display: block;
 }
 
 .theme-icon-moon {
@@ -6811,10 +6818,10 @@ html[data-theme="light"] .theme-icon-moon {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
           <button class="new-msg-btn notif-btn" id="read-receipts-btn" type="button" title="Send read receipts (paused)" aria-label="Send read receipts (paused)" aria-pressed="false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/><line class="toggle-icon-slash" x1="3" y1="3" x2="21" y2="21" stroke-width="2.1"/></svg>
           </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/><line class="toggle-icon-slash" x1="3" y1="3" x2="21" y2="21" stroke-width="2.1"/></svg>
           </button>
           <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
             <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
