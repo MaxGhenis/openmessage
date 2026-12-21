@@ -6558,13 +6558,13 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
       .toBe(true);
 
     const cacheKeys = await page.evaluate(async () => caches.keys());
-    expect(cacheKeys).toContain('openmessage-static-v2');
+    expect(cacheKeys).toContain('openmessage-static-v3');
     expect(cacheKeys).not.toContain('openmessage-static-old-test');
 
     const apiCached = await page.evaluate(async () => {
       const response = await fetch('/api/status');
       if (!response.ok) return 'api-failed';
-      const cache = await caches.open('openmessage-static-v2');
+      const cache = await caches.open('openmessage-static-v3');
       return !!(await cache.match('/api/status'));
     });
     expect(apiCached).toBe(false);
@@ -7125,6 +7125,49 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
   if (mimeType) message.MimeType = mimeType;
   return message;
 }
+
+test('an open thread adds and clears the phone edit label while keeping both messages', async ({ page }) => {
+  await installControlledEventStream(page);
+  await useLegacyPrimaryMode(page);
+  await page.waitForFunction(() => window.__mockSSEOpened);
+  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const timestampMS = Date.now();
+  const original = syntheticOutgoingMessage({
+    id: 'before-edit', conversationID, timestampMS, status: 'OUTGOING_DELIVERED', body: 'Meet at six',
+  });
+  const replacement = syntheticOutgoingMessage({
+    id: 'after-edit', conversationID, timestampMS: timestampMS + 1, status: 'OUTGOING_DELIVERED', body: 'Meet at seven',
+  });
+  let replacedBy;
+  await page.route(conversationMessagesURLPredicate(conversationID), route =>
+    route.fulfill({ json: [replacement, { ...original, replaced_by: replacedBy }] }));
+
+  await openConversation(page, 'Sarah Chen');
+  const rows = page.locator('#messages-area .msg');
+  async function expectBothMessages() {
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toHaveAttribute('data-msg-id', original.MessageID);
+    await expect(rows.last()).toHaveAttribute('data-msg-id', replacement.MessageID);
+    await expect(rows.first()).toBeVisible();
+    await expect(rows.last()).toBeVisible();
+    await expect(rows).toContainText([original.Body, replacement.Body]);
+  }
+  await expectBothMessages();
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+
+  replacedBy = replacement.MessageID;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  const label = rows.first().locator('.msg-time .msg-edited');
+  await expect(label).toBeVisible();
+  await expect(label).toHaveText('Before the edit');
+  await expect(rows.last().locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+
+  replacedBy = undefined;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+});
 
 test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
@@ -16256,5 +16299,59 @@ test('the viewer says why a video could not be converted', async ({ page }) => {
     expect(requests).toHaveLength(before);
     await page.keyboard.press('Escape');
     await expect(viewer).toHaveCount(0);
+  }
+});
+
+test('thread feedback uses neutral info tone for confirmations and red error tone for errors', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+  const feedback = page.locator('#thread-feedback');
+  const readReceiptsBtn = page.locator('#read-receipts-btn');
+  const favBtn = page.locator('#chat-header-favorite-btn');
+  await expect(readReceiptsBtn).toBeVisible();
+  await expect(favBtn).toBeVisible();
+
+  await page.route('**/api/conversations/*/favorite', route => route.fulfill({
+    status: 500,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'database busy' }),
+  }));
+
+  const expectedByTheme = {
+    dark: {
+      info: { color: 'rgb(237, 242, 251)', bg: 'rgba(92, 124, 255, 0.08)' },
+      error: { color: 'rgb(255, 155, 140)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+    light: {
+      info: { color: 'rgb(17, 24, 39)', bg: 'rgba(49, 92, 255, 0.05)' },
+      error: { color: 'rgb(168, 63, 48)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+  };
+
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toContainText('Read receipts enabled.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+    const infoStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(infoStyle).toEqual(expectedByTheme[theme].info);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toContainText('Read receipts paused.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+
+    await favBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    const errorStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(errorStyle).toEqual(expectedByTheme[theme].error);
   }
 });

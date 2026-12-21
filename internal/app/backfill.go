@@ -889,10 +889,94 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 		}
 	}
 
+	var changed bool
 	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, conv, msg)
+		if replay := catchUp.storeMessage(convID, conv, msg); !replay {
+			changed = true
+		}
 	}
-	return len(fetched) > 0, nil
+	return changed, nil
+}
+
+func (a *App) startGoogleEditCheck(convID, messageID string, candidates []*db.Message) {
+	if !a.Connected.Load() {
+		return
+	}
+	catchUp := a.beginGoogleCatchUp("edit_check")
+	if catchUp == nil {
+		return
+	}
+	a.googleEditMu.Lock()
+	if a.googleEditInFlight == nil {
+		a.googleEditInFlight = make(map[string]struct{})
+	}
+	if _, running := a.googleEditInFlight[convID]; running {
+		a.googleEditMu.Unlock()
+		return
+	}
+	a.googleEditInFlight[convID] = struct{}{}
+	a.googleEditMu.Unlock()
+	go func() {
+		defer func() {
+			a.googleEditMu.Lock()
+			delete(a.googleEditInFlight, convID)
+			a.googleEditMu.Unlock()
+		}()
+		catchUp.checkGoogleEdit(convID, messageID, candidates)
+	}()
+}
+
+func (c *googleCatchUp) checkGoogleEdit(convID, messageID string, candidates []*db.Message) {
+	resp, err := c.gm.FetchMessages(convID, recentReconcileMessageLimit, nil)
+	if !c.stillCurrent() || err != nil {
+		return
+	}
+	seen := make(map[string]bool)
+	var trigger *gmproto.Message
+	var others []*gmproto.Message
+	for _, msg := range resp.GetMessages() {
+		if msg.GetConversationID() != convID {
+			return
+		}
+		id := msg.GetMessageID()
+		seen[id] = true
+		if id == messageID {
+			if trigger == nil {
+				trigger = msg
+			}
+		} else {
+			others = append(others, msg)
+		}
+	}
+	if trigger == nil {
+		return
+	}
+	var missing *db.Message
+	for _, candidate := range candidates {
+		if !seen[candidate.MessageID] {
+			if missing != nil {
+				return
+			}
+			missing = candidate
+		}
+	}
+	if missing == nil {
+		return
+	}
+	triggerTS := trigger.GetTimestamp() / 1000
+	if triggerTS < missing.TimestampMS+1 || triggerTS > missing.TimestampMS+10 {
+		return
+	}
+	oldest := oldestOnPage(others)
+	if oldest == nil || oldest.GetTimestamp()/1000 >= missing.TimestampMS {
+		return
+	}
+	changed, err := c.app.Store.MarkGoogleMessageReplaced(missing, messageID)
+	if err != nil {
+		c.app.Logger.Warn().Err(err).Str("msg_id", missing.MessageID).Msg("Failed to label original Google message")
+	} else if changed {
+		c.app.emitMessagesChange(convID)
+	}
 }
 
 func (a *App) refreshPendingMediaMessageWithSchedule(convID, messageID string, schedule []time.Duration) {
@@ -944,7 +1028,9 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 			// v2 history is insert-only, so this offers v2 the message only if
 			// it never arrived there; hydrating a stored placeholder stays with
 			// the live channel.
-			catchUp.storeMessage(convID, nil, msg)
+			if replay := catchUp.storeMessage(convID, nil, msg); replay {
+				return false, true
+			}
 			refreshed, resolved := a.pendingMediaRefreshResolved(msg)
 			return refreshed, resolved
 		}
@@ -1046,7 +1132,7 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func (a *App) storeMessage(msg *gmproto.Message) (savedReplay bool) {
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
@@ -1064,6 +1150,7 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 
 	if media := client.ExtractMediaInfo(msg); media != nil {
 		dbMsg.MediaID = media.MediaID
+		dbMsg.ThumbnailMediaID = media.ThumbnailMediaID
 		dbMsg.MimeType = media.MimeType
 		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
 	}
@@ -1075,14 +1162,19 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
 
-	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
-	// message" rows that the live path and startup repair remove.
+	// Reconcile recognized outgoing status updates for known attempts/aliases
+	// before skipping unrelated empty stubs so backfill delivers status updates
+	// without repopulating "Empty message" rows.
 	if db.IsEmptyStubMessage(dbMsg) {
-		return
+		if _, err := a.Store.ReconcileGoogleEmptyStubStatus(dbMsg, msg.GetTmpID(), false); err != nil {
+			a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to reconcile backfill status update")
+		}
+		return false
 	}
 
-	if err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false); err != nil {
+	savedReplay, err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false)
+	if err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
-		return
 	}
+	return savedReplay
 }

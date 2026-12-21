@@ -170,6 +170,7 @@ const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
 	AND o.caption_remote_id IS NULL
+	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') IN ('send_media_caption_not_sent', 'transport_timeout_caption_not_sent'))
 	AND ` + sendWentOutPredicate
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
@@ -723,23 +724,25 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	var (
 		outboxID  string
 		state     OutboxState
+		errorCode string
 		claimed   sql.NullString
 		messageID string
 		body      string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT o.outbox_id, o.state, o.caption_remote_id, m.message_id, m.body
+		SELECT o.outbox_id, o.state, COALESCE(o.error_code, ''), o.caption_remote_id, m.message_id, m.body
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ? AND o.transport_request_id = ? AND o.kind = 'media'
-	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &claimed, &messageID, &body)
+	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &errorCode, &claimed, &messageID, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("reconcile caption echo: read media send: %w", err)
 	}
-	if claimed.Valid {
+	if claimed.Valid || (state == OutboxUncertain &&
+		(errorCode == "send_media_caption_not_sent" || errorCode == "transport_timeout_caption_not_sent")) {
 		return ReconcileOutcomeNoop, nil
 	}
 	switch state {

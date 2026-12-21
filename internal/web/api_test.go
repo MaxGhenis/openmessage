@@ -1280,6 +1280,80 @@ func TestConversationMessagesAroundRoute(t *testing.T) {
 	}
 }
 
+func TestSavedMessageCannotBeTargetedOnGoogle(t *testing.T) {
+	const saved = "saved:700:0123456789abcdef"
+	h := newA3Harness(t, true)
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: saved, ConversationID: a3GoogleConversationID, TimestampMS: 1000, Body: "old text",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gm, requests := newMockGoogleWebClient(t, a3GoogleConversationID)
+	clientLookups := 0
+	handler := APIHandlerWithOptions(h.legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2: &V2Options{Service: h.service, V2Store: h.v2, Registry: h.registry},
+		Client: func() *client.Client {
+			clientLookups++
+			return &client.Client{GM: gm, Logger: zerolog.Nop()}
+		},
+	})
+	oldGIFClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Request:    r,
+			Header:     http.Header{"Content-Type": []string{"image/gif"}},
+			Body:       io.NopCloser(strings.NewReader("GIF89a")),
+		}, nil
+	})}
+	t.Cleanup(func() { gifHTTPClient = oldGIFClient })
+
+	sendAt := time.Now().Add(time.Hour).UnixMilli()
+	check := func(path, contentType string, body io.Reader) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007"+path, body)
+		req.Header.Set("Content-Type", contentType)
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), db.ErrSavedMessageTarget.Error()) {
+			t.Errorf("%s = %d %s, want saved message error", path, rec.Code, rec.Body.String())
+		}
+		if clientLookups != 0 || len(requests()) != 0 || h.ids.count() != 0 {
+			t.Fatalf("%s reached the Google client or allocated an outbox ID", path)
+		}
+	}
+	checkJSON := func(path string, fields map[string]any) {
+		t.Helper()
+		fields["conversation_id"] = a3GoogleConversationID
+		body, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(path, "application/json", bytes.NewReader(body))
+	}
+	checkJSON("/api/send", map[string]any{"message": "hi", "reply_to_id": saved})
+	checkJSON("/api/react", map[string]any{"message_id": saved, "emoji": "👍"})
+	checkJSON("/api/send-gif", map[string]any{"url": "https://media.klipy.com/fake/test.gif", "reply_to_id": saved})
+	checkJSON("/api/schedule", map[string]any{"body": "hi", "reply_to_id": saved, "send_at": sendAt})
+	checkJSON("/api/v1/outbox/messages", map[string]any{"body": "hi", "reply_to_id": saved, "idempotency_key": "saved-text"})
+	for _, path := range []string{"/api/send-media", "/api/schedule-media", "/api/v1/outbox/media"} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		_ = form.WriteField("conversation_id", a3GoogleConversationID)
+		_ = form.WriteField("idempotency_key", "saved-media")
+		_ = form.WriteField("reply_to_id", saved)
+		_ = form.WriteField("send_at", fmt.Sprint(sendAt))
+		part, err := form.CreateFormFile("file", "pic.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("picture"))
+		_ = form.Close()
+		check(path, form.FormDataContentType(), &body)
+	}
+}
+
 func TestSendMessage(t *testing.T) {
 	ts := newTestServer(t)
 
@@ -2819,6 +2893,20 @@ func TestPWAStaticAssets(t *testing.T) {
 		t.Fatalf("manifest content-type = %q", got)
 	}
 	var manifest struct {
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+			Params  struct {
+				Title string `json:"title"`
+				Text  string `json:"text"`
+				URL   string `json:"url"`
+				Files []struct {
+					Name   string   `json:"name"`
+					Accept []string `json:"accept"`
+				} `json:"files"`
+			} `json:"params"`
+		} `json:"share_target"`
 		Icons []struct {
 			Src     string `json:"src"`
 			Sizes   string `json:"sizes"`
@@ -2894,6 +2982,51 @@ func TestPWAStaticAssets(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("manifest has no %s icon", want)
 		}
+	}
+	if manifest.ShareTarget.Action != "/share-target" || manifest.ShareTarget.Method != "POST" || manifest.ShareTarget.Enctype != "multipart/form-data" {
+		t.Fatalf("unexpected share_target config: %+v", manifest.ShareTarget)
+	}
+	if manifest.ShareTarget.Params.Title != "title" || manifest.ShareTarget.Params.Text != "text" || manifest.ShareTarget.Params.URL != "url" {
+		t.Fatalf("unexpected share_target text params: %+v", manifest.ShareTarget.Params)
+	}
+	if len(manifest.ShareTarget.Params.Files) != 1 || manifest.ShareTarget.Params.Files[0].Name != "media" {
+		t.Fatalf("unexpected share_target files config: %+v", manifest.ShareTarget.Params.Files)
+	}
+	if got := manifest.ShareTarget.Params.Files[0].Accept; len(got) != 2 || got[0] != "image/*" || got[1] != "video/*" {
+		t.Fatalf("unexpected share_target accept types = %v, want [image/* video/*]", got)
+	}
+}
+
+func TestPWAShareTargetFallbackRedirect(t *testing.T) {
+	ts := newTestServer(t)
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	postResp, err := noFollow.Post(ts.server.URL+"/share-target", "multipart/form-data; boundary=test", strings.NewReader("--test--\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /share-target status = %d, want 303", postResp.StatusCode)
+	}
+	if loc := postResp.Header.Get("Location"); loc != "/?share_error=1" {
+		t.Fatalf("POST /share-target Location = %q, want /?share_error=1", loc)
+	}
+
+	getResp, err := noFollow.Get(ts.server.URL + "/share-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /share-target status = %d, want 303", getResp.StatusCode)
+	}
+	if loc := getResp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("GET /share-target Location = %q, want /", loc)
 	}
 }
 

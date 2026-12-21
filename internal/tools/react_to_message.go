@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 var (
@@ -103,6 +104,9 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil
 			}
 		case "", "sms":
+			if err := db.ValidateGoogleMessageTarget(messageID); err != nil {
+				return errorResult(err.Error()), nil
+			}
 			gmConv, err := getGoogleReactionConversation(a, conversationID)
 			if err != nil {
 				a.HandleGoogleAuthExpiredError(err)

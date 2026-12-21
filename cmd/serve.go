@@ -265,9 +265,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	identityName := app.LocalIdentityName()
 	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 	var receiptTracker *web.ReadReceiptTracker
+	var googleReceipts *web.GoogleReadReceipts
 	if opts.web && !isDemo {
 		receiptTracker = web.NewReadReceiptTracker()
 		a.OnReadReceiptCandidate = receiptTracker.Add
+		googleReceipts = web.NewGoogleReadReceipts()
+		a.OnGoogleConversation = googleReceipts.Observe
 	}
 
 	var googleLifecycle *googleadapter.Adapter
@@ -775,6 +778,8 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Activity:                freshnessActivity,
 				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
 				ReadReceiptTracker:      receiptTracker,
+				GoogleReadReceipts:      googleReceipts,
+				GooglePhone:             googleLifecycle,
 				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
 				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
 				Reads:                   reads,
@@ -807,6 +812,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					return a.SignalQRCode()
 				},
 				SendWhatsAppText:                    a.SendWhatsAppText,
+				SendWhatsAppTextWithID:              a.SendWhatsAppTextWithID,
 				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
 				SendWhatsAppReaction:                a.SendWhatsAppReaction,
 				SendSignalText:                      a.SendSignalText,
@@ -815,6 +821,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				SendWhatsAppMediaContextWithID:      a.SendWhatsAppMediaContextWithID,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,

@@ -88,6 +88,8 @@ func daemonAmbiguousResult(idempotencyKey string, cause error) *mcp.CallToolResu
 	}, text)
 }
 
+var afterDaemonEnsureConversationHook func(conversationID string)
+
 // daemonSubmitTextAndWait submits one durable text send to the daemon outbox
 // and waits (bounded) for it to settle, mirroring the in-process v2 result
 // contract so agents see identical semantics in both serve modes.
@@ -98,14 +100,28 @@ func daemonSubmitTextAndWait(
 	conversationID string,
 	body string,
 ) *mcp.CallToolResult {
+	return daemonSubmitTextWithTargetAndWait(ctx, daemon, args, conversationID, body, nil, nil)
+}
+
+func daemonSubmitTextWithTargetAndWait(
+	ctx context.Context,
+	daemon *localapi.Client,
+	args map[string]any,
+	conversationID string,
+	body string,
+	expectedIsGroup *bool,
+	expectedPeers []string,
+) *mcp.CallToolResult {
 	key, err := v2IdempotencyKey(args)
 	if err != nil {
 		return errorResult(err.Error())
 	}
 	submission, err := daemon.SubmitText(ctx, localapi.TextSubmission{
-		ConversationID: conversationID,
-		Body:           body,
-		IdempotencyKey: key,
+		ConversationID:  conversationID,
+		Body:            body,
+		IdempotencyKey:  key,
+		ExpectedIsGroup: expectedIsGroup,
+		ExpectedPeers:   expectedPeers,
 	})
 	if err != nil {
 		if localapi.IsDeterministicRejection(err) {
@@ -291,12 +307,33 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
+		var (
+			expectedIsGroup *bool
+			expectedPeers   []string
+		)
 		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
 			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
 			if err != nil {
 				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
 			}
 			conversationID = strings.TrimSpace(target.ConversationID)
+			if platform == "sms" && !status.V2Primary {
+				if target.IsGroup != nil {
+					v := *target.IsGroup
+					expectedIsGroup = &v
+				} else {
+					v := false
+					expectedIsGroup = &v
+				}
+				if len(target.ExpectedPeers) > 0 {
+					expectedPeers = append([]string(nil), target.ExpectedPeers...)
+				} else {
+					expectedPeers = []string{recipient}
+				}
+			}
+			if afterDaemonEnsureConversationHook != nil {
+				afterDaemonEnsureConversationHook(conversationID)
+			}
 		}
 		if strings.TrimSpace(conversationID) == "" {
 			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
@@ -305,7 +342,7 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			return errorResult(fmt.Sprintf("daemon returned non-canonical conversation ID %q while running in v2-primary mode (restart or update the OpenMessage daemon)", conversationID)), nil
 		}
 		if status.SendsViaOutbox() {
-			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
+			return daemonSubmitTextWithTargetAndWait(ctx, daemon, args, conversationID, message, expectedIsGroup, expectedPeers), nil
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}

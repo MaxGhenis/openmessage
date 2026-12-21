@@ -110,3 +110,52 @@ func TestFailedSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 		}
 	}
 }
+
+func TestWhatsAppFailedSendPreservesTransportMessageID(t *testing.T) {
+	const whatsApp = "whatsapp:15551234567@s.whatsapp.net"
+	for _, path := range []string{"/api/send", "/api/send-media"} {
+		t.Run(path, func(t *testing.T) {
+			const rawID = "WA_HTTP_ERR_1"
+			dispatchedErr := whatsapplive.MarkSendDispatched(rawID, fmt.Errorf("send timed out"))
+			ts := newTestServerWithOptions(t, APIOptions{
+				SendWhatsAppText: func(string, string, string) (*db.Message, error) {
+					return nil, dispatchedErr
+				},
+				SendWhatsAppMedia: func(string, []byte, string, string, string, string) (*db.Message, error) {
+					return nil, dispatchedErr
+				},
+			})
+
+			key := "tmp_wa_http_" + rawID
+			var body bytes.Buffer
+			contentType := "application/json"
+			if path == "/api/send" {
+				_ = json.NewEncoder(&body).Encode(map[string]any{
+					"conversation_id": whatsApp,
+					"message":         "hello",
+					"idempotency_key": key,
+				})
+			} else {
+				writer := multipart.NewWriter(&body)
+				_ = writer.WriteField("conversation_id", whatsApp)
+				_ = writer.WriteField("idempotency_key", key)
+				part, _ := writer.CreateFormFile("file", "photo.png")
+				_, _ = part.Write([]byte("png"))
+				_ = writer.Close()
+				contentType = writer.FormDataContentType()
+			}
+			resp, err := http.Post(ts.server.URL+path, contentType, &body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", resp.StatusCode)
+			}
+			got, err := ts.store.GetOutgoingSendKey(key)
+			if err != nil || got == nil || got.MessageID != "whatsapp:"+rawID || got.Status != db.OutgoingSendStatusFailed {
+				t.Fatalf("GetOutgoingSendKey(%q) = (%+v, %v), want whatsapp:%s / failed", key, got, err, rawID)
+			}
+		})
+	}
+}

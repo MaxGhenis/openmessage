@@ -164,7 +164,7 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 	}
 	if err != nil {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
-		if errors.Is(err, errScheduledSendUnconfirmed) ||
+		if errors.Is(err, db.ErrSavedMessageTarget) || errors.Is(err, errScheduledSendUnconfirmed) ||
 			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
 			a.failScheduledMessage(sm, err.Error())
 			return
@@ -269,6 +269,9 @@ func (a *App) recordScheduledSend(msg *db.Message, err error) (*db.Message, erro
 // and records it locally. The SMS media payload carries no caption, so a
 // non-empty caption is sent as a follow-up text (lossless).
 func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	if err := db.ValidateGoogleMessageTarget(replyToID); err != nil {
+		return nil, err
+	}
 	media, err := uploadGoogleMedia(a, data, filename, mime)
 	if err != nil {
 		return nil, fmt.Errorf("upload media: %w", err)
@@ -344,6 +347,9 @@ func (a *App) routeReady(conversationID string) bool {
 
 // sendSMSText sends a Google Messages (SMS/RCS) text and records it locally.
 func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, error) {
+	if err := db.ValidateGoogleMessageTarget(replyToID); err != nil {
+		return nil, err
+	}
 	conv, err := getGoogleConversationForSend(a, conversationID)
 	if err != nil {
 		return nil, fmt.Errorf("get conversation: %w", err)

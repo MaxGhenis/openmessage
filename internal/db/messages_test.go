@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -167,6 +169,362 @@ func TestUpsertMessage_InsertAndUpdate(t *testing.T) {
 			t.Fatalf("UpsertMessage should not persist transcript fields, got transcript=%q transcribed_at=%d model=%q", got.Transcript, got.TranscribedAtMS, got.TranscriptModel)
 		}
 	})
+}
+
+func reusedGoogleMessages() (Message, Message) {
+	old := Message{
+		MessageID: "700", SourceID: "700", ConversationID: "2916", TimestampMS: 1000,
+		Body: "Vote Racine", SenderName: "Alice", SenderNumber: "555", Status: "received",
+		MediaID: "photo", MimeType: "image/jpeg", DecryptionKey: "key", Reactions: `[{"emoji":"heart"}]`,
+		MentionsMe: true, ReplyToID: "699",
+	}
+	incoming := Message{
+		MessageID: "700", SourceID: "700", ConversationID: "4100", TimestampMS: 86_400_000,
+		Body: "new text", SourcePlatform: "sms",
+	}
+	return old, incoming
+}
+
+func TestGoogleReusedMessageIDSavesOldText(t *testing.T) {
+	store := newTestStore(t)
+	old, incoming := reusedGoogleMessages()
+	if err := store.UpsertMessage(&old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "701", SourceID: "701", ConversationID: "2916", TimestampMS: 2000, Body: "reply", ReplyToID: "700",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// These fields are maintained separately from the usual message upsert.
+	old.Transcript, old.TranscribedAtMS, old.TranscriptModel = "words", 1234, "model"
+	if _, err := store.db.Exec(`UPDATE messages SET transcript = ?, transcribed_at = ?, transcript_model = ?,
+		signal_edit_times = '[]', signal_reaction_server_ts = 42 WHERE message_id = '700'`,
+		old.Transcript, old.TranscribedAtMS, old.TranscriptModel); err != nil {
+		t.Fatal(err)
+	}
+	if store.ftsEnabled {
+		// Simulate a v0.2.9 writer having indexed the original under 700.
+		if _, err := store.db.Exec(`CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`INSERT INTO messages_fts(message_id, body) VALUES ('700', ?)`, old.Body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Failure to overwrite 700 must roll back the copy and its search entries.
+	conflict := incoming
+	conflict.SourceID = "701"
+	if err := store.UpsertMessage(&conflict); err == nil {
+		t.Fatal("overwrite with the reply's source ID succeeded")
+	}
+	if n, err := store.MessageCount(""); err != nil || n != 2 {
+		t.Fatalf("message count after rollback = %d, %v, want 2", n, err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetMessagesByConversation("2916", 10)
+	if err != nil || len(rows) != 2 || rows[0].MessageID != "701" || rows[0].ReplyToID != "700" {
+		t.Fatalf("old thread = %+v, %v, want the reply to 700 and one copy", rows, err)
+	}
+	const savedID = "saved:700:90af23a3dac22d73"
+	old.MessageID, old.SourceID = savedID, savedID
+	if *rows[1] != old {
+		t.Fatalf("saved copy = %+v, want %+v", rows[1], old)
+	}
+	var edits string
+	var serverTS int64
+	if err := store.db.QueryRow(`SELECT signal_edit_times, signal_reaction_server_ts FROM messages WHERE message_id = ?`,
+		savedID).Scan(&edits, &serverTS); err != nil || edits != "[]" || serverTS != 42 {
+		t.Fatalf("saved metadata = %q, %d, %v", edits, serverTS, err)
+	}
+	rows, err = store.GetMessagesByConversation("4100", 10)
+	if err != nil || len(rows) != 1 || rows[0].MessageID != "700" || rows[0].Body != incoming.Body ||
+		rows[0].TimestampMS != incoming.TimestampMS || rows[0].Reactions != old.Reactions {
+		t.Fatalf("new thread = %+v, %v", rows, err)
+	}
+
+	checkSearch := func(query string, want ...string) {
+		t.Helper()
+		got, err := store.SearchMessages(query, "", 10)
+		if err != nil || !slices.Equal(messageIDs(got), want) {
+			t.Fatalf("search %q = %v, %v, want %v", query, messageIDs(got), err, want)
+		}
+		if !store.ftsEnabled {
+			return
+		}
+		// The public search can choose a LIKE scan for a table this small.
+		got, err = store.searchMessagesIndexed(query, SearchFilter{Limit: 10})
+		if err != nil || !slices.Equal(messageIDs(got), want) {
+			t.Fatalf("indexed search %q = %v, %v, want %v", query, messageIDs(got), err, want)
+		}
+		var count int
+		var id string
+		if err := store.db.QueryRow(`SELECT count(*), COALESCE(MAX(message_id), '') FROM messages_fts WHERE messages_fts MATCH ?`,
+			searchIndexMatch(query)).Scan(&count, &id); err != nil || count != len(want) || (count == 1 && id != want[0]) {
+			t.Fatalf("legacy search %q = %d hits, id %q, %v, want %v", query, count, id, err, want)
+		}
+	}
+	checkSearch(old.Body, savedID)
+	checkSearch(incoming.Body, "700")
+	if err := store.DeleteMessageByID(savedID); err != nil {
+		t.Fatal(err)
+	}
+	checkSearch(old.Body)
+	checkSearch(incoming.Body, "700")
+}
+
+func TestGoogleReusedMessageIDEarlyReplyKeepsParent(t *testing.T) {
+	store := newTestStore(t)
+	old, incoming := reusedGoogleMessages()
+	if err := store.UpsertMessage(&old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "702", ConversationID: "4100", TimestampMS: 86_401_000, Body: "reply", ReplyToID: "700",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", false); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetMessagesByConversation("4100", 10)
+	if err != nil || len(rows) != 2 || rows[0].MessageID != "702" || rows[0].ReplyToID != "700" ||
+		rows[1].MessageID != "700" || rows[1].Body != incoming.Body {
+		t.Fatalf("reply and parent = %+v, %v", rows, err)
+	}
+}
+
+func TestGoogleReusedMessageIDSkipsSavedReplay(t *testing.T) {
+	store := newTestStore(t)
+	old, incoming := reusedGoogleMessages()
+	if err := store.UpsertConversation(&Conversation{ConversationID: "2916", LastMessageTS: 500, UnreadCount: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&old); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkReplay := func() {
+		t.Helper()
+		result, err := store.StoreGoogleMessageAndReconcile(&old, "wire", true)
+		if err != nil || !reflect.DeepEqual(result, &GoogleReconcileResult{SavedReplay: true}) {
+			t.Fatalf("replay = %+v, %v", result, err)
+		}
+		conv, err := store.GetConversation("2916")
+		if err != nil || conv == nil || conv.LastMessageTS != 500 || conv.UnreadCount != 2 {
+			t.Fatalf("old conversation changed = %+v, %v", conv, err)
+		}
+	}
+	checkReplay()
+	if n, err := store.MessageCount(""); err != nil || n != 2 {
+		t.Fatalf("message count = %d, %v, want 2", n, err)
+	}
+	if got, err := store.GetMessageByID("700"); err != nil || got == nil || got.Body != incoming.Body || got.ConversationID != "4100" {
+		t.Fatalf("numbered message = %+v, %v", got, err)
+	}
+	if got, err := store.GetMessageByID(savedMessageID(&old)); err != nil || got == nil || got.Body != old.Body || got.ConversationID != "2916" {
+		t.Fatalf("saved message = %+v, %v", got, err)
+	}
+	if err := store.DeleteMessageByID("700"); err != nil {
+		t.Fatal(err)
+	}
+	checkReplay()
+	if got, err := store.GetMessageByID("700"); err != nil || got != nil {
+		t.Fatalf("replay recreated deleted number = %+v, %v", got, err)
+	}
+}
+
+func TestGoogleReusedMessageIDKeepsAliasAndSendOrder(t *testing.T) {
+	store := newTestStore(t)
+	old, incoming := reusedGoogleMessages()
+	old.IsFromMe = true
+	if err := store.UpsertMessage(&old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureOutgoingTmpAliasEchoed("wire", "700"); err != nil {
+		t.Fatal(err)
+	}
+	var sent, seq int64
+	if err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = '700'`).Scan(&sent); err != nil || sent <= 0 {
+		t.Fatalf("sent ingest sequence = %d, %v", sent, err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.GetMessageByID(savedMessageID(&old))
+	if err != nil || saved == nil || !saved.IsFromMe || saved.Body != old.Body {
+		t.Fatalf("saved sent message = %+v, %v", saved, err)
+	}
+	if err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = '700'`).Scan(&seq); err != nil || seq != sent {
+		t.Fatalf("ingest sequence for 700 = %d, %v, want original %d", seq, err, sent)
+	}
+	if err := store.db.QueryRow(`SELECT ingest_seq FROM message_ingest_seq WHERE message_id = ?`, saved.MessageID).Scan(&seq); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ingest sequence lookup for saved copy = %v, want no rows", err)
+	}
+	// When a newer incoming message reuses row 700, #489 retires the displaced
+	// outgoing attempt's exact alias so it cannot falsely confirm the incoming row.
+	if got, err := store.GetEchoedMessageIDForTmp("wire"); err != nil || got != "" {
+		t.Fatalf("echoed ID after incoming reuse = %q, %v, want empty (retired)", got, err)
+	}
+
+	// Replaying the displaced outgoing message must be treated as a saved replay
+	// rather than clobbering the new phone's row 700 or duplicating old.
+	replayRes, err := store.StoreGoogleMessageAndReconcile(&old, "", true)
+	if err != nil {
+		t.Fatalf("replay outgoing old: %v", err)
+	}
+	if !replayRes.SavedReplay {
+		t.Fatal("replaying displaced outgoing message was not detected as SavedReplay")
+	}
+	cur, err := store.GetMessageByID("700")
+	if err != nil || cur == nil || cur.ConversationID != incoming.ConversationID || cur.Body != incoming.Body {
+		t.Fatalf("row 700 after outgoing replay = %+v, %v; want %+v", cur, err, incoming)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("message count after outgoing replay = %d, %v; want 2", count, err)
+	}
+}
+
+func TestGoogleSavedReplayReportedBeforeRetirementGuards(t *testing.T) {
+	t.Run("retired watermark tagged outgoing replay returns SavedReplay", func(t *testing.T) {
+		store := newTestStore(t)
+		old, incoming := reusedGoogleMessages()
+		old.IsFromMe = true
+		old.Status = "OUTGOING_DELIVERED"
+
+		if _, err := store.ReserveGoogleTmpAlias("wire-saved-replay", "tmp_saved_replay", old.ConversationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&old, "wire-saved-replay", true); err != nil {
+			t.Fatal(err)
+		}
+		// Newer incoming message reuses 700, saving old and retiring wire-saved-replay's watermark.
+		if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+			t.Fatal(err)
+		}
+		res, err := store.StoreGoogleMessageAndReconcile(&old, "wire-saved-replay", true)
+		if err != nil {
+			t.Fatalf("tagged replay of displaced outgoing message: %v", err)
+		}
+		if !res.SavedReplay {
+			t.Fatal("retired-watermark tagged replay did not report SavedReplay=true")
+		}
+	})
+
+	t.Run("older incoming saved replay against newer exact outgoing owner returns SavedReplay", func(t *testing.T) {
+		store := newTestStore(t)
+		old, incoming := reusedGoogleMessages()
+		if err := store.UpsertMessage(&old); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&incoming, "", true); err != nil {
+			t.Fatal(err)
+		}
+		// Replace 700 with a newer outgoing message owned by an exact alias.
+		newerOutgoing := Message{
+			MessageID:      "700",
+			ConversationID: "5200",
+			Body:           "newer outgoing",
+			TimestampMS:    incoming.TimestampMS + 10_000,
+			IsFromMe:       true,
+			Status:         "OUTGOING_DELIVERED",
+			SourcePlatform: "sms",
+		}
+		if _, err := store.ReserveGoogleTmpAlias("wire-newer", "tmp_newer", newerOutgoing.ConversationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StoreGoogleMessageAndReconcile(&newerOutgoing, "wire-newer", true); err != nil {
+			t.Fatal(err)
+		}
+		// Replaying saved old incoming 700 must still report SavedReplay=true rather
+		// than exiting silently with SavedReplay=false at the older-backfill guard.
+		res, err := store.StoreGoogleMessageAndReconcile(&old, "", true)
+		if err != nil {
+			t.Fatalf("incoming saved replay: %v", err)
+		}
+		if !res.SavedReplay {
+			t.Fatal("incoming saved replay against newer exact owner did not report SavedReplay=true")
+		}
+	})
+}
+
+func TestMessageUpdatesKeepOneRow(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, thread, body, want string
+		timestamp                          int64
+		fromMe, edited, oldEdited          bool
+	}{
+		{"same thread", "sms", "2916", "updated", "updated", 2000, false, false, false},
+		{"same time", "sms", "4100", "updated", "updated", 1000, false, false, false},
+		{"same text", "sms", "4100", "original", "original", 2000, false, false, false},
+		{"from me", "sms", "4100", "sent", "sent", 2000, true, false, false},
+		{"edit", "sms", "4100", "corrected", "corrected", 2000, false, true, false},
+		{"stored edit", "sms", "4100", "update", "original", 2000, false, false, true},
+		{"receipt", "sms", "4100", "", "original", 2000, false, false, false},
+		{"other platform", "signal", "4100", "updated", "updated", 2000, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			m := &Message{MessageID: "700", ConversationID: "2916", Body: "original", TimestampMS: 1000, Edited: tc.oldEdited}
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatal(err)
+			}
+			m.SourcePlatform, m.ConversationID, m.Body, m.TimestampMS = tc.platform, tc.thread, tc.body, tc.timestamp
+			m.IsFromMe, m.Edited, m.Status = tc.fromMe, tc.edited, "read"
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetMessageByID("700")
+			if err != nil || got == nil || got.Body != tc.want || got.Status != "read" || got.IsFromMe != tc.fromMe ||
+				got.Edited != (tc.edited || tc.oldEdited) || got.ConversationID != tc.thread || got.TimestampMS != tc.timestamp {
+				t.Fatalf("updated message = %+v, %v", got, err)
+			}
+			if n, err := store.MessageCount(""); err != nil || n != 1 {
+				t.Fatalf("message count = %d, %v, want 1", n, err)
+			}
+		})
+	}
+}
+
+func TestGoogleOutgoingEchoAfterRekeyKeepsOneRow(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.RegisterOutgoingTmpAlias("wire", "tmp_local"); err != nil {
+		t.Fatal(err)
+	}
+	m := &Message{
+		MessageID: "tmp_local", ConversationID: "4100", Body: "sent",
+		TimestampMS: 1000, IsFromMe: true, Status: "OUTGOING_SENDING",
+	}
+	if err := store.RecordOutgoingMessage(m, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A canonical row arrived before the tagged echo.
+	m.MessageID, m.ConversationID, m.Body = "700", "2916", "early copy"
+	if err := store.UpsertMessage(m); err != nil {
+		t.Fatal(err)
+	}
+	m.ConversationID, m.Body, m.TimestampMS, m.Status = "4100", "sent", 86_400_000, "OUTGOING_DELIVERED"
+	result, err := store.StoreGoogleMessageAndReconcile(m, "wire", false)
+	if err != nil || !result.MatchedAlias {
+		t.Fatalf("echo = %+v, %v", result, err)
+	}
+	got, err := store.GetMessageByID("700")
+	if err != nil || got == nil || got.Body != "sent" || got.Status != m.Status || got.ConversationID != "4100" {
+		t.Fatalf("canonical message = %+v, %v", got, err)
+	}
+	if n, err := store.MessageCount(""); err != nil || n != 1 {
+		t.Fatalf("message count = %d, %v, want 1", n, err)
+	}
 }
 
 // TestUpsertMessage_StatusUpdatePreservesContent guards the data-loss path
@@ -1248,6 +1606,46 @@ func TestRecordConfirmedSendKeepsTheStoredTimeAndStatus(t *testing.T) {
 	}
 }
 
+func TestRecordConfirmedSendPreservingConversationKeepsStoredConversation(t *testing.T) {
+	store := newTestStore(t)
+	for _, id := range []string{"c1", "c2"} {
+		if err := store.UpsertConversation(&Conversation{ConversationID: id, Name: id, LastMessageTS: 100}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "whatsapp:existing-1", ConversationID: "c2", Body: "stored", TimestampMS: 900, Status: "read",
+		IsFromMe: false, MediaID: "orig-media", MimeType: "image/png", ReplyToID: "orig-reply",
+		SourcePlatform: "whatsapp", SourceID: "existing-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	storedConvID, err := store.RecordConfirmedSendPreservingConversation(&Message{
+		MessageID: "whatsapp:existing-1", ConversationID: "c1", Body: "sent", TimestampMS: 1000, Status: "sent",
+		IsFromMe: true, MediaID: "new-media", MimeType: "image/jpeg", ReplyToID: "new-reply",
+		SourcePlatform: "whatsapp", SourceID: "existing-1",
+	})
+	if err != nil {
+		t.Fatalf("RecordConfirmedSendPreservingConversation(): %v", err)
+	}
+	if storedConvID != "c2" {
+		t.Fatalf("storedConvID = %q, want c2", storedConvID)
+	}
+	got, err := store.GetMessageByID("whatsapp:existing-1")
+	if err != nil || got == nil || got.ConversationID != "c2" || got.TimestampMS != 900 || got.Status != "read" ||
+		got.Body != "stored" || got.IsFromMe || got.MediaID != "orig-media" || got.MimeType != "image/png" || got.ReplyToID != "orig-reply" {
+		t.Fatalf("message = %+v, %v; want original c2 row completely untouched", got, err)
+	}
+	c1, err := store.GetConversation("c1")
+	if err != nil || c1.LastMessageTS != 100 {
+		t.Fatalf("c1 = %+v, %v; want untouched LastMessageTS=100", c1, err)
+	}
+	c2, err := store.GetConversation("c2")
+	if err != nil || c2.LastMessageTS != 100 {
+		t.Fatalf("c2 = %+v, %v; want untouched LastMessageTS=100", c2, err)
+	}
+}
+
 func TestRecordOutgoingMessageDeletesDraftAtomically(t *testing.T) {
 	store := newTestStore(t)
 
@@ -1908,5 +2306,155 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	kept, err := store.GetMessageByID("signal:1700000100000")
 	if err != nil || kept == nil || !kept.Edited || kept.Body != "ok" {
 		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
+	}
+}
+
+func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCleanup(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wa-atomic-edit-and-delete.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const (
+		convA = "whatsapp:15550001111@s.whatsapp.net"
+		convB = "whatsapp:15550002222@s.whatsapp.net"
+	)
+	nowMS := time.Now().UnixMilli()
+	for _, c := range []*Conversation{
+		{ConversationID: convA, Name: "Chat A", LastMessageTS: nowMS, SourcePlatform: "whatsapp"},
+		{ConversationID: convB, Name: "Chat B", LastMessageTS: nowMS, SourcePlatform: "whatsapp"},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", c.ConversationID, err)
+		}
+	}
+	for _, m := range []*Message{
+		{
+			MessageID: "whatsapp:parent-a", ConversationID: convA,
+			Body: "parent A", TimestampMS: nowMS - 10_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
+		},
+		{
+			MessageID: "whatsapp:remote-1", ConversationID: convA,
+			Body: "colliding parent B", TimestampMS: nowMS - 9_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+		},
+		{
+			MessageID: "whatsapp:parent-keep", ConversationID: convB,
+			Body: "keep parent", TimestampMS: nowMS - 8_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-keep",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("UpsertMessage(%s): %v", m.MessageID, err)
+		}
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-a", ConversationID: convA,
+		Body: "reply to colliding parent B", TimestampMS: nowMS - 500,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-a",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-a): %v", err)
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-b", ConversationID: convB,
+		Body: "reply in B", TimestampMS: nowMS - 400,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-keep",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-b",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-b): %v", err)
+	}
+
+	// Deterministic interleaving test: delete the message and its stanza row from a
+	// second WAL connection right between reading `messages` and reading
+	// `whatsapp_reply_quote_stanzas`. Because getMessageWithReplyQuoteStanzaByID
+	// runs both queries in a single read transaction, it must still observe the
+	// pre-delete snapshot stanza "remote-2" (a split non-tx implementation would see
+	// sql.ErrNoRows and fall back to colliding reply_to_id "whatsapp:remote-1").
+	interleaved := false
+	var deletedStanzaRows, deletedMessageRows int64
+	store.afterEditTargetMessageReadHook = func(messageID string) {
+		if messageID != "whatsapp:reply-in-a" || interleaved {
+			return
+		}
+		interleaved = true
+		other, oerr := sql.Open("sqlite", dbPath)
+		if oerr != nil {
+			t.Errorf("hook sql.Open(): %v", oerr)
+			return
+		}
+		defer other.Close()
+		if _, oerr := other.Exec(`PRAGMA busy_timeout=5000`); oerr != nil {
+			t.Errorf("hook busy_timeout: %v", oerr)
+			return
+		}
+		res1, oerr := other.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID)
+		if oerr != nil {
+			t.Errorf("hook DELETE stanza: %v", oerr)
+			return
+		}
+		deletedStanzaRows, _ = res1.RowsAffected()
+		res2, oerr := other.Exec(`DELETE FROM messages WHERE message_id = ?`, messageID)
+		if oerr != nil {
+			t.Errorf("hook DELETE message: %v", oerr)
+			return
+		}
+		deletedMessageRows, _ = res2.RowsAffected()
+	}
+	t.Cleanup(func() { store.afterEditTargetMessageReadHook = nil })
+
+	errCaptured := errors.New("captured edit target")
+	var gotReplyToID, gotStanzaID string
+	_, err = store.EditPlatformMessage(PlatformEditParams{
+		ConversationID:    convA,
+		TargetMessageID:   "whatsapp:reply-in-a",
+		NewBody:           "edited body",
+		Platform:          "whatsapp",
+		EditWindow:        15 * time.Minute,
+		Now:               func() time.Time { return time.UnixMilli(nowMS) },
+		TargetNotFoundErr: errors.New("not found"),
+		NotEditableErr:    errors.New("not editable"),
+		WindowExpiredErr:  errors.New("expired"),
+		ResolveRemoteID: func(m *Message) (string, bool) {
+			return m.SourceID, m.SourceID != ""
+		},
+		SendEdit: func(target *Message, _, _ string) error {
+			gotReplyToID = target.ReplyToID
+			gotStanzaID = target.ReplyQuoteStanzaID
+			return errCaptured
+		},
+	})
+	if !errors.Is(err, errCaptured) {
+		t.Fatalf("EditPlatformMessage() err = %v, want %v", err, errCaptured)
+	}
+	if !interleaved || deletedStanzaRows != 1 || deletedMessageRows != 1 {
+		t.Fatalf("interleaving hook state = (fired=%v, deletedStanzas=%d, deletedMessages=%d), want (true, 1, 1)", interleaved, deletedStanzaRows, deletedMessageRows)
+	}
+	if gotReplyToID != "whatsapp:remote-1" || gotStanzaID != "remote-2" {
+		t.Fatalf("atomic edit snapshot = (ReplyToID=%q, ReplyQuoteStanzaID=%q), want (%q, %q)", gotReplyToID, gotStanzaID, "whatsapp:remote-1", "remote-2")
+	}
+	store.afterEditTargetMessageReadHook = nil
+
+	// Re-insert a reply with a stanza in convA, then delete convA and verify
+	// DeleteConversation removes convA's stanza rows while preserving convB's.
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidence(&Message{
+		MessageID: "whatsapp:reply-in-a-2", ConversationID: convA,
+		Body: "second reply in A", TimestampMS: nowMS - 300,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "reply-in-a-2",
+	}); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidence(reply-in-a-2): %v", err)
+	}
+	if err := store.DeleteConversation(convA); err != nil {
+		t.Fatalf("DeleteConversation(convA): %v", err)
+	}
+	if stanzaA, foundA, err := store.GetWhatsAppReplyQuoteStanzaID("whatsapp:reply-in-a-2"); err != nil || foundA || stanzaA != "" {
+		t.Fatalf("GetWhatsAppReplyQuoteStanzaID(deleted convA) = (%q, %v, %v), want (\"\", false, nil)", stanzaA, foundA, err)
+	}
+	if stanzaB, foundB, err := store.GetWhatsAppReplyQuoteStanzaID("whatsapp:reply-in-b"); err != nil || !foundB || stanzaB != "remote-keep" {
+		t.Fatalf("GetWhatsAppReplyQuoteStanzaID(surviving convB) = (%q, %v, %v), want (%q, true, nil)", stanzaB, foundB, err, "remote-keep")
 	}
 }
