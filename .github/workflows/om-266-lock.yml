@@ -1,0 +1,42 @@
+name: Dependency locks (temporary)
+on:
+  push:
+    branches: ["test/om-266-lock"]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Go modules
+        run: |
+          go mod tidy
+          go mod verify
+          go build ./...
+          git diff --stat
+          git diff go.mod
+      - name: Site lockfile
+        working-directory: site
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-fund
+          npm ci --ignore-scripts --no-fund
+          npm audit || true
+          npm ls next react postcss sharp zod undici nanoid || true
+      - name: Files
+        run: |
+          for f in go.mod go.sum site/package-lock.json; do
+            echo "FILE $f $(sha256sum < $f | cut -c1-64)"
+            gzip -9c $f | base64 -w 400 | sed 's/^/DATA /'
+            echo "END $f"
+          done
+      - name: Vulnerabilities
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -show verbose ./... | tail -70
