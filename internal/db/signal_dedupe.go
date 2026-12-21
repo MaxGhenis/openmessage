@@ -391,10 +391,32 @@ func (s *Store) dedupeSignalMessages() error {
 		WHERE message_id IN (SELECT DISTINCT kept_id FROM _signal_dedupe_ranks WHERE rn > 1)`); err != nil {
 		return err
 	}
+	// Preserve historical Desktop-only edit timestamps from losing duplicates
+	// on their surviving message without promoting them to live signal_edit_times
+	// or to signal_desktop_edited.edit_ts.
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts)
+		SELECT copy.kept_id, d.edit_ts
+		FROM _signal_dedupe_ranks AS copy
+		INNER JOIN signal_desktop_edited AS d ON d.message_id = copy.message_id
+		WHERE copy.rn > 1 AND d.edit_ts > 0`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts)
+		SELECT copy.kept_id, h.edit_ts
+		FROM _signal_dedupe_ranks AS copy
+		INNER JOIN signal_desktop_edit_history AS h ON h.message_id = copy.message_id
+		WHERE copy.rn > 1 AND h.edit_ts > 0`); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM signal_desktop_edited WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_desktop_edit_history WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM signal_genuine_sends WHERE message_id NOT IN (SELECT message_id FROM messages)`); err != nil {

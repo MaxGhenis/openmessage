@@ -363,6 +363,9 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
+	if handled, err := s.ensureSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities); handled {
+		return err
+	}
 	var googlePeerIDs []string
 	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
@@ -572,6 +575,9 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
+	if handled, err := s.ensureSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities); handled {
+		return err
+	}
 	var googlePeerIDs []string
 	var googleKind sqlite.ConversationKind
 	if dispatchLease.Platform == bridge.PlatformGoogle {
@@ -1999,4 +2005,72 @@ func (s *MessageService) alreadyRejectedByRosterGuard(ctx context.Context, outbo
 	return row.State == sqlite.OutboxRejected &&
 		stringValue(row.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
 		stringValue(row.ErrorCode) == "google_roster_changed"
+}
+
+// ensureSignalDispatchSender binds the verified Signal dispatching identity to
+// the local outgoing message before calling the transport and rejects a
+// scheduled send whose recorded sender is no longer an active self identity
+// (for example after an account switch between scheduling and dispatch).
+func (s *MessageService) ensureSignalDispatchSender(
+	ctx context.Context,
+	item sqlite.OutboxItem,
+	platform bridge.Platform,
+	message *sqlite.Message,
+	selfIdentities []sqlite.Identity,
+) (bool, error) {
+	if platform != bridge.PlatformSignal || len(selfIdentities) == 0 || message == nil {
+		return false, nil
+	}
+	if message.SenderIdentityID != nil && strings.TrimSpace(*message.SenderIdentityID) != "" {
+		recordedID := strings.TrimSpace(*message.SenderIdentityID)
+		for _, ident := range selfIdentities {
+			if ident.IdentityID == recordedID {
+				return false, nil
+			}
+		}
+		return true, s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"signal_account_switched",
+			fmt.Errorf(
+				"refuse signal send: scheduled sender %q is no longer an active self identity on account %q",
+				recordedID,
+				item.AccountID,
+			),
+		)
+	}
+	chosenID := ""
+	for _, ident := range selfIdentities {
+		if ident.Kind == "e164" && strings.TrimSpace(ident.CanonicalValue) != "" {
+			chosenID = ident.IdentityID
+			break
+		}
+	}
+	if chosenID == "" {
+		for _, ident := range selfIdentities {
+			if ident.Kind == "signal_aci" && strings.TrimSpace(ident.CanonicalValue) != "" {
+				chosenID = ident.IdentityID
+				break
+			}
+		}
+	}
+	if chosenID == "" {
+		chosenID = selfIdentities[0].IdentityID
+	}
+	if chosenID == "" {
+		return false, nil
+	}
+	if err := s.outbox.BindLocalMessageSenderIfUnset(ctx, item.AccountID, message.MessageID, chosenID); err != nil {
+		return true, s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			"bind_signal_sender",
+			err,
+			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	message.SenderIdentityID = &chosenID
+	return false, nil
 }

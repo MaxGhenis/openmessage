@@ -808,6 +808,15 @@ func (s *Store) migrate() error {
 	s.db.Exec(`ALTER TABLE signal_desktop_edited ADD COLUMN edit_ts INTEGER NOT NULL DEFAULT 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_desktop_edited_edit_ts ON signal_desktop_edited(edit_ts)`)
 	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS signal_desktop_edit_history (
+			message_id TEXT NOT NULL,
+			edit_ts INTEGER NOT NULL,
+			PRIMARY KEY (message_id, edit_ts)
+		)`); err != nil {
+		return fmt.Errorf("create signal_desktop_edit_history table: %w", err)
+	}
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_desktop_edit_history_edit_ts ON signal_desktop_edit_history(edit_ts, message_id)`)
+	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS signal_account_aliases (
 			account TEXT NOT NULL,
 			alias TEXT NOT NULL,

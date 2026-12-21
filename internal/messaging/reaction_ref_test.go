@@ -459,3 +459,118 @@ func TestReactionTargetRefMarksDisplacedPreviousAccountOutgoingNonSelf(t *testin
 		t.Fatalf("ResolveReplyRef(drifted displaced) = %+v, want Outgoing=false DisplacedOutgoing=true RemoteID=1700000003000 AuthorID=+15559990000 SentAt=1700000004500", ref)
 	}
 }
+
+// A Signal send scheduled while account A is active must be rejected before
+// calling the transport if account B replaces A as the active self identity
+// before dispatch, preventing B's send from colliding with and deleting A's
+// historical message.
+func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(t *testing.T) {
+	clock := newManualClock(messagingTestTime)
+	store := openMessagingTestStore(t, clock.Now())
+	nowMS := clock.Now().UnixMilli()
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   "account-signal-switch",
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: nowMS,
+		UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "conv-signal-switch",
+		AccountID:            "account-signal-switch",
+		RemoteConversationID: "signal:+15557770000",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Peer",
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Seed active self identity A at enqueue time.
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "ident-self-a",
+		AccountID:      "account-signal-switch",
+		Kind:           "e164",
+		CanonicalValue: "+15551110000",
+		RawValue:       "+15551110000",
+		DisplayName:    "Account A",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    nowMS,
+		UpdatedAtMS:    nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(A): %v", err)
+	}
+
+	text := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "1700000005000"}}}}
+	registry := newScriptedRegistry(bridge.PlatformSignal, text)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+
+	sub, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: CommonCommand{
+			AccountID:      "account-signal-switch",
+			ConversationID: "conv-signal-switch",
+			IdempotencyKey: "sched-switch-1",
+		},
+		Body:      "scheduled under A",
+		NotBefore: clock.Now().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("SendText(): %v", err)
+	}
+
+	// Switch active Signal account from A -> B before dispatch becomes due.
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "ident-self-a",
+		AccountID:      "account-signal-switch",
+		Kind:           "e164",
+		CanonicalValue: "+15551110000",
+		RawValue:       "+15551110000",
+		DisplayName:    "Account A",
+		IsSelf:         false,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    nowMS,
+		UpdatedAtMS:    nowMS + 1,
+	}); err != nil {
+		t.Fatalf("demote identity A: %v", err)
+	}
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "ident-self-b",
+		AccountID:      "account-signal-switch",
+		Kind:           "e164",
+		CanonicalValue: "+15552220000",
+		RawValue:       "+15552220000",
+		DisplayName:    "Account B",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    nowMS + 1,
+		UpdatedAtMS:    nowMS + 1,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(B): %v", err)
+	}
+
+	clock.Advance(2 * time.Minute)
+	if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = (%d, %v), want (1, nil)", processed, err)
+	}
+	if gotCalls := len(text.snapshotRequests()); gotCalls != 0 {
+		t.Fatalf("transport text calls after account switch = %d, want 0", gotCalls)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	row, err := outboxRepo.FindByID(context.Background(), sub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(): %v", err)
+	}
+	if row.State != sqlite.OutboxRejected || row.ErrorCode == nil || *row.ErrorCode != "signal_account_switched" {
+		t.Fatalf("outbox row after account switch = (state=%q code=%v), want rejected/signal_account_switched", row.State, row.ErrorCode)
+	}
+}

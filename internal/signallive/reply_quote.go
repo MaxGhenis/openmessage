@@ -229,14 +229,22 @@ func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTa
 	if ambErr != nil {
 		return signalQuoteSpec{}, fmt.Errorf("check Signal quote author ambiguity for %s: %w", spec.author, ambErr)
 	}
-	if !ambiguous {
-		return spec, nil
-	}
 	if !target.Outgoing && !target.DisplacedOutgoing {
-		if aci := normalizeSignalAddress(target.AuthorACI); aci != "" && !strings.HasPrefix(aci, "+") {
-			spec.author = aci
+		if durableACI := normalizeSignalAddress(target.AuthorACI); durableACI != "" && !strings.HasPrefix(durableACI, "+") {
+			// Prefer the durable incoming ACI whenever phone ambiguity exists
+			// or current bridge contact state cannot positively establish that
+			// spec.author currently belongs uniquely to durableACI (including
+			// cold-cache operation after restart).
+			verifiedPhone := normalizeSignalAddress(b.resolveUnambiguousContactAddress(durableACI))
+			if ambiguous || !addressesMatch(verifiedPhone, spec.author) {
+				spec.author = durableACI
+				return spec, nil
+			}
 			return spec, nil
 		}
+	}
+	if !ambiguous {
+		return spec, nil
 	}
 	if b.store != nil {
 		if remoteID := strings.TrimSpace(target.RemoteID); remoteID != "" {

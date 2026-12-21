@@ -2899,6 +2899,86 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	if survID, _, err := store.SignalDuplicateSurvivorWithEditedAndACI(candB, 0, aciB); err != nil || survID != "" {
 		t.Fatalf("SignalDuplicateSurvivorWithEditedAndACI(conflicting B against A+U) = (%q, %v), want \"\"", survID, err)
 	}
+
+	// P2-5: Startup dedupe must preserve a losing Desktop duplicate's edit
+	// timestamp (200) in signal_desktop_edit_history without promoting it into
+	// live signal_edit_times, so both quote and edit-time lookups find the
+	// surviving live-edited message (edited at 300) after close/reopen.
+	const tsDeskHist = int64(1_700_000_074_000)
+	liveSurvID := "signal:500000000000000000000000000000000000e001"
+	deskDupID := "signal:500000000000000000000000000000000000e002"
+	for _, m := range []*Message{
+		{
+			MessageID: liveSurvID, ConversationID: convID, SenderNumber: phone,
+			Body: "live edited at 300", TimestampMS: tsDeskHist, Edited: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(liveSurvID, "signal:"),
+		},
+		{
+			MessageID: deskDupID, ConversationID: convID, SenderNumber: phone,
+			Body: "desktop edited at 200", TimestampMS: tsDeskHist,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(deskDupID, "signal:"),
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AddSignalEditTime(liveSurvID, tsDeskHist+300); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO signal_desktop_edited (message_id, edit_ts) VALUES (?, ?)`, deskDupID, tsDeskHist+200); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if byLive, err := store.SignalMessagesEditedAt(convID, tsDeskHist+200); err != nil || len(byLive) != 0 {
+		t.Fatalf("SignalMessagesEditedAt(losing desktop edit 200) = (%+v, %v), want none (not promoted)", byLive, err)
+	}
+	if byDesk, err := store.SignalMessagesDesktopEditedAt(convID, tsDeskHist+200); err != nil || len(byDesk) != 1 || byDesk[0].MessageID != liveSurvID {
+		t.Fatalf("SignalMessagesDesktopEditedAt(preserved desktop edit 200) = (%+v, %v), want %q", byDesk, err, liveSurvID)
+	}
+	if quotedID, err := store.SignalQuotedMessageID(convID, nil, []string{phone}, false, tsDeskHist+200); err != nil || quotedID != liveSurvID {
+		t.Fatalf("SignalQuotedMessageID(preserved desktop edit 200) = (%q, %v), want %q", quotedID, err, liveSurvID)
+	}
+
+	// P2-4: Direct quote match + second durable-ACI match at the same
+	// (conv, ACI, ts) must fail closed as ambiguous rather than returning the
+	// single reconstructible direct match.
+	const tsAmbig = int64(1_700_000_075_000)
+	directACIID := "signal:600000000000000000000000000000000000f001"
+	phoneHistID := "signal:600000000000000000000000000000000000f002"
+	for _, m := range []*Message{
+		{
+			MessageID: directACIID, ConversationID: convID, SenderNumber: aciA,
+			Body: "aci-keyed", TimestampMS: tsAmbig, Status: "received",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(directACIID, "signal:"),
+		},
+		{
+			MessageID: phoneHistID, ConversationID: convID, SenderNumber: "+15559998888",
+			Body: "historical phone-keyed", TimestampMS: tsAmbig, Status: "received",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(phoneHistID, "signal:"),
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordSignalMessageAuthorACI(directACIID, convID, tsAmbig, aciA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSignalMessageAuthorACI(phoneHistID, convID, tsAmbig, aciA); err != nil {
+		t.Fatal(err)
+	}
+	if gotAmbig, err := store.SignalQuotedMessageIDWithExplicitACI(convID, []string{directACIID}, []string{aciA}, aciA, false, tsAmbig); err != nil || gotAmbig != "" {
+		t.Fatalf("SignalQuotedMessageIDWithExplicitACI(direct + durable ACI collision) = (%q, %v), want \"\"", gotAmbig, err)
+	}
 }
 
 func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(t *testing.T) {

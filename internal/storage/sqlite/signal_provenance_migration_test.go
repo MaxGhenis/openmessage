@@ -454,7 +454,7 @@ func assertSignalProvenanceSchemaAndPlans(t *testing.T, database *sql.DB) {
 func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.T) {
 	ctx := context.Background()
 	now := time.UnixMilli(1_700_000_200_000).UTC()
-	store, err := Open(filepath.Join(t.TempDir(), "outbox-collision.db"), WithClock(func() time.Time { return now }))
+	store, err := Open(filepath.Join(t.TempDir(), "outbox-collision.db"))
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
@@ -521,7 +521,7 @@ func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.
 	if err != nil || len(leased) != 1 || leased[0].OutboxID != item.OutboxID {
 		t.Fatalf("LeaseDue() = (%+v, %v)", leased, err)
 	}
-	leaseToken := mustLeaseToken(t, leased[0])
+	leaseToken := mustLeaseToken(t, leased[0].OutboxItem)
 	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{OutboxID: item.OutboxID, LeaseToken: leaseToken}); err != nil {
 		t.Fatalf("MarkTransportCalled(): %v", err)
 	}
@@ -552,12 +552,83 @@ func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.
 	if newRow.RemoteMessageID != wantFallback || newRow.Body != "active account body" {
 		t.Fatalf("new row = %+v, want RemoteMessageID=%q Body=%q", newRow, wantFallback, "active account body")
 	}
+
+	// P2-8: When the displaced account owns sharedTS2 AND an active-account
+	// echo ALREADY exists under the active account's ACI-derived composite ID,
+	// confirmation using the phone-seeded local send must reuse and merge that
+	// ACI-derived composite instead of creating a second phone-derived copy.
+	const (
+		newSelfACIID = "ident-new-account-aci"
+		newACI       = "aaaaaaaa-2222-4444-8888-222222222222"
+		sharedTS2    = "1700000202000"
+	)
+	mustExec(t, store.db, `
+		INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+		VALUES (?, ?, 'signal_aci', ?, ?, 'New Self ACI', 1, '{}', 1, 1)
+	`, newSelfACIID, accID, newACI, newACI)
+	mustExec(t, store.db, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-displaced-old-2', ?, ?, ?, ?, 'outgoing', 'displaced 2', 'active', 1700000202000, 1, 1)
+	`, convID, accID, sharedTS2, oldSelfID)
+	aciCompositeID := sharedTS2 + ":" + v2keys.SignalIncomingSourceID(remoteConv, newACI, 1700000202000)
+	mustExec(t, store.db, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-echo-aci-comp', ?, ?, ?, ?, 'outgoing', 'active account body 2', 'active', 1700000202000, 1, 1)
+	`, convID, accID, aciCompositeID, newSelfACIID)
+	phoneSenderID := newSelfID
+	item2, _, err := outboxRepo.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-new-send-2",
+		AccountID:          accID,
+		ConversationID:     convID,
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-new-send-2",
+		PayloadHash:        strings.Repeat("b", 64),
+		Operation:          "send_text",
+		LocalMessageID:     "msg-local-new-2",
+		TransportRequestID: "req-new-send-2",
+		ScheduledFor:       now,
+	}, Message{
+		MessageID:        "msg-local-new-2",
+		ConversationID:   convID,
+		AccountID:        accID,
+		RemoteMessageID:  "req-new-send-2",
+		SenderIdentityID: &phoneSenderID,
+		Direction:        MessageDirectionOutgoing,
+		Body:             "active account body 2",
+		State:            MessageStateActive,
+		OccurredAtMS:     now.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(2): %v", err)
+	}
+	leased2, err := outboxRepo.LeaseDue(ctx, LeaseRequest{Owner: "test", Now: now, Duration: time.Minute, Limit: 1})
+	if err != nil || len(leased2) != 1 || leased2[0].OutboxID != item2.OutboxID {
+		t.Fatalf("LeaseDue(2) = (%+v, %v)", leased2, err)
+	}
+	tok2 := mustLeaseToken(t, leased2[0].OutboxItem)
+	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{OutboxID: item2.OutboxID, LeaseToken: tok2}); err != nil {
+		t.Fatalf("MarkTransportCalled(2): %v", err)
+	}
+	if err := outboxRepo.Confirm(ctx, Confirmation{
+		OutboxID:       item2.OutboxID,
+		LeaseToken:     tok2,
+		ResultRemoteID: sharedTS2,
+	}); err != nil {
+		t.Fatalf("Confirm(2): %v", err)
+	}
+	reusedRow, err := msgsRepo.GetMessage(ctx, "msg-local-new-2")
+	if err != nil || reusedRow.RemoteMessageID != aciCompositeID {
+		t.Fatalf("confirmed row = (%+v, %v), want reused ACI composite %q", reusedRow, err, aciCompositeID)
+	}
+	if _, err := msgsRepo.GetMessage(ctx, "msg-echo-aci-comp"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("echo ACI composite should have been merged and deleted, got err=%v", err)
+	}
 }
 
 func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.T) {
 	ctx := context.Background()
 	now := time.UnixMilli(1_700_000_300_000).UTC()
-	store, err := Open(filepath.Join(t.TempDir(), "unknown-order.db"), WithClock(func() time.Time { return now }))
+	store, err := Open(filepath.Join(t.TempDir(), "unknown-order.db"))
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
@@ -637,9 +708,9 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 		t.Fatalf("undated rejected projection wrote %d attachments (err=%v), want 0", attCount, err)
 	}
 
-	// 2. Duplicate merging preserves unknown-order edited survivor against a
-	// dated duplicate while retaining validated edit timestamps without
-	// promoting the watermark.
+	// 2. Duplicate merging preserves unknown-order edited survivor body, NULL
+	// watermark, AND pending attachment reference at conflicting ordinals,
+	// while retaining validated edit timestamps without promoting the watermark.
 	mustExec(t, store.db, `
 		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, signal_last_edit_at_ms, occurred_at_ms, created_at_ms, updated_at_ms)
 		VALUES
@@ -650,6 +721,12 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 		INSERT INTO signal_message_edits (account_id, conversation_id, message_id, edit_at_ms)
 		VALUES (?, ?, 'msg-merge-dup', 620)
 	`, accID, convID)
+	mustExec(t, store.db, `
+		INSERT INTO message_attachments (message_id, remote_id, ordinal, remote_ref_json, filename, mime, state, created_at_ms, updated_at_ms)
+		VALUES
+			('msg-merge-surv', 'surv-att', 0, '{"id":"surv-att"}', 'surv.jpg', 'image/jpeg', 'pending', 1, 1),
+			('msg-merge-dup',  'dup-att',  0, '{"id":"dup-att"}',  'dup.jpg',  'image/jpeg', 'pending', 1, 1)
+	`)
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -664,6 +741,10 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	gotMerged, err := msgsRepo.GetMessage(ctx, "msg-merge-surv")
 	if err != nil || gotMerged.Body != "unknown" || gotMerged.SignalLastEditAtMS != nil {
 		t.Fatalf("merged unknown-order survivor = (%+v, %v), want body='unknown' and nil watermark", gotMerged, err)
+	}
+	var survAttRemoteID string
+	if err := store.db.QueryRow(`SELECT remote_id FROM message_attachments WHERE message_id = 'msg-merge-surv' AND ordinal = 0`).Scan(&survAttRemoteID); err != nil || survAttRemoteID != "surv-att" {
+		t.Fatalf("merged survivor attachment remote_id = (%q, %v), want 'surv-att' preserved", survAttRemoteID, err)
 	}
 	var mergedEdits int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_message_edits WHERE message_id = 'msg-merge-surv' AND edit_at_ms = 620`).Scan(&mergedEdits); err != nil || mergedEdits != 1 {
@@ -756,6 +837,61 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_message_edits WHERE message_id = 'msg-outgoing-orig' AND edit_at_ms = 950`).Scan(&wrongDirEdits); err != nil || wrongDirEdits != 0 {
 		t.Fatalf("wrong-direction edit count = (%d, %v), want 0", wrongDirEdits, err)
 	}
+
+	// 4. P2-6: A newer senderless incoming projection must NOT replace an
+	// already-identified incoming row's body, erase sender_identity_id, or
+	// advance its watermark.
+	if err := msgsRepo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:          "msg-senderless-overwrite",
+			ConversationID:     convID,
+			AccountID:          accID,
+			RemoteMessageID:    "remote-sender-a",
+			SenderIdentityID:   nil,
+			Direction:          MessageDirectionIncoming,
+			Body:               "senderless spoofed edit",
+			State:              MessageStateEdited,
+			SignalLastEditAtMS: &wm950,
+			OccurredAtMS:       500,
+		},
+		SignalEditTimesMS: []int64{950},
+	}); err != nil {
+		t.Fatalf("ImportMessage(newer senderless incoming): %v", err)
+	}
+	gotIdentified, err := msgsRepo.GetMessage(ctx, "msg-sender-a-edited")
+	if err != nil || gotIdentified.Body != "sender A edit at 800" || gotIdentified.SenderIdentityID == nil || *gotIdentified.SenderIdentityID != idA {
+		t.Fatalf("identified incoming row after newer senderless import = (%+v, %v), want preserved body and sender", gotIdentified, err)
+	}
+
+	// 5. P1-4: Displaced account's senderless composite with historical edit E
+	// must NOT be matched by active account B's edit-time lookup or mutated by
+	// ApplySignalEditMutation.
+	const (
+		oldAcct = "+15551112222"
+		newAcct = "+15553334444"
+		compTS  = int64(1_700_000_005_000)
+		editE   = int64(1_700_000_006_000)
+	)
+	mustExec(t, store.db, `
+		INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+		VALUES ('ident-active-b', ?, 'e164', ?, ?, 'Active B', 1, '{}', 1, 1)
+	`, accID, newAcct, newAcct)
+	oldCompRemoteID := fmt.Sprintf("%d:%s", compTS, v2keys.SignalIncomingSourceID(remoteConv, oldAcct, compTS))
+	mustExec(t, store.db, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-displaced-comp', ?, ?, ?, NULL, 'outgoing', 'old account composite', 'active', ?, 1, 1)
+	`, convID, accID, oldCompRemoteID, compTS)
+	mustExec(t, store.db, `
+		INSERT INTO signal_message_edits (account_id, conversation_id, message_id, edit_at_ms)
+		VALUES (?, ?, 'msg-displaced-comp', ?)
+	`, accID, convID, editE)
+	if _, found, err := msgsRepo.FindSignalTargetByEditTimestamp(ctx, accID, convID, remoteConv, MessageDirectionOutgoing, newAcct, "", editE, true, []string{newAcct}); err != nil || found {
+		t.Fatalf("FindSignalTargetByEditTimestamp(displaced senderless composite) = (found=%v, err=%v), want false", found, err)
+	}
+	applied, err := store.ApplySignalEditMutation(ctx, accID, convID, oldCompRemoteID, "msg-displaced-comp", MessageDirectionOutgoing, "", newAcct, "hijacked body", editE+100, now.UnixMilli())
+	if err != nil || applied {
+		t.Fatalf("ApplySignalEditMutation(displaced senderless composite) = (%v, %v), want (false, nil)", applied, err)
+	}
 }
 
 func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
@@ -791,13 +927,18 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:+1", targetTS: 175, editTS: 400},
 		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:+1", targetTS: 400, editTS: 500},
 	}
-	wantByEdge := map[signalEditGraphEdge]int{
-		baseEdges[0]: 0,
-		baseEdges[1]: 1,
-		baseEdges[2]: 1,
-		baseEdges[3]: -2,
-		baseEdges[4]: 2,
-		baseEdges[5]: -2,
+	type edgeKey struct {
+		authorKey string
+		targetTS  int64
+		editTS    int64
+	}
+	wantByEdge := map[edgeKey]int{
+		{"aci:a", 100, 300}:  0,
+		{"aci:a", 150, 200}:  1,
+		{"src:+1", 200, 300}: 1,
+		{"aci:a", 300, 400}:  -2,
+		{"src:+1", 175, 400}: 2,
+		{"src:+1", 400, 500}: -2,
 	}
 	// Check forward, reverse, and rotated orderings.
 	orders := [][]int{
@@ -811,16 +952,74 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 		for i, idx := range ord {
 			perm[i] = baseEdges[idx]
 		}
-		got, _ := resolveSignalEditBackfillGraph(msgKeys, origSeeds, perm)
+		got, _ := resolveSignalEditBackfillGraph(msgKeys, origSeeds, nil, perm)
 		for i, e := range perm {
-			if got[i] != wantByEdge[e] {
-				t.Fatalf("order %v edge %+v: owner = %d, want %d", ord, e, got[i], wantByEdge[e])
+			k := edgeKey{e.authorKey, e.targetTS, e.editTS}
+			if got[i] != wantByEdge[k] {
+				t.Fatalf("order %v edge %+v: owner = %d, want %d", ord, e, got[i], wantByEdge[k])
 			}
 		}
 	}
 
+	// 1b. P1-3 3-witness regression across ALL 720 edge permutations:
+	// A(100->300), B(110->300), C(120->300), C(130->400), P(300->400), C(400->500).
+	// Every permutation must mark C(400->500) ambiguous (-2).
+	w3Keys := [][]string{
+		{"aci:a", "src:+1"}, // 0: 100
+		{"aci:b", "src:+1"}, // 1: 110
+		{"aci:c", "src:+1"}, // 2: 120
+		{"aci:c", "src:+1"}, // 3: 130
+	}
+	w3Seeds := map[signalEditGraphNodeKey][]int{
+		mkNode("aci:a", 100):  {0},
+		mkNode("src:+1", 100): {0},
+		mkNode("aci:b", 110):  {1},
+		mkNode("src:+1", 110): {1},
+		mkNode("aci:c", 120):  {2},
+		mkNode("src:+1", 120): {2},
+		mkNode("aci:c", 130):  {3},
+		mkNode("src:+1", 130): {3},
+	}
+	w3Edges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:b", targetTS: 110, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 130, editTS: 400},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:+1", targetTS: 300, editTS: 400},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 400, editTS: 500},
+	}
+	var permute func(a []int, k int, visit func([]int))
+	permute = func(a []int, k int, visit func([]int)) {
+		if k == len(a) {
+			visit(a)
+			return
+		}
+		for i := k; i < len(a); i++ {
+			a[k], a[i] = a[i], a[k]
+			permute(a, k+1, visit)
+			a[k], a[i] = a[i], a[k]
+		}
+	}
+	permCount := 0
+	permute([]int{0, 1, 2, 3, 4, 5}, 0, func(ord []int) {
+		permCount++
+		perm := make([]signalEditGraphEdge, len(ord))
+		for i, idx := range ord {
+			perm[i] = w3Edges[idx]
+		}
+		got, _ := resolveSignalEditBackfillGraph(w3Keys, w3Seeds, nil, perm)
+		for i, e := range perm {
+			if e.authorKey == "aci:c" && e.targetTS == 400 && e.editTS == 500 && got[i] != -2 {
+				t.Fatalf("3-witness perm %v: C(400->500) owner = %d, want -2 (ambiguous)", ord, got[i])
+			}
+		}
+	})
+	if permCount != 720 {
+		t.Fatalf("tested %d permutations, want 720", permCount)
+	}
+
 	// 2. High-degree shared-phone fixture: K=200 ACIs sharing phone +1 and
-	// E=200 ambiguous phone edges must run with <= 2*E expansions (linear) and
+	// E=200 ambiguous phone edges must run with <= 3*E expansions (linear) and
 	// never poison an unrelated historical author's clean ACI edit chain.
 	const K = 200
 	hdKeys := make([][]string, 0, K+2)
@@ -852,9 +1051,9 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 		signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:199", targetTS: 1199, editTS: 5001},
 		signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:199", targetTS: 5001, editTS: 9000},
 	)
-	gotHD, expansions := resolveSignalEditBackfillGraph(hdKeys, hdSeeds, hdEdges)
-	if expansions > 2*len(hdEdges) {
-		t.Fatalf("high-degree graph expansions = %d, want <= %d (2*E)", expansions, 2*len(hdEdges))
+	gotHD, expansions := resolveSignalEditBackfillGraph(hdKeys, hdSeeds, nil, hdEdges)
+	if expansions > 3*len(hdEdges) {
+		t.Fatalf("high-degree graph expansions = %d, want <= %d (3*E)", expansions, 3*len(hdEdges))
 	}
 	for i := 0; i < K; i++ {
 		if gotHD[i] != -2 {

@@ -429,10 +429,17 @@ func (r *MessageRepository) ApplySignalEditMutation(
 				authorMatches = allowed[strings.ToLower(strings.TrimSpace(senderCanonical.String))]
 			} else {
 				// Senderless outgoing row: affirmatively revalidate active self
-				// account ownership inside the write transaction.
+				// account ownership inside the write transaction, and for a
+				// senderless composite ("<ts>:<hash>") also verify the embedded
+				// owner hash against the conversation and verified aliases.
 				selfMatched := false
 				selfConflict := false
+				var verifiedSeeds []string
+				verifiedSeeds = append(verifiedSeeds, trimmedExpectedAuthor)
 				for _, rec := range idents {
+					if allowed[strings.ToLower(rec.canon)] {
+						verifiedSeeds = append(verifiedSeeds, rec.canon)
+					}
 					if !rec.isSelf {
 						continue
 					}
@@ -444,6 +451,25 @@ func (r *MessageRepository) ApplySignalEditMutation(
 				}
 				if selfConflict || !selfMatched {
 					authorMatches = false
+				} else if _, _, isComp := parseSignalCompositeRemoteID(remoteMessageID); isComp {
+					var remoteConvID string
+					rcErr := tx.QueryRowContext(ctx, `
+						SELECT remote_conversation_id
+						FROM conversations
+						WHERE conversation_id = ? AND account_id = ?
+					`, conversationID, accountID).Scan(&remoteConvID)
+					if rcErr != nil && !errors.Is(rcErr, sql.ErrNoRows) {
+						return false, fmt.Errorf(
+							"apply signal edit mutation to message (%q, %q, %q): read conversation remote ID: %w",
+							accountID,
+							conversationID,
+							remoteMessageID,
+							rcErr,
+						)
+					}
+					if _, owned := signalCompositeOwnedByAnySeed(remoteConvID, remoteMessageID, verifiedSeeds); !owned {
+						authorMatches = false
+					}
 				}
 			}
 		}
@@ -1119,19 +1145,22 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	// 2. Register authoritative original sends by (account, conv, direction,
-	// authorKey, sendTS), retaining up to 2 concrete message witnesses per key.
+	// authorKey, sendTS), retaining up to 2 concrete message witnesses per key
+	// plus an overflow marker when 3+ distinct originals collide on a key.
 	origSeeds := make(map[signalEditGraphNodeKey][]int)
+	origOverflow := make(map[signalEditGraphNodeKey]bool)
 	registerOrig := func(k signalEditGraphNodeKey, msgIdx int) {
 		lst := origSeeds[k]
-		if len(lst) >= 2 {
-			return
-		}
 		for _, existing := range lst {
 			if existing == msgIdx {
 				return
 			}
 		}
-		origSeeds[k] = append(lst, msgIdx)
+		if len(lst) < 2 {
+			origSeeds[k] = append(lst, msgIdx)
+		} else {
+			origOverflow[k] = true
+		}
 	}
 	msgAuthorKeys := make([][]string, len(msgs))
 	for i := range msgs {
@@ -1202,11 +1231,12 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			remoteConvID: e.remoteConvID,
 			direction:    e.direction,
 			authorKey:    e.authorKey,
+			allKeys:      e.allKeys,
 			targetTS:     e.targetTS,
 			editTS:       e.editTS,
 		}
 	}
-	edgeOwner, _ := resolveSignalEditBackfillGraph(msgAuthorKeys, origSeeds, graphEdges)
+	edgeOwner, _ := resolveSignalEditBackfillGraph(msgAuthorKeys, origSeeds, origOverflow, graphEdges)
 
 	// 4. Aggregate uniquely owned edits per message and apply monotonically.
 	type msgRecovery struct {
@@ -1488,24 +1518,147 @@ type signalEditGraphEdge struct {
 	remoteConvID string
 	direction    MessageDirection
 	authorKey    string
+	allKeys      []string
 	targetTS     int64
 	editTS       int64
 }
 
+// loadSignalCrossKindAliasEdgesTx builds the current bidirectional cross-kind
+// (e164 <-> signal_aci) alias graph for accountID inside an active transaction.
+func loadSignalCrossKindAliasEdgesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (map[string]map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT canonical_value, metadata_json
+		FROM identities
+		WHERE account_id = ?
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	edges := map[string]map[string]bool{}
+	addCrossKindEdge := func(a, b string) {
+		ak, bk := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+		if ak == "" || bk == "" || ak == bk {
+			return
+		}
+		if strings.HasPrefix(ak, "+") == strings.HasPrefix(bk, "+") {
+			return
+		}
+		if edges[ak] == nil {
+			edges[ak] = map[string]bool{}
+		}
+		edges[ak][bk] = true
+		if edges[bk] == nil {
+			edges[bk] = map[string]bool{}
+		}
+		edges[bk][ak] = true
+	}
+	for rows.Next() {
+		var canon, metaJSON string
+		if err := rows.Scan(&canon, &metaJSON); err != nil {
+			return nil, err
+		}
+		var meta struct {
+			SignalAliases []string `json:"signal_aliases"`
+		}
+		if json.Unmarshal([]byte(metaJSON), &meta) == nil {
+			for _, alias := range meta.SignalAliases {
+				addCrossKindEdge(canon, alias)
+			}
+		}
+	}
+	return edges, rows.Err()
+}
+
 // resolveSignalEditBackfillGraph resolves edit-chain ownership in strict
-// O(N + E) time and space using 2-witness concrete-owner propagation. Each
-// node and edge stores at most 2 distinct reaching original message indices
-// (1 = unique owner, 2 = ambiguous, 0 = unreached) and only expands through
-// each concrete witness's own author keys into reachable target keys present
-// in edgesByTarget. Returns edgeOwner (-1 = unreached, -2 = ambiguous, >=0 =
-// unique msgIdx) and the total queue expansion count.
+// O(N + E) time and space using bounded 2-witness + overflow propagation.
+// Each node and edge records up to 2 concrete reaching originals plus a single
+// bounded overflow state when 3+ distinct witnesses reach a node or edge:
+//   - While <= 2 distinct witnesses arrive, propagation flows strictly through
+//     each concrete witness's own author keys (isolating unrelated authors).
+//   - If a 3rd witness overflows a node, an overflow token propagates forward
+//     along outgoing edges from that node; when an overflowed edge lands on a
+//     phone timestamp, it also conservatively marks linked ACI target nodes
+//     actually present in edgesByTarget at that timestamp.
+//
+// Because each node enters the queue at most 4 times (2 witnesses + node
+// overflow + edge overflow) and only reachable targets in edgesByTarget (plus
+// their linked phone keys) are allocated, work and memory stay O(N + E) and
+// results are order-independent even with 3+ witnesses.
 func resolveSignalEditBackfillGraph(
 	msgAuthorKeys [][]string,
 	origSeeds map[signalEditGraphNodeKey][]int,
+	origOverflow map[signalEditGraphNodeKey]bool,
 	edges []signalEditGraphEdge,
 ) ([]int, int) {
-	const ambiguousOwner = -2
+	const (
+		ambiguousOwner = -2
+		overflowNode   = -3 // 3+ witnesses arrived at a node: forward to outgoing edges only
+		overflowEdge   = -4 // an overflowed edge landed here: forward to outgoing edges and linked ACI targets
+	)
+
+	type aciPhoneScope struct {
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+		aciKey       string
+	}
+	aciToPhones := make(map[aciPhoneScope]map[string]bool)
+	linkACIPhones := func(accountID, remoteConvID string, dir MessageDirection, keys []string) {
+		if len(keys) <= 1 {
+			return
+		}
+		for _, a := range keys {
+			if !strings.HasPrefix(a, "aci:") {
+				continue
+			}
+			sc := aciPhoneScope{accountID: accountID, remoteConvID: remoteConvID, direction: dir, aciKey: a}
+			for _, p := range keys {
+				if !strings.HasPrefix(p, "src:") {
+					continue
+				}
+				if aciToPhones[sc] == nil {
+					aciToPhones[sc] = make(map[string]bool)
+				}
+				aciToPhones[sc][p] = true
+			}
+		}
+	}
+	// Derive ACI -> phone links from originals and multi-key edges (in Signal
+	// each ACI has O(1) associated phones).
+	msgScopes := make(map[int]struct {
+		accountID    string
+		remoteConvID string
+		direction    MessageDirection
+	})
+	for k, owners := range origSeeds {
+		for _, owner := range owners {
+			if _, ok := msgScopes[owner]; !ok {
+				msgScopes[owner] = struct {
+					accountID    string
+					remoteConvID string
+					direction    MessageDirection
+				}{accountID: k.accountID, remoteConvID: k.remoteConvID, direction: k.direction}
+			}
+		}
+	}
+	for owner, sc := range msgScopes {
+		if owner >= 0 && owner < len(msgAuthorKeys) {
+			linkACIPhones(sc.accountID, sc.remoteConvID, sc.direction, msgAuthorKeys[owner])
+		}
+	}
+	for _, e := range edges {
+		if len(e.allKeys) > 1 {
+			linkACIPhones(e.accountID, e.remoteConvID, e.direction, e.allKeys)
+		}
+	}
+
 	edgesByTarget := make(map[signalEditGraphNodeKey][]int, len(edges))
+	aciTargetsByPhoneTS := make(map[signalEditGraphNodeKey][]signalEditGraphNodeKey)
 	for idx, e := range edges {
 		tk := signalEditGraphNodeKey{
 			accountID:    e.accountID,
@@ -1514,30 +1667,54 @@ func resolveSignalEditBackfillGraph(
 			authorKey:    e.authorKey,
 			ts:           e.targetTS,
 		}
+		if _, seen := edgesByTarget[tk]; !seen {
+			if strings.HasPrefix(e.authorKey, "aci:") {
+				sc := aciPhoneScope{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					aciKey:       e.authorKey,
+				}
+				for phoneKey := range aciToPhones[sc] {
+					pk := signalEditGraphNodeKey{
+						accountID:    e.accountID,
+						remoteConvID: e.remoteConvID,
+						direction:    e.direction,
+						authorKey:    phoneKey,
+						ts:           e.targetTS,
+					}
+					aciTargetsByPhoneTS[pk] = append(aciTargetsByPhoneTS[pk], tk)
+				}
+			}
+		}
 		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
 	}
 
 	edgeWitnesses := make([][2]int, len(edges))
 	edgeWitnessCount := make([]int, len(edges))
+	edgeOverflowed := make([]bool, len(edges))
 	type nodeWitness struct {
-		owners [2]int
-		count  int
+		owners           [2]int
+		count            int
+		nodeOverflowSent bool
+		edgeOverflowSent bool
 	}
 	editWitnesses := make(map[signalEditGraphNodeKey]*nodeWitness)
 	type queueItem struct {
 		key   signalEditGraphNodeKey
-		owner int
+		token int
 	}
 	var queue []queueItem
 
-	deliverNode := func(k signalEditGraphNodeKey, owner int) {
+	deliverNode := func(k signalEditGraphNodeKey, token int) {
 		// Authoritative send-time precedence: never expand edits whose target
 		// timestamp belongs to an authoritative original send.
 		if _, isOrig := origSeeds[k]; isOrig {
 			return
 		}
-		// Only allocate and expand nodes that actually have outgoing edges.
-		if len(edgesByTarget[k]) == 0 {
+		// Only allocate and expand nodes that have outgoing edges or linked
+		// reachable ACI targets at this timestamp.
+		if len(edgesByTarget[k]) == 0 && len(aciTargetsByPhoneTS[k]) == 0 {
 			return
 		}
 		w := editWitnesses[k]
@@ -1545,30 +1722,88 @@ func resolveSignalEditBackfillGraph(
 			w = &nodeWitness{}
 			editWitnesses[k] = w
 		}
-		if w.count >= 2 || (w.count == 1 && w.owners[0] == owner) {
+		if token == overflowEdge {
+			if w.edgeOverflowSent {
+				return
+			}
+			w.edgeOverflowSent = true
+			w.nodeOverflowSent = true
+			queue = append(queue, queueItem{key: k, token: overflowEdge})
 			return
 		}
-		w.owners[w.count] = owner
-		w.count++
-		queue = append(queue, queueItem{key: k, owner: owner})
+		if token == overflowNode {
+			if w.nodeOverflowSent {
+				return
+			}
+			w.nodeOverflowSent = true
+			queue = append(queue, queueItem{key: k, token: overflowNode})
+			return
+		}
+		if (w.count >= 1 && w.owners[0] == token) || (w.count >= 2 && w.owners[1] == token) {
+			return
+		}
+		if w.count < 2 {
+			w.owners[w.count] = token
+			w.count++
+			queue = append(queue, queueItem{key: k, token: token})
+		} else if !w.nodeOverflowSent {
+			w.nodeOverflowSent = true
+			queue = append(queue, queueItem{key: k, token: overflowNode})
+		}
 	}
 
-	deliverEdge := func(edgeIdx int, owner int) {
-		cnt := edgeWitnessCount[edgeIdx]
-		if cnt >= 2 || (cnt == 1 && edgeWitnesses[edgeIdx][0] == owner) {
-			return
-		}
-		edgeWitnesses[edgeIdx][cnt] = owner
-		edgeWitnessCount[edgeIdx] = cnt + 1
+	var deliverEdge func(edgeIdx int, token int)
+	deliverEdge = func(edgeIdx int, token int) {
 		e := edges[edgeIdx]
-		for _, ak := range msgAuthorKeys[owner] {
+		if token == overflowNode || token == overflowEdge {
+			if edgeOverflowed[edgeIdx] {
+				return
+			}
+			edgeOverflowed[edgeIdx] = true
 			deliverNode(signalEditGraphNodeKey{
 				accountID:    e.accountID,
 				remoteConvID: e.remoteConvID,
 				direction:    e.direction,
-				authorKey:    ak,
+				authorKey:    e.authorKey,
 				ts:           e.editTS,
-			}, owner)
+			}, overflowEdge)
+			if strings.HasPrefix(e.authorKey, "aci:") {
+				sc := aciPhoneScope{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					aciKey:       e.authorKey,
+				}
+				for phoneKey := range aciToPhones[sc] {
+					deliverNode(signalEditGraphNodeKey{
+						accountID:    e.accountID,
+						remoteConvID: e.remoteConvID,
+						direction:    e.direction,
+						authorKey:    phoneKey,
+						ts:           e.editTS,
+					}, overflowEdge)
+				}
+			}
+			return
+		}
+		cnt := edgeWitnessCount[edgeIdx]
+		if (cnt >= 1 && edgeWitnesses[edgeIdx][0] == token) || (cnt >= 2 && edgeWitnesses[edgeIdx][1] == token) {
+			return
+		}
+		if cnt < 2 {
+			edgeWitnesses[edgeIdx][cnt] = token
+			edgeWitnessCount[edgeIdx] = cnt + 1
+			for _, ak := range msgAuthorKeys[token] {
+				deliverNode(signalEditGraphNodeKey{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    ak,
+					ts:           e.editTS,
+				}, token)
+			}
+		} else {
+			deliverEdge(edgeIdx, overflowEdge)
 		}
 	}
 
@@ -1583,6 +1818,9 @@ func resolveSignalEditBackfillGraph(
 		for _, owner := range origSeeds[tk] {
 			deliverEdge(idx, owner)
 		}
+		if origOverflow[tk] {
+			deliverEdge(idx, overflowEdge)
+		}
 	}
 
 	expansions := 0
@@ -1590,19 +1828,23 @@ func resolveSignalEditBackfillGraph(
 		item := queue[head]
 		expansions++
 		for _, nextEdgeIdx := range edgesByTarget[item.key] {
-			deliverEdge(nextEdgeIdx, item.owner)
+			deliverEdge(nextEdgeIdx, item.token)
+		}
+		if item.token == overflowEdge {
+			for _, aciTK := range aciTargetsByPhoneTS[item.key] {
+				deliverNode(aciTK, overflowEdge)
+			}
 		}
 	}
 
 	edgeOwner := make([]int, len(edges))
 	for i := range edges {
-		switch edgeWitnessCount[i] {
-		case 0:
-			edgeOwner[i] = -1
-		case 1:
-			edgeOwner[i] = edgeWitnesses[i][0]
-		default:
+		if edgeOverflowed[i] || edgeWitnessCount[i] >= 2 {
 			edgeOwner[i] = ambiguousOwner
+		} else if edgeWitnessCount[i] == 1 {
+			edgeOwner[i] = edgeWitnesses[i][0]
+		} else {
+			edgeOwner[i] = -1
 		}
 	}
 	return edgeOwner, expansions

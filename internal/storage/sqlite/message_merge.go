@@ -114,15 +114,29 @@ func mergeDuplicateRows(
 		survivorDirection  MessageDirection
 		survivorSender     sql.NullString
 		survivorAuthorACI  sql.NullString
+		survivorState      MessageState
+		survivorEditAtMS   sql.NullInt64
 		duplicateDirection MessageDirection
 		duplicateSender    sql.NullString
 		duplicateAuthorACI sql.NullString
+		duplicateState     MessageState
+		duplicateEditAtMS  sql.NullInt64
 	)
-	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorSender, &survivorAuthorACI); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS); err != nil {
 		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateSender, &duplicateAuthorACI); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
+	}
+	allowConflictingAttachmentReplace := true
+	if survivorState == MessageStateEdited {
+		if duplicateState == MessageStateActive {
+			allowConflictingAttachmentReplace = false
+		} else if duplicateState == MessageStateEdited {
+			if !survivorEditAtMS.Valid || !duplicateEditAtMS.Valid || duplicateEditAtMS.Int64 < survivorEditAtMS.Int64 {
+				allowConflictingAttachmentReplace = false
+			}
+		}
 	}
 	compatible, err := messageAuthorsCompatibleForMergeTx(
 		ctx,
@@ -297,7 +311,12 @@ func mergeDuplicateRows(
 				WHERE excluded.source_seq_ms > reaction_snapshot_fences.source_seq_ms
 			`,
 		},
-		{
+	}
+	if allowConflictingAttachmentReplace {
+		steps = append(steps, struct {
+			name  string
+			query string
+		}{
 			name: "drop pending survivor attachments the duplicate covers",
 			query: `
 				DELETE FROM message_attachments
@@ -310,23 +329,26 @@ func mergeDuplicateRows(
 					  AND duplicate.ordinal = message_attachments.ordinal
 				  )
 			`,
-		},
-		{
-			name: "move attachments",
-			query: `
-				UPDATE message_attachments
-				SET message_id = :survivor_id,
-					updated_at_ms = MAX(updated_at_ms, :now_ms)
-				WHERE message_id = :duplicate_id
-				  AND NOT EXISTS (
-					SELECT 1
-					FROM message_attachments AS survivor
-					WHERE survivor.message_id = :survivor_id
-					  AND survivor.ordinal = message_attachments.ordinal
-				  )
-			`,
-		},
+		})
 	}
+	steps = append(steps, struct {
+		name  string
+		query string
+	}{
+		name: "move attachments",
+		query: `
+			UPDATE message_attachments
+			SET message_id = :survivor_id,
+				updated_at_ms = MAX(updated_at_ms, :now_ms)
+			WHERE message_id = :duplicate_id
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM message_attachments AS survivor
+				WHERE survivor.message_id = :survivor_id
+				  AND survivor.ordinal = message_attachments.ordinal
+			  )
+		`,
+	})
 	for _, step := range steps {
 		if _, err := tx.ExecContext(ctx, step.query, arguments...); err != nil {
 			return fmt.Errorf("%s: %w", step.name, err)
@@ -472,13 +494,9 @@ func messageAuthorsCompatibleForMergeTx(
 	senderB sql.NullString,
 	aciB sql.NullString,
 ) (bool, error) {
-	if dirA != dirB {
-		return false, nil
-	}
-	normACIA := strings.ToLower(strings.TrimSpace(aciA.String))
-	normACIB := strings.ToLower(strings.TrimSpace(aciB.String))
-	if aciA.Valid && aciB.Valid && normACIA != "" && normACIB != "" && normACIA != normACIB {
-		return false, nil
+	var bridgeKey string
+	if err := tx.QueryRowContext(ctx, `SELECT bridge_key FROM accounts WHERE account_id = ?`, accountID).Scan(&bridgeKey); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
 	}
 	idA := ""
 	if senderA.Valid {
@@ -487,6 +505,20 @@ func messageAuthorsCompatibleForMergeTx(
 	idB := ""
 	if senderB.Valid {
 		idB = strings.TrimSpace(senderB.String)
+	}
+	if !isSignalBridgeKey(bridgeKey) {
+		if idA != "" && idB != "" && idA != idB {
+			return false, nil
+		}
+		return true, nil
+	}
+	if dirA != dirB {
+		return false, nil
+	}
+	normACIA := strings.ToLower(strings.TrimSpace(aciA.String))
+	normACIB := strings.ToLower(strings.TrimSpace(aciB.String))
+	if aciA.Valid && aciB.Valid && normACIA != "" && normACIB != "" && normACIA != normACIB {
+		return false, nil
 	}
 	if idA == "" && idB == "" {
 		return true, nil

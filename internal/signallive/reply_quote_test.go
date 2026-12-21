@@ -662,23 +662,20 @@ func TestQuoteAndReactionRejectMissingEditPlaceholderAndPreferDurableAuthorACIWi
 		t.Fatalf("signalQuoteArgs(missing-edit placeholder) = (%q, %v), want timestamp unavailable", got, err)
 	}
 
-	// V2-only bridge (store == nil) with an ambiguous phone must prefer
-	// target.AuthorACI for both quote construction and reaction dispatch.
+	// V2-only bridge (store == nil) on a COLD cache (no observedPhoneACIs and
+	// no contactByACI confirming sharedPhone -> aciA) must prefer durable
+	// target.AuthorACI for BOTH quote construction AND actual reaction dispatch.
 	const (
 		sharedPhone = "+15554443333"
 		aciA        = "aaaaaaaa-1111-4444-8888-111111111111"
-		aciB        = "bbbbbbbb-2222-4444-8888-222222222222"
 	)
-	v2OnlyBridge := &Bridge{
+	coldBridge := &Bridge{
 		account:   replyQuoteTestAccount,
 		connected: true,
 		store:     nil,
 		logger:    zerolog.Nop(),
-		observedPhoneACIs: map[string]map[string]struct{}{
-			sharedPhone: {aciA: {}, aciB: {}},
-		},
 	}
-	spec, err := v2OnlyBridge.resolveQuoteSpecWithStore("signal-group:grp-ambig", ReplyTarget{
+	spec, err := coldBridge.resolveQuoteSpecWithStore("signal-group:grp-cold", ReplyTarget{
 		RemoteID:  "f48818f15483f503bb133d92360ca8e2fbd8287e",
 		AuthorID:  sharedPhone,
 		AuthorACI: aciA,
@@ -686,6 +683,24 @@ func TestQuoteAndReactionRejectMissingEditPlaceholderAndPreferDurableAuthorACIWi
 		Text:      "group message",
 	}, replyQuoteTestAccount)
 	if err != nil || spec.author != aciA || spec.timestampMS != 1_700_000_000_777 {
-		t.Fatalf("resolveQuoteSpecWithStore(v2-only durable ACI) = (%+v, %v), want author=%q", spec, err, aciA)
+		t.Fatalf("resolveQuoteSpecWithStore(cold-cache durable ACI) = (%+v, %v), want author=%q", spec, err, aciA)
+	}
+	var capturedReactionParams map[string]any
+	installDaemonCallForTest(coldBridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			capturedReactionParams = maps.Clone(params)
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := coldBridge.SendReactionRequest("signal-group:grp-cold", ReactionTarget{
+		RemoteID:  "f48818f15483f503bb133d92360ca8e2fbd8287e",
+		AuthorID:  sharedPhone,
+		AuthorACI: aciA,
+		SentAt:    time.UnixMilli(1_700_000_000_777),
+	}, "👍", "add"); err != nil {
+		t.Fatalf("SendReactionRequest(cold-cache durable ACI): %v", err)
+	}
+	if gotAuthor, _ := capturedReactionParams["targetAuthor"].(string); gotAuthor != aciA {
+		t.Fatalf("SendReactionRequest targetAuthor = %q, want durable ACI %q", gotAuthor, aciA)
 	}
 }

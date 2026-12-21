@@ -646,7 +646,11 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 		isMatch := false
 		if cand.msg.Direction == MessageDirectionOutgoing {
 			if cand.msg.SenderIdentityID == nil || strings.TrimSpace(*cand.msg.SenderIdentityID) == "" {
-				isMatch = allowSenderlessOutgoing
+				if isComp, owned := signalCompositeOwnedByAnySeed(remoteConversationID, cand.msg.RemoteMessageID, append([]string{targetAuthor}, outgoingAuthors...)); isComp {
+					isMatch = allowSenderlessOutgoing && owned
+				} else {
+					isMatch = allowSenderlessOutgoing
+				}
 			} else if cand.identVal != "" {
 				if targetAuthor != "" && strings.EqualFold(cand.identVal, targetAuthor) {
 					isMatch = true
@@ -1481,6 +1485,36 @@ type projectionDisposition struct {
 	allowSignalEditTimes bool
 }
 
+func parseSignalCompositeRemoteID(remoteID string) (int64, string, bool) {
+	trimmed := strings.TrimSpace(remoteID)
+	before, suffix, ok := strings.Cut(trimmed, ":")
+	if !ok || before == "" || suffix == "" {
+		return 0, "", false
+	}
+	ts, ok := parsePositiveSignalTimestamp(before)
+	if !ok || !v2keys.IsSignalIncomingSourceID(suffix) {
+		return 0, "", false
+	}
+	return ts, suffix, true
+}
+
+func signalCompositeOwnedByAnySeed(remoteConvID, remoteID string, seeds []string) (bool, bool) {
+	ts, suffix, ok := parseSignalCompositeRemoteID(remoteID)
+	if !ok {
+		return false, false
+	}
+	if strings.TrimSpace(remoteConvID) == "" {
+		return true, false
+	}
+	for _, seed := range seeds {
+		if seed = strings.TrimSpace(seed); seed != "" &&
+			v2keys.SignalCompositeHashMatchesSeed(remoteConvID, seed, ts, suffix) {
+			return true, true
+		}
+	}
+	return true, false
+}
+
 func nullableStringFromPtr(value *string) sql.NullString {
 	if value == nil {
 		return sql.NullString{}
@@ -1592,6 +1626,34 @@ func (r *MessageRepository) upsertMessage(
 				// attachments, or contribute signal_message_edits.
 				if !compatible {
 					return projectionDisposition{}, nil
+				}
+
+				// For an already-identified incoming Signal row, require
+				// affirmative compatible sender or ACI evidence before allowing
+				// a projection to replace content or advance the watermark, and
+				// preserve the existing sender_identity_id if omitted.
+				if exDirection == MessageDirectionIncoming && (exSenderID.Valid || exAuthorACI.Valid) {
+					hasAffirmativeSender := exSenderID.Valid && inSender.Valid &&
+						strings.TrimSpace(exSenderID.String) != "" &&
+						strings.TrimSpace(exSenderID.String) == strings.TrimSpace(inSender.String)
+					hasAffirmativeACI := exAuthorACI.Valid && inACI.Valid &&
+						strings.TrimSpace(exAuthorACI.String) != "" &&
+						strings.EqualFold(strings.TrimSpace(exAuthorACI.String), strings.TrimSpace(inACI.String))
+					if !inSender.Valid && !inACI.Valid {
+						return projectionDisposition{}, nil
+					}
+					if !hasAffirmativeSender && !hasAffirmativeACI {
+						// When existing row has sender_identity_id (no ACI yet)
+						// and incoming omits sender_identity_id, refuse to
+						// overwrite without affirmative ownership proof.
+						if !inSender.Valid {
+							return projectionDisposition{}, nil
+						}
+					}
+					if !inSender.Valid && exSenderID.Valid {
+						preservedSender := exSenderID.String
+						message.SenderIdentityID = &preservedSender
+					}
 				}
 
 				// Determine whether sender ownership is affirmatively proven for

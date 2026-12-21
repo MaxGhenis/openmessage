@@ -1691,14 +1691,22 @@ func (b *Bridge) SendReactionRequest(
 		if ambErr != nil {
 			return fmt.Errorf("check Signal reaction target author ambiguity for %s: %w", targetAuthor, ambErr)
 		}
-		if ambiguous {
-			resolvedACI := ""
-			if !target.Outgoing && !target.DisplacedOutgoing {
-				if aci := normalizeSignalAddress(target.AuthorACI); aci != "" && !strings.HasPrefix(aci, "+") {
-					resolvedACI = aci
+		if !target.Outgoing && !target.DisplacedOutgoing {
+			if durableACI := normalizeSignalAddress(target.AuthorACI); durableACI != "" && !strings.HasPrefix(durableACI, "+") {
+				// Prefer durable incoming ACI whenever phone ambiguity exists
+				// or current bridge contact state cannot positively establish
+				// that targetAuthor currently belongs uniquely to durableACI
+				// (including cold-cache operation after restart).
+				verifiedPhone := normalizeSignalAddress(b.resolveUnambiguousContactAddress(durableACI))
+				if ambiguous || !addressesMatch(verifiedPhone, targetAuthor) {
+					targetAuthor = durableACI
+					ambiguous = false
 				}
 			}
-			if resolvedACI == "" && b.store != nil && strings.TrimSpace(target.RemoteID) != "" {
+		}
+		if ambiguous {
+			resolvedACI := ""
+			if b.store != nil && strings.TrimSpace(target.RemoteID) != "" {
 				msgID := strings.TrimSpace(target.RemoteID)
 				if !strings.HasPrefix(msgID, "signal:") {
 					msgID = "signal:" + msgID
@@ -3076,7 +3084,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		existing    *db.Conversation
 		insertedNew bool
 	)
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		attemptConvID := conversationID
 		sourceID := signalIncomingSourceID(attemptConvID, source, timestamp, body)
 		messageID := "signal:" + sourceID
@@ -3186,9 +3194,9 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 			placeholderID = placeholder.MessageID
 		}
 		var upsertErr error
-		insertedNew, upsertErr = b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACIResult(msg, convo, placeholderID, true, replyAuth, explicitACI, attempt == 0)
+		insertedNew, upsertErr = b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACIResult(msg, convo, placeholderID, true, replyAuth, explicitACI, true)
 		if upsertErr != nil {
-			if attempt == 0 && errors.Is(upsertErr, db.ErrSignalIncomingAuthorConflict) {
+			if attempt < 2 && errors.Is(upsertErr, db.ErrSignalIncomingAuthorConflict) {
 				continue
 			}
 			return upsertErr
@@ -4257,9 +4265,26 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 			}
 		}
 		if isSelfAuthor {
+			selfAliases := aliasSnap.aliases(account)
+			if targetAuthor != "" {
+				selfAliases = append(append([]string{}, selfAliases...), targetAuthor)
+			}
 			for _, m := range edited {
 				if m != nil && m.ConversationID == conversationID && m.SourcePlatform == "signal" &&
 					m.IsFromMe && strings.TrimSpace(m.SenderNumber) == "" {
+					if fbTS, suffix, isFB := signalFallbackTimestamp(m.SourceID); isFB {
+						hashMatches := false
+						for _, alias := range selfAliases {
+							if alias = strings.TrimSpace(alias); alias != "" &&
+								v2keys.SignalCompositeHashMatchesSeed(conversationID, alias, fbTS, suffix) {
+								hashMatches = true
+								break
+							}
+						}
+						if !hashMatches {
+							continue
+						}
+					}
 					addMatch(m)
 				}
 			}
@@ -6717,15 +6742,19 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 		}
 	}
 	if target.IsFromMe && !b.signalMessageOwnedByAccount(target, account) {
-		replyTarget.Outgoing = false
-		replyTarget.DisplacedOutgoing = true
 		if numericTS, _, isNumeric := legacySignalOutgoingTimestamp(target); isNumeric {
+			replyTarget.Outgoing = false
+			replyTarget.DisplacedOutgoing = true
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""
 			replyTarget.SentAt = time.UnixMilli(numericTS)
 		} else if _, _, isFB := signalFallbackTimestamp(target.SourceID); isFB && strings.TrimSpace(target.SenderNumber) != "" {
+			replyTarget.Outgoing = false
+			replyTarget.DisplacedOutgoing = true
 			replyTarget.AuthorID = target.SenderNumber
 		} else if strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:local:") {
+			replyTarget.Outgoing = false
+			replyTarget.DisplacedOutgoing = true
 			replyTarget.AuthorID = target.SenderNumber
 			replyTarget.RemoteID = ""
 		}

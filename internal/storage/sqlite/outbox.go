@@ -3304,11 +3304,11 @@ func (r *OutboxRepository) repointLocalMessage(
 		}
 		if !compatible && isSignalBridgeKey(accountBridgeKey) {
 			if ts, ok := parsePositiveSignalTimestamp(realID); ok {
-				seed, seedErr := resolveSignalDispatchSenderSeedTx(ctx, tx, accountID, localSenderID)
+				seeds, seedErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, localSenderID)
 				if seedErr != nil {
-					return fmt.Errorf("repoint local message %q: resolve Signal sender seed: %w", localMessageID, seedErr)
+					return fmt.Errorf("repoint local message %q: resolve Signal sender seeds: %w", localMessageID, seedErr)
 				}
-				if seed == "" || strings.TrimSpace(remoteConversationID) == "" {
+				if len(seeds) == 0 || strings.TrimSpace(remoteConversationID) == "" {
 					return fmt.Errorf(
 						"repoint local message %q: signal remote ID %q belongs to incompatible row %q and no verified dispatching sender identity exists",
 						localMessageID,
@@ -3316,53 +3316,95 @@ func (r *OutboxRepository) repointLocalMessage(
 						collisionMessageID,
 					)
 				}
-				targetRemoteID = realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, ts)
-				collisionMessageID = ""
-				var (
-					fbID        string
-					fbDirection MessageDirection
-					fbSenderID  sql.NullString
-					fbAuthorACI sql.NullString
-				)
-				fbErr := tx.QueryRowContext(ctx, `
-					SELECT message_id, direction, sender_identity_id, signal_author_aci
-					FROM messages
-					WHERE account_id = ?
-					  AND conversation_id = ?
-					  AND remote_message_id = ?
-				`, accountID, localConversationID, targetRemoteID).Scan(
-					&fbID,
-					&fbDirection,
-					&fbSenderID,
-					&fbAuthorACI,
-				)
-				if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
-					return fmt.Errorf("repoint local message %q: read fallback collision: %w", localMessageID, fbErr)
+				primaryCompositeID := realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seeds[0], ts)
+				type matchedComposite struct {
+					messageID string
+					remoteID  string
 				}
-				if fbErr == nil && fbID != localMessageID {
-					fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
-						ctx,
-						tx,
-						accountID,
-						localDirection,
-						localSenderID,
-						localAuthorACI,
-						fbDirection,
-						fbSenderID,
-						fbAuthorACI,
-					)
-					if fbCompErr != nil {
-						return fmt.Errorf("repoint local message %q: check fallback collision ownership: %w", localMessageID, fbCompErr)
+				var compatibleMatches []matchedComposite
+				primaryOccupiedByOther := false
+				seenComposite := map[string]bool{}
+				for _, seed := range seeds {
+					spellings := []string{seed}
+					if lower := strings.ToLower(seed); lower != seed {
+						spellings = append(spellings, lower)
 					}
-					if !fbCompat {
+					if upper := strings.ToUpper(seed); upper != seed {
+						spellings = append(spellings, upper)
+					}
+					for _, sp := range spellings {
+						candRemoteID := realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sp, ts)
+						if seenComposite[candRemoteID] {
+							continue
+						}
+						seenComposite[candRemoteID] = true
+						var (
+							fbID        string
+							fbDirection MessageDirection
+							fbSenderID  sql.NullString
+							fbAuthorACI sql.NullString
+						)
+						fbErr := tx.QueryRowContext(ctx, `
+							SELECT message_id, direction, sender_identity_id, signal_author_aci
+							FROM messages
+							WHERE account_id = ?
+							  AND conversation_id = ?
+							  AND remote_message_id = ?
+						`, accountID, localConversationID, candRemoteID).Scan(
+							&fbID,
+							&fbDirection,
+							&fbSenderID,
+							&fbAuthorACI,
+						)
+						if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
+							return fmt.Errorf("repoint local message %q: read fallback collision: %w", localMessageID, fbErr)
+						}
+						if fbErr == nil && fbID != localMessageID {
+							fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
+								ctx,
+								tx,
+								accountID,
+								localDirection,
+								localSenderID,
+								localAuthorACI,
+								fbDirection,
+								fbSenderID,
+								fbAuthorACI,
+							)
+							if fbCompErr != nil {
+								return fmt.Errorf("repoint local message %q: check fallback collision ownership: %w", localMessageID, fbCompErr)
+							}
+							if fbCompat {
+								compatibleMatches = append(compatibleMatches, matchedComposite{
+									messageID: fbID,
+									remoteID:  candRemoteID,
+								})
+							} else if candRemoteID == primaryCompositeID {
+								primaryOccupiedByOther = true
+							}
+						}
+					}
+				}
+				if len(compatibleMatches) > 1 {
+					return fmt.Errorf(
+						"repoint local message %q: ambiguous compatible signal fallback rows for %q",
+						localMessageID,
+						realID,
+					)
+				}
+				if len(compatibleMatches) == 1 {
+					targetRemoteID = compatibleMatches[0].remoteID
+					collisionMessageID = compatibleMatches[0].messageID
+				} else {
+					if primaryOccupiedByOther {
 						return fmt.Errorf(
-							"repoint local message %q: signal fallback remote ID %q occupied by incompatible row %q",
+							"repoint local message %q: signal fallback remote ID %q occupied by incompatible row",
 							localMessageID,
-							targetRemoteID,
-							fbID,
+							primaryCompositeID,
 						)
 					}
-					collisionMessageID = fbID
+					targetRemoteID = primaryCompositeID
+					collisionMessageID = ""
 				}
 			}
 		}
@@ -3444,41 +3486,110 @@ func parsePositiveSignalTimestamp(raw string) (int64, bool) {
 	return ts, err == nil && ts > 0
 }
 
-func resolveSignalDispatchSenderSeedTx(
+// BindLocalMessageSenderIfUnset atomically binds senderIdentityID onto an
+// unbound local outgoing message before transport dispatch.
+func (r *OutboxRepository) BindLocalMessageSenderIfUnset(
+	ctx context.Context,
+	accountID, localMessageID, senderIdentityID string,
+) error {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(localMessageID) == "" || strings.TrimSpace(senderIdentityID) == "" {
+		return nil
+	}
+	nowMS, err := r.nowMS("bind local message sender")
+	if err != nil {
+		return err
+	}
+	if _, err := r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET sender_identity_id = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE message_id = ?
+		  AND account_id = ?
+		  AND sender_identity_id IS NULL
+	`, senderIdentityID, nowMS, localMessageID, accountID); err != nil {
+		return fmt.Errorf("bind local message sender %q: %w", localMessageID, mapConstraintError(err))
+	}
+	return nil
+}
+
+func resolveSignalDispatchSenderSeedsTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
 	localSenderID sql.NullString,
-) (string, error) {
+) ([]string, error) {
+	var seeds []string
+	seen := map[string]bool{}
+	addSeed := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		seeds = append(seeds, v)
+	}
+	localIsSelf := true
 	if localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" {
-		var canonical string
+		var (
+			canonical string
+			isSelfInt int
+		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT canonical_value
+			SELECT canonical_value, is_self
 			FROM identities
 			WHERE identity_id = ? AND account_id = ?
-		`, localSenderID.String, accountID).Scan(&canonical)
-		if err == nil && strings.TrimSpace(canonical) != "" {
-			return strings.TrimSpace(canonical), nil
-		}
+		`, localSenderID.String, accountID).Scan(&canonical, &isSelfInt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
+			return nil, err
+		}
+		if err == nil {
+			addSeed(canonical)
+			localIsSelf = isSelfInt != 0
 		}
 	}
-	var canonical string
-	err := tx.QueryRowContext(ctx, `
-		SELECT canonical_value
-		FROM identities
-		WHERE account_id = ? AND is_self = 1
-		ORDER BY CASE WHEN kind = 'e164' THEN 0 WHEN kind = 'signal_aci' THEN 1 ELSE 2 END, identity_id ASC
-		LIMIT 1
-	`, accountID).Scan(&canonical)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	if localIsSelf {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT canonical_value
+			FROM identities
+			WHERE account_id = ? AND is_self = 1
+			ORDER BY CASE WHEN kind = 'e164' THEN 0 WHEN kind = 'signal_aci' THEN 1 ELSE 2 END, identity_id ASC
+		`, accountID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var canonical string
+			if err := rows.Scan(&canonical); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			addSeed(canonical)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		return seeds, nil
 	}
-	if err != nil {
-		return "", err
+	// Late confirmation after a post-dispatch account switch: expand only
+	// through unambiguous 1:1 cross-kind aliases of the recorded dispatching
+	// sender identity.
+	if len(seeds) > 0 {
+		edges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
+		if err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(seeds[0])
+		if peers := edges[key]; len(peers) == 1 {
+			for peerKey := range peers {
+				if len(edges[peerKey]) == 1 {
+					addSeed(peerKey)
+				}
+			}
+		}
 	}
-	return strings.TrimSpace(canonical), nil
+	return seeds, nil
 }
 
 // MarkStoreFailed records that the remote operation was accepted but its local
