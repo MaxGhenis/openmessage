@@ -2063,6 +2063,7 @@ html, body {
   bottom: calc(100% + 4px);
   display: none;
   align-items: center;
+  width: max-content;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 24px;
@@ -2073,6 +2074,12 @@ html, body {
 }
 
 .emoji-picker.show { display: flex; }
+
+.emoji-picker.flip-below,
+.msg > .emoji-full-panel.flip-below {
+  bottom: auto;
+  top: calc(100% + 4px);
+}
 
 .msg.sent .emoji-picker { right: 0; }
 .msg.received .emoji-picker { left: 0; }
@@ -6647,6 +6654,24 @@ html[data-theme="light"] .theme-icon-moon {
     grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
     gap: 8px;
   }
+
+  .emoji-picker {
+    gap: 2px;
+    padding: 4px 6px;
+  }
+  .emoji-picker button[data-emoji]:nth-child(n + 7) {
+    display: none;
+  }
+  .emoji-picker button[data-emoji],
+  .emoji-picker .emoji-plus {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    flex: 0 0 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
 }
 
 @container chat-pane (max-width: 360px) {
@@ -6668,6 +6693,20 @@ html[data-theme="light"] .theme-icon-moon {
   .scheduled-strip {
     padding-left: 10px;
     padding-right: 10px;
+  }
+}
+
+@container chat-pane (max-width: 300px) {
+  .emoji-picker {
+    gap: 1px;
+    padding: 3px 4px;
+  }
+  .emoji-picker button[data-emoji],
+  .emoji-picker .emoji-plus {
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+    font-size: 20px;
   }
 }
 
@@ -6740,6 +6779,26 @@ html[data-theme="light"] .theme-icon-moon {
     padding-top: 8px;
     padding-bottom: 8px;
     max-height: min(96px, 24vh);
+  }
+}
+
+@media (max-width: 580px), (hover: none) and (pointer: coarse) {
+  .emoji-picker {
+    gap: 2px;
+    padding: 4px 6px;
+  }
+  .emoji-picker button[data-emoji]:nth-child(n + 7) {
+    display: none;
+  }
+  .emoji-picker button[data-emoji],
+  .emoji-picker .emoji-plus {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    flex: 0 0 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 }
 
@@ -15034,7 +15093,7 @@ html[data-theme="light"] .theme-icon-moon {
       const safeEmoji = escapeHtml(e);
       html += `<button type="button" data-emoji="${safeEmoji}">${safeEmoji}</button>`;
     });
-    html += `<button type="button" class="emoji-plus">+</button>`;
+    html += `<button type="button" class="emoji-plus" title="More reactions" aria-label="More reactions">+</button>`;
     html += '</div>';
     html += `<div class="emoji-full-panel" id="emoji-full-${safeMsgId}"></div>`;
 
@@ -15087,7 +15146,10 @@ html[data-theme="light"] .theme-icon-moon {
       const picker = document.getElementById('emoji-' + currentMsg.MessageID);
       const wasOpen = picker && picker.classList.contains('show');
       closeMessageAndComposePopovers();
-      if (picker && !wasOpen) picker.classList.add('show');
+      if (picker && !wasOpen) {
+        picker.classList.add('show');
+        syncMessageEmojiPopoverPosition(picker);
+      }
     });
     el.querySelector('.action-reply').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -16889,6 +16951,8 @@ html[data-theme="light"] .theme-icon-moon {
       }
       if (widthChanged) {
         fitOpenEmojiGrids();
+      } else if (heightChanged) {
+        refreshOpenMessageEmojiPopovers();
       }
     });
     chatPaneResizeObserver.observe($chatPane);
@@ -16898,6 +16962,16 @@ html[data-theme="light"] .theme-icon-moon {
   }
   if ($chatPane) {
     $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
+  }
+  if ($messagesArea) {
+    const scheduleMessageEmojiPopoverRefresh = createRafCoalescer(() => {
+      refreshOpenMessageEmojiPopovers();
+    });
+    $messagesArea.addEventListener('scroll', () => {
+      if ($messagesArea.querySelector('.emoji-picker.show, .emoji-full-panel.show')) {
+        scheduleMessageEmojiPopoverRefresh();
+      }
+    }, { passive: true });
   }
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', refreshOpenComposePopoverBounds, { passive: true });
@@ -17783,8 +17857,59 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  function resetMessageEmojiPopoverPosition(popoverEl) {
+    if (!popoverEl || popoverEl === $composeEmojiPanel) return;
+    popoverEl.style.left = '';
+    popoverEl.style.right = '';
+    popoverEl.classList.remove('flip-below');
+  }
+
+  function syncMessageEmojiPopoverPosition(popoverEl) {
+    if (!popoverEl || popoverEl === $composeEmojiPanel || !popoverEl.classList.contains('show') || !$messagesArea || !$messagesArea.contains(popoverEl)) {
+      return;
+    }
+    resetMessageEmojiPopoverPosition(popoverEl);
+    const areaRect = $messagesArea.getBoundingClientRect();
+    const rect = popoverEl.getBoundingClientRect();
+    if (!areaRect.width || !rect.width) return;
+
+    const inset = Math.max(0, Math.min(8, Math.floor((areaRect.width - rect.width) / 2)));
+    const minLeft = areaRect.left + inset;
+    const maxRight = areaRect.right - inset;
+    let shiftX = 0;
+    if (rect.right > maxRight) {
+      shiftX = maxRight - rect.right;
+    }
+    if (rect.left + shiftX < minLeft) {
+      shiftX = minLeft - rect.left;
+    }
+    const msgEl = popoverEl.closest('.msg');
+    if (Math.abs(shiftX) >= 0.5) {
+      if (msgEl && msgEl.classList.contains('sent')) {
+        popoverEl.style.right = `${Math.round(-shiftX)}px`;
+      } else {
+        popoverEl.style.left = `${Math.round(shiftX)}px`;
+      }
+    }
+
+    if (rect.top < areaRect.top + 4 && msgEl) {
+      const msgRect = msgEl.getBoundingClientRect();
+      const spaceAbove = msgRect.top - areaRect.top;
+      const spaceBelow = areaRect.bottom - msgRect.bottom;
+      if (spaceBelow > spaceAbove) {
+        popoverEl.classList.add('flip-below');
+      }
+    }
+  }
+
+  function refreshOpenMessageEmojiPopovers() {
+    if (!$messagesArea) return;
+    $messagesArea.querySelectorAll('.emoji-picker.show, .emoji-full-panel.show').forEach(syncMessageEmojiPopoverPosition);
+  }
+
   function fitOpenEmojiGrids() {
     document.querySelectorAll('.emoji-full-panel.show .emoji-grid').forEach(fitEmojiGridButtons);
+    refreshOpenMessageEmojiPopovers();
   }
 
   function filterEmojiGrid(grid, value) {
@@ -17830,6 +17955,7 @@ html[data-theme="light"] .theme-icon-moon {
     let closedAny = false;
     document.querySelectorAll('.emoji-picker.show').forEach(p => {
       p.classList.remove('show');
+      resetMessageEmojiPopoverPosition(p);
       closedAny = true;
     });
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
@@ -17839,6 +17965,7 @@ html[data-theme="light"] .theme-icon-moon {
         closeComposeEmojiPanel(restoreFocusOrOpts);
       } else {
         p.classList.remove('show');
+        resetMessageEmojiPopoverPosition(p);
       }
     });
     if (closedAny && !exceptPanel) {
@@ -20791,6 +20918,9 @@ html[data-theme="light"] .theme-icon-moon {
         const input = panel.querySelector('input');
         if (input) { input.value = ''; input.focus(); }
         filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
+        syncMessageEmojiPopoverPosition(panel);
+      } else {
+        resetMessageEmojiPopoverPosition(panel);
       }
     }
   };
