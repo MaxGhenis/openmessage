@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/client"
@@ -1099,6 +1100,29 @@ func TestRecentReconcilePagesUntilItCrossesLocalBoundary(t *testing.T) {
 	}
 }
 
+func TestBackfillSavedReplayIsSilent(t *testing.T) {
+	old := makeMsg("700", "2916", "Image from phone", 1000)
+	mock := &mockGMClient{
+		messages:   map[string][][]*gmproto.Message{"2916": {{old}}},
+		fetchCalls: map[string]int{},
+	}
+	a := newTestApp(t, mock)
+	a.storeMessage(old)
+	a.storeMessage(makeMsg("700", "4100", "new message", 86400000))
+
+	a.OnMessagesChange = func(string) { t.Error("replay announced message change") }
+	a.refreshPendingMediaMessageWithSchedule("2916", "700", []time.Duration{0, 0})
+	if got := mock.fetchCalls["2916"]; got != 1 {
+		t.Fatalf("media fetches = %d, want 1", got)
+	}
+
+	catchUp := a.beginGoogleCatchUp("test")
+	defer catchUp.finish()
+	if changed, err := a.reconcileRecentConversationMessages(catchUp, makeConv("2916", "Alice")); err != nil || changed {
+		t.Fatalf("reconcile replay: changed = %v, err = %v", changed, err)
+	}
+}
+
 func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 	placeholder := &gmproto.Message{
 		MessageID:      "m1",
@@ -1165,6 +1189,39 @@ func TestPendingMediaRefreshRetriesUntilMMSHydrates(t *testing.T) {
 	}
 	if mock.fetchCalls["c1"] != 2 {
 		t.Fatalf("fetch call count = %d, want 2", mock.fetchCalls["c1"])
+	}
+}
+
+func TestGoogleConversationCallbackUsesReportingClient(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := &App{Store: store, Logger: zerolog.Nop()}
+	gm := &libgm.Client{}
+	var got []*gmproto.Conversation
+	a.OnGoogleConversation = func(source any, conv *gmproto.Conversation) {
+		if source != gm {
+			t.Fatalf("conversation reported by %p, want %p", source, gm)
+		}
+		got = append(got, conv)
+	}
+	gen := a.BeginGoogleGeneration(&client.Client{GM: gm})
+	live := &gmproto.Conversation{ConversationID: "c", LatestMessageID: "1", LastMessageTimestamp: 1001}
+	history := &gmproto.Conversation{ConversationID: "c", LatestMessageID: "2", LastMessageTimestamp: 1002}
+	gen.Handler.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{history}})
+	gen.Handler.Handle(live)
+	catchUp := a.beginGoogleCatchUp("startup_backfill")
+	if err := catchUp.storeConversation(history); err != nil {
+		t.Fatal(err)
+	}
+	gen.Release()
+	if err := catchUp.storeConversation(live); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != live || got[1] != history {
+		t.Fatalf("got %v, want only the live event and the current catch-up", got)
 	}
 }
 

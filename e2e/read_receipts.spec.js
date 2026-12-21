@@ -140,8 +140,8 @@ test('defaults off, sends WhatsApp and Signal text/caption receipts with exact I
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('#messages-area')).toContainText(`Google SMS check ${now}`);
   await page.waitForTimeout(250);
-  expect(captured).toHaveLength(beforeGoogleCount);
-  expect(askedMessageIDs(captured)).not.toContain(googleMsg.v2_message_id);
+  const googleReceipts = (await (await request.get('/_e2e/read-receipts')).json()).filter(r => r.platform === 'google');
+  expect(googleReceipts).toHaveLength(0);
 
   // Signal thread sends exact message_id + source_id.
   await openConversation(page, 'Taylor Price');
@@ -546,6 +546,7 @@ test('localStorage switch syncs immediately across tabs and treats unreadable st
   await page.locator('#read-receipts-btn').click();
   await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
   await expect(pageB.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  capturedB.length = 0;
 
   await postSyntheticMessage(request, {
     conversation_id: 'conv5',
@@ -742,13 +743,13 @@ test('pausing aborts an in-flight read-receipt request and stays paused in-tab i
   expect(await (await request.get('/_e2e/read-receipts')).json()).toHaveLength(0);
 });
 
-test('keeps all four 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
-  // 1. Desktop sidebar is 390px wide with all four 44px action buttons visible: none may clip.
+test('keeps all five 44px sidebar header buttons unclipped at 390px width and gates receipts by visualViewport', async ({ page, request }) => {
+  // 1. Desktop sidebar is 390px wide with all five 44px action buttons visible: none may clip.
   const sidebarLayout = await page.evaluate(() => {
     const sidebar = document.getElementById('sidebar').getBoundingClientRect();
     const header = document.querySelector('.sidebar-header').getBoundingClientRect();
     const title = document.querySelector('.sidebar-header h1').getBoundingClientRect();
-    const ids = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'new-msg-btn'];
+    const ids = ['contacts-btn', 'read-receipts-btn', 'notif-btn', 'theme-toggle-btn', 'new-msg-btn'];
     const buttons = ids.map((id) => {
       const el = document.getElementById(id);
       const r = el.getBoundingClientRect();
@@ -768,16 +769,18 @@ test('keeps all four 44px sidebar header buttons unclipped at 390px width and ga
   });
   expect(Math.round(sidebarLayout.sidebar.width)).toBe(390);
   expect(sidebarLayout.header.height).toBeLessThanOrEqual(72);
+  let previousRight = sidebarLayout.title.right;
   for (const btn of sidebarLayout.buttons) {
     expect(btn.display).not.toBe('none');
     expect(Math.round(btn.width)).toBe(44);
     expect(Math.round(btn.height)).toBe(44);
+    expect(btn.left).toBeGreaterThanOrEqual(previousRight);
     expect(btn.left).toBeGreaterThanOrEqual(sidebarLayout.sidebar.left);
     expect(btn.right).toBeLessThanOrEqual(sidebarLayout.sidebar.right);
     expect(btn.top).toBeGreaterThanOrEqual(sidebarLayout.header.top);
     expect(btn.bottom).toBeLessThanOrEqual(sidebarLayout.header.bottom);
+    previousRight = btn.right;
   }
-  expect(sidebarLayout.title.right).toBeLessThanOrEqual(sidebarLayout.buttons[0].left);
 
   // 2. Pinch-zoomed visualViewport excluding the received bubble blocks receipts until panned back.
   const captured = await captureReadReceiptRequests(page);
@@ -830,4 +833,151 @@ test('keeps all four 44px sidebar header buttons unclipped at 390px width and ga
   }, bubble.left);
   await expect.poll(() => askedMessageIDs(captured)).toContain(vvMsg.v2_message_id);
   expect(askedSourceIDs(captured)).toContain(vvMsg.source_id);
+});
+
+async function googleMessage(request, body, timestamp_ms, extra = {}) {
+  return postSyntheticMessage(request, {
+    conversation_id: 'conv6', sender_name: 'David Kim', sender_number: '+14085550108',
+    body, timestamp_ms, ...extra,
+  });
+}
+
+async function setGooglePhone(request, startMS, ids, pause = false) {
+  const messages = ids.map((ID, i) => ({ ID, TimestampUS: (startMS + i) * 1000 }));
+  messages.push({ ID: `older-${startMS}`, TimestampUS: (startMS - 1) * 1000 });
+  const response = await request.post('/_e2e/google-phone', {
+    data: { conversation_id: 'conv6', messages, pause },
+  });
+  expect(response.ok()).toBe(true);
+}
+
+async function googleReceiptIDs(request) {
+  const calls = await (await request.get('/_e2e/read-receipts')).json();
+  return calls.filter(c => c.platform === 'google').flatMap(c => c.message_ids);
+}
+
+test.describe('Google read receipts', () => {
+  // Use conv6 (David Kim) so multi-message bursts do not push conv1's fixture
+  // messages past the 100-row latest page expected by later e2e/ui.spec.js tests.
+  test.beforeEach(async ({ page }) => {
+    await openConversation(page, 'David Kim');
+  });
+
+for (const body of ['[Photo]', 'Image from phone', 'Video FROM PHONE', null]) {
+  test(`Google waits for the phone to mark ${body || 'a missing message'} read before sending a later receipt`, async ({ page, request }) => {
+    const ts = Date.now() + 2000;
+    const pending = body ? await googleMessage(request, body, ts + 1) : { source_id: `phone-only-${ts}` };
+    const visible = await googleMessage(request, `Following text ${ts}`, ts + 2);
+    await setGooglePhone(request, ts, [`base-${ts}`, pending.source_id, visible.source_id]);
+    for (const msg of body ? [pending, visible] : [visible]) {
+      await expect(page.locator(`.msg[data-msg-id="${msg.v2_message_id}"] > .msg-body`)).toBeInViewport();
+    }
+
+    const receipt = page.waitForResponse(res => res.url().endsWith('/api/read-receipts')
+      && askedMessageIDs([res.request().postDataJSON()]).includes(visible.v2_message_id));
+    await setLocalReadReceipts(page, true);
+    const response = await receipt;
+    expect(askedSourceIDs([response.request().postDataJSON()])).not.toContain(pending.source_id);
+    expect((await response.json()).sent).toBe(0);
+    expect(await googleReceiptIDs(request)).toEqual([]);
+
+    await setGooglePhone(request, ts + 1, [pending.source_id, visible.source_id]);
+    await page.locator('#messages-area').dispatchEvent('scroll');
+    await expect.poll(() => googleReceiptIDs(request)).toEqual([visible.source_id]);
+  });
+}
+
+test('switching chats aborts the Google browser request while the phone still completes the receipt', async ({ page, request }) => {
+  const ts = Date.now() + 2000;
+  const visible = await googleMessage(request, `Google in flight ${ts}`, ts + 1);
+  await setGooglePhone(request, ts, [`base-${ts}`, visible.source_id], true);
+  await expect(page.locator('#messages-area')).toContainText(`Google in flight ${ts}`);
+  await setLocalReadReceipts(page, true);
+  await expect.poll(async () => (await (await request.get('/_e2e/google-phone')).json()).waiting).toBe(true);
+  const aborted = page.waitForEvent('requestfailed', req => req.url().endsWith('/api/read-receipts')
+    && askedMessageIDs([req.postDataJSON()]).includes(visible.v2_message_id));
+  await openConversation(page, 'Lisa Rodriguez');
+  await aborted;
+  expect((await request.post('/_e2e/google-phone/resume')).ok()).toBe(true);
+  await expect.poll(() => googleReceiptIDs(request)).toEqual([visible.source_id]);
+});
+
+test('Google marks a burst read up to the lowest message on show, earlier ones above it included', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const ts = Date.now() + 2000;
+  const burst = [];
+  for (let i = 1; i <= 12; i++) {
+    burst.push(await googleMessage(request, `Burst ${i} ${ts} ${'word '.repeat(60)}`, ts + i));
+  }
+  const body = msg => page.locator(`.msg[data-msg-id="${msg.v2_message_id}"] > .msg-body`);
+  await expect(body(burst[11])).toBeInViewport();
+  await expect(body(burst[0])).toBeAttached();
+  await expect(body(burst[0])).not.toBeInViewport();
+  await setGooglePhone(request, ts, [`base-${ts}`, ...burst.map(m => m.source_id)]);
+
+  await setLocalReadReceipts(page, true);
+  await expect.poll(() => googleReceiptIDs(request)).toEqual([burst[11].source_id]);
+});
+
+for (const variant of [
+  { name: 'unavailable captioned picture', extra: { media_mime: 'image/jpeg', media_unavailable: true } },
+  { name: 'pending v2 captioned picture', extra: { media_mime: 'image/jpeg', media_pending_remote: true } },
+]) {
+  test(`Google does not claim a ${variant.name} and stops later receipts`, async ({ page, request }) => {
+    const ts = Date.now() + 2000;
+    const captioned = await googleMessage(request, `Look at this sunset ${ts}`, ts + 1, variant.extra);
+    const visible = await googleMessage(request, `After captioned photo ${ts}`, ts + 2);
+    await setGooglePhone(request, ts, [`base-${ts}`, captioned.source_id, visible.source_id]);
+    await expect(page.locator(`.msg[data-msg-id="${captioned.v2_message_id}"] > .msg-body`)).toBeInViewport();
+    await expect(page.locator(`.msg[data-msg-id="${visible.v2_message_id}"] > .msg-body`)).toBeInViewport();
+
+    const receipt = page.waitForResponse(res => res.url().endsWith('/api/read-receipts')
+      && askedMessageIDs([res.request().postDataJSON()]).includes(visible.v2_message_id));
+    await setLocalReadReceipts(page, true);
+    const response = await receipt;
+    expect(askedSourceIDs([response.request().postDataJSON()])).not.toContain(captioned.source_id);
+    expect((await response.json()).sent).toBe(0);
+    expect(await googleReceiptIDs(request)).toEqual([]);
+
+    await setGooglePhone(request, ts + 1, [captioned.source_id, visible.source_id]);
+    await page.locator('#messages-area').dispatchEvent('scroll');
+    await expect.poll(() => googleReceiptIDs(request)).toEqual([visible.source_id]);
+  });
+}
+
+test('Google claims a downloaded captioned picture and advances the receipt', async ({ page, request }) => {
+  const ts = Date.now() + 2000;
+  const captioned = await googleMessage(request, `Downloaded sunset ${ts}`, ts + 1, {
+    media_mime: 'image/png',
+    media_base64: ONE_PIXEL_PNG_BASE64,
+  });
+  await setGooglePhone(request, ts, [`base-${ts}`, captioned.source_id]);
+  await expect(page.locator(`.msg[data-msg-id="${captioned.v2_message_id}"] > .msg-body`)).toBeInViewport();
+
+  await setLocalReadReceipts(page, true);
+  await expect.poll(() => googleReceiptIDs(request)).toEqual([captioned.source_id]);
+});
+
+test('Google burst rule does not claim newer messages sitting below the viewport', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const ts = Date.now() + 2000;
+  const burst = [];
+  for (let i = 1; i <= 12; i++) {
+    burst.push(await googleMessage(request, `EdgeBurst ${i} ${ts} ${'word '.repeat(60)}`, ts + i));
+  }
+  const body = msg => page.locator(`.msg[data-msg-id="${msg.v2_message_id}"] > .msg-body`);
+  await expect(body(burst[11])).toBeInViewport();
+  await page.locator(`.msg[data-msg-id="${burst[3].v2_message_id}"]`).evaluate(el => {
+    el.scrollIntoView({ block: 'center' });
+  });
+  await expect(body(burst[3])).toBeInViewport();
+  await expect(body(burst[11])).not.toBeInViewport();
+  await setGooglePhone(request, ts, [`base-${ts}`, ...burst.map(m => m.source_id)]);
+
+  await setLocalReadReceipts(page, true);
+  await expect.poll(async () => (await googleReceiptIDs(request)).length).toBeGreaterThan(0);
+  const sentIDs = await googleReceiptIDs(request);
+  expect(sentIDs).not.toContain(burst[11].source_id);
+  expect(sentIDs).not.toContain(burst[10].source_id);
+});
 });

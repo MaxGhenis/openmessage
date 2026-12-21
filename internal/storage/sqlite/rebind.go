@@ -305,3 +305,28 @@ func (s *Store) DisplaceConversationRemoteID(
 	}
 	return true, nil
 }
+
+// HasDisplacedConversation reports whether any conversation under accountID
+// carries a displaced marker for remoteID ("displaced:<remoteID>:<holderID>").
+func (s *Store) HasDisplacedConversation(accountID, remoteID string) (bool, error) {
+	remoteID = strings.TrimSpace(remoteID)
+	if remoteID == "" {
+		return false, nil
+	}
+	prefix := DisplacedRemoteIDPrefix + remoteID + ":"
+	// ';' is the ASCII byte immediately after ':'.
+	upper := DisplacedRemoteIDPrefix + remoteID + ";"
+	var found int
+	err := s.db.QueryRowContext(context.Background(), `
+		SELECT 1 FROM conversations
+		WHERE account_id = ? AND remote_conversation_id >= ? AND remote_conversation_id < ?
+		LIMIT 1
+	`, accountID, prefix, upper).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check displaced conversation for %q: %w", remoteID, err)
+	}
+	return true, nil
+}

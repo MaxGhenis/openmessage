@@ -62,16 +62,25 @@ func NewContactNumbers(phones []string) []*gmproto.ContactNumber {
 
 // ExtractSIMAndParticipant finds the current user's participant ID and SIM
 // payload from a conversation, falling back to the conversation's SIM card.
+// A dual-SIM phone lists one self participant per card, in no useful order;
+// DefaultOutgoingID names the one the phone itself sends from.
 func ExtractSIMAndParticipant(conv *gmproto.Conversation) (participantID string, sim *gmproto.SIMPayload) {
+	var self *gmproto.Participant
+	defaultID := conv.GetDefaultOutgoingID()
 	for _, p := range conv.GetParticipants() {
-		if p.GetIsMe() {
-			if id := p.GetID(); id != nil {
-				participantID = id.GetNumber()
-			}
-			sim = p.GetSimPayload()
+		if !p.GetIsMe() {
+			continue
+		}
+		if self == nil {
+			self = p
+		}
+		if defaultID != "" && p.GetID().GetParticipantID() == defaultID {
+			self = p
 			break
 		}
 	}
+	participantID = self.GetID().GetNumber()
+	sim = self.GetSimPayload()
 	if sim == nil {
 		if sc := conv.GetSimCard(); sc != nil {
 			sim = sc.GetSIMData().GetSIMPayload()
@@ -156,13 +165,31 @@ func DispatchGoogleWithTmpAlias(
 	localOrKey string,
 	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
 ) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	return DispatchGoogleForSendKey(store, logger, conversationID, localOrKey, "", send)
+}
+
+// DispatchGoogleForSendKey dispatches a Google send like DispatchGoogleWithTmpAlias
+// and, when sendKey is non-empty, atomically binds the generated wireTmpID onto
+// outgoing_send_keys.wire_id before invoking send (failing closed with
+// ErrGooglePreDispatch if sendKey is not an unbound 'sending' claim).
+func DispatchGoogleForSendKey(
+	store *db.Store,
+	logger zerolog.Logger,
+	conversationID string,
+	localOrKey string,
+	sendKey string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
 	const maxReserveAttempts = 3
 	var dispatch GoogleSendDispatch
+	if store == nil && strings.TrimSpace(sendKey) != "" {
+		return GoogleSendDispatch{}, nil, fmt.Errorf("%w: reserve google tmp alias: nil store for keyed send", ErrGooglePreDispatch)
+	}
 	if store != nil {
 		var reserveErr error
 		for attempt := 0; attempt < maxReserveAttempts; attempt++ {
 			wireTmpID := NewGoogleWireTmpID()
-			localID, err := store.ReserveGoogleTmpAlias(wireTmpID, localOrKey, conversationID)
+			localID, err := store.ReserveGoogleTmpAliasForSendKey(wireTmpID, localOrKey, sendKey, conversationID)
 			if err == nil {
 				dispatch = GoogleSendDispatch{
 					LocalMessageID: localID,

@@ -414,6 +414,9 @@ func (s *v2Stack) Start(
 				Msg("Merged Google echo duplicates into their sent messages")
 		}
 	}
+	if !v2Primary && legacy != nil {
+		s.Service.SetReplyAliasResolver(v2wire.NewLegacyReplyAliasResolver(legacy, s.Store))
+	}
 	go func() {
 		defer runWG.Done()
 		if err := s.worker.Run(runCtx); err != nil && !errors.Is(err, context.Canceled) {

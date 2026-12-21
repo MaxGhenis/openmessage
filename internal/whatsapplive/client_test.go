@@ -537,8 +537,8 @@ func TestBridgeSendTextNotifiesSupervisorForStaleClient(t *testing.T) {
 	}
 
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello after reconnect", "")
-	if !errors.Is(err, whatsmeow.ErrNotConnected) {
-		t.Fatalf("SendText() error = %v, want ErrNotConnected", err)
+	if !errors.Is(err, whatsmeow.ErrNotConnected) || !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v, want ErrNotConnected and ErrSendNotDispatched", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)
@@ -817,6 +817,9 @@ func TestBridgeSendTextTimeoutNotifiesSupervisorWithoutReconnect(t *testing.T) {
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello timeout", "")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendText() error = %v, want context deadline exceeded", err)
+	}
+	if errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v after the send began, but it says nothing went out", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)
@@ -1778,6 +1781,48 @@ func TestConsumeQRRotatesCodesAndTimeoutReturnsToUnpairedState(t *testing.T) {
 	}
 }
 
+// The Mac app tells people that WhatsApp was logged out, so an install that
+// never linked WhatsApp, or unlinked it itself, mustn't report that.
+func TestStatusReportsOnlyALogoutFromOutside(t *testing.T) {
+	bridge, err := New(filepath.Join(t.TempDir(), "whatsapp-session.db"), nil, zerolog.Nop(), Callbacks{})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+	want := func(loggedOut bool, when string) {
+		t.Helper()
+		if status := bridge.Status(); status.LoggedOut != loggedOut {
+			t.Fatalf("status %s = %+v, want logged out %v", when, status, loggedOut)
+		}
+	}
+
+	want(false, "before WhatsApp was ever linked")
+	bridge.handleEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	want(true, "after the phone ended the link")
+	// The Mac app reads this name in /api/status.
+	if raw, err := json.Marshal(bridge.Status()); err != nil || !strings.Contains(string(raw), `"logged_out":true`) {
+		t.Fatalf("status JSON = %s (%v), want logged_out", raw, err)
+	}
+	bridge.handleEvent(&waevents.Disconnected{})
+	want(true, "after the connection closed")
+	bridge.handleEvent(&waevents.PairSuccess{})
+	want(false, "after linking again")
+	bridge.handleEvent(&waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	bridge.mu.RLock()
+	retired := bridge.client
+	bridge.mu.RUnlock()
+	if retired == nil {
+		t.Fatal("bridge has no client to retire")
+	}
+	if err := bridge.Unpair(); err != nil {
+		t.Fatalf("Unpair(): %v", err)
+	}
+	want(false, "after unlinking here")
+	// The old client's logout can arrive after the unlink replaced it.
+	bridge.applyEventWithSource(retired, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+	want(false, "after a logout from the client the unlink replaced")
+}
+
 func TestUnpairReconnectsBeforeLogout(t *testing.T) {
 	bridge := newPairedBridgeForUnpairTest(t)
 
@@ -1893,6 +1938,40 @@ func TestUnpairFallsBackToLocalDeleteAfterRemoteFailure(t *testing.T) {
 			}
 			if got := strings.Join(calls, ","); got != tt.wantCalls {
 				t.Fatalf("calls = %q, want %q", got, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// The library dispatches a logout on its own goroutine while it deletes the
+// session, so either can come first. Either way the status says logged out,
+// and says paired only while the old device is still on disk.
+func TestStatusKeepsALogoutWhileTheSessionIsDeleted(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		deletedBefore bool
+	}{
+		{"logout first", false},
+		{"session deleted first", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bridge := newPairedBridgeForUnpairTest(t)
+			bridge.mu.RLock()
+			client := bridge.client
+			bridge.mu.RUnlock()
+
+			if tt.deletedBefore {
+				client.Store.ID = nil
+			}
+			bridge.applyEventWithSource(client, &waevents.LoggedOut{Reason: waevents.ConnectFailureLoggedOut})
+			if !tt.deletedBefore {
+				if status := bridge.Status(); !status.LoggedOut || !status.Paired {
+					t.Fatalf("status before the session is deleted = %+v, want logged out and still paired", status)
+				}
+				client.Store.ID = nil
+			}
+			if status := bridge.Status(); !status.LoggedOut || status.Paired {
+				t.Fatalf("status after the session is deleted = %+v, want logged out and not paired", status)
 			}
 		})
 	}

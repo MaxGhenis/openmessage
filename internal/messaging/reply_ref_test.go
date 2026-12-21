@@ -72,6 +72,46 @@ func TestReplyToIncomingMessageCarriesItsStoredDescription(t *testing.T) {
 	}
 }
 
+func TestReplyToReusedBareSignalMessageCarriesSenderAuthor(t *testing.T) {
+	clock := newManualClock(messagingTestTime)
+	store := openMessagingTestStore(t, clock.Now())
+	identityID := "identity-signal-sender"
+	seedDispatchIdentity(t, store, identityID, "+15559876543", clock.Now())
+	target := projectReplyTarget(t, store, clock, sqlite.Message{
+		MessageID:        "message-signal-bare-migrated",
+		ConversationID:   "conversation-1",
+		AccountID:        "account-1",
+		RemoteMessageID:  "1700000001234",
+		SenderIdentityID: &identityID,
+		Direction:        sqlite.MessageDirectionIncoming,
+		Body:             "migrated signal message",
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     1_700_000_001_234,
+	})
+
+	text := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "1700000001999"}}}}
+	registry := newScriptedRegistry("reply-signal-bare", text)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+
+	mustSendText(t, service, SendTextCommand{
+		CommonCommand:    testCommonCommand("reply-signal-bare-cmd"),
+		Body:             "quoting bare migrated signal message",
+		ReplyToMessageID: target.MessageID,
+	})
+	if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+	}
+
+	requests := text.snapshotRequests()
+	if len(requests) != 1 || requests[0].ReplyTo == nil {
+		t.Fatalf("text requests = %+v, want one with ReplyTo", requests)
+	}
+	if requests[0].ReplyTo.RemoteID != "1700000001234" || requests[0].ReplyTo.AuthorID != "+15559876543" {
+		t.Fatalf("ReplyTo = %+v, want RemoteID=1700000001234 AuthorID=+15559876543", requests[0].ReplyTo)
+	}
+}
+
 func TestReplyToOwnConfirmedSendCarriesTransportIDAndSelfAuthor(t *testing.T) {
 	clock := newManualClock(messagingTestTime)
 	store := openMessagingTestStore(t, clock.Now())

@@ -489,16 +489,17 @@ type signalReceiveResult struct {
 }
 
 type signalEnvelope struct {
-	Source          string               `json:"source"`
-	SourceName      string               `json:"sourceName"`
-	SourceNumber    string               `json:"sourceNumber"`
-	SourceUUID      string               `json:"sourceUuid"`
-	SourceServiceID string               `json:"sourceServiceId"`
-	Timestamp       int64                `json:"timestamp"`
-	DataMessage     *signalDataMessage   `json:"dataMessage"`
-	EditMessage     *signalEditMessage   `json:"editMessage"`
-	SyncMessage     *signalSyncMessage   `json:"syncMessage"`
-	TypingMessage   *signalTypingMessage `json:"typingMessage"`
+	Source                  string               `json:"source"`
+	SourceName              string               `json:"sourceName"`
+	SourceNumber            string               `json:"sourceNumber"`
+	SourceUUID              string               `json:"sourceUuid"`
+	SourceServiceID         string               `json:"sourceServiceId"`
+	Timestamp               int64                `json:"timestamp"`
+	ServerReceivedTimestamp int64                `json:"serverReceivedTimestamp"`
+	DataMessage             *signalDataMessage   `json:"dataMessage"`
+	EditMessage             *signalEditMessage   `json:"editMessage"`
+	SyncMessage             *signalSyncMessage   `json:"syncMessage"`
+	TypingMessage           *signalTypingMessage `json:"typingMessage"`
 }
 
 type signalSyncMessage struct {
@@ -1711,7 +1712,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	changed, err := b.store.UpdateMessageReactions(target.MessageID, func(stored string) (string, bool, error) {
+	changed, err := b.store.UpdateMessageReactionsWithServerTS(target.MessageID, now().UnixMilli(), func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, account, signalReactionStoreEmoji(emoji, action))
 	})
 	if err != nil {
@@ -2686,6 +2687,11 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
 			continue
 		}
+		if strings.TrimSpace(record.Raw) == "{" {
+			// Versions that ran `signal-cli receive` queued stray braces from
+			// its output. They hold no message, so replay can't resolve them.
+			continue
+		}
 		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
 		resolved, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), false, record.AttachmentErrors)
@@ -2882,7 +2888,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 
 	conversationID := signalConversationID(source, groupID)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account)
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account, env.ServerReceivedTimestamp)
 	}
 
 	isFromMe := source != "" && addressesMatch(source, account)
@@ -3063,7 +3069,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 
 	conversationID := signalConversationID(target, groupID)
 	if sent.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveContactAddress(account), account)
+		return b.applyReactionToConversation(conversationID, sent.Reaction, b.resolveContactAddress(account), account, env.ServerReceivedTimestamp)
 	}
 
 	timestamp := sent.Timestamp
@@ -3404,7 +3410,7 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	}
 }
 
-func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string) error {
+func (b *Bridge) applyReactionToConversation(conversationID string, reaction *signalReaction, actorID, account string, serverReceivedTS int64) error {
 	if reaction == nil || b == nil || b.store == nil {
 		return nil
 	}
@@ -3420,7 +3426,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	changed, err := b.store.UpdateMessageReactions(targetMessage.MessageID, func(stored string) (string, bool, error) {
+	changed, err := b.store.UpdateMessageReactionsWithServerTS(targetMessage.MessageID, serverReceivedTS, func(stored string) (string, bool, error) {
 		return updateStoredReactions(stored, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
 	})
 	if err != nil || !changed {

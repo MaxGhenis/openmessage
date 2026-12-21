@@ -40,6 +40,12 @@ type ListPendingQuery struct {
 	AccountID      string
 	ConversationID string
 	Limit          int
+	// Filter optionally selects which durable pending rows are surfaced inside
+	// a single read-only SQLite snapshot before Limit is applied so earlier
+	// filtered-out rows or concurrent dispatch transitions cannot hide or
+	// duplicate matching deliveries. Must be a pure predicate (no re-entrant
+	// queries on the same store).
+	Filter func(sqlite.PendingRow) (bool, error)
 }
 
 // PendingDelivery is the application-facing preview of one durable intent
@@ -58,6 +64,11 @@ type PendingDelivery struct {
 	ErrorClass     string
 	ErrorCode      string
 }
+
+// ReplyAliasResolver resolves a provisional outgoing transport request ID to
+// its permanent platform remote ID using external alias state (for example
+// legacy Google tmp_v2_ alias reconciliation while v2 ingest lags).
+type ReplyAliasResolver func(ctx context.Context, accountID, conversationID, provisionalRemoteID string) (string, error)
 
 // MessageService owns message intent submission and durable dispatch. Concrete
 // platform selection remains behind bridge.Registry.
@@ -88,6 +99,9 @@ type MessageService struct {
 	recoveryFailures       failureRecord[FailedRecovery]
 
 	wake chan struct{}
+
+	replyAliasMu       sync.RWMutex
+	replyAliasResolver ReplyAliasResolver
 
 	changeMu sync.Mutex
 	changed  chan struct{}
@@ -183,6 +197,9 @@ func (s *MessageService) SendText(
 
 	conversation, err := s.store.GetConversation(cmd.ConversationID)
 	if err != nil {
+		if cmd.ExpectedRemoteConversationID != "" && errors.Is(err, sqlite.ErrNotFound) {
+			return Submission{}, fmt.Errorf("send text: conversation %q disappeared: %w", cmd.ConversationID, sqlite.ErrConversationIdentityConflict)
+		}
 		return Submission{}, fmt.Errorf("send text: read conversation: %w", err)
 	}
 	if conversation.AccountID != cmd.AccountID {
@@ -196,7 +213,7 @@ func (s *MessageService) SendText(
 	}
 
 	var replyToRemoteID *string
-	if cmd.ReplyToMessageID != "" {
+	if cmd.ReplyToMessageID != "" && !cmd.ReplayOnly {
 		reply, err := s.messages.GetMessage(ctx, cmd.ReplyToMessageID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send text: read reply target: %w", err)
@@ -227,16 +244,19 @@ func (s *MessageService) SendText(
 	}
 
 	item, disposition, err := s.outbox.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
-		OutboxID:           outboxID,
-		AccountID:          cmd.AccountID,
-		ConversationID:     cmd.ConversationID,
-		Kind:               sqlite.OutboxKindText,
-		IdempotencyKey:     cmd.IdempotencyKey,
-		PayloadHash:        payloadHash,
-		Operation:          textOperation,
-		LocalMessageID:     localMessageID,
-		TransportRequestID: requestID,
-		ScheduledFor:       scheduledFor,
+		OutboxID:                     outboxID,
+		AccountID:                    cmd.AccountID,
+		ConversationID:               cmd.ConversationID,
+		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
+		ExpectedTarget:               cmd.ExpectedTarget,
+		ReplayOnly:                   cmd.ReplayOnly,
+		Kind:                         sqlite.OutboxKindText,
+		IdempotencyKey:               cmd.IdempotencyKey,
+		PayloadHash:                  payloadHash,
+		Operation:                    textOperation,
+		LocalMessageID:               localMessageID,
+		TransportRequestID:           requestID,
+		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
 		ConversationID:  cmd.ConversationID,
@@ -278,6 +298,9 @@ func (s *MessageService) SendMedia(
 
 	conversation, err := s.store.GetConversation(cmd.ConversationID)
 	if err != nil {
+		if cmd.ExpectedRemoteConversationID != "" && errors.Is(err, sqlite.ErrNotFound) {
+			return Submission{}, fmt.Errorf("send media: conversation %q disappeared: %w", cmd.ConversationID, sqlite.ErrConversationIdentityConflict)
+		}
 		return Submission{}, fmt.Errorf("send media: read conversation: %w", err)
 	}
 	if conversation.AccountID != cmd.AccountID {
@@ -291,7 +314,7 @@ func (s *MessageService) SendMedia(
 	}
 
 	var replyToRemoteID *string
-	if cmd.ReplyToMessageID != "" {
+	if cmd.ReplyToMessageID != "" && !cmd.ReplayOnly {
 		reply, err := s.messages.GetMessage(ctx, cmd.ReplyToMessageID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send media: read reply target: %w", err)
@@ -354,16 +377,19 @@ func (s *MessageService) SendMedia(
 	}
 
 	item, disposition, err := s.outbox.EnqueueOutgoingMediaMessage(ctx, sqlite.NewOutboxItem{
-		OutboxID:           outboxID,
-		AccountID:          cmd.AccountID,
-		ConversationID:     cmd.ConversationID,
-		Kind:               sqlite.OutboxKindMedia,
-		IdempotencyKey:     cmd.IdempotencyKey,
-		PayloadHash:        payloadHash,
-		Operation:          mediaOperation,
-		LocalMessageID:     localMessageID,
-		TransportRequestID: requestID,
-		ScheduledFor:       scheduledFor,
+		OutboxID:                     outboxID,
+		AccountID:                    cmd.AccountID,
+		ConversationID:               cmd.ConversationID,
+		ExpectedRemoteConversationID: cmd.ExpectedRemoteConversationID,
+		ExpectedTarget:               cmd.ExpectedTarget,
+		ReplayOnly:                   cmd.ReplayOnly,
+		Kind:                         sqlite.OutboxKindMedia,
+		IdempotencyKey:               cmd.IdempotencyKey,
+		PayloadHash:                  payloadHash,
+		Operation:                    mediaOperation,
+		LocalMessageID:               localMessageID,
+		TransportRequestID:           requestID,
+		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
 		ConversationID:  cmd.ConversationID,
@@ -631,32 +657,36 @@ func (s *MessageService) ListPending(
 		AccountID:      q.AccountID,
 		ConversationID: q.ConversationID,
 		Limit:          q.Limit,
+		Filter:         q.Filter,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list pending deliveries: %w", err)
 	}
-
 	deliveries := make([]PendingDelivery, 0, len(rows))
 	for _, row := range rows {
-		delivery := PendingDelivery{
-			OutboxID:       row.OutboxID,
-			AccountID:      row.AccountID,
-			ConversationID: row.ConversationID,
-			Kind:           row.Kind,
-			State:          row.State,
-			ScheduledFor:   time.UnixMilli(row.ScheduledForMS),
-			AttemptCount:   row.AttemptCount,
-			CreatedAt:      time.UnixMilli(row.CreatedAtMS),
-			Summary:        pendingSummary(row),
-			ErrorClass:     stringValue(row.ErrorClass),
-			ErrorCode:      stringValue(row.ErrorCode),
-		}
-		if row.NextAttemptAtMS != nil {
-			delivery.NextAttemptAt = time.UnixMilli(*row.NextAttemptAtMS)
-		}
-		deliveries = append(deliveries, delivery)
+		deliveries = append(deliveries, pendingDeliveryFromRow(row))
 	}
 	return deliveries, nil
+}
+
+func pendingDeliveryFromRow(row sqlite.PendingRow) PendingDelivery {
+	delivery := PendingDelivery{
+		OutboxID:       row.OutboxID,
+		AccountID:      row.AccountID,
+		ConversationID: row.ConversationID,
+		Kind:           row.Kind,
+		State:          row.State,
+		ScheduledFor:   time.UnixMilli(row.ScheduledForMS),
+		AttemptCount:   row.AttemptCount,
+		CreatedAt:      time.UnixMilli(row.CreatedAtMS),
+		Summary:        pendingSummary(row),
+		ErrorClass:     stringValue(row.ErrorClass),
+		ErrorCode:      stringValue(row.ErrorCode),
+	}
+	if row.NextAttemptAtMS != nil {
+		delivery.NextAttemptAt = time.UnixMilli(*row.NextAttemptAtMS)
+	}
+	return delivery
 }
 
 func pendingSummary(row sqlite.PendingRow) string {
@@ -839,6 +869,22 @@ func (s *MessageService) SendAgain(
 		)
 	}
 
+	expectedTarget, err := item.ExpectedTarget()
+	if err != nil {
+		return Submission{}, fmt.Errorf("send again: parse prior expected target: %w", err)
+	}
+	if item.State == sqlite.OutboxRejected &&
+		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
+		expectedTarget == nil &&
+		(stringValue(item.ErrorCode) == "google_roster_changed" || stringValue(item.ErrorCode) == "google_missing_peer_roster") {
+		return Submission{}, fmt.Errorf(
+			"%w: cannot send again outbox item %q rejected for %s without fresh recipient verification",
+			ErrInvalidState,
+			outboxID,
+			stringValue(item.ErrorCode),
+		)
+	}
+
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
 	if err != nil {
 		return Submission{}, err
@@ -854,6 +900,7 @@ func (s *MessageService) SendAgain(
 		TransportRequestID:  newRequestID,
 		ScheduledFor:        now,
 		SendAgainOfOutboxID: item.OutboxID,
+		ExpectedTarget:      expectedTarget,
 	}
 	newMessage := sqlite.Message{
 		MessageID:       newLocalMessageID,

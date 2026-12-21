@@ -56,12 +56,26 @@ func SubmitTextV2(
 	if err != nil {
 		return messaging.Submission{}, err
 	}
+	expectedTarget, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	if err != nil {
+		return messaging.Submission{}, fmt.Errorf(
+			"capture native google expected target %q: %w",
+			conversation.ConversationID,
+			err,
+		)
+	}
+	expectedRemoteID := ""
+	if expectedTarget != nil {
+		expectedRemoteID = conversation.RemoteConversationID
+	}
 	return deps.Service.SendText(ctx, messaging.SendTextCommand{
 		CommonCommand: messaging.CommonCommand{
-			AccountID:      conversation.AccountID,
-			ConversationID: conversation.ConversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
+			AccountID:                    conversation.AccountID,
+			ConversationID:               conversation.ConversationID,
+			ExpectedRemoteConversationID: expectedRemoteID,
+			ExpectedTarget:               expectedTarget,
+			IdempotencyKey:               input.IdempotencyKey,
+			NotBefore:                    input.NotBefore,
 		},
 		Body:             input.Body,
 		ReplyToMessageID: replyToMessageID,
@@ -103,12 +117,26 @@ func SubmitMediaV2(
 	if err != nil {
 		return messaging.Submission{}, err
 	}
+	expectedTarget, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	if err != nil {
+		return messaging.Submission{}, fmt.Errorf(
+			"capture native google expected target %q: %w",
+			conversation.ConversationID,
+			err,
+		)
+	}
+	expectedRemoteID := ""
+	if expectedTarget != nil {
+		expectedRemoteID = conversation.RemoteConversationID
+	}
 	return deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
 		CommonCommand: messaging.CommonCommand{
-			AccountID:      conversation.AccountID,
-			ConversationID: conversation.ConversationID,
-			IdempotencyKey: input.IdempotencyKey,
-			NotBefore:      input.NotBefore,
+			AccountID:                    conversation.AccountID,
+			ConversationID:               conversation.ConversationID,
+			ExpectedRemoteConversationID: expectedRemoteID,
+			ExpectedTarget:               expectedTarget,
+			IdempotencyKey:               input.IdempotencyKey,
+			NotBefore:                    input.NotBefore,
 		},
 		Content:          input.Content,
 		Filename:         input.Filename,
