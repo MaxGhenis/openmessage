@@ -1,0 +1,100 @@
+name: Mac disk image probe
+on:
+  push:
+    branches: ["test/om-mac-dmg-control-small", "test/om-mac-dmg-small"]
+permissions:
+  contents: read
+jobs:
+  macos-build:
+    name: mac ${{ matrix.n }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard against the stale root Xcode tree
+        run: |
+          if [ -e OpenMessage/OpenMessage.xcodeproj ] || [ -e OpenMessage/Info.plist ]; then
+            echo "::error::The stale root OpenMessage/ tree is back. The app is built from the SwiftPM package at macos/OpenMessage; delete the root OpenMessage/ directory."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Swift package
+        run: swift build --package-path macos/OpenMessage
+
+      - name: Build Go backend for Swift smoke
+        run: GOWORK=off go build -o "$RUNNER_TEMP/openmessage" .
+
+      - name: Run Darwin-only Go tests
+        run: GOWORK=off go test -count=1 ./internal/googlecookies
+
+      - name: Test Swift package
+        env:
+          OPENMESSAGE_BINARY: ${{ runner.temp }}/openmessage
+        run: swift test --package-path macos/OpenMessage
+
+      - name: Package macOS app
+        run: bash macos/build.sh
+
+      - name: Verify dev build cannot shadow the installed app
+        run: |
+          # A default (non-RELEASE) build must NOT claim com.openmessage.app —
+          # that id collision let stale builds win LaunchServices resolution and
+          # caused two live outages. See docs/agent-runbook.md "Bundle-id shadowing".
+          # The NAME must differ too: `open -a OpenMessage` resolves by the
+          # registered name (CFBundleName/CFBundleDisplayName), not the id.
+          plist=macos/build/OpenMessage.app/Contents/Info.plist
+          id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$plist")
+          echo "Dev build bundle id: $id, name: $name"
+          if [ "$id" != "com.openmessage.app.dev" ]; then
+            echo "::error::Default build has bundle id '$id', expected com.openmessage.app.dev."
+            exit 1
+          fi
+          if [ "$name" != "OpenMessage (dev)" ]; then
+            echo "::error::Default build has CFBundleName '$name', expected 'OpenMessage (dev)' — a dev build named 'OpenMessage' can still win 'open -a OpenMessage'."
+            exit 1
+          fi
+
+      - name: Verify RELEASE=1 restores the shippable identity
+        run: |
+          RELEASE=1 bash macos/build.sh
+          plist=macos/build/OpenMessage.app/Contents/Info.plist
+          id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$plist")
+          echo "Release build bundle id: $id, name: $name"
+          if [ "$id" != "com.openmessage.app" ]; then
+            echo "::error::RELEASE=1 build has bundle id '$id', expected com.openmessage.app."
+            exit 1
+          fi
+          if [ "$name" != "OpenMessage" ]; then
+            echo "::error::RELEASE=1 build has CFBundleName '$name', expected 'OpenMessage'."
+            exit 1
+          fi
+          test -f macos/build/OpenMessage.dmg || {
+            echo "::error::RELEASE=1 build did not emit macos/build/OpenMessage.dmg."
+            exit 1
+          }
+          # The rebuild must also have cleared the dev DMG — a stale
+          # OpenMessage-dev.dmg next to OpenMessage.dmg invites mixups.
+          if [ -f macos/build/OpenMessage-dev.dmg ]; then
+            echo "::error::Stale OpenMessage-dev.dmg survived the RELEASE=1 rebuild."
+            exit 1
+          fi
+
+      - name: What the runner looked like
+        if: always()
+        run: |
+          sw_vers; df -h /; hdiutil info || true
+          ps -Ao pcpu,etime,comm | sort -rn | head -25
+          ls -la macos/build || true
