@@ -3390,6 +3390,16 @@ func (r *OutboxRepository) repointLocalMessage(
 							if fbCompErr != nil {
 								return fmt.Errorf("repoint local message %q: check fallback collision ownership: %w", localMessageID, fbCompErr)
 							}
+							if !fbCompat && localDirection == MessageDirectionOutgoing && fbDirection == MessageDirectionOutgoing &&
+								localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" &&
+								(!fbSenderID.Valid || strings.TrimSpace(fbSenderID.String) == "") &&
+								(!fbAuthorACI.Valid || strings.TrimSpace(fbAuthorACI.String) == "") {
+								// candRemoteID was already verified against
+								// localSenderID's bidirectional alias seeds;
+								// allow merging a senderless outgoing echo even
+								// if localSenderID has since been displaced.
+								fbCompat = true
+							}
 							if fbCompat {
 								compatibleMatches = append(compatibleMatches, matchedComposite{
 									messageID: fbID,
@@ -3561,41 +3571,46 @@ func verifyAndBindSignalDispatchSenderTx(
 				ErrSignalAccountSwitched,
 			)
 		}
-		if bindSenderID != "" {
-			isSelf, sErr := verifySelf(bindSenderID)
-			if sErr != nil {
-				return fmt.Errorf("mark transport called for outbox item %q: verify bind sender %q: %w", outboxID, bindSenderID, sErr)
-			}
-			if !isSelf {
-				return fmt.Errorf(
-					"mark transport called for outbox item %q: bind sender %q is not an active self identity: %w",
-					outboxID,
-					bindSenderID,
-					ErrSignalAccountSwitched,
-				)
-			}
-			res, uErr := tx.ExecContext(ctx, `
-				UPDATE messages
-				SET sender_identity_id = ?,
-					updated_at_ms = MAX(updated_at_ms, ?)
-				WHERE message_id = ?
-				  AND account_id = ?
-				  AND direction = 'outgoing'
-				  AND sender_identity_id IS NULL
-			`, bindSenderID, nowMS, localMessageID.String, accountID)
-			if uErr != nil {
-				return fmt.Errorf("mark transport called for outbox item %q: bind sender %q: %w", outboxID, bindSenderID, mapConstraintError(uErr))
-			}
-			if aff, aErr := res.RowsAffected(); aErr != nil {
-				return fmt.Errorf("mark transport called for outbox item %q: check bind rows: %w", outboxID, aErr)
-			} else if aff != 1 {
-				return fmt.Errorf(
-					"mark transport called for outbox item %q: concurrent sender mutation while binding %q: %w",
-					outboxID,
-					bindSenderID,
-					ErrSignalAccountSwitched,
-				)
-			}
+		if bindSenderID == "" {
+			return fmt.Errorf(
+				"mark transport called for outbox item %q: unbound Signal message has no verified active self identity to bind: %w",
+				outboxID,
+				ErrSignalAccountSwitched,
+			)
+		}
+		isSelf, sErr := verifySelf(bindSenderID)
+		if sErr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: verify bind sender %q: %w", outboxID, bindSenderID, sErr)
+		}
+		if !isSelf {
+			return fmt.Errorf(
+				"mark transport called for outbox item %q: bind sender %q is not an active self identity: %w",
+				outboxID,
+				bindSenderID,
+				ErrSignalAccountSwitched,
+			)
+		}
+		res, uErr := tx.ExecContext(ctx, `
+			UPDATE messages
+			SET sender_identity_id = ?,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE message_id = ?
+			  AND account_id = ?
+			  AND direction = 'outgoing'
+			  AND sender_identity_id IS NULL
+		`, bindSenderID, nowMS, localMessageID.String, accountID)
+		if uErr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: bind sender %q: %w", outboxID, bindSenderID, mapConstraintError(uErr))
+		}
+		if aff, aErr := res.RowsAffected(); aErr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: check bind rows: %w", outboxID, aErr)
+		} else if aff != 1 {
+			return fmt.Errorf(
+				"mark transport called for outbox item %q: concurrent sender mutation while binding %q: %w",
+				outboxID,
+				bindSenderID,
+				ErrSignalAccountSwitched,
+			)
 		}
 		return nil
 	}

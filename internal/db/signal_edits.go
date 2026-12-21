@@ -608,8 +608,19 @@ func (s *Store) setSignalReplyToIfUnresolvedChecked(
 			}
 		}
 		if tgtSender == "" {
-			if !allowSenderlessSelf || !tgtIsFromMe {
-				return false, nil
+			if tgtIsFromMe {
+				if !allowSenderlessSelf {
+					return false, nil
+				}
+			} else {
+				var aciMatched bool
+				aciMatched, err = messageMatchesAuthorACIQueryer(tx, replyToID, expectedAuthors)
+				if err != nil {
+					return false, err
+				}
+				if !aciMatched {
+					return false, nil
+				}
 			}
 		} else {
 			matched := false
@@ -827,10 +838,18 @@ func validateSignalReplyTargetForAuthorTx(tx *sql.Tx, conversationID, messageID,
 		}
 	}
 	if targetSender == "" {
-		if !auth.AllowSenderlessSelf || !targetIsFromMe {
-			return "", nil
+		if targetIsFromMe {
+			if !auth.AllowSenderlessSelf {
+				return "", nil
+			}
+			return replyToID, nil
 		}
-		return replyToID, nil
+		if matched, aciErr := messageMatchesAuthorACIQueryer(tx, replyToID, auth.Authors); aciErr != nil {
+			return "", aciErr
+		} else if matched {
+			return replyToID, nil
+		}
+		return "", nil
 	}
 	for _, cand := range auth.Authors {
 		if trimmed := strings.TrimSpace(cand); trimmed != "" && strings.EqualFold(trimmed, targetSender) {
@@ -2309,6 +2328,93 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 	}, nil
 }
 
+// RecordSignalDesktopSkippedDuplicateProvenance atomically revalidates a
+// selected survivor's conversation, timestamp, direction, non-received status,
+// sender compatibility, and non-conflicting durable ACI inside one transaction
+// before recording explicitACI and/or desktopEditTS history.
+func (s *Store) RecordSignalDesktopSkippedDuplicateProvenance(
+	survivorID string,
+	expectedConvID string,
+	expectedTimestampMS int64,
+	expectedIsFromMe bool,
+	candidateSender string,
+	allowedSenderAliases []string,
+	explicitACI string,
+	desktopEditTS int64,
+) error {
+	survivorID = strings.TrimSpace(survivorID)
+	expectedConvID = strings.TrimSpace(expectedConvID)
+	normACI := strings.ToLower(strings.TrimSpace(explicitACI))
+	if strings.HasPrefix(normACI, "+") {
+		normACI = ""
+	}
+	if survivorID == "" || expectedConvID == "" || expectedTimestampMS <= 0 || (normACI == "" && desktopEditTS <= 0) {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var (
+		convID   string
+		tsMS     int64
+		isFromMe bool
+		sender   string
+		platform string
+		sourceID string
+	)
+	if qErr := tx.QueryRow(`
+		SELECT conversation_id, timestamp_ms, is_from_me, sender_number, source_platform, source_id
+		FROM messages
+		WHERE message_id = ?`,
+		survivorID,
+	).Scan(&convID, &tsMS, &isFromMe, &sender, &platform, &sourceID); errors.Is(qErr, sql.ErrNoRows) {
+		return nil
+	} else if qErr != nil {
+		return qErr
+	}
+	if platform != "signal" ||
+		strings.TrimSpace(convID) != expectedConvID ||
+		tsMS != expectedTimestampMS ||
+		isFromMe != expectedIsFromMe ||
+		strings.HasPrefix(strings.TrimSpace(sourceID), "received:") {
+		return nil
+	}
+	sender = strings.TrimSpace(sender)
+	candSender := strings.TrimSpace(candidateSender)
+	if sender != "" && candSender != "" && !signalSenderMatchesAliases(sender, candSender, allowedSenderAliases) {
+		return nil
+	}
+	if !isFromMe && normACI != "" {
+		var storedACI string
+		if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, survivorID).Scan(&storedACI); aErr == nil {
+			if storedACI = strings.ToLower(strings.TrimSpace(storedACI)); storedACI != "" && storedACI != normACI {
+				return nil
+			}
+		} else if !errors.Is(aErr, sql.ErrNoRows) {
+			return aErr
+		}
+		if _, err := tx.Exec(`
+			INSERT OR IGNORE INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
+			VALUES (?, ?, ?, ?)`,
+			survivorID, convID, tsMS, normACI,
+		); err != nil {
+			return err
+		}
+	}
+	if desktopEditTS > 0 {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts) VALUES (?, ?)`,
+			survivorID, desktopEditTS,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RecordSignalDesktopEditHistory preserves a validated historical Signal
 // Desktop edit timestamp for an existing non-received Signal message without
 // promoting its applied-content watermark in signal_desktop_edited.
@@ -2395,14 +2501,14 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 		tsStr := strconv.FormatInt(placeholder.TimestampMS, 10)
 		exactNumID := "signal:" + tsStr
 		compPrefix := "signal:" + tsStr + ":%"
-		checkCandidate := func(candID, candSender, candSource, candEditTimes string, candIsFromMe bool) bool {
+		checkCandidate := func(candID, candSender, candSource, candEditTimes string, candIsFromMe, candDesktopEditedAt bool) bool {
 			if candIsFromMe != placeholder.IsFromMe {
 				return false
 			}
 			if strings.HasPrefix(strings.TrimSpace(candSource), "received:") {
 				return false
 			}
-			matchesEditTime := candEditTimes != "" && strings.Contains(candEditTimes, editToken)
+			matchesEditTime := (candEditTimes != "" && strings.Contains(candEditTimes, editToken)) || candDesktopEditedAt
 			if !matchesEditTime {
 				if raw, ok := strings.CutPrefix(strings.TrimSpace(candID), "signal:"); ok && raw != "" {
 					tsPart := raw
@@ -2452,7 +2558,9 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 			return signalSenderMatchesAliases(candSender, placeholder.SenderNumber, senderAliases)
 		}
 		rows, err := tx.Query(`
-			SELECT message_id, sender_number, source_id, signal_edit_times, is_from_me
+			SELECT message_id, sender_number, source_id, signal_edit_times, is_from_me,
+				(EXISTS (SELECT 1 FROM signal_desktop_edited AS de WHERE de.message_id = messages.message_id AND de.edit_ts = ?)
+				 OR EXISTS (SELECT 1 FROM signal_desktop_edit_history AS dh WHERE dh.message_id = messages.message_id AND dh.edit_ts = ?))
 			FROM messages
 			WHERE conversation_id = ?
 				AND source_platform = 'signal'
@@ -2460,9 +2568,13 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 				AND (timestamp_ms = ?
 					OR message_id = ?
 					OR message_id LIKE ?
-					OR (signal_edit_times != '' AND instr(signal_edit_times, ?) > 0))
+					OR (signal_edit_times != '' AND instr(signal_edit_times, ?) > 0)
+					OR EXISTS (SELECT 1 FROM signal_desktop_edited AS de WHERE de.message_id = messages.message_id AND de.edit_ts = ?)
+					OR EXISTS (SELECT 1 FROM signal_desktop_edit_history AS dh WHERE dh.message_id = messages.message_id AND dh.edit_ts = ?))
 			ORDER BY message_id ASC`,
+			placeholder.TimestampMS, placeholder.TimestampMS,
 			placeholder.ConversationID, placeholder.TimestampMS, exactNumID, compPrefix, editToken,
+			placeholder.TimestampMS, placeholder.TimestampMS,
 		)
 		if err != nil {
 			return "", err
@@ -2470,11 +2582,12 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 		type candRow struct {
 			id, sender, source, editTimes string
 			isFromMe                      bool
+			desktopEditedAt               bool
 		}
 		var candRows []candRow
 		for rows.Next() {
 			var r candRow
-			if err := rows.Scan(&r.id, &r.sender, &r.source, &r.editTimes, &r.isFromMe); err != nil {
+			if err := rows.Scan(&r.id, &r.sender, &r.source, &r.editTimes, &r.isFromMe, &r.desktopEditedAt); err != nil {
 				rows.Close()
 				return "", err
 			}
@@ -2489,7 +2602,7 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 		var existingID string
 		matchCount := 0
 		for _, r := range candRows {
-			if checkCandidate(r.id, r.sender, r.source, r.editTimes, r.isFromMe) {
+			if checkCandidate(r.id, r.sender, r.source, r.editTimes, r.isFromMe, r.desktopEditedAt) {
 				existingID = r.id
 				matchCount++
 				if matchCount > 1 {

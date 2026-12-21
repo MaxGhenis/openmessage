@@ -87,8 +87,19 @@ func newSignalReactionService(
 	clock messaging.Clock,
 ) *messaging.MessageService {
 	t.Helper()
+	return newSignalReactionServiceWithContacts(t, v2Store, legacy, nil, clock)
+}
+
+func newSignalReactionServiceWithContacts(
+	t *testing.T,
+	v2Store *sqlite.Store,
+	legacy *db.Store,
+	contacts map[string]string,
+	clock messaging.Clock,
+) *messaging.MessageService {
+	t.Helper()
 	registry := bridge.NewRegistry()
-	live := signallive.NewConnectedBridgeForTest(legacy, t.TempDir(), quoteDiffAccount, nil)
+	live := signallive.NewConnectedBridgeForTest(legacy, t.TempDir(), quoteDiffAccount, contacts)
 	if err := registry.Register(signaladapter.New(quoteDiffAccountID, live)); err != nil {
 		t.Fatalf("Register(Signal adapter): %v", err)
 	}
@@ -303,7 +314,7 @@ func checkReactionDifferential(t *testing.T, seed int64, covered []int, recorder
 		)
 	})
 
-	service := newSignalReactionService(t, v2Store, emptyLegacy, messaging.SystemClock{})
+	service := newSignalReactionServiceWithContacts(t, v2Store, emptyLegacy, contacts, messaging.SystemClock{})
 	emojis := []string{"👍", "❤️", "😂"}
 	actions := []bridge.ReactionAction{bridge.ReactionAdd, bridge.ReactionRemove, bridge.ReactionSwitch}
 	for index, key := range keys {

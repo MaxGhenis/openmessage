@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -634,5 +635,68 @@ func TestSignalScheduledSendRejectedAfterAccountSwitchBetweenEnqueueAndDispatch(
 	}
 	if _, err := service.SendAgain(context.Background(), schedSub.OutboxID, "retry-after-switch-rejection"); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("SendAgain(signal_account_switched) = %v, want ErrInvalidState", err)
+	}
+
+	// P1-2 (R75): When the Signal self roster is empty, new SendText must be
+	// refused with ErrInvalidState (never enqueued unbound), and any pre-existing
+	// unbound Signal outbox row must be rejected pre-call rather than dispatched.
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "ident-self-b",
+		AccountID:      "account-1",
+		Kind:           "e164",
+		CanonicalValue: "+15552220000",
+		RawValue:       "+15552220000",
+		DisplayName:    "Account B",
+		IsSelf:         false,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    nowMS,
+		UpdatedAtMS:    clock.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("clear self B: %v", err)
+	}
+	if _, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: CommonCommand{
+			AccountID:      "account-1",
+			ConversationID: "conv-signal-switch",
+			IdempotencyKey: "empty-roster-send",
+		},
+		Body: "must fail without active self identity",
+	}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("SendText(empty Signal self roster) = %v, want ErrInvalidState", err)
+	}
+	unboundItem, _, err := outboxRepo.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID:           "ob-unbound-migrated",
+		AccountID:          "account-1",
+		ConversationID:     "conv-signal-switch",
+		Kind:               sqlite.OutboxKindText,
+		IdempotencyKey:     "unbound-migrated-key",
+		PayloadHash:        strings.Repeat("e", 64),
+		Operation:          textOperation,
+		LocalMessageID:     "msg-unbound-migrated",
+		TransportRequestID: "req-unbound-migrated",
+		ScheduledFor:       clock.Now(),
+	}, sqlite.Message{
+		MessageID:        "msg-unbound-migrated",
+		ConversationID:   "conv-signal-switch",
+		AccountID:        "account-1",
+		RemoteMessageID:  "req-unbound-migrated",
+		SenderIdentityID: nil,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             "unbound migrated schedule",
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     clock.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(unbound): %v", err)
+	}
+	if processed, err := service.DispatchDue(context.Background(), 5); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(unbound) = (%d, %v), want (1, nil)", processed, err)
+	}
+	if got := len(text.snapshotRequests()); got != textCallsBeforeSwitch {
+		t.Fatalf("transport text calls after unbound dispatch = %d (before=%d), want 0 new calls", got, textCallsBeforeSwitch)
+	}
+	unboundRow, err := outboxRepo.FindByID(context.Background(), unboundItem.OutboxID)
+	if err != nil || unboundRow.State != sqlite.OutboxRejected || unboundRow.ErrorCode == nil || *unboundRow.ErrorCode != "signal_account_switched" {
+		t.Fatalf("unbound row after dispatch = (%+v, %v), want rejected/signal_account_switched", unboundRow, err)
 	}
 }

@@ -2894,3 +2894,113 @@ func migratedSignalMessageKeys(
 	}
 	return remoteMessageID, messageID
 }
+
+// TestSignalExplicitACIQuoteClearsRejectedParentHash verifies Round 75 P2-8:
+// when a quote names explicit ACI A and a row already exists at A's derived
+// remote hash with contradictory durable ACI B, ReplyToRemoteID is cleared
+// rather than pointing at the rejected row; when no row exists yet, the
+// unresolved ACI hash is preserved for out-of-order parent delivery.
+func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
+	h := newSignalWorkerHarness(t, "explicit-aci-rejected-hash.db")
+	h.start(t)
+
+	const (
+		convID       = "conv-aci-rejected-hash"
+		remoteConvID = "signal-group:aci-rejected-hash-group"
+		aciA         = "aaaaaaaa-1111-4111-8111-111111111111"
+		aciB         = "bbbbbbbb-2222-4222-8222-222222222222"
+		senderC      = "+15550003333"
+		conflictTS   = int64(1_700_000_500_000)
+		absentTS     = int64(1_700_000_510_000)
+	)
+	seedSignalConversation(t, h.store, convID, remoteConvID)
+
+	// Seed an existing row at ACI A's derived hash that carries contradictory
+	// durable ACI B.
+	conflictHash := v2keys.SignalIncomingSourceID(remoteConvID, aciA, conflictTS)
+	aciBVal := aciB
+	if err := h.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-contradictory-aci-b",
+			ConversationID:  convID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: conflictHash,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "actually sent by B",
+			SignalAuthorACI: &aciBVal,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    conflictTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(contradictory ACI B): %v", err)
+	}
+
+	replyConflictTS := conflictTS + 1_000
+	replyConflictLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    replyConflictTS,
+			"dataMessage": map[string]any{
+				"timestamp": replyConflictTS,
+				"message":   "quoting rejected parent",
+				"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+				"quote": map[string]any{
+					"id":         conflictTS,
+					"authorUuid": aciA,
+					"text":       "from A",
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, replyConflictLine)); err != nil {
+		t.Fatalf("AppendIngress(replyConflict): %v", err)
+	}
+
+	replyAbsentTS := absentTS + 1_000
+	replyAbsentLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    replyAbsentTS,
+			"dataMessage": map[string]any{
+				"timestamp": replyAbsentTS,
+				"message":   "quoting genuinely absent parent",
+				"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+				"quote": map[string]any{
+					"id":         absentTS,
+					"authorUuid": aciA,
+					"text":       "absent from A",
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, replyAbsentLine)); err != nil {
+		t.Fatalf("AppendIngress(replyAbsent): %v", err)
+	}
+
+	waitSignalCondition(t, "both explicit-ACI quote replies projected", func() bool {
+		return countSignalRows(t, h.path, "messages") >= 3
+	})
+
+	conflictReplyRID := v2keys.SignalIncomingSourceID(remoteConvID, senderC, replyConflictTS)
+	gotConflict, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, conflictReplyRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(conflictReply): %v", err)
+	}
+	if gotConflict.ReplyToRemoteID != nil {
+		t.Fatalf("quote against contradictory durable ACI B kept ReplyToRemoteID=%q, want nil", *gotConflict.ReplyToRemoteID)
+	}
+
+	absentReplyRID := v2keys.SignalIncomingSourceID(remoteConvID, senderC, replyAbsentTS)
+	gotAbsent, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, absentReplyRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(absentReply): %v", err)
+	}
+	wantAbsentHash := v2keys.SignalIncomingSourceID(remoteConvID, aciA, absentTS)
+	if gotAbsent.ReplyToRemoteID == nil || *gotAbsent.ReplyToRemoteID != wantAbsentHash {
+		t.Fatalf("quote against genuinely absent parent ReplyToRemoteID=%v, want %q", gotAbsent.ReplyToRemoteID, wantAbsentHash)
+	}
+}

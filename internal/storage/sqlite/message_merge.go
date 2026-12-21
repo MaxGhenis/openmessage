@@ -112,20 +112,22 @@ func mergeDuplicateRows(
 	}
 	var (
 		survivorDirection  MessageDirection
+		survivorRemoteID   string
 		survivorSender     sql.NullString
 		survivorAuthorACI  sql.NullString
 		survivorState      MessageState
 		survivorEditAtMS   sql.NullInt64
 		duplicateDirection MessageDirection
+		duplicateRemoteID  string
 		duplicateSender    sql.NullString
 		duplicateAuthorACI sql.NullString
 		duplicateState     MessageState
 		duplicateEditAtMS  sql.NullInt64
 	)
-	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorRemoteID, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS); err != nil {
 		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
 	}
 	allowConflictingAttachmentReplace := true
@@ -151,6 +153,24 @@ func mergeDuplicateRows(
 	)
 	if err != nil {
 		return fmt.Errorf("validate duplicate sender ownership %q -> %q: %w", duplicateID, survivorID, err)
+	}
+	if !compatible && survivorDirection == MessageDirectionOutgoing && duplicateDirection == MessageDirectionOutgoing {
+		// Delayed confirmation after an account switch can merge a senderless
+		// outgoing composite into a displaced historical sender (or vice versa)
+		// when the composite hash affirmatively proves ownership through the
+		// recorded sender's verified bidirectional aliases.
+		var ownedByComposite bool
+		if survivorSender.Valid && strings.TrimSpace(survivorSender.String) != "" && (!duplicateSender.Valid || strings.TrimSpace(duplicateSender.String) == "") {
+			ownedByComposite, err = outgoingSenderOwnsCompositeTx(ctx, tx, survivorAccountID, survivorConversationID, survivorSender.String, duplicateRemoteID)
+		} else if duplicateSender.Valid && strings.TrimSpace(duplicateSender.String) != "" && (!survivorSender.Valid || strings.TrimSpace(survivorSender.String) == "") {
+			ownedByComposite, err = outgoingSenderOwnsCompositeTx(ctx, tx, survivorAccountID, survivorConversationID, duplicateSender.String, survivorRemoteID)
+		}
+		if err != nil {
+			return fmt.Errorf("validate composite ownership %q -> %q: %w", duplicateID, survivorID, err)
+		}
+		if ownedByComposite {
+			compatible = true
+		}
 	}
 	if !compatible {
 		return fmt.Errorf(
@@ -526,44 +546,99 @@ func messageAuthorsCompatibleForMergeTx(
 	if idA != "" && idB != "" && idA == idB {
 		return true, nil
 	}
-	lookupIsSelf := func(identityID string) (bool, bool, error) {
-		var isSelf int
-		err := tx.QueryRowContext(ctx, `
-			SELECT is_self
+	lookupIdentity := func(identityID string) (canonical string, isSelf bool, ok bool, err error) {
+		var isSelfInt int
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT canonical_value, is_self
 			FROM identities
 			WHERE identity_id = ? AND account_id = ?
-		`, identityID, accountID).Scan(&isSelf)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, false, nil
+		`, identityID, accountID).Scan(&canonical, &isSelfInt)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return "", false, false, nil
 		}
-		if err != nil {
-			return false, false, err
+		if qErr != nil {
+			return "", false, false, qErr
 		}
-		return isSelf != 0, true, nil
+		return strings.TrimSpace(canonical), isSelfInt != 0, true, nil
 	}
 	if idA != "" && idB != "" {
-		selfA, okA, err := lookupIsSelf(idA)
+		canonA, selfA, okA, err := lookupIdentity(idA)
 		if err != nil {
 			return false, err
 		}
-		selfB, okB, err := lookupIsSelf(idB)
+		canonB, selfB, okB, err := lookupIdentity(idB)
 		if err != nil {
 			return false, err
 		}
-		// Two distinct sender identities are compatible only when both belong
-		// to the active self account (for example phone + ACI self aliases).
-		return okA && okB && selfA && selfB, nil
+		if !okA || !okB {
+			return false, nil
+		}
+		// Two distinct sender identities are compatible when both belong to
+		// the active self account, OR on outgoing Signal messages when their
+		// canonical values match or share a verified unambiguous 1:1
+		// bidirectional cross-kind alias (preserving delayed confirmation for
+		// displaced historical accounts).
+		if selfA && selfB {
+			return true, nil
+		}
+		if dirA == MessageDirectionOutgoing {
+			lowA := strings.ToLower(canonA)
+			lowB := strings.ToLower(canonB)
+			if lowA != "" && lowA == lowB {
+				return true, nil
+			}
+			if lowA != "" && lowB != "" && strings.HasPrefix(lowA, "+") != strings.HasPrefix(lowB, "+") {
+				edges, eErr := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
+				if eErr != nil {
+					return false, eErr
+				}
+				if peers := edges[lowA]; len(peers) == 1 && peers[lowB] && len(edges[lowB]) == 1 {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
 	}
 	nonEmptyID := idA
 	if nonEmptyID == "" {
 		nonEmptyID = idB
 	}
 	if dirA == MessageDirectionOutgoing {
-		isSelf, ok, err := lookupIsSelf(nonEmptyID)
+		_, isSelf, ok, err := lookupIdentity(nonEmptyID)
 		if err != nil {
 			return false, err
 		}
 		return ok && isSelf, nil
 	}
 	return true, nil
+}
+
+func outgoingSenderOwnsCompositeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	conversationID string,
+	senderID string,
+	remoteMessageID string,
+) (bool, error) {
+	if _, _, isComp := parseSignalCompositeRemoteID(remoteMessageID); !isComp {
+		return false, nil
+	}
+	var remoteConvID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT remote_conversation_id
+		FROM conversations
+		WHERE conversation_id = ? AND account_id = ?
+	`, conversationID, accountID).Scan(&remoteConvID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	seeds, err := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, sql.NullString{String: senderID, Valid: true})
+	if err != nil {
+		return false, err
+	}
+	_, owned := signalCompositeOwnedByAnySeed(remoteConvID, remoteMessageID, seeds)
+	return owned, nil
 }

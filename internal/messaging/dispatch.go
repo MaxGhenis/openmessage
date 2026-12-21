@@ -2052,48 +2052,40 @@ func (s *MessageService) prepareSignalDispatchSender(
 	if platform != bridge.PlatformSignal || message == nil {
 		return signalDispatchSenderCheck{}, false, nil
 	}
-	if message.SenderIdentityID != nil && strings.TrimSpace(*message.SenderIdentityID) != "" {
-		recordedID := strings.TrimSpace(*message.SenderIdentityID)
-		for _, ident := range selfIdentities {
-			if ident.IdentityID == recordedID {
-				return signalDispatchSenderCheck{
-					enforce:    true,
-					expectedID: recordedID,
-				}, false, nil
-			}
-		}
+	if message.SenderIdentityID == nil || strings.TrimSpace(*message.SenderIdentityID) == "" {
+		// Never dispatch an unbound Signal message under whatever account
+		// happens to be active (or with an empty self roster); require fresh
+		// submission under the active account.
 		return signalDispatchSenderCheck{}, true, s.rejectPreCall(
 			ctx,
 			item,
 			string(bridge.FailureRecipientMismatch),
 			"signal_account_switched",
 			fmt.Errorf(
-				"refuse signal send: scheduled sender %q is no longer an active self identity on account %q",
-				recordedID,
+				"refuse signal send: outgoing Signal message %q on account %q has no verified intended sender identity; submit a fresh send under the active account",
+				message.MessageID,
 				item.AccountID,
 			),
 		)
 	}
-	chosenID := ""
+	recordedID := strings.TrimSpace(*message.SenderIdentityID)
 	for _, ident := range selfIdentities {
-		if ident.Kind == "e164" && strings.TrimSpace(ident.CanonicalValue) != "" {
-			chosenID = ident.IdentityID
-			break
+		if ident.IdentityID == recordedID {
+			return signalDispatchSenderCheck{
+				enforce:    true,
+				expectedID: recordedID,
+			}, false, nil
 		}
 	}
-	if chosenID == "" {
-		for _, ident := range selfIdentities {
-			if ident.Kind == "signal_aci" && strings.TrimSpace(ident.CanonicalValue) != "" {
-				chosenID = ident.IdentityID
-				break
-			}
-		}
-	}
-	if chosenID == "" && len(selfIdentities) > 0 {
-		chosenID = selfIdentities[0].IdentityID
-	}
-	return signalDispatchSenderCheck{
-		enforce: true,
-		bindID:  chosenID,
-	}, false, nil
+	return signalDispatchSenderCheck{}, true, s.rejectPreCall(
+		ctx,
+		item,
+		string(bridge.FailureRecipientMismatch),
+		"signal_account_switched",
+		fmt.Errorf(
+			"refuse signal send: scheduled sender %q is no longer an active self identity on account %q",
+			recordedID,
+			item.AccountID,
+		),
+	)
 }

@@ -471,15 +471,16 @@ func TestProjectAndImportPreserveEditedState(t *testing.T) {
 	}
 
 	clock.Set(messageTestTimeMS + 100)
-	if err := repository.ApplyOutboundEdit(
+	if err := repository.ApplyOutboundEditWithTimestamp(
 		context.Background(),
 		original.AccountID,
 		original.ConversationID,
 		original.MessageID,
 		"original text",
 		"edited text",
+		messageTestTimeMS+100,
 	); err != nil {
-		t.Fatalf("ApplyOutboundEdit(): %v", err)
+		t.Fatalf("ApplyOutboundEditWithTimestamp(): %v", err)
 	}
 
 	// Compare-and-set mismatch (e.g. concurrent phone edit changed body during
@@ -534,6 +535,7 @@ func TestProjectAndImportPreserveEditedState(t *testing.T) {
 	newerEdit := lateEcho
 	newerEdit.State = MessageStateEdited
 	newerEdit.Body = "newer edited text"
+	newerEdit.SignalLastEditAtMS = pointer(int64(messageTestTimeMS + 400))
 	clock.Set(messageTestTimeMS + 400)
 	if err := repository.ImportMessage(context.Background(), MessageProjection{
 		Message: newerEdit,

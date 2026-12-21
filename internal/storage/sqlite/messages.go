@@ -1540,24 +1540,28 @@ func (r *MessageRepository) upsertMessage(
 
 	var (
 		exExists         bool
+		exMessageID      string
 		exDirection      MessageDirection
 		exSenderID       sql.NullString
 		exAuthorACI      sql.NullString
 		exState          MessageState
 		exSignalEditAtMS sql.NullInt64
+		exBody           string
 	)
 	checkErr := tx.QueryRowContext(ctx, `
-		SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
+		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
 	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&exMessageID,
 		&exDirection,
 		&exSenderID,
 		&exAuthorACI,
 		&exState,
 		&exSignalEditAtMS,
+		&exBody,
 	)
 	if checkErr == nil {
 		exExists = true
@@ -1718,14 +1722,45 @@ func (r *MessageRepository) upsertMessage(
 					// For Signal edited rows, protect an existing unknown-order
 					// row (NULL watermark) against EVERY edited projection
 					// (both dated and undated, with or without existing edit
-					// history) and protect dated edited rows against
-					// older/undated projections.
+					// history), protect dated edited rows against older/undated
+					// projections, and never overwrite conflicting bodies or
+					// existing attachments at equal watermarks.
 					if !exSignalEditAtMS.Valid ||
 						message.SignalLastEditAtMS == nil ||
 						*message.SignalLastEditAtMS < exSignalEditAtMS.Int64 {
 						return projectionDisposition{
 							contentApplied:       false,
 							allowAttachments:     false,
+							allowSignalEditTimes: affirmativeSameSender,
+						}, nil
+					}
+					if *message.SignalLastEditAtMS == exSignalEditAtMS.Int64 {
+						if exDirection == MessageDirectionIncoming && !exAuthorACI.Valid && inACI.Valid &&
+							strings.TrimSpace(inACI.String) != "" && affirmativeSameSender {
+							if _, aErr := tx.ExecContext(ctx, `
+								UPDATE messages
+								SET signal_author_aci = ?
+								WHERE message_id = ?
+								  AND direction = 'incoming'
+								  AND signal_author_aci IS NULL
+							`, strings.ToLower(strings.TrimSpace(inACI.String)), exMessageID); aErr != nil {
+								return projectionDisposition{}, fmt.Errorf("upsert message %q: enrich equal-watermark author ACI: %w", message.MessageID, aErr)
+							}
+						}
+						if message.Body != exBody {
+							return projectionDisposition{
+								contentApplied:       false,
+								allowAttachments:     false,
+								allowSignalEditTimes: affirmativeSameSender,
+							}, nil
+						}
+						var existingAttCount int
+						if attErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_attachments WHERE message_id = ?`, exMessageID).Scan(&existingAttCount); attErr != nil {
+							return projectionDisposition{}, fmt.Errorf("upsert message %q: check equal-watermark attachments: %w", message.MessageID, attErr)
+						}
+						return projectionDisposition{
+							contentApplied:       false,
+							allowAttachments:     existingAttCount == 0,
 							allowSignalEditTimes: affirmativeSameSender,
 						}, nil
 					}

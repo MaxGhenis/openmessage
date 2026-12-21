@@ -656,22 +656,34 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if survivorID != "" {
 				result.MessagesDuplicate++
 				skippedToSurvivor[msg.MessageID] = survivorID
-				surv, _ := store.GetMessageByID(survivorID)
+				if !incomingReceived && (explicitACI != "" || desktopEditTS > 0) {
+					if pErr := store.RecordSignalDesktopSkippedDuplicateProvenance(
+						survivorID,
+						msg.ConversationID,
+						msg.TimestampMS,
+						msg.IsFromMe,
+						msg.SenderNumber,
+						allowedSenderAliases,
+						explicitACI,
+						desktopEditTS,
+					); pErr != nil {
+						result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, pErr))
+					}
+				}
+				surv, survErr := store.GetMessageByID(survivorID)
+				if survErr != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, survErr))
+					continue
+				}
 				survCompatible := surv != nil && surv.IsFromMe == msg.IsFromMe &&
+					surv.ConversationID == msg.ConversationID &&
+					surv.TimestampMS == msg.TimestampMS &&
 					(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
 						signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx))
 				if survCompatible && !surv.IsFromMe && explicitACI != "" {
 					if survACI, aErr := store.SignalMessageAuthorACI(survivorID); aErr != nil || (survACI != "" && !strings.EqualFold(survACI, explicitACI)) {
 						survCompatible = false
 					}
-				}
-				if survCompatible && !surv.IsFromMe && !msg.IsFromMe && !incomingReceived && explicitACI != "" &&
-					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") {
-					_ = store.RecordSignalMessageAuthorACI(survivorID, surv.ConversationID, surv.TimestampMS, explicitACI)
-				}
-				if survCompatible && desktopEditTS > 0 && !incomingReceived &&
-					!strings.HasPrefix(strings.TrimSpace(surv.SourceID), "received:") {
-					_ = store.RecordSignalDesktopEditHistory(survivorID, desktopEditTS)
 				}
 				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
 					if survCompatible {

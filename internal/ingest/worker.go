@@ -3412,6 +3412,18 @@ func (w *Worker) messageProjection(
 					}
 					if ambiguous || (!matchedParent && strings.HasPrefix(replyAuthor, "+")) {
 						resolvedReply = ""
+					} else if !matchedParent && resolvedReply != "" && w.messages != nil {
+						// Preserve an unresolved ACI hash only when the parent
+						// is genuinely absent (out-of-order delivery). If a row
+						// already exists at resolvedReply yet failed provenance
+						// checks above (e.g. contradictory durable ACI), clear
+						// resolvedReply so reads never resolve to the rejected
+						// row.
+						if _, existErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); existErr == nil {
+							resolvedReply = ""
+						} else if !errors.Is(existErr, sqlite.ErrNotFound) {
+							return sqlite.MessageProjection{}, nil, existErr
+						}
 					}
 				} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
 					ambiguous := false

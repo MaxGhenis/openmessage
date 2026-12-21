@@ -3270,19 +3270,83 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 		t.Fatalf("missing-edit placeholder was not preserved: (%+v, %v)", gotPH, err)
 	}
 
-	// P2-5 + P2-6: RecordSignalDesktopEditHistory preserves historical Desktop
-	// edit timestamps and DeleteMessageByID cleans them up transactionally.
-	if err := store.RecordSignalDesktopEditHistory(liveSurvID, tsDeskHist+250); err != nil {
-		t.Fatalf("RecordSignalDesktopEditHistory(): %v", err)
+	// P2-2: Placeholder recovery must check BOTH live signal_edit_times AND
+	// Desktop edit history; when two same-sender messages match the target
+	// edit time (one via live history, one via Desktop history), preserve the
+	// placeholder instead of returning the first candidate.
+	const ambEditTS = int64(1_700_000_139_000)
+	ambLiveID := "signal:1700000138000"
+	ambDeskID := "signal:1700000138100"
+	for _, m := range []*Message{
+		{
+			MessageID: ambLiveID, ConversationID: sepConv, SenderNumber: newAcctB,
+			Body: "live edited", TimestampMS: 1_700_000_138_000, IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: "1700000138000",
+		},
+		{
+			MessageID: ambDeskID, ConversationID: sepConv, SenderNumber: newAcctB,
+			Body: "desktop edited", TimestampMS: 1_700_000_138_100, IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000138100",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed amb msg %s: %v", m.MessageID, err)
+		}
 	}
-	if byDesk2, err := store.SignalMessagesDesktopEditedAt(convID, tsDeskHist+250); err != nil || len(byDesk2) != 1 || byDesk2[0].MessageID != liveSurvID {
-		t.Fatalf("SignalMessagesDesktopEditedAt(250) = (%+v, %v), want %q", byDesk2, err, liveSurvID)
+	if err := store.AddSignalEditTime(ambLiveID, ambEditTS); err != nil {
+		t.Fatalf("AddSignalEditTime(ambLiveID): %v", err)
 	}
-	if err := store.DeleteMessageByID(liveSurvID); err != nil {
-		t.Fatalf("DeleteMessageByID(liveSurvID): %v", err)
+	if err := store.RecordSignalDesktopEditHistory(ambDeskID, ambEditTS); err != nil {
+		t.Fatalf("RecordSignalDesktopEditHistory(ambDeskID): %v", err)
+	}
+	ambPH := &Message{
+		MessageID: fmt.Sprintf("signal:missing-edit:%d", ambEditTS), ConversationID: sepConv,
+		SenderNumber: newAcctB, Body: "ambiguous edit", TimestampMS: ambEditTS, IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("missing-edit:%d", ambEditTS),
+	}
+	if existingID, err := store.UpsertSignalMissingEditPlaceholder(ambPH, ambEditTS+100, true, []string{newAcctB}); err != nil || existingID != "" {
+		t.Fatalf("UpsertSignalMissingEditPlaceholder(live+desktop ambiguity) = (%q, %v), want \"\"", existingID, err)
+	}
+
+	// P2-4: Incoming parent with blank SenderNumber and matching durable ACI
+	// must be accepted by UpdateSignalMessageReplyToWithAuthor.
+	const blankParentID = "signal:blank-sender-aci-parent"
+	const replyChildID = "signal:reply-to-blank-aci-parent"
+	if err := store.UpsertMessage(&Message{
+		MessageID: blankParentID, ConversationID: sepConv, SenderNumber: "",
+		Body: "incoming with durable ACI only", TimestampMS: 1_700_000_140_000, IsFromMe: false,
+		SourcePlatform: "signal", SourceID: "blank-sender-aci-parent",
+	}); err != nil {
+		t.Fatalf("seed blankParentID: %v", err)
+	}
+	if err := store.RecordSignalMessageAuthorACI(blankParentID, sepConv, 1_700_000_140_000, aciA); err != nil {
+		t.Fatalf("RecordSignalMessageAuthorACI(blankParentID): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: replyChildID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "replying", TimestampMS: 1_700_000_140_500, IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "reply-to-blank-aci-parent",
+	}); err != nil {
+		t.Fatalf("seed replyChildID: %v", err)
+	}
+	if updated, err := store.UpdateSignalMessageReplyToWithAuthor(replyChildID, "", blankParentID, []string{aciA}, false); err != nil || !updated {
+		t.Fatalf("UpdateSignalMessageReplyToWithAuthor(blank-sender durable ACI parent) = (%v, %v), want (true, nil)", updated, err)
+	}
+
+	// P2-5 + P2-6: RecordSignalDesktopSkippedDuplicateProvenance revalidates
+	// conversation/timestamp atomically (rejecting replaced rows) and
+	// DeleteMessageByID cleans up signal_desktop_edit_history transactionally.
+	if err := store.RecordSignalDesktopSkippedDuplicateProvenance(ambDeskID, "signal:+19999999999", 1_700_000_138_100, true, newAcctB, []string{newAcctB}, "", ambEditTS+999); err != nil {
+		t.Fatalf("RecordSignalDesktopSkippedDuplicateProvenance(mismatched conv): %v", err)
+	}
+	if byWrong, err := store.SignalMessagesDesktopEditedAt(sepConv, ambEditTS+999); err != nil || len(byWrong) != 0 {
+		t.Fatalf("mismatched conv wrote desktop history: (%+v, %v), want none", byWrong, err)
+	}
+	if err := store.DeleteMessageByID(ambDeskID); err != nil {
+		t.Fatalf("DeleteMessageByID(ambDeskID): %v", err)
 	}
 	var leftoverHist int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edit_history WHERE message_id = ?`, liveSurvID).Scan(&leftoverHist); err != nil || leftoverHist != 0 {
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM signal_desktop_edit_history WHERE message_id = ?`, ambDeskID).Scan(&leftoverHist); err != nil || leftoverHist != 0 {
 		t.Fatalf("signal_desktop_edit_history rows after DeleteMessageByID = (%d, %v), want 0", leftoverHist, err)
 	}
 }

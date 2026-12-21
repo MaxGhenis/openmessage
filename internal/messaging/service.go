@@ -1490,7 +1490,11 @@ func (s *MessageService) signalDispatchSenderIdentityID(accountID string) (*stri
 		return nil, err
 	}
 	if len(identities) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf(
+			"%w: Signal account %q has no active self identity; link or sync Signal before sending",
+			ErrInvalidState,
+			accountID,
+		)
 	}
 	chosen := ""
 	for _, ident := range identities {
@@ -1511,7 +1515,11 @@ func (s *MessageService) signalDispatchSenderIdentityID(accountID string) (*stri
 		chosen = identities[0].IdentityID
 	}
 	if chosen == "" {
-		return nil, nil
+		return nil, fmt.Errorf(
+			"%w: Signal account %q has no valid active self identity",
+			ErrInvalidState,
+			accountID,
+		)
 	}
 	return &chosen, nil
 }

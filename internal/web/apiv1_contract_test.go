@@ -1045,6 +1045,14 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 		}); err != nil {
 			t.Fatalf("UpsertAccount(): %v", err)
 		}
+		if err := h.v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: "signal-self-reverse", AccountID: "signal-primary",
+			Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+			DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(self): %v", err)
+		}
 		if err := h.v2.UpsertConversation(sqlite.Conversation{
 			ConversationID: canonicalV2ID, AccountID: "signal-primary", RemoteConversationID: canonicalLegacyID,
 			Kind: sqlite.ConversationKindDirect, Title: "Signal Friend",
@@ -1103,6 +1111,14 @@ func TestV1LegacyReplayRejectsDifferentConversationForSpacedSignalAndReboundSnap
 			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
 		}); err != nil {
 			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := h.v2.UpsertIdentity(sqlite.Identity{
+			IdentityID: "signal-self-reverse", AccountID: "signal-primary",
+			Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+			DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(self): %v", err)
 		}
 		if err := h.v2.UpsertConversation(sqlite.Conversation{
 			ConversationID: spacedV2ID, AccountID: "signal-primary", RemoteConversationID: canonicalLegacyID,
