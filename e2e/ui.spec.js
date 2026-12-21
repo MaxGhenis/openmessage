@@ -9,20 +9,6 @@ const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 6
 // its assertion less strict) so the primary follow-up can re-enable the exact
 // contract when the product supports it again.
 const primaryRegressionSpecs = new Set([
-  // These controls submit v2 conversation IDs to handlers whose mutation
-  // dependencies are still the legacy store, so the primary read model cannot
-  // observe (and in several cases cannot resolve) the mutation.
-  'lets you leave a WhatsApp group from the thread header',
-  'starts a new WhatsApp chat with a number from the platform picker',
-  'favorites conversations from the header and row context menu',
-  'keeps global search active when favoriting a search result',
-  'new message surfaces existing routes for the same number',
-  'forwards text and media messages',
-  'lets you mute a thread from the header notification menu',
-  'supports mentions-only notifications from the conversation context menu',
-  // Draft display/deletion still use the legacy fixture successfully, but the
-  // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
-  'sends an AI draft from the thread banner',
 ]);
 
 async function openConversation(page, name) {
