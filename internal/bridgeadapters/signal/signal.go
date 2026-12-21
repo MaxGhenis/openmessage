@@ -122,6 +122,19 @@ func (a *Adapter) AccountID() string { return a.accountID }
 
 func (a *Adapter) Platform() bridge.Platform { return bridge.PlatformSignal }
 
+// ConnectedSignalAccount returns the currently connected Signal account
+// identifier reported by the underlying poller, or "" when disconnected.
+func (a *Adapter) ConnectedSignalAccount() string {
+	if a == nil || a.poller == nil {
+		return ""
+	}
+	status := a.poller.Status()
+	if !status.Connected {
+		return ""
+	}
+	return strings.TrimSpace(status.Account)
+}
+
 func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
 	// ReadReceipts deliberately remains undeclared. A 1:1 signal-cli
 	// sendReceipt adapter is deferred to a follow-up because sendReceipt has no

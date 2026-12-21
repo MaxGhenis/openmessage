@@ -627,6 +627,15 @@ func messageAuthorsCompatibleForMergeTx(
 		return false, nil
 	}
 	if idA == "" && idB == "" {
+		if dirA == MessageDirectionOutgoing {
+			_, _, hasSelf, unique, err := resolveActiveSignalSelfClassStateTx(ctx, tx, accountID)
+			if err != nil {
+				return false, err
+			}
+			if hasSelf && !unique {
+				return false, nil
+			}
+		}
 		return true, nil
 	}
 	if idA != "" && idB != "" && idA == idB {

@@ -14,7 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
-const signalProvenanceChecksum = "19c6ee0602e6e1e72152282c8142557810a600886bc1b3690e58277ee1722781"
+const signalProvenanceChecksum = "8eed43abc1fe6286d3e52b418c426c25375177bba62092164f11b1bb5244fb1d"
 
 func signalProvenanceMigration(t *testing.T) int {
 	t.Helper()
@@ -564,8 +564,8 @@ func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.
 	)
 	mustExec(t, store.db, `
 		INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
-		VALUES (?, ?, 'signal_aci', ?, ?, 'New Self ACI', 1, '{}', 1, 1)
-	`, newSelfACIID, accID, newACI, newACI)
+		VALUES (?, ?, 'signal_aci', ?, ?, 'New Self ACI', 1, ?, 1, 1)
+	`, newSelfACIID, accID, newACI, newACI, fmt.Sprintf(`{"signal_aliases":[%q]}`, newPhone))
 	mustExec(t, store.db, `
 		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
 		VALUES ('msg-displaced-old-2', ?, ?, ?, ?, 'outgoing', 'displaced 2', 'active', 1700000202000, 1, 1)
@@ -631,7 +631,7 @@ func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.
 		metaACI   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		sharedTS3 = "1700000203000"
 	)
-	mustExec(t, store.db, `UPDATE identities SET is_self = 0 WHERE identity_id = ?`, newSelfACIID)
+	mustExec(t, store.db, `UPDATE identities SET is_self = 0, metadata_json = '{}' WHERE identity_id = ?`, newSelfACIID)
 	mustExec(t, store.db, `UPDATE identities SET metadata_json = ? WHERE identity_id = ?`, fmt.Sprintf(`{"signal_aliases":[%q]}`, metaACI), newSelfID)
 	metaCompositeID := sharedTS3 + ":" + v2keys.SignalIncomingSourceID(remoteConv, metaACI, 1700000203000)
 	mustExec(t, store.db, `
@@ -2207,5 +2207,150 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 		if gotP26Dia[K+5*i+4] != i {
 			t.Fatalf("R80 P2-6 distinct-exit diamond exit %d owner = %d, want %d", i, gotP26Dia[K+5*i+4], i)
 		}
+	}
+
+	// 17. Round 81 P2-6: 200 ACIs sharing P with 9 originals each, 2,000-edge
+	// P chain + 1,000 shortcuts + separate suspect on Z must resolve every
+	// exit uniquely in both forward and reversed edge orders.
+	const r81ACIs = 200
+	r81Keys := make([][]string, 0, r81ACIs*9+1)
+	r81Seeds := make(map[signalEditGraphNodeKey][]int)
+	r81Ov := make(map[signalEditGraphNodeKey]bool)
+	r81Edges := make([]signalEditGraphEdge, 0, r81ACIs*9+3202)
+	for i := 0; i < r81ACIs; i++ {
+		ai := fmt.Sprintf("aci:r81_%04d", i)
+		aks := []string{ai, "src:r81p"}
+		for j := 0; j < 9; j++ {
+			o := len(r81Keys)
+			ts := int64(1 + 9*i + j)
+			r81Keys = append(r81Keys, aks)
+			appendSignalEditBackfillOriginal(r81Seeds, r81Ov, "acc", "conv", MessageDirectionIncoming, ts, aks, o)
+			dst := int64(6000)
+			if j == 0 {
+				dst = 3000
+			}
+			r81Edges = append(r81Edges, signalEditGraphEdge{
+				accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+				authorKey: ai, targetTS: ts, editTS: dst,
+			})
+		}
+	}
+	for step := 0; step < 2000; step++ {
+		r81Edges = append(r81Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:r81p", targetTS: int64(3000 + step), editTS: int64(3001 + step),
+		})
+	}
+	for k := 0; k < 1000; k++ {
+		r81Edges = append(r81Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:r81p", targetTS: int64(3000 + 2*k), editTS: int64(3002 + 2*k),
+		})
+	}
+	zOrig := len(r81Keys)
+	zKeys := []string{"aci:r81z", "src:r81p"}
+	r81Keys = append(r81Keys, zKeys)
+	appendSignalEditBackfillOriginal(r81Seeds, r81Ov, "acc", "conv", MessageDirectionIncoming, 2900, zKeys, zOrig)
+	r81Edges = append(r81Edges,
+		signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:r81p", targetTS: 3001, editTS: 6000},
+		signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:r81z", targetTS: 6000, editTS: 7000},
+	)
+	r81ExitStart := len(r81Edges)
+	for i := 0; i < r81ACIs; i++ {
+		r81Edges = append(r81Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: fmt.Sprintf("aci:r81_%04d", i), targetTS: int64(5000 - i), editTS: int64(8000 + i),
+		})
+	}
+	gotR81Fwd, r81FwdWork := resolveSignalEditBackfillGraph(r81Keys, r81Seeds, r81Ov, r81Edges)
+	if r81FwdWork > 10*len(r81Edges) {
+		t.Fatalf("R81 P2-6 shortcuts (fwd) work = %d, want <= %d", r81FwdWork, 10*len(r81Edges))
+	}
+	for i := 0; i < r81ACIs; i++ {
+		if gotR81Fwd[r81ExitStart+i] != i*9 {
+			t.Fatalf("R81 P2-6 shortcuts (fwd) exit %d owner = %d, want %d", i, gotR81Fwd[r81ExitStart+i], i*9)
+		}
+	}
+	revR81 := make([]signalEditGraphEdge, len(r81Edges))
+	for i := range r81Edges {
+		revR81[len(r81Edges)-1-i] = r81Edges[i]
+	}
+	gotR81Rev, r81RevWork := resolveSignalEditBackfillGraph(r81Keys, r81Seeds, r81Ov, revR81)
+	if r81RevWork > 10*len(revR81) {
+		t.Fatalf("R81 P2-6 shortcuts (rev) work = %d, want <= %d", r81RevWork, 10*len(revR81))
+	}
+	for i := 0; i < r81ACIs; i++ {
+		revIdx := len(r81Edges) - 1 - (r81ExitStart + i)
+		if gotR81Rev[revIdx] != i*9 {
+			t.Fatalf("R81 P2-6 shortcuts (rev) exit %d owner = %d, want %d", i, gotR81Rev[revIdx], i*9)
+		}
+	}
+
+	// 18. Round 81 P2-7: Distinct-exit shared P chain entered via ACI edges
+	// must trigger sharedFwdReach via component-wide incoming degree.
+	r81P7Keys := make([][]string, K)
+	r81P7Seeds := make(map[signalEditGraphNodeKey][]int)
+	r81P7Ov := make(map[signalEditGraphNodeKey]bool)
+	r81P7Edges := make([]signalEditGraphEdge, 0, 3*K)
+	for i := 0; i < K; i++ {
+		ai := fmt.Sprintf("aci:r81p7_%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{ai, "src:r81p7"}
+		r81P7Keys[i] = aks
+		appendSignalEditBackfillOriginal(r81P7Seeds, r81P7Ov, "acc", "conv", MessageDirectionIncoming, ts, aks, i)
+		r81P7Edges = append(r81P7Edges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: ai, targetTS: ts, editTS: 3000},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:r81p7", targetTS: int64(3000 + i), editTS: int64(3001 + i)},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: ai, targetTS: int64(3001 + i), editTS: int64(5000 + i)},
+		)
+	}
+	gotR81P7, r81P7Work := resolveSignalEditBackfillGraph(r81P7Keys, r81P7Seeds, r81P7Ov, r81P7Edges)
+	if r81P7Work > 10*len(r81P7Edges) {
+		t.Fatalf("R81 P2-7 ACI-entry distinct-exit work = %d, want <= %d", r81P7Work, 10*len(r81P7Edges))
+	}
+	for i := 0; i < K; i++ {
+		if gotR81P7[3*i+2] != i {
+			t.Fatalf("R81 P2-7 ACI-entry exit %d owner = %d, want %d", i, gotR81P7[3*i+2], i)
+		}
+	}
+
+	// 19. Round 81 P2-8: Cyclic pure-incoming component with K branches must
+	// contract in strictly linear O(N+E) work without re-walking the cycle.
+	r81P8Keys := make([][]string, 3)
+	r81P8Seeds := make(map[signalEditGraphNodeKey][]int)
+	r81P8Ov := make(map[signalEditGraphNodeKey]bool)
+	r81P8Edges := make([]signalEditGraphEdge, 0, 4+3*K)
+	for i := 0; i < 3; i++ {
+		ai := fmt.Sprintf("aci:r81p8_%d", i)
+		aks := []string{ai, "src:r81p8"}
+		r81P8Keys[i] = aks
+		appendSignalEditBackfillOriginal(r81P8Seeds, r81P8Ov, "acc", "conv", MessageDirectionIncoming, int64(100+i), aks, i)
+		r81P8Edges = append(r81P8Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:r81p8", targetTS: int64(100 + i), editTS: 500,
+		})
+	}
+	r81P8Edges = append(r81P8Edges, signalEditGraphEdge{
+		accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+		authorKey: "aci:r81p8_0", targetTS: 500, editTS: 600,
+	})
+	for i := 0; i < K; i++ {
+		r81P8Edges = append(r81P8Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:r81p8", targetTS: int64(10000 + i), editTS: int64(10000 + (i+1)%K),
+		})
+	}
+	for i := 0; i < K; i++ {
+		r81P8Edges = append(r81P8Edges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:r81p8", targetTS: 10000, editTS: int64(20000 + i)},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:r81p8_0", targetTS: int64(20000 + i), editTS: int64(30000 + i)},
+		)
+	}
+	gotR81P8, r81P8Work := resolveSignalEditBackfillGraph(r81P8Keys, r81P8Seeds, r81P8Ov, r81P8Edges)
+	if r81P8Work > 10*len(r81P8Edges) {
+		t.Fatalf("R81 P2-8 cyclic branches work = %d, want <= %d", r81P8Work, 10*len(r81P8Edges))
+	}
+	if gotR81P8[3] != 0 {
+		t.Fatalf("R81 P2-8 exit owner = %d, want 0", gotR81P8[3])
 	}
 }

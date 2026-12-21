@@ -16,6 +16,7 @@ import (
 // another is_self=1 identity.
 type signalSelfCacheEntry struct {
 	activeCanon     string
+	keepIDs         map[string]struct{}
 	keepMeta        map[string]string
 	directNeighbors map[string]struct{}
 	relevantKeys    map[string]struct{}
@@ -126,16 +127,30 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	if activeKeyErr == nil {
 		activeLower = strings.ToLower(activeKey.Canonical)
 	}
-	cacheable := activeKeyErr == nil && activeLower != "" && len(keepIDs) == 0
 	var startVersion uint64
-	if cacheable {
+	if activeKeyErr == nil && activeLower != "" {
 		s.signalSelfMu.Lock()
 		startVersion = s.signalSelfVersions[accountID]
 		if entry, ok := s.signalSelfCache[accountID]; ok && entry.activeCanon == activeLower && entry.version == startVersion {
-			s.signalSelfMu.Unlock()
-			return nil
+			keepCovered := true
+			for id := range keepIDs {
+				if _, exists := entry.keepIDs[id]; !exists {
+					keepCovered = false
+					break
+				}
+			}
+			if keepCovered {
+				s.signalSelfMu.Unlock()
+				return nil
+			}
 		}
+		// Evict any prior cache entry BEFORE starting the transaction so any
+		// concurrent UpsertIdentity during reconciliation/publication sees a
+		// miss and unconditionally increments signalSelfVersions[accountID].
+		delete(s.signalSelfCache, accountID)
 		s.signalSelfMu.Unlock()
+	} else {
+		s.invalidateSignalSelfCache(accountID)
 	}
 
 	s.signalSelfFullScans.Add(1)
@@ -282,12 +297,26 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 		}
 	}
 	publishCache := func(mutated bool) {
+		// Permit caching when all reconciled active self identities belong
+		// strictly to keepCanon (so routine live outgoing frames that pass
+		// their own active identity IDs in keepIdentityIDs stay cached).
+		cacheable := activeKeyErr == nil && activeLower != ""
+		if cacheable {
+			for _, ident := range activeSelf {
+				if !keepCanon[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))] {
+					cacheable = false
+					break
+				}
+			}
+		}
 		if !cacheable {
 			s.invalidateSignalSelfCache(accountID)
 			return
 		}
+		cachedKeepIDs := make(map[string]struct{}, len(activeSelf))
 		keepMeta := make(map[string]string, len(keepCanon))
 		for _, ident := range activeSelf {
+			cachedKeepIDs[ident.IdentityID] = struct{}{}
 			keepMeta[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))] = ident.MetadataJSON
 		}
 		directNeighbors := map[string]struct{}{activeLower: {}}
@@ -317,6 +346,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 			}
 			s.signalSelfCache[accountID] = signalSelfCacheEntry{
 				activeCanon:     activeLower,
+				keepIDs:         cachedKeepIDs,
 				keepMeta:        keepMeta,
 				directNeighbors: directNeighbors,
 				relevantKeys:    relevantKeys,

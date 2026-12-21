@@ -488,9 +488,7 @@ func (r *MessageRepository) ApplySignalEditMutationWithReply(
 						selfConflict = true
 					}
 				}
-				if selfConflict || !selfMatched {
-					authorMatches = false
-				} else if _, _, isComp := parseSignalCompositeRemoteID(remoteMessageID); isComp {
+				if _, _, isComp := parseSignalCompositeRemoteID(remoteMessageID); isComp {
 					var remoteConvID string
 					rcErr := tx.QueryRowContext(ctx, `
 						SELECT remote_conversation_id
@@ -506,9 +504,10 @@ func (r *MessageRepository) ApplySignalEditMutationWithReply(
 							rcErr,
 						)
 					}
-					if _, owned := signalCompositeOwnedByAnySeed(remoteConvID, remoteMessageID, verifiedSeeds); !owned {
-						authorMatches = false
-					}
+					_, owned := signalCompositeOwnedByAnySeed(remoteConvID, remoteMessageID, verifiedSeeds)
+					authorMatches = selfMatched && owned
+				} else if selfConflict || !selfMatched {
+					authorMatches = false
 				}
 			}
 		}
@@ -2359,7 +2358,6 @@ func resolveSignalEditBackfillGraph(
 		liveEdgesByTarget := make(map[signalEditGraphNodeKey][]int)
 		liveEdgesByEditKey := make(map[signalEditGraphNodeKey][]int)
 		liveEdgesByEditCompTS := make(map[compTSScope][]int)
-		liveEdgeCountByKey := make(map[authorKeyID]int)
 		liveKeysAtCompTS := make(map[compTSScope]map[string]struct{})
 		for idx, e := range edges {
 			c := keyComp(e.accountID, e.remoteConvID, e.direction, e.authorKey)
@@ -2387,13 +2385,6 @@ func resolveSignalEditBackfillGraph(
 			liveEdgesByEditKey[ek] = append(liveEdgesByEditKey[ek], idx)
 			ectk := compTSScope{comp: c, ts: e.editTS}
 			liveEdgesByEditCompTS[ectk] = append(liveEdgesByEditCompTS[ectk], idx)
-			akID := authorKeyID{
-				accountID:    e.accountID,
-				remoteConvID: e.remoteConvID,
-				direction:    e.direction,
-				authorKey:    e.authorKey,
-			}
-			liveEdgeCountByKey[akID]++
 			tctk := compTSScope{comp: c, ts: e.targetTS}
 			if liveKeysAtCompTS[tctk] == nil {
 				liveKeysAtCompTS[tctk] = make(map[string]struct{})
@@ -2480,69 +2471,178 @@ func resolveSignalEditBackfillGraph(
 			}
 		}
 
-		// Backward pure-incoming single-key chain compression across the
-		// component (independent of outgoing multi-key exits): any non-original
-		// timestamp whose live incoming edges all share a single (key, targetTS)
-		// jumps directly to the chain head in O(1) inside evalTarjan.
-		type bwdChainJump struct {
-			key    string
-			headTS int64
+		// Backward pure-incoming single-key DAG/SCC boundary contraction across
+		// the component (independent of outgoing multi-key exits): any
+		// non-original timestamp whose live incoming edges ALL share one key k
+		// belongs to V_pure(k). Using iterative Tarjan SCC in strictly O(N+E),
+		// contract chains, shortcuts, diamonds, AND cycles inside V_pure(k)
+		// directly to their exact boundary ports (up to maxPureBoundary ports)
+		// so evalTarjan never re-traverses shared-key subgraphs per ACI.
+		const maxPureBoundary = 16
+		type bwdPureBoundaryEntry struct {
+			key   string
+			ports []int64
 		}
-		bwdSingle := make(map[compTSScope]bwdChainJump)
+		pureInKey := make(map[compTSScope]string)
+		pureInPreds := make(map[compTSScope][]int64)
 		for ctk, inc := range liveEdgesByEditCompTS {
 			if compOrigTS[ctk] || len(inc) == 0 {
 				continue
 			}
 			k0 := edges[inc[0]].authorKey
-			p0 := edges[inc[0]].targetTS
-			if p0 == ctk.ts {
-				continue
-			}
-			same := true
+			sameKey := true
 			for _, eIdx := range inc[1:] {
-				if edges[eIdx].authorKey != k0 || edges[eIdx].targetTS != p0 {
-					same = false
+				if edges[eIdx].authorKey != k0 {
+					sameKey = false
 					break
 				}
 			}
-			if same {
-				bwdSingle[ctk] = bwdChainJump{key: k0, headTS: p0}
-			}
-		}
-		bwdChainPrev := make(map[compTSScope]bwdChainJump)
-		visitedBwdChain := make(map[compTSScope]bool)
-		for ctk, firstStep := range bwdSingle {
-			if visitedBwdChain[ctk] {
+			if !sameKey {
 				continue
 			}
-			k0 := firstStep.key
-			var path []compTSScope
-			seen := make(map[int64]bool)
-			cur := ctk
-			hitCycle := false
-			var headTS int64
-			for {
-				step, ok := bwdSingle[cur]
-				if !ok || step.key != k0 {
-					headTS = cur.ts
-					break
+			pureInKey[ctk] = k0
+			var preds []int64
+			if len(inc) == 1 {
+				if p0 := edges[inc[0]].targetTS; p0 != ctk.ts {
+					preds = []int64{p0}
 				}
-				if seen[cur.ts] {
-					hitCycle = true
-					break
+			} else {
+				seenP := make(map[int64]bool, len(inc))
+				for _, eIdx := range inc {
+					p := edges[eIdx].targetTS
+					if p != ctk.ts && !seenP[p] {
+						seenP[p] = true
+						preds = append(preds, p)
+					}
 				}
-				if existing, has := bwdChainPrev[cur]; has {
-					headTS = existing.headTS
-					break
-				}
-				seen[cur.ts] = true
-				path = append(path, cur)
-				cur = compTSScope{comp: ctk.comp, ts: step.headTS}
 			}
-			for _, p := range path {
-				visitedBwdChain[p] = true
-				if !hitCycle {
-					bwdChainPrev[p] = bwdChainJump{key: k0, headTS: headTS}
+			pureInPreds[ctk] = preds
+		}
+		bwdPureBoundary := make(map[compTSScope]bwdPureBoundaryEntry)
+		bwdPureOverflow := make(map[compTSScope]bool)
+		pIdxMap := make(map[compTSScope]int, len(pureInKey))
+		pLowMap := make(map[compTSScope]int, len(pureInKey))
+		pOnSCC := make(map[compTSScope]bool, len(pureInKey))
+		var pSCCStack []compTSScope
+		pNextIdx := 0
+		type pureTarjanFrame struct {
+			v        compTSScope
+			pos      int
+			hasChild bool
+			child    compTSScope
+		}
+		for startV, k0 := range pureInKey {
+			if _, seen := pIdxMap[startV]; seen {
+				continue
+			}
+			pIdxMap[startV] = pNextIdx
+			pLowMap[startV] = pNextIdx
+			pNextIdx++
+			pOnSCC[startV] = true
+			pSCCStack = append(pSCCStack, startV)
+			callStack := []pureTarjanFrame{{v: startV}}
+			for len(callStack) > 0 {
+				top := &callStack[len(callStack)-1]
+				v := top.v
+				if top.hasChild {
+					ch := top.child
+					top.hasChild = false
+					if pOnSCC[ch] && pLowMap[ch] < pLowMap[v] {
+						pLowMap[v] = pLowMap[ch]
+					}
+				}
+				preds := pureInPreds[v]
+				if top.pos >= len(preds) {
+					callStack = callStack[:len(callStack)-1]
+					if pLowMap[v] == pIdxMap[v] {
+						var scc []compTSScope
+						for {
+							w := pSCCStack[len(pSCCStack)-1]
+							pSCCStack = pSCCStack[:len(pSCCStack)-1]
+							delete(pOnSCC, w)
+							scc = append(scc, w)
+							if w == v {
+								break
+							}
+						}
+						sccSet := make(map[int64]bool, len(scc))
+						for _, w := range scc {
+							sccSet[w.ts] = true
+						}
+						var ports []int64
+						portSeen := make(map[int64]bool)
+						ov := false
+						for _, w := range scc {
+							for _, pTS := range pureInPreds[w] {
+								totalWork++
+								if sccSet[pTS] {
+									continue
+								}
+								pCTK := compTSScope{comp: v.comp, ts: pTS}
+								if pureInKey[pCTK] == k0 {
+									if bwdPureOverflow[pCTK] {
+										ov = true
+										break
+									}
+									for _, bTS := range bwdPureBoundary[pCTK].ports {
+										if !portSeen[bTS] {
+											portSeen[bTS] = true
+											ports = append(ports, bTS)
+											if len(ports) > maxPureBoundary {
+												ov = true
+												break
+											}
+										}
+									}
+									if ov {
+										break
+									}
+								} else {
+									if !portSeen[pTS] {
+										portSeen[pTS] = true
+										ports = append(ports, pTS)
+										if len(ports) > maxPureBoundary {
+											ov = true
+											break
+										}
+									}
+								}
+							}
+							if ov {
+								break
+							}
+						}
+						if ov {
+							for _, w := range scc {
+								bwdPureOverflow[w] = true
+							}
+						} else {
+							entry := bwdPureBoundaryEntry{key: k0, ports: ports}
+							for _, w := range scc {
+								bwdPureBoundary[w] = entry
+							}
+						}
+					}
+					continue
+				}
+				pTS := preds[top.pos]
+				top.pos++
+				totalWork++
+				pCTK := compTSScope{comp: v.comp, ts: pTS}
+				if pureInKey[pCTK] != k0 {
+					continue
+				}
+				if pIdx, seen := pIdxMap[pCTK]; !seen {
+					pIdxMap[pCTK] = pNextIdx
+					pLowMap[pCTK] = pNextIdx
+					pNextIdx++
+					pOnSCC[pCTK] = true
+					pSCCStack = append(pSCCStack, pCTK)
+					top.hasChild = true
+					top.child = pCTK
+					callStack = append(callStack, pureTarjanFrame{v: pCTK})
+				} else if pOnSCC[pCTK] && pIdx < pLowMap[v] {
+					pLowMap[v] = pIdx
 				}
 			}
 		}
@@ -2623,15 +2723,8 @@ func resolveSignalEditBackfillGraph(
 					if k2 == skey.authorKey {
 						continue
 					}
-					k2ID := authorKeyID{
-						accountID:    skey.accountID,
-						remoteConvID: skey.remoteConvID,
-						direction:    skey.direction,
-						authorKey:    k2,
-					}
-					if liveEdgeCountByKey[k2ID] <= 32 {
-						exitsByOther[k2] = append(exitsByOther[k2], ts)
-					}
+					sharedFwdCacheWork[comp]++
+					exitsByOther[k2] = append(exitsByOther[k2], ts)
 				}
 			}
 			recordExits(skey.ts)
@@ -2862,7 +2955,7 @@ func resolveSignalEditBackfillGraph(
 							continue
 						}
 						akID := authorKeyID{accountID: acct, remoteConvID: rconv, direction: dir, authorKey: k}
-						if len(activeOrigsByKey[akID]) > 1 && len(liveEdgesByEditKey[uk]) >= 2 && len(liveEdgesByTarget[uk]) > 0 {
+						if len(activeOrigsByKey[akID]) > 1 && len(liveEdgesByEditCompTS[compTSScope{comp: comp, ts: u}]) >= 2 && len(liveEdgesByTarget[uk]) > 0 {
 							sfr := sharedFwdReach[uk]
 							if sfr == nil {
 								sharedFwdVisits[uk]++
@@ -2892,32 +2985,19 @@ func resolveSignalEditBackfillGraph(
 										}
 									}
 								}
-								canSkip := true
 								for _, k2 := range aks {
 									if k2 == k {
 										continue
 									}
-									k2ID := authorKeyID{accountID: acct, remoteConvID: rconv, direction: dir, authorKey: k2}
-									if liveEdgeCountByKey[k2ID] > 32 {
-										canSkip = false
-										break
-									}
-								}
-								if canSkip {
-									for _, k2 := range aks {
-										if k2 == k {
-											continue
-										}
-										for _, ex := range sfr.exitsByOther[k2] {
-											if !fwdVis[ex] {
-												fwdVis[ex] = true
-												markOrigReach(o, ex)
-												fwdQ = append(fwdQ, ex)
-											}
+									for _, ex := range sfr.exitsByOther[k2] {
+										if !fwdVis[ex] {
+											fwdVis[ex] = true
+											markOrigReach(o, ex)
+											fwdQ = append(fwdQ, ex)
 										}
 									}
-									continue
 								}
+								continue
 							}
 						}
 						for _, eIdx := range liveEdgesByTarget[uk] {
@@ -3070,21 +3150,21 @@ func resolveSignalEditBackfillGraph(
 			}
 		}
 
-		// Zero-copy cursor over live predecessor slices and O(1) backward chain
-		// jumps (no slice copying).
+		// Zero-copy cursor over live predecessor slices and O(1) pure-incoming
+		// boundary jumps (no slice copying).
 		type predCursor struct {
-			mode     uint8 // 0: two keys (req1, req2); 1: req1 + pairNeighbors; 2: compList filtered; 3: single bwdChainJump; 4: exhausted
-			acct     string
-			rconv    string
-			dir      MessageDirection
-			st       backState
-			nbrs     []string
-			compList []int
-			curSlice []int
-			jumpKey  string
-			jumpTS   int64
-			listIdx  int // -1 before req1, 0..len(nbrs)-1 for mode 1; 0/1 for mode 0
-			elemIdx  int
+			mode      uint8 // 0: two keys (req1, req2); 1: req1 + pairNeighbors; 2: compList filtered; 3: bwdPureBoundary ports; 4: exhausted
+			acct      string
+			rconv     string
+			dir       MessageDirection
+			st        backState
+			nbrs      []string
+			compList  []int
+			curSlice  []int
+			jumpKey   string
+			jumpPorts []int64
+			listIdx   int // -1 before req1, 0..len(nbrs)-1 for mode 1; 0/1 for mode 0
+			elemIdx   int
 		}
 		initPredCursor := func(comp authorKeyID, acct, rconv string, dir MessageDirection, st backState) predCursor {
 			cur := predCursor{
@@ -3093,14 +3173,14 @@ func resolveSignalEditBackfillGraph(
 				dir:   dir,
 				st:    st,
 			}
-			if jump, ok := bwdChainPrev[compTSScope{comp: comp, ts: st.ts}]; ok {
+			if boundary, ok := bwdPureBoundary[compTSScope{comp: comp, ts: st.ts}]; ok {
 				allowed := false
 				if st.req2 != "" {
-					allowed = jump.key == st.req1 || jump.key == st.req2
-				} else if jump.key == st.req1 {
+					allowed = boundary.key == st.req1 || boundary.key == st.req2
+				} else if boundary.key == st.req1 {
 					allowed = true
 				} else {
-					a, b := st.req1, jump.key
+					a, b := st.req1, boundary.key
 					if b < a {
 						a, b = b, a
 					}
@@ -3108,13 +3188,13 @@ func resolveSignalEditBackfillGraph(
 						accountID: acct, remoteConvID: rconv, direction: dir, k1: a, k2: b,
 					}]
 				}
-				if !allowed {
+				if !allowed || len(boundary.ports) == 0 {
 					cur.mode = 4
 					return cur
 				}
 				cur.mode = 3
-				cur.jumpKey = jump.key
-				cur.jumpTS = jump.headTS
+				cur.jumpKey = boundary.key
+				cur.jumpPorts = boundary.ports
 				return cur
 			}
 			if st.req2 != "" {
@@ -3147,17 +3227,18 @@ func resolveSignalEditBackfillGraph(
 				case 4:
 					return "", 0, false, false
 				case 3:
-					if c.elemIdx > 0 {
+					if c.elemIdx >= len(c.jumpPorts) {
 						return "", 0, false, false
 					}
-					c.elemIdx = 1
+					portTS := c.jumpPorts[c.elemIdx]
+					c.elemIdx++
 					*compWork++
 					*localWork++
 					totalWork++
 					if *compWork > compBudget && *localWork > localMinBudget {
 						return "", 0, false, true
 					}
-					return c.jumpKey, c.jumpTS, true, false
+					return c.jumpKey, portTS, true, false
 				case 0:
 					if c.elemIdx < len(c.curSlice) {
 						pe := edges[c.curSlice[c.elemIdx]]

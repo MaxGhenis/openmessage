@@ -3609,6 +3609,8 @@ func (r *OutboxRepository) repointLocalMessage(
 		if err := addEditTimestamps(localMessageID); err != nil {
 			return fmt.Errorf("repoint local message %q: load local edit timestamps: %w", localMessageID, err)
 		}
+		hasExplicitSender := (localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "") ||
+			(localAuthorACI.Valid && strings.TrimSpace(localAuthorACI.String) != "")
 		for _, dup := range duplicatesToMerge {
 			if r := strings.TrimSpace(dup.remoteID); r != "" {
 				excludedSelfRemotes[r] = true
@@ -3617,6 +3619,10 @@ func (r *OutboxRepository) repointLocalMessage(
 			excludedSelfMessageIDs[dup.messageID] = true
 			if dup.editAtMS.Valid && dup.editAtMS.Int64 > 0 {
 				excludedSelfTimestamps[dup.editAtMS.Int64] = true
+			}
+			if (dup.senderID.Valid && strings.TrimSpace(dup.senderID.String) != "") ||
+				(dup.authorACI.Valid && strings.TrimSpace(dup.authorACI.String) != "") {
+				hasExplicitSender = true
 			}
 			if dup.authorACI.Valid {
 				if a := strings.ToLower(strings.TrimSpace(dup.authorACI.String)); a != "" && !strings.HasPrefix(a, "+") {
@@ -3630,11 +3636,11 @@ func (r *OutboxRepository) repointLocalMessage(
 				return fmt.Errorf("repoint local message %q: load duplicate edit timestamps: %w", localMessageID, err)
 			}
 		}
-		if isSignalBridgeKey(accountBridgeKey) && len(excludedSelfACIs) == 0 && localDirection == MessageDirectionOutgoing {
-			// For a senderless outgoing confirmation, derive the active self
-			// ACI (including via a sole phone's verified 1:1 metadata alias)
-			// ONLY when all active self identities on the account belong to a
-			// single verified equivalence class.
+		if isSignalBridgeKey(accountBridgeKey) && !hasExplicitSender && len(excludedSelfACIs) == 0 && localDirection == MessageDirectionOutgoing {
+			// For a genuinely senderless outgoing confirmation, derive the
+			// active self ACI (including via a sole phone's verified 1:1
+			// metadata alias) ONLY when all active self identities on the
+			// account belong to a single verified equivalence class.
 			_, selfACI, uniqueClass, sErr := resolveUniqueActiveSignalSelfClassTx(ctx, tx, accountID)
 			if sErr != nil {
 				return fmt.Errorf("repoint local message %q: resolve active self equivalence class: %w", localMessageID, sErr)
@@ -3836,19 +3842,33 @@ func verifyAndBindSignalDispatchSenderTx(
 		)
 	}
 	verifySelf := func(identityID string) (bool, error) {
-		var isSelf int
+		var (
+			canonical string
+			isSelf    int
+		)
 		qErr := tx.QueryRowContext(ctx, `
-			SELECT is_self
+			SELECT canonical_value, is_self
 			FROM identities
 			WHERE identity_id = ? AND account_id = ?
-		`, identityID, accountID).Scan(&isSelf)
+		`, identityID, accountID).Scan(&canonical, &isSelf)
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return false, nil
 		}
 		if qErr != nil {
 			return false, qErr
 		}
-		return isSelf != 0, nil
+		if isSelf == 0 {
+			return false, nil
+		}
+		selfPhone, selfACI, unique, uErr := resolveUniqueActiveSignalSelfClassTx(ctx, tx, accountID)
+		if uErr != nil {
+			return false, uErr
+		}
+		if !unique {
+			return false, nil
+		}
+		low := strings.ToLower(strings.TrimSpace(canonical))
+		return low != "" && (low == selfPhone || low == selfACI), nil
 	}
 	if !storedSenderID.Valid || strings.TrimSpace(storedSenderID.String) == "" {
 		if expectedSenderID != "" {
@@ -3927,26 +3947,27 @@ func verifyAndBindSignalDispatchSenderTx(
 	return nil
 }
 
-// resolveUniqueActiveSignalSelfClassTx reports whether all active (is_self=1)
-// Signal identities on accountID belong to a single verified equivalence class
-// (a sole E.164 phone, a sole Signal ACI, or a verified bidirectional 1:1
-// phone <-> ACI pair). When only one side is present as an active row, its
-// verified 1:1 metadata alias peer is derived automatically.
-func resolveUniqueActiveSignalSelfClassTx(
+// resolveActiveSignalSelfClassStateTx inspects all active (is_self=1) Signal
+// identities on accountID and reports whether any exist (hasSelf), whether all
+// active rows belong to a single verified equivalence class (unique: a sole
+// E.164 phone, a sole Signal ACI, or a verified bidirectional 1:1 phone <-> ACI
+// pair), and the canonical phone and ACI of that class (deriving a verified 1:1
+// metadata alias peer when only one side is present as an active row).
+func resolveActiveSignalSelfClassStateTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
-) (phone string, aci string, unique bool, err error) {
+) (phone string, aci string, hasSelf bool, unique bool, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT canonical_value FROM identities WHERE account_id = ? AND is_self = 1`, accountID)
 	if err != nil {
-		return "", "", false, err
+		return "", "", false, false, err
 	}
 	var selfVals []string
 	for rows.Next() {
 		var v string
 		if sErr := rows.Scan(&v); sErr != nil {
 			rows.Close()
-			return "", "", false, sErr
+			return "", "", false, false, sErr
 		}
 		if low := strings.ToLower(strings.TrimSpace(v)); low != "" {
 			selfVals = append(selfVals, low)
@@ -3954,34 +3975,34 @@ func resolveUniqueActiveSignalSelfClassTx(
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return "", "", false, err
+		return "", "", false, false, err
 	}
 	if len(selfVals) == 0 {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
 	for _, v := range selfVals {
 		if strings.HasPrefix(v, "+") {
 			if phone != "" && phone != v {
-				return "", "", false, nil
+				return "", "", true, false, nil
 			}
 			phone = v
 		} else {
 			if aci != "" && aci != v {
-				return "", "", false, nil
+				return "", "", true, false, nil
 			}
 			aci = v
 		}
 	}
 	aliasEdges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
 	if err != nil {
-		return "", "", false, err
+		return "", "", true, false, err
 	}
 	if phone != "" && aci != "" {
 		peers := aliasEdges[phone]
 		if len(peers) != 1 || !peers[aci] || len(aliasEdges[aci]) != 1 {
-			return "", "", false, nil
+			return "", "", true, false, nil
 		}
-		return phone, aci, true, nil
+		return phone, aci, true, true, nil
 	}
 	if phone != "" {
 		if peers := aliasEdges[phone]; len(peers) == 1 {
@@ -3991,7 +4012,7 @@ func resolveUniqueActiveSignalSelfClassTx(
 				}
 			}
 		}
-		return phone, aci, true, nil
+		return phone, aci, true, true, nil
 	}
 	if peers := aliasEdges[aci]; len(peers) == 1 {
 		for p := range peers {
@@ -4000,7 +4021,18 @@ func resolveUniqueActiveSignalSelfClassTx(
 			}
 		}
 	}
-	return phone, aci, true, nil
+	return phone, aci, true, true, nil
+}
+
+// resolveUniqueActiveSignalSelfClassTx reports whether all active (is_self=1)
+// Signal identities on accountID belong to a single verified equivalence class.
+func resolveUniqueActiveSignalSelfClassTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (phone string, aci string, unique bool, err error) {
+	phone, aci, _, unique, err = resolveActiveSignalSelfClassStateTx(ctx, tx, accountID)
+	return phone, aci, unique, err
 }
 
 func resolveSignalDispatchSenderSeedsTx(

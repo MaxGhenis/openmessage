@@ -363,7 +363,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
-	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities)
+	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease, &message, selfIdentities)
 	if handled {
 		return err
 	}
@@ -577,7 +577,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
-	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease.Platform, &message, selfIdentities)
+	signalSenderCheck, handled, err := s.prepareSignalDispatchSender(ctx, item, dispatchLease, &message, selfIdentities)
 	if handled {
 		return err
 	}
@@ -2039,17 +2039,44 @@ func (s *MessageService) alreadyRejectedByRosterGuard(ctx context.Context, outbo
 		stringValue(row.ErrorCode) == "google_roster_changed"
 }
 
+type signalConnectedAccountProvider interface {
+	ConnectedSignalAccount() string
+}
+
+func connectedSignalAccountFromLease(lease *bridge.DispatchLease) string {
+	if lease == nil {
+		return ""
+	}
+	if p, ok := lease.Text.(signalConnectedAccountProvider); ok {
+		if acct := strings.TrimSpace(p.ConnectedSignalAccount()); acct != "" {
+			return acct
+		}
+	}
+	if p, ok := lease.Media.(signalConnectedAccountProvider); ok {
+		if acct := strings.TrimSpace(p.ConnectedSignalAccount()); acct != "" {
+			return acct
+		}
+	}
+	if p, ok := lease.Reaction.(signalConnectedAccountProvider); ok {
+		if acct := strings.TrimSpace(p.ConnectedSignalAccount()); acct != "" {
+			return acct
+		}
+	}
+	return ""
+}
+
 // prepareSignalDispatchSender validates a Signal send's recorded sender
-// against the current self roster and returns the lease-checked sender binding
-// instructions to execute atomically inside MarkTransportCalled.
+// against a unique verified active self class and (when exposed by the leased
+// adapter) the currently connected Signal account, returning lease-checked
+// sender binding instructions to execute atomically inside MarkTransportCalled.
 func (s *MessageService) prepareSignalDispatchSender(
 	ctx context.Context,
 	item sqlite.OutboxItem,
-	platform bridge.Platform,
+	dispatchLease *bridge.DispatchLease,
 	message *sqlite.Message,
 	selfIdentities []sqlite.Identity,
 ) (signalDispatchSenderCheck, bool, error) {
-	if platform != bridge.PlatformSignal || message == nil {
+	if dispatchLease == nil || dispatchLease.Platform != bridge.PlatformSignal || message == nil {
 		return signalDispatchSenderCheck{}, false, nil
 	}
 	if message.SenderIdentityID == nil || strings.TrimSpace(*message.SenderIdentityID) == "" {
@@ -2069,23 +2096,107 @@ func (s *MessageService) prepareSignalDispatchSender(
 		)
 	}
 	recordedID := strings.TrimSpace(*message.SenderIdentityID)
+	var (
+		recordedIdent sqlite.Identity
+		found         bool
+	)
 	for _, ident := range selfIdentities {
 		if ident.IdentityID == recordedID {
-			return signalDispatchSenderCheck{
-				enforce:    true,
-				expectedID: recordedID,
-			}, false, nil
+			recordedIdent = ident
+			found = true
+			break
 		}
 	}
-	return signalDispatchSenderCheck{}, true, s.rejectPreCall(
-		ctx,
-		item,
-		string(bridge.FailureRecipientMismatch),
-		"signal_account_switched",
-		fmt.Errorf(
-			"refuse signal send: scheduled sender %q is no longer an active self identity on account %q",
-			recordedID,
-			item.AccountID,
-		),
-	)
+	if !found {
+		return signalDispatchSenderCheck{}, true, s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"signal_account_switched",
+			fmt.Errorf(
+				"refuse signal send: scheduled sender %q is no longer an active self identity on account %q",
+				recordedID,
+				item.AccountID,
+			),
+		)
+	}
+	connectedAcct := connectedSignalAccountFromLease(dispatchLease)
+	var aliasIdx *sqlite.SignalAliasIndex
+	loadAliasIdx := func() (*sqlite.SignalAliasIndex, error) {
+		if aliasIdx != nil {
+			return aliasIdx, nil
+		}
+		idx, err := s.store.LoadSignalAliasIndex(ctx, item.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		aliasIdx = idx
+		return aliasIdx, nil
+	}
+	if len(selfIdentities) > 1 {
+		idx, err := loadAliasIdx()
+		if err != nil {
+			return signalDispatchSenderCheck{}, true, s.markPreCallFailure(
+				ctx,
+				item,
+				string(bridge.FailureTransient),
+				"load_signal_aliases",
+				err,
+				s.clock.Now().Add(s.retryDelay),
+			)
+		}
+		if !idx.HasUniqueSelfClass(recordedIdent.CanonicalValue) {
+			return signalDispatchSenderCheck{}, true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"signal_account_switched",
+				fmt.Errorf(
+					"refuse signal send: scheduled sender %q cannot dispatch while multiple unrelated active self identities exist on account %q",
+					recordedID,
+					item.AccountID,
+				),
+			)
+		}
+	}
+	if connectedAcct != "" {
+		connectedCanon := connectedAcct
+		if key, kErr := v2keys.IdentityKey(item.AccountID, "signal", connectedAcct); kErr == nil && strings.TrimSpace(key.Canonical) != "" {
+			connectedCanon = strings.TrimSpace(key.Canonical)
+		}
+		matchesConnected := strings.EqualFold(strings.TrimSpace(recordedIdent.CanonicalValue), connectedCanon)
+		if !matchesConnected {
+			idx, err := loadAliasIdx()
+			if err != nil {
+				return signalDispatchSenderCheck{}, true, s.markPreCallFailure(
+					ctx,
+					item,
+					string(bridge.FailureTransient),
+					"load_signal_aliases",
+					err,
+					s.clock.Now().Add(s.retryDelay),
+				)
+			}
+			peer := idx.UniquePeer(recordedIdent.CanonicalValue)
+			matchesConnected = peer != "" && strings.EqualFold(peer, connectedCanon)
+		}
+		if !matchesConnected {
+			return signalDispatchSenderCheck{}, true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"signal_account_switched",
+				fmt.Errorf(
+					"refuse signal send: scheduled sender %q (%q) does not match connected Signal account %q",
+					recordedID,
+					recordedIdent.CanonicalValue,
+					connectedCanon,
+				),
+			)
+		}
+	}
+	return signalDispatchSenderCheck{
+		enforce:    true,
+		expectedID: recordedID,
+	}, false, nil
 }

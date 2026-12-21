@@ -32,3 +32,7 @@ CREATE TABLE signal_message_edits (
 
 CREATE INDEX signal_message_edits_lookup_idx
     ON signal_message_edits(account_id, conversation_id, edit_at_ms, message_id);
+
+CREATE INDEX identities_account_self_idx
+    ON identities(account_id, identity_id)
+    WHERE is_self = 1;

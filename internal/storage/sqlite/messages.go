@@ -2361,6 +2361,29 @@ func (r *MessageRepository) upsertMessage(
 				if compErr != nil {
 					return projectionDisposition{}, fmt.Errorf("upsert message %q: check sender ownership: %w", message.MessageID, compErr)
 				}
+				// Revalidate composite hash ownership transactionally whenever
+				// an explicit outgoing sender targets a senderless composite
+				// row: reject unverified composites (e.g. conflicting aliases)
+				// while permitting affirmatively owned composites even when
+				// unrelated active self identities coexist.
+				if exDirection == MessageDirectionOutgoing && message.Direction == MessageDirectionOutgoing &&
+					(!exSenderID.Valid || strings.TrimSpace(exSenderID.String) == "") &&
+					inSender.Valid && strings.TrimSpace(inSender.String) != "" {
+					if _, _, isComp := parseSignalCompositeRemoteID(message.RemoteMessageID); isComp {
+						owned, oErr := outgoingSenderOwnsCompositeTx(
+							ctx,
+							tx,
+							message.AccountID,
+							message.ConversationID,
+							inSender.String,
+							message.RemoteMessageID,
+						)
+						if oErr != nil {
+							return projectionDisposition{}, fmt.Errorf("upsert message %q: verify composite sender ownership: %w", message.MessageID, oErr)
+						}
+						compatible = owned
+					}
+				}
 				// Never let a wrong-direction or incompatible-sender Signal
 				// projection overwrite content, enrich signal_author_aci, write
 				// attachments, or contribute signal_message_edits.

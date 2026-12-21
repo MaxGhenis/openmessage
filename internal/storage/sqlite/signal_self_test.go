@@ -450,9 +450,37 @@ func TestReconcileActiveSignalSelfCachesRoutineCallsAndInvalidatesOnChange(t *te
 		if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
 			t.Fatalf("routine ReconcileActiveSignalSelf(%d): %v", i, err)
 		}
+		// Round 81 P2-5: routine outgoing frames passing their active
+		// identity IDs in keepIdentityIDs must also hit the cache.
+		if err := store.ReconcileActiveSignalSelf("account-a", activePhone, "ident-cache-phone", "ident-cache-aci"); err != nil {
+			t.Fatalf("routine ReconcileActiveSignalSelf(keepIDs %d): %v", i, err)
+		}
 	}
 	if scans := store.signalSelfFullScans.Load(); scans != 1 {
-		t.Fatalf("scans after 25 routine frames = %d, want 1 (cached)", scans)
+		t.Fatalf("scans after 25 routine frames (with keepIDs) = %d, want 1 (cached)", scans)
+	}
+
+	// Verify ListSelfIdentities uses the partial index identities_account_self_idx.
+	qpRows, err := store.db.Query(`
+		EXPLAIN QUERY PLAN
+		SELECT identity_id FROM identities WHERE account_id = ? AND is_self = 1 ORDER BY identity_id
+	`, "account-a")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN(self lookup): %v", err)
+	}
+	var qpDetails []string
+	for qpRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := qpRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			qpRows.Close()
+			t.Fatalf("scan self lookup plan: %v", err)
+		}
+		qpDetails = append(qpDetails, detail)
+	}
+	qpRows.Close()
+	if joined := strings.Join(qpDetails, " | "); !strings.Contains(joined, "identities_account_self_idx") {
+		t.Fatalf("ListSelfIdentities query plan = %q, want identities_account_self_idx", joined)
 	}
 
 	// Adding a conflicting alias pointing at activeACI must invalidate the cache

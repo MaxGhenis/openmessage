@@ -3512,3 +3512,133 @@ func TestSignalImmediateQuoteRequiresUniqueSelfClassForSenderlessRows(t *testing
 		t.Fatalf("quote A's composite as B = %v, want pending %q", gotCompB.ReplyToRemoteID, wantCompB)
 	}
 }
+
+func TestSignalConflictingAliasesAndOutOfOrderSelfACIQuote(t *testing.T) {
+	h := newSignalWorkerHarness(t, "r81-p11-p23.sqlite")
+	ctx := context.Background()
+
+	const (
+		groupID      = "r81-p11-p23-group"
+		remoteConvID = "signal-group:" + groupID
+		aciA         = "dddddddd-1111-4111-8111-111111111111"
+		aciB         = "eeeeeeee-2222-4222-8222-222222222222"
+		peerPhone    = "+15550009111"
+		peerACI      = "ffffffff-3333-4333-8333-333333333333"
+	)
+	nowMS := signalDecoderReceivedAt.UnixMilli()
+	convID := v2keys.DeriveID("conversation", signalDecoderAccountID, remoteConvID)
+	if err := h.store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       convID,
+		AccountID:            signalDecoderAccountID,
+		RemoteConversationID: remoteConvID,
+		Kind:                 sqlite.ConversationKindGroup,
+		Title:                "R81 Group",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Round 81 P1-1: Sole active self phone P has conflicting signal_aliases=[A, B].
+	if err := h.store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "ident-r81-p-conflict",
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: signalSelf,
+		RawValue:       signalSelf,
+		DisplayName:    "Self P",
+		IsSelf:         true,
+		MetadataJSON:   fmt.Sprintf(`{"signal_aliases":[%q,%q]}`, aciA, aciB),
+		CreatedAtMS:    nowMS,
+		UpdatedAtMS:    nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(Self P): %v", err)
+	}
+	// Insert senderless outgoing composite hashed with B.
+	const syncTS = int64(1_700_000_300_000)
+	compB := strconv.FormatInt(syncTS, 10) + ":" + v2keys.SignalIncomingSourceID(remoteConvID, aciB, syncTS)
+	if err := h.messages.ImportMessage(ctx, sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-r81-comp-b",
+			ConversationID:  convID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: compB,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "B original composite body",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    syncTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(comp B): %v", err)
+	}
+
+	h.start(t)
+	syncLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       signalSelf,
+			"sourceNumber": signalSelf,
+			"timestamp":    syncTS,
+			"syncMessage": map[string]any{
+				"sentMessage": map[string]any{
+					"timestamp": syncTS,
+					"message":   "P synced message body",
+					"groupInfo": map[string]any{"groupId": groupID},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(ctx, mustBuildSignalRecord(t, syncLine)); err != nil {
+		t.Fatalf("AppendIngress(P sync): %v", err)
+	}
+	waitSignalCondition(t, "P synced message projected at numeric ID", func() bool {
+		got, gErr := h.messages.GetMessageByRemote(ctx, signalDecoderAccountID, convID, strconv.FormatInt(syncTS, 10))
+		return gErr == nil && got.Body == "P synced message body"
+	})
+	gotCompB, err := h.messages.GetMessage(ctx, "msg-r81-comp-b")
+	if err != nil || gotCompB.Body != "B original composite body" || gotCompB.SenderIdentityID != nil {
+		t.Fatalf("R81 P1-1 B composite overwritten: (%+v, %v), want untouched body and nil sender", gotCompB, err)
+	}
+
+	// Round 81 P2-3: Out-of-order group reply quoting {authorNumber: P, authorUuid: A, id: T}
+	// before the outgoing parent arrives must preserve signal-pending-aci:A:T.
+	const missingParentTS = int64(1_700_000_400_000)
+	replyTS := missingParentTS + 5_000
+	quoteLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       peerPhone,
+			"sourceNumber": peerPhone,
+			"sourceUuid":   peerACI,
+			"timestamp":    replyTS,
+			"dataMessage": map[string]any{
+				"timestamp": replyTS,
+				"message":   "out of order self quote",
+				"groupInfo": map[string]any{"groupId": groupID},
+				"quote": map[string]any{
+					"id":           missingParentTS,
+					"authorNumber": signalSelf,
+					"authorUuid":   aciA,
+					"text":         "future self parent",
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(ctx, mustBuildSignalRecord(t, quoteLine)); err != nil {
+		t.Fatalf("AppendIngress(out-of-order quote): %v", err)
+	}
+	quoteRID := v2keys.SignalIncomingSourceID(remoteConvID, peerPhone, replyTS)
+	waitSignalCondition(t, "out-of-order self quote projected", func() bool {
+		_, gErr := h.messages.GetMessageByRemote(ctx, signalDecoderAccountID, convID, quoteRID)
+		return gErr == nil
+	})
+	gotQuote, err := h.messages.GetMessageByRemote(ctx, signalDecoderAccountID, convID, quoteRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(quote): %v", err)
+	}
+	wantPending := sqlite.FormatSignalPendingACIReply(aciA, missingParentTS)
+	if gotQuote.ReplyToRemoteID == nil || *gotQuote.ReplyToRemoteID != wantPending {
+		t.Fatalf("R81 P2-3 out-of-order self quote ReplyToRemoteID = %v, want %q", gotQuote.ReplyToRemoteID, wantPending)
+	}
+}

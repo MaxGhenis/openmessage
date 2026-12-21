@@ -1496,6 +1496,19 @@ func (s *MessageService) signalDispatchSenderIdentityID(accountID string) (*stri
 			accountID,
 		)
 	}
+	if len(identities) > 1 {
+		aliasIdx, idxErr := s.store.LoadSignalAliasIndex(context.Background(), accountID)
+		if idxErr != nil {
+			return nil, idxErr
+		}
+		if !aliasIdx.HasUniqueSelfClass(identities[0].CanonicalValue) {
+			return nil, fmt.Errorf(
+				"%w: Signal account %q has multiple unrelated active self identities; reconcile active account before sending",
+				ErrInvalidState,
+				accountID,
+			)
+		}
+	}
 	chosen := ""
 	for _, ident := range identities {
 		if ident.Kind == "e164" && strings.TrimSpace(ident.CanonicalValue) != "" {

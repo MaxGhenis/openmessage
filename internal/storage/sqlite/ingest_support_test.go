@@ -1429,4 +1429,281 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 	if gotP22.ReplyToRemoteID == nil || *gotP22.ReplyToRemoteID != p22ExternalReply {
 		t.Fatalf("P2-2 phone-only confirmed ReplyToRemoteID = %v, want %q", gotP22.ReplyToRemoteID, p22ExternalReply)
 	}
+
+	// Round 81 P1-3: When unrelated active selves A and B coexist on sig-acct,
+	// confirming a senderless local outgoing message at T must NOT merge or
+	// delete an existing senderless edited numeric row at T.
+	const p13TS = int64(1_700_000_095_000)
+	const p13RealID = "1700000095000"
+	p13EditTS := p13TS + 200
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:          "msg-r81-p13-existing",
+			ConversationID:     "conv-sig",
+			AccountID:          "sig-acct",
+			RemoteMessageID:    p13RealID,
+			Direction:          MessageDirectionOutgoing,
+			Body:               "unrelated senderless edited row",
+			State:              MessageStateEdited,
+			SignalLastEditAtMS: &p13EditTS,
+			OccurredAtMS:       p13TS,
+		},
+		SignalEditTimesMS: []int64{p13EditTS},
+	}); err != nil {
+		t.Fatalf("ImportMessage(r81 p13 existing): %v", err)
+	}
+	if _, _, err := outboxRepo.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-r81-p13",
+		AccountID:          "sig-acct",
+		ConversationID:     "conv-sig",
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-r81-p13",
+		PayloadHash:        "hash-r81-p13",
+		Operation:          "send_text",
+		LocalMessageID:     "msg-r81-p13-local",
+		TransportRequestID: "req-r81-p13",
+	}, Message{
+		MessageID:       "msg-r81-p13-local",
+		ConversationID:  "conv-sig",
+		AccountID:       "sig-acct",
+		RemoteMessageID: "req-r81-p13",
+		Direction:       MessageDirectionOutgoing,
+		Body:            "local senderless send",
+		State:           MessageStateActive,
+		OccurredAtMS:    p13TS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(r81 p13): %v", err)
+	}
+	leasesP13, err := outboxRepo.LeaseDue(ctx, LeaseRequest{
+		Owner:    "test",
+		Now:      clock.Now(),
+		Duration: time.Minute,
+		Limit:    1,
+	})
+	if err != nil || len(leasesP13) != 1 || leasesP13[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue(r81 p13) = (%+v, %v), want 1 leased item", leasesP13, err)
+	}
+	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{
+		OutboxID:   "ob-r81-p13",
+		LeaseToken: *leasesP13[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(r81 p13): %v", err)
+	}
+	if err := outboxRepo.Confirm(ctx, Confirmation{
+		OutboxID:       "ob-r81-p13",
+		LeaseToken:     *leasesP13[0].LeaseToken,
+		ResultRemoteID: p13RealID,
+	}); err == nil {
+		t.Fatalf("Confirm(r81 p13 both-null with multi-self) = nil, want error refusing merge")
+	}
+	if gotEx, err := repo.GetMessage(ctx, "msg-r81-p13-existing"); err != nil || gotEx.Body != "unrelated senderless edited row" {
+		t.Fatalf("R81 P1-3 existing row = (%+v, %v), must survive unmerged", gotEx, err)
+	}
+	// Clean up leased ob-r81-p13 so subsequent tests lease cleanly.
+	mustExec(t, store.db, `DELETE FROM outbox WHERE outbox_id = 'ob-r81-p13'`)
+
+	// Round 81 P2-2: With unrelated active selves A and B on sig-acct, a
+	// senderless outgoing composite affirmatively hashed for A must still
+	// accept an edit mutation and an echo upsert from A.
+	const p22CompTS = int64(1_700_000_096_000)
+	p22CompRID := "1700000096000:" + v2keys.SignalIncomingSourceID("signal-group:r77", aciSelf, p22CompTS)
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:       "msg-r81-p22-comp",
+			ConversationID:  "conv-sig",
+			AccountID:       "sig-acct",
+			RemoteMessageID: p22CompRID,
+			Direction:       MessageDirectionOutgoing,
+			Body:            "original composite",
+			State:           MessageStateActive,
+			OccurredAtMS:    p22CompTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(r81 p22 comp): %v", err)
+	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-r81-p22-comp-echo",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  p22CompRID,
+			SenderIdentityID: &identSelf,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "echo from A",
+			State:            MessageStateActive,
+			OccurredAtMS:     p22CompTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(r81 p22 echo): %v", err)
+	}
+	if gotCompEcho, err := repo.GetMessage(ctx, "msg-r81-p22-comp"); err != nil || gotCompEcho.Body != "echo from A" {
+		t.Fatalf("R81 P2-2 composite after A echo = (%+v, %v), want body='echo from A'", gotCompEcho, err)
+	}
+	mustExec(t, store.db, `UPDATE messages SET sender_identity_id = NULL WHERE message_id = 'msg-r81-p22-comp'`)
+	mustExec(t, store.db, `
+		INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload)
+		VALUES ('inbox-r81-p22-edit', 'sig-acct', 1, 'dedupe-r81-p22-edit', 'signal_cli', 1, ?, ?)
+	`, p22CompTS+300, []byte(`{}`))
+	appliedR81, err := repo.ApplySignalEditMutationWithReply(
+		ctx,
+		"sig-acct",
+		"conv-sig",
+		p22CompRID,
+		MessageDirectionOutgoing,
+		"msg-r81-p22-comp",
+		"",
+		true,
+		aciSelf,
+		"edited composite by A",
+		"",
+		"inbox-r81-p22-edit",
+		p22CompTS+200,
+	)
+	if err != nil || !appliedR81 {
+		t.Fatalf("ApplySignalEditMutationWithReply(r81 p22 proven composite) = (%v, %v), want (true, nil)", appliedR81, err)
+	}
+	if gotCompEdit, err := repo.GetMessage(ctx, "msg-r81-p22-comp"); err != nil || gotCompEdit.Body != "edited composite by A" {
+		t.Fatalf("R81 P2-2 composite after A edit = (%+v, %v), want body='edited composite by A'", gotCompEdit, err)
+	}
+
+	// Round 81 P2-1: Delayed confirmation of an explicit phone-only sender P
+	// (no ACI) after switching to unrelated active self B must NOT add B to
+	// excludedSelfACIs or discard P's legitimate signal-pending-aci:B:T reply.
+	seedMessageAccount(t, store, "sig-r81-p21", "signal_cli")
+	if err := store.UpsertConversation(Conversation{
+		ConversationID:       "conv-r81-p21",
+		AccountID:            "sig-r81-p21",
+		RemoteConversationID: "signal-group:r81p21",
+		Kind:                 ConversationKindGroup,
+		Title:                "R81 P2-1 Group",
+		NotificationMode:     NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          messageTestTimeMS,
+		UpdatedAtMS:          messageTestTimeMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(r81 p21): %v", err)
+	}
+	const (
+		r81PhoneP = "+15550007771"
+		r81ACIB   = "55555555-5555-4555-8555-555555555555"
+		r81P21TS  = int64(1_700_000_098_000)
+		r81P21ID  = "1700000098000"
+	)
+	identR81P := "ident-r81-p21-p"
+	identR81B := "ident-r81-p21-b"
+	for _, ident := range []Identity{
+		{
+			IdentityID:     identR81P,
+			AccountID:      "sig-r81-p21",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: r81PhoneP,
+			RawValue:       r81PhoneP,
+			DisplayName:    "Displaced Phone P",
+			IsSelf:         false,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    messageTestTimeMS,
+			UpdatedAtMS:    messageTestTimeMS,
+		},
+		{
+			IdentityID:     identR81B,
+			AccountID:      "sig-r81-p21",
+			Kind:           IdentityKind("signal_aci"),
+			CanonicalValue: r81ACIB,
+			RawValue:       r81ACIB,
+			DisplayName:    "Current Self B",
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    messageTestTimeMS,
+			UpdatedAtMS:    messageTestTimeMS,
+		},
+	} {
+		if err := store.UpsertIdentity(ident); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", ident.IdentityID, err)
+		}
+	}
+	r81PCompID := r81P21ID + ":" + v2keys.SignalIncomingSourceID("signal-group:r81p21", r81PhoneP, r81P21TS)
+	r81ReplyToB := FormatSignalPendingACIReply(r81ACIB, r81P21TS)
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-r81-p21-b-num",
+			ConversationID:   "conv-r81-p21",
+			AccountID:        "sig-r81-p21",
+			RemoteMessageID:  r81P21ID,
+			SenderIdentityID: &identR81B,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "B numeric message",
+			State:            MessageStateActive,
+			OccurredAtMS:     r81P21TS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(r81 p21 B num): %v", err)
+	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-r81-p21-p-comp",
+			ConversationID:   "conv-r81-p21",
+			AccountID:        "sig-r81-p21",
+			RemoteMessageID:  r81PCompID,
+			SenderIdentityID: &identR81P,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "P composite message",
+			ReplyToRemoteID:  &r81ReplyToB,
+			State:            MessageStateActive,
+			OccurredAtMS:     r81P21TS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(r81 p21 P comp): %v", err)
+	}
+	if _, _, err := outboxRepo.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-r81-p21",
+		AccountID:          "sig-r81-p21",
+		ConversationID:     "conv-r81-p21",
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-r81-p21",
+		PayloadHash:        "hash-r81-p21",
+		Operation:          "send_text",
+		LocalMessageID:     "msg-r81-p21-local",
+		TransportRequestID: "req-r81-p21",
+	}, Message{
+		MessageID:        "msg-r81-p21-local",
+		ConversationID:   "conv-r81-p21",
+		AccountID:        "sig-r81-p21",
+		RemoteMessageID:  "req-r81-p21",
+		SenderIdentityID: &identR81P,
+		Direction:        MessageDirectionOutgoing,
+		Body:             "P composite message",
+		State:            MessageStateActive,
+		OccurredAtMS:     r81P21TS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(r81 p21): %v", err)
+	}
+	leasesR81P21, err := outboxRepo.LeaseDue(ctx, LeaseRequest{
+		Owner:    "test",
+		Now:      clock.Now(),
+		Duration: time.Minute,
+		Limit:    1,
+	})
+	if err != nil || len(leasesR81P21) != 1 || leasesR81P21[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue(r81 p21) = (%+v, %v), want 1 leased item", leasesR81P21, err)
+	}
+	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{
+		OutboxID:   "ob-r81-p21",
+		LeaseToken: *leasesR81P21[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(r81 p21): %v", err)
+	}
+	if err := outboxRepo.Confirm(ctx, Confirmation{
+		OutboxID:       "ob-r81-p21",
+		LeaseToken:     *leasesR81P21[0].LeaseToken,
+		ResultRemoteID: r81P21ID,
+	}); err != nil {
+		t.Fatalf("Confirm(r81 p21): %v", err)
+	}
+	gotR81P21, err := repo.GetMessage(ctx, "msg-r81-p21-local")
+	if err != nil {
+		t.Fatalf("GetMessage(msg-r81-p21-local): %v", err)
+	}
+	if gotR81P21.ReplyToRemoteID == nil || *gotR81P21.ReplyToRemoteID != r81ReplyToB {
+		t.Fatalf("R81 P2-1 confirmed P ReplyToRemoteID = %v, want preserved %q", gotR81P21.ReplyToRemoteID, r81ReplyToB)
+	}
 }

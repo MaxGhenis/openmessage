@@ -2546,10 +2546,12 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 			if cErr != nil {
 				return "", cErr
 			}
-			if compat && outTarget.RemoteMessageID != selfRemoteMessageID {
-				return outTarget.RemoteMessageID, nil
+			if compat {
+				if outTarget.RemoteMessageID != selfRemoteMessageID {
+					return outTarget.RemoteMessageID, nil
+				}
+				return "", nil
 			}
-			return "", nil
 		} else if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
 			ctx,
 			accountID,
@@ -2562,15 +2564,23 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 			return "", nil
 		} else if eErr != nil {
 			return "", eErr
-		} else if eFound && editedOut.RemoteMessageID != selfRemoteMessageID {
+		} else if eFound {
 			compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
 			if cErr != nil {
 				return "", cErr
 			}
 			if compat {
-				return editedOut.RemoteMessageID, nil
+				if editedOut.RemoteMessageID != selfRemoteMessageID {
+					return editedOut.RemoteMessageID, nil
+				}
+				return "", nil
 			}
-			return "", nil
+		}
+		// Out-of-order self quote with an explicit verified ACI: preserve
+		// structured pending ACI provenance so late outgoing parents restore
+		// the link once they arrive.
+		if explicitQuoteACI != "" && !strings.HasPrefix(explicitQuoteACI, "+") {
+			return sqlite.FormatSignalPendingACIReply(explicitQuoteACI, replyTimestampMS), nil
 		}
 		return "", nil
 	}
@@ -3697,26 +3707,32 @@ func (w *Worker) signalRowOwnedBySender(identityID *string, senderRaw string) (b
 			return true, nil
 		}
 		if key, kerr := v2keys.IdentityKey(identity.AccountID, "signal", sender); kerr == nil {
-			// Only an explicit verified E.164 <-> Signal ACI alias pair may
-			// equate two distinct canonical values; two distinct phone numbers
-			// (even if both were previously IsSelf) are separate accounts.
+			// Only an unambiguous verified bidirectional 1:1 E.164 <-> Signal
+			// ACI alias pair may equate two distinct canonical values;
+			// conflicting multi-aliases and distinct phones are separate owners.
 			crossKind := (identity.Kind == sqlite.IdentityKind("e164") && key.Kind == "signal_aci") ||
 				(identity.Kind == sqlite.IdentityKind("signal_aci") && key.Kind == "e164")
 			if crossKind {
-				if signalIdentityMetadataHasAlias(identity.MetadataJSON, key.Canonical) ||
-					signalIdentityMetadataHasAlias(identity.MetadataJSON, sender) {
-					return true, nil
+				hasCandidateEdge := signalIdentityMetadataHasAlias(identity.MetadataJSON, key.Canonical) ||
+					signalIdentityMetadataHasAlias(identity.MetadataJSON, sender)
+				if !hasCandidateEdge {
+					senderIdentity, serr := w.store.GetIdentityByCanonical(
+						identity.AccountID,
+						sqlite.IdentityKind(key.Kind),
+						key.Canonical,
+					)
+					if serr == nil && signalIdentityMetadataHasAlias(senderIdentity.MetadataJSON, identity.CanonicalValue) {
+						hasCandidateEdge = true
+					} else if serr != nil && !errors.Is(serr, sqlite.ErrNotFound) {
+						return false, serr
+					}
 				}
-				senderIdentity, serr := w.store.GetIdentityByCanonical(
-					identity.AccountID,
-					sqlite.IdentityKind(key.Kind),
-					key.Canonical,
-				)
-				if serr == nil && signalIdentityMetadataHasAlias(senderIdentity.MetadataJSON, identity.CanonicalValue) {
-					return true, nil
-				}
-				if serr != nil && !errors.Is(serr, sqlite.ErrNotFound) {
-					return false, serr
+				if hasCandidateEdge {
+					peer, pErr := w.store.VerifiedSignalCrossKindAlias(identity.AccountID, identity.CanonicalValue)
+					if pErr != nil {
+						return false, pErr
+					}
+					return peer != "" && strings.EqualFold(peer, key.Canonical), nil
 				}
 			}
 		}
@@ -3746,36 +3762,53 @@ func (w *Worker) signalSenderAliases(accountID, senderRaw string) ([]string, boo
 	isSelf := false
 	if w.store != nil {
 		if key, kerr := v2keys.IdentityKey(accountID, "signal", sender); kerr == nil {
+			needVerifiedAlias := false
 			if ident, ierr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical); ierr == nil {
 				isSelf = ident.IsSelf
-				var meta struct {
-					SignalAliases []string `json:"signal_aliases"`
-				}
-				if json.Unmarshal([]byte(ident.MetadataJSON), &meta) == nil {
-					for _, alias := range meta.SignalAliases {
-						addCandidate(alias)
-					}
+				if strings.Contains(ident.MetadataJSON, "signal_aliases") {
+					needVerifiedAlias = true
 				}
 			} else if !errors.Is(ierr, sqlite.ErrNotFound) {
 				return nil, false, ierr
+			} else {
+				needVerifiedAlias = true
 			}
-			// Reverse alias lookup across self identities so an ACI-only or
-			// phone-only migrated store still resolves verified cross-kind
-			// aliases even if only one endpoint carries signal_aliases.
 			selfIdents, serr := w.store.ListSelfIdentities(accountID)
 			if serr != nil {
 				return nil, false, serr
 			}
-			for _, selfIdent := range selfIdents {
-				crossKind := (selfIdent.Kind == sqlite.IdentityKind("e164") && key.Kind == "signal_aci") ||
-					(selfIdent.Kind == sqlite.IdentityKind("signal_aci") && key.Kind == "e164")
-				if !crossKind {
-					continue
+			if !needVerifiedAlias && !isSelf {
+				needVerifiedAlias = true
+			}
+			if !needVerifiedAlias {
+				for _, selfIdent := range selfIdents {
+					crossKind := (selfIdent.Kind == sqlite.IdentityKind("e164") && key.Kind == "signal_aci") ||
+						(selfIdent.Kind == sqlite.IdentityKind("signal_aci") && key.Kind == "e164")
+					if crossKind && (signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, key.Canonical) ||
+						signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, sender)) {
+						needVerifiedAlias = true
+						break
+					}
 				}
-				if signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, key.Canonical) ||
-					signalIdentityMetadataHasAlias(selfIdent.MetadataJSON, sender) {
-					addCandidate(selfIdent.CanonicalValue)
-					isSelf = true
+			}
+			// Expand ONLY a verified unambiguous bidirectional 1:1 cross-kind
+			// alias so conflicting multi-aliases can never match another
+			// account's composite row.
+			if needVerifiedAlias {
+				peer, pErr := w.store.VerifiedSignalCrossKindAlias(accountID, key.Canonical)
+				if pErr != nil {
+					return nil, false, pErr
+				}
+				if peer != "" {
+					addCandidate(peer)
+					if !isSelf {
+						for _, selfIdent := range selfIdents {
+							if strings.EqualFold(strings.TrimSpace(selfIdent.CanonicalValue), peer) {
+								isSelf = true
+								break
+							}
+						}
+					}
 				}
 			}
 		}
