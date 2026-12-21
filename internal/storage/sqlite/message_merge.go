@@ -70,11 +70,27 @@ func mergeDuplicateMessage(
 // last of them (tombstoneReactionsBelowFence), so that every comparison is
 // between rows the writers stored and a removed reactor keeps the row that
 // removed it.
+type mergeDuplicateOptions struct {
+	excludedSelfRemotes         map[string]bool
+	excludedSelfMessageIDs      map[string]bool
+	preserveExistingAttachments bool
+}
+
 func mergeDuplicateRows(
 	ctx context.Context,
 	tx *sql.Tx,
 	duplicateID, survivorID string,
 	nowMS int64,
+) error {
+	return mergeDuplicateRowsWithOptions(ctx, tx, duplicateID, survivorID, nowMS, mergeDuplicateOptions{})
+}
+
+func mergeDuplicateRowsWithOptions(
+	ctx context.Context,
+	tx *sql.Tx,
+	duplicateID, survivorID string,
+	nowMS int64,
+	opts mergeDuplicateOptions,
 ) error {
 	if duplicateID == survivorID {
 		return fmt.Errorf("message %q is its own survivor", duplicateID)
@@ -134,7 +150,7 @@ func mergeDuplicateRows(
 	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body, reply_to_remote_id FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS, &duplicateBody, &duplicateReplyTo); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
 	}
-	allowConflictingAttachmentReplace := true
+	allowConflictingAttachmentReplace := !opts.preserveExistingAttachments
 	duplicateStrictlyOlderEdit := false
 	if survivorState == MessageStateEdited {
 		if duplicateState == MessageStateActive {
@@ -150,9 +166,10 @@ func mergeDuplicateRows(
 	}
 	allowMoveUnoccupiedAttachments := allowConflictingAttachmentReplace
 	if !allowConflictingAttachmentReplace && !duplicateStrictlyOlderEdit && survivorBody == duplicateBody {
-		// Align with the projection guard: at equal/unorderable watermarks,
-		// admit duplicate attachments only when the survivor currently holds
-		// no attachments, preventing mixed attachment sets across versions.
+		// Align with the projection guard: at equal/unorderable watermarks (or
+		// multi-representation confirmation), admit duplicate attachments only
+		// when the survivor currently holds no attachments, preventing mixed
+		// attachment sets across versions.
 		var survivorAttCount int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_attachments WHERE message_id = ?`, survivorID).Scan(&survivorAttCount); err != nil {
 			return fmt.Errorf("check survivor attachment count %q: %w", survivorID, err)
@@ -166,7 +183,8 @@ func mergeDuplicateRows(
 		candReply := strings.TrimSpace(duplicateReplyTo.String)
 		if candReply != "" &&
 			candReply != strings.TrimSpace(survivorRemoteID) &&
-			candReply != strings.TrimSpace(duplicateRemoteID) {
+			candReply != strings.TrimSpace(duplicateRemoteID) &&
+			!opts.excludedSelfRemotes[candReply] {
 			validCand := true
 			if strings.HasPrefix(candReply, "signal-pending-aci:") {
 				if _, _, ok := ParseSignalPendingACIReply(candReply); !ok {
@@ -182,7 +200,7 @@ func mergeDuplicateRows(
 					  AND conversation_id = ?
 					  AND remote_message_id = ?
 				`, survivorAccountID, survivorConversationID, candReply).Scan(&targetMsgID)
-				if qErr == nil && (targetMsgID == survivorID || targetMsgID == duplicateID) {
+				if qErr == nil && (targetMsgID == survivorID || targetMsgID == duplicateID || opts.excludedSelfMessageIDs[targetMsgID]) {
 					validCand = false
 				} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 					return fmt.Errorf("validate duplicate reply target %q: %w", candReply, qErr)

@@ -919,15 +919,123 @@ func FormatSignalPendingACIReply(authorACI string, targetTS int64) string {
 	return "signal-pending-aci:" + aci + ":" + strconv.FormatInt(targetTS, 10)
 }
 
+// SignalAliasIndex holds a precomputed account-scoped bidirectional cross-kind
+// Signal alias map (e164 <-> signal_aci) and active self-identity set so read
+// batches can validate many pending Signal references in O(1) without rescanning
+// identities per message.
+type SignalAliasIndex struct {
+	uniquePeer map[string]string
+	selfKeys   map[string]bool
+}
+
+// UniquePeer returns the unique unambiguous bidirectional 1:1 cross-kind alias
+// for canonicalValue, or "" when none or ambiguous.
+func (idx *SignalAliasIndex) UniquePeer(canonicalValue string) string {
+	if idx == nil {
+		return ""
+	}
+	return idx.uniquePeer[strings.ToLower(strings.TrimSpace(canonicalValue))]
+}
+
+// IsSelf reports whether canonicalValue is an active self identity on the
+// indexed account.
+func (idx *SignalAliasIndex) IsSelf(canonicalValue string) bool {
+	if idx == nil {
+		return false
+	}
+	return idx.selfKeys[strings.ToLower(strings.TrimSpace(canonicalValue))]
+}
+
+// LoadSignalAliasIndex loads the bidirectional cross-kind alias graph and
+// active self identities for accountID in a single pass.
+func (s *Store) LoadSignalAliasIndex(ctx context.Context, accountID string) (*SignalAliasIndex, error) {
+	idx := &SignalAliasIndex{
+		uniquePeer: make(map[string]string),
+		selfKeys:   make(map[string]bool),
+	}
+	accountID = strings.TrimSpace(accountID)
+	if s == nil || s.db == nil || accountID == "" {
+		return idx, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT canonical_value, is_self, metadata_json
+		FROM identities
+		WHERE account_id = ?
+	`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("load signal alias index: %w", err)
+	}
+	defer rows.Close()
+
+	edges := make(map[string]map[string]bool)
+	addCrossKindEdge := func(a, b string) {
+		ak, bk := strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+		if ak == "" || bk == "" || ak == bk {
+			return
+		}
+		if strings.HasPrefix(ak, "+") == strings.HasPrefix(bk, "+") {
+			return
+		}
+		if edges[ak] == nil {
+			edges[ak] = make(map[string]bool)
+		}
+		edges[ak][bk] = true
+		if edges[bk] == nil {
+			edges[bk] = make(map[string]bool)
+		}
+		edges[bk][ak] = true
+	}
+
+	for rows.Next() {
+		var (
+			canon    string
+			isSelf   int
+			metaJSON string
+		)
+		if err := rows.Scan(&canon, &isSelf, &metaJSON); err != nil {
+			return nil, fmt.Errorf("scan signal alias index: %w", err)
+		}
+		lowCanon := strings.ToLower(strings.TrimSpace(canon))
+		if lowCanon != "" && isSelf != 0 {
+			idx.selfKeys[lowCanon] = true
+		}
+		if strings.TrimSpace(metaJSON) == "" || metaJSON == "{}" {
+			continue
+		}
+		var meta struct {
+			SignalAliases []string `json:"signal_aliases"`
+		}
+		if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+			continue
+		}
+		for _, alias := range meta.SignalAliases {
+			addCrossKindEdge(canon, alias)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate signal alias index: %w", err)
+	}
+	for k, peers := range edges {
+		if len(peers) != 1 {
+			continue
+		}
+		for peer := range peers {
+			if len(edges[peer]) == 1 {
+				idx.uniquePeer[k] = peer
+			}
+		}
+	}
+	return idx, nil
+}
+
 // ResolveSignalPendingACIParent resolves an explicit-ACI reply reference
 // ("signal-pending-aci:<aci>:<ts>") against the full conversation in SQLite
-// using separate indexed lookups (messages_conversation_time_idx and
-// signal_message_edits_lookup_idx) and the same four-tier precedence as
+// using separate indexed lookups and the same four-tier precedence as
 // immediate ingestion resolution:
 //  1. Incoming originals at targetTS owned by authorACI
 //  2. Incoming edits at targetTS owned by authorACI
-//  3. Outgoing originals at targetTS owned by authorACI
-//  4. Outgoing edits at targetTS owned by authorACI
+//  3. Outgoing originals at targetTS (probed by authoritative remote ID) owned by authorACI
+//  4. Outgoing edits at targetTS owned by authorACI (enforcing composite hash ownership)
 //
 // Excludes deleted rows, received:/missing-edit: placeholders, and
 // excludeRemoteID (to prevent self-replies), and returns false on ambiguity at
@@ -939,6 +1047,22 @@ func (r *MessageRepository) ResolveSignalPendingACIParent(
 	authorACI string,
 	targetTS int64,
 	excludeRemoteID string,
+) (Message, bool, error) {
+	return r.ResolveSignalPendingACIParentCached(ctx, accountID, conversationID, authorACI, targetTS, excludeRemoteID, nil)
+}
+
+// ResolveSignalPendingACIParentCached is ResolveSignalPendingACIParent reusing
+// (and lazily populating on demand) a caller-owned per-account SignalAliasIndex
+// map so read batches never scan identities per reference or when no outgoing
+// candidate exists.
+func (r *MessageRepository) ResolveSignalPendingACIParentCached(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	authorACI string,
+	targetTS int64,
+	excludeRemoteID string,
+	aliasCache map[string]*SignalAliasIndex,
 ) (Message, bool, error) {
 	accountID = strings.TrimSpace(accountID)
 	conversationID = strings.TrimSpace(conversationID)
@@ -1123,13 +1247,10 @@ func (r *MessageRepository) ResolveSignalPendingACIParent(
 		return Message{}, false, fmt.Errorf("scan signal pending ACI parent (originals): %w", scanErr)
 	}
 
-	var incomingOrigs, outgoingOrigs []pendingCandidate
+	var incomingOrigs []pendingCandidate
 	for _, c := range origCandidates {
-		switch c.msg.Direction {
-		case MessageDirectionIncoming:
+		if c.msg.Direction == MessageDirectionIncoming {
 			incomingOrigs = append(incomingOrigs, c)
-		case MessageDirectionOutgoing:
-			outgoingOrigs = append(outgoingOrigs, c)
 		}
 	}
 
@@ -1222,26 +1343,120 @@ func (r *MessageRepository) ResolveSignalPendingACIParent(
 		return tier2[0], true, nil
 	}
 
-	if len(outgoingOrigs) == 0 && len(outgoingEdits) == 0 {
+	probeOutgoingByRemote := func(remoteID string) (pendingCandidate, bool, error) {
+		remoteID = strings.TrimSpace(remoteID)
+		if remoteID == "" || (excludeRemoteID != "" && remoteID == excludeRemoteID) {
+			return pendingCandidate{}, false, nil
+		}
+		rows, qErr := r.store.db.QueryContext(ctx, `
+			SELECT
+				m.message_id,
+				m.conversation_id,
+				m.account_id,
+				m.remote_message_id,
+				m.sender_identity_id,
+				m.direction,
+				m.body,
+				m.reply_to_remote_id,
+				m.legacy_send_status,
+				m.signal_author_aci,
+				m.signal_last_edit_at_ms,
+				m.state,
+				m.occurred_at_ms,
+				m.created_at_ms,
+				m.updated_at_ms,
+				COALESCE(i.kind, ''),
+				COALESCE(i.canonical_value, '')
+			FROM messages AS m
+			LEFT JOIN identities AS i
+				ON i.identity_id = m.sender_identity_id
+				AND i.account_id = m.account_id
+			WHERE m.account_id = ?
+			  AND m.conversation_id = ?
+			  AND m.remote_message_id = ?
+			  AND m.state != 'deleted'
+			  AND m.remote_message_id NOT LIKE 'missing-edit:%'
+			  AND trim(m.remote_message_id) NOT LIKE 'received:%'
+			LIMIT 1
+		`, accountID, conversationID, remoteID)
+		if qErr != nil {
+			return pendingCandidate{}, false, qErr
+		}
+		cands, sErr := scanPendingRows(rows)
+		rows.Close()
+		if sErr != nil {
+			return pendingCandidate{}, false, sErr
+		}
+		if len(cands) == 0 {
+			return pendingCandidate{}, false, nil
+		}
+		return cands[0], true, nil
+	}
+
+	// Fast indexed outgoing-candidate probes before loading the account alias
+	// index: absent incoming references skip identities entirely.
+	tsStr := strconv.FormatInt(targetTS, 10)
+	numericCand, numericFound, numErr := probeOutgoingByRemote(tsStr)
+	if numErr != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (outgoing numeric): %w", numErr)
+	}
+	var (
+		aliasCand  pendingCandidate
+		aliasFound bool
+	)
+	if remoteConversationID != "" {
+		localAlias := v2keys.SignalLocalAlias(remoteConversationID, targetTS)
+		var aErr error
+		aliasCand, aliasFound, aErr = probeOutgoingByRemote(localAlias)
+		if aErr != nil {
+			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (outgoing alias): %w", aErr)
+		}
+	}
+	hasCompositeCandidate := false
+	if remoteConversationID != "" {
+		var exists int
+		cErr := r.store.db.QueryRowContext(ctx, `
+			SELECT 1
+			FROM messages
+			WHERE account_id = ?
+			  AND conversation_id = ?
+			  AND remote_message_id >= ?
+			  AND remote_message_id < ?
+			  AND direction = 'outgoing'
+			  AND state != 'deleted'
+			LIMIT 1
+		`, accountID, conversationID, tsStr+":", tsStr+";").Scan(&exists)
+		if cErr == nil {
+			hasCompositeCandidate = true
+		} else if !errors.Is(cErr, sql.ErrNoRows) {
+			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (probe outgoing composites): %w", cErr)
+		}
+	}
+	if !numericFound && !aliasFound && !hasCompositeCandidate && len(outgoingEdits) == 0 {
 		return Message{}, false, nil
 	}
 
-	verifiedAlias, aliasErr := r.store.VerifiedSignalCrossKindAlias(accountID, normACI)
-	if aliasErr != nil {
-		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: load alias: %w", aliasErr)
+	var aliasIndex *SignalAliasIndex
+	if aliasCache != nil {
+		aliasIndex = aliasCache[accountID]
 	}
-	selfIdents, selfErr := r.store.ListSelfIdentities(accountID)
-	if selfErr != nil {
-		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: list self identities: %w", selfErr)
-	}
-	allowSenderless := false
-	for _, ident := range selfIdents {
-		if strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), normACI) ||
-			(verifiedAlias != "" && strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), verifiedAlias)) {
-			allowSenderless = true
-			break
+	if aliasIndex == nil {
+		var idxErr error
+		aliasIndex, idxErr = r.store.LoadSignalAliasIndex(ctx, accountID)
+		if idxErr != nil {
+			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: %w", idxErr)
+		}
+		if aliasCache != nil {
+			aliasCache[accountID] = aliasIndex
 		}
 	}
+	verifiedAlias := aliasIndex.UniquePeer(normACI)
+	allowSenderless := aliasIndex.IsSelf(normACI) || (verifiedAlias != "" && aliasIndex.IsSelf(verifiedAlias))
+	authorSeeds := []string{normACI}
+	if verifiedAlias != "" {
+		authorSeeds = append(authorSeeds, verifiedAlias)
+	}
+
 	outgoingOwnedByACI := func(c pendingCandidate) bool {
 		if c.msg.SenderIdentityID != nil && strings.TrimSpace(*c.msg.SenderIdentityID) != "" {
 			if strings.EqualFold(c.senderCanon, normACI) {
@@ -1252,62 +1467,59 @@ func (r *MessageRepository) ResolveSignalPendingACIParent(
 			}
 			return false
 		}
+		// Enforce composite hash ownership on senderless outgoing composites
+		// (matching FindSignalTargetByEditTimestamp) so a displaced account's
+		// senderless composite is never attributed to the active self account.
+		if isComp, owned := signalCompositeOwnedByAnySeed(remoteConversationID, c.msg.RemoteMessageID, authorSeeds); isComp {
+			return allowSenderless && owned
+		}
 		return allowSenderless
 	}
 
-	// Tier 3: Outgoing originals (authoritative composite/numeric before local alias).
-	if len(outgoingOrigs) > 0 {
-		tsStr := strconv.FormatInt(targetTS, 10)
-		compositeRemotes := make(map[string]bool)
-		if remoteConversationID != "" {
-			authorSeeds := []string{normACI}
-			if verifiedAlias != "" {
-				authorSeeds = append(authorSeeds, verifiedAlias)
-			}
-			for _, seed := range authorSeeds {
-				for _, sp := range []string{seed, strings.ToLower(seed), strings.ToUpper(seed)} {
-					compositeRemotes[tsStr+":"+v2keys.SignalIncomingSourceID(remoteConversationID, sp, targetTS)] = true
+	// Tier 3: Outgoing originals probed by authoritative natural-key remote ID
+	// (independent of occurred_at_ms, because optimistic sends retain enqueue
+	// time after confirmation replaces remote_message_id with the Signal
+	// timestamp). Checks verified composites and numeric tsStr before localAlias.
+	matchedAuth := make(map[string]Message)
+	if hasCompositeCandidate && remoteConversationID != "" {
+		seenComposite := make(map[string]bool)
+		for _, seed := range authorSeeds {
+			for _, sp := range []string{seed, strings.ToLower(seed), strings.ToUpper(seed)} {
+				compRemote := tsStr + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sp, targetTS)
+				if seenComposite[compRemote] {
+					continue
+				}
+				seenComposite[compRemote] = true
+				cand, found, pErr := probeOutgoingByRemote(compRemote)
+				if pErr != nil {
+					return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (outgoing composite): %w", pErr)
+				}
+				if found && cand.msg.Direction == MessageDirectionOutgoing && outgoingOwnedByACI(cand) {
+					matchedAuth[cand.msg.MessageID] = cand.msg
 				}
 			}
 		}
-		localAlias := ""
-		if remoteConversationID != "" {
-			localAlias = v2keys.SignalLocalAlias(remoteConversationID, targetTS)
+	}
+	displacedNumeric := false
+	if numericFound {
+		if numericCand.msg.Direction == MessageDirectionOutgoing && outgoingOwnedByACI(numericCand) {
+			matchedAuth[numericCand.msg.MessageID] = numericCand.msg
+		} else {
+			displacedNumeric = true
 		}
-		var (
-			matchedAuth      []Message
-			displacedNumeric bool
-			aliasCandidate   *pendingCandidate
-		)
-		for i := range outgoingOrigs {
-			c := outgoingOrigs[i]
-			switch {
-			case compositeRemotes[c.msg.RemoteMessageID]:
-				if outgoingOwnedByACI(c) {
-					matchedAuth = append(matchedAuth, c.msg)
-				}
-			case c.msg.RemoteMessageID == tsStr:
-				if outgoingOwnedByACI(c) {
-					matchedAuth = append(matchedAuth, c.msg)
-				} else {
-					displacedNumeric = true
-				}
-			case localAlias != "" && c.msg.RemoteMessageID == localAlias:
-				candCopy := c
-				aliasCandidate = &candCopy
-			}
+	}
+	if len(matchedAuth) > 1 {
+		return Message{}, false, nil
+	}
+	if len(matchedAuth) == 1 {
+		for _, m := range matchedAuth {
+			return m, true, nil
 		}
-		if len(matchedAuth) > 1 {
-			return Message{}, false, nil
-		}
-		if len(matchedAuth) == 1 {
-			return matchedAuth[0], true, nil
-		}
-		if aliasCandidate != nil {
-			hasSender := aliasCandidate.msg.SenderIdentityID != nil && strings.TrimSpace(*aliasCandidate.msg.SenderIdentityID) != ""
-			if (hasSender || (!displacedNumeric && allowSenderless)) && outgoingOwnedByACI(*aliasCandidate) {
-				return aliasCandidate.msg, true, nil
-			}
+	}
+	if aliasFound && aliasCand.msg.Direction == MessageDirectionOutgoing {
+		hasSender := aliasCand.msg.SenderIdentityID != nil && strings.TrimSpace(*aliasCand.msg.SenderIdentityID) != ""
+		if (hasSender || (!displacedNumeric && allowSenderless)) && outgoingOwnedByACI(aliasCand) {
+			return aliasCand.msg, true, nil
 		}
 	}
 

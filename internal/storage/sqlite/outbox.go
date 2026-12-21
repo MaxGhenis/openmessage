@@ -3254,23 +3254,27 @@ func (r *OutboxRepository) repointLocalMessage(
 	// of the sent message, so it stays.
 	var (
 		localConversationID  string
+		localRemoteID        string
 		localDirection       MessageDirection
 		localSenderID        sql.NullString
 		localAuthorACI       sql.NullString
+		localReplyTo         sql.NullString
 		remoteConversationID string
 		accountBridgeKey     string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT m.conversation_id, m.direction, m.sender_identity_id, m.signal_author_aci, c.remote_conversation_id, a.bridge_key
+		SELECT m.conversation_id, m.remote_message_id, m.direction, m.sender_identity_id, m.signal_author_aci, m.reply_to_remote_id, c.remote_conversation_id, a.bridge_key
 		FROM messages AS m
 		JOIN conversations AS c ON c.conversation_id = m.conversation_id
 		JOIN accounts AS a ON a.account_id = m.account_id
 		WHERE m.message_id = ? AND m.account_id = ?
 	`, localMessageID, accountID).Scan(
 		&localConversationID,
+		&localRemoteID,
 		&localDirection,
 		&localSenderID,
 		&localAuthorACI,
+		&localReplyTo,
 		&remoteConversationID,
 		&accountBridgeKey,
 	)
@@ -3530,13 +3534,57 @@ func (r *OutboxRepository) repointLocalMessage(
 	}
 
 	if len(duplicatesToMerge) > 0 {
+		// Validate reply provenance against the complete confirmation
+		// equivalence set (local row, targetRemoteID, and all soon-to-be-retired
+		// duplicate representations) so no echo can transfer a retired self alias
+		// or block a valid external reply from another duplicate.
+		excludedSelfRemotes := map[string]bool{
+			strings.TrimSpace(localRemoteID):  true,
+			strings.TrimSpace(targetRemoteID): true,
+		}
+		excludedSelfMessageIDs := map[string]bool{
+			localMessageID: true,
+		}
 		for _, dup := range duplicatesToMerge {
-			if err := mergeDuplicateRows(
+			if r := strings.TrimSpace(dup.remoteID); r != "" {
+				excludedSelfRemotes[r] = true
+			}
+			excludedSelfMessageIDs[dup.messageID] = true
+		}
+		if localReplyTo.Valid {
+			if lr := strings.TrimSpace(localReplyTo.String); lr != "" && excludedSelfRemotes[lr] {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE messages
+					SET reply_to_remote_id = NULL,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE message_id = ?
+				`, nowMS, localMessageID); err != nil {
+					return fmt.Errorf("repoint local message %q: clear self-alias reply: %w", localMessageID, err)
+				}
+			}
+		}
+		multiDup := len(duplicatesToMerge) > 1
+		localHadAttachments := false
+		if multiDup {
+			var attCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_attachments WHERE message_id = ?`, localMessageID).Scan(&attCount); err != nil {
+				return fmt.Errorf("repoint local message %q: check local attachment count: %w", localMessageID, err)
+			}
+			localHadAttachments = attCount > 0
+		}
+		for idx, dup := range duplicatesToMerge {
+			opts := mergeDuplicateOptions{
+				excludedSelfRemotes:         excludedSelfRemotes,
+				excludedSelfMessageIDs:      excludedSelfMessageIDs,
+				preserveExistingAttachments: multiDup && (localHadAttachments || idx > 0),
+			}
+			if err := mergeDuplicateRowsWithOptions(
 				ctx,
 				tx,
 				dup.messageID,
 				localMessageID,
 				nowMS,
+				opts,
 			); err != nil {
 				return fmt.Errorf(
 					"repoint local message %q: merge echo duplicate %q: %w",

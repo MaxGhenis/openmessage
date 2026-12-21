@@ -188,6 +188,7 @@ func (s *Source) mapMessages(
 	messageIDs := make([]string, 0, len(messages))
 	localIDByRemote := make(map[string]string, len(messages))
 	pendingParentByKey := make(map[string]pendingParentCacheEntry)
+	signalAliasByAccount := make(map[string]*sqlite.SignalAliasIndex)
 	for _, message := range messages {
 		messageIDs = append(messageIDs, message.MessageID)
 		if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, message.RemoteMessageID); key != "" {
@@ -200,7 +201,7 @@ func (s *Source) mapMessages(
 	}
 	mapped := make([]*db.Message, 0, len(messages))
 	for _, message := range messages {
-		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID], localIDByRemote, pendingParentByKey)
+		dto, err := s.mapMessage(message, accounts, reactions[message.MessageID], localIDByRemote, pendingParentByKey, signalAliasByAccount)
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +232,7 @@ func (s *Source) mapMessage(
 	reactionRows []sqlite.ReactionRow,
 	localIDByRemote map[string]string,
 	pendingParentByKey map[string]pendingParentCacheEntry,
+	signalAliasByAccount map[string]*sqlite.SignalAliasIndex,
 ) (*db.Message, error) {
 	account, ok := accounts[message.AccountID]
 	if !ok {
@@ -274,33 +276,38 @@ func (s *Source) mapMessage(
 		isSignal := dto.SourcePlatform == "signal"
 		if pendingACI, pendingTS, isPendingACI := sqlite.ParseSignalPendingACIReply(trimmedRemote); isSignal && isPendingACI {
 			dto.ReplyToID = ""
-			if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, trimmedRemote); key != "" {
-				if entry, ok := pendingParentByKey[key]; ok && (!entry.found || (entry.messageID != message.MessageID && entry.remoteID != message.RemoteMessageID)) {
-					if entry.found {
+			if baseKey := replyRemoteLookupKey(message.AccountID, message.ConversationID, trimmedRemote); baseKey != "" {
+				// Include excludeRemoteID in the cache key so exclusion-specific
+				// positive or negative results for one message never contaminate
+				// another message referencing the same pending token.
+				key := baseKey + "\x1f" + strings.TrimSpace(message.RemoteMessageID)
+				if entry, ok := pendingParentByKey[key]; ok {
+					if entry.found && entry.messageID != message.MessageID && entry.remoteID != message.RemoteMessageID {
 						dto.ReplyToID = entry.messageID
 					}
 				} else if s.messages != nil {
-					parent, found, pErr := s.messages.ResolveSignalPendingACIParent(
+					parent, found, pErr := s.messages.ResolveSignalPendingACIParentCached(
 						context.Background(),
 						message.AccountID,
 						message.ConversationID,
 						pendingACI,
 						pendingTS,
 						message.RemoteMessageID,
+						signalAliasByAccount,
 					)
 					if pErr != nil {
 						return nil, fmt.Errorf("map message %q pending signal ACI reply %q: %w", message.MessageID, replyRemote, pErr)
 					}
 					if found && parent.MessageID != message.MessageID && parent.RemoteMessageID != message.RemoteMessageID {
 						dto.ReplyToID = parent.MessageID
-						if pendingParentByKey != nil && !ok {
+						if pendingParentByKey != nil {
 							pendingParentByKey[key] = pendingParentCacheEntry{
 								found:     true,
 								messageID: parent.MessageID,
 								remoteID:  parent.RemoteMessageID,
 							}
 						}
-					} else if pendingParentByKey != nil && !ok {
+					} else if pendingParentByKey != nil {
 						pendingParentByKey[key] = pendingParentCacheEntry{found: false}
 					}
 				}

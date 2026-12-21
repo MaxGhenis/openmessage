@@ -178,7 +178,13 @@ func TestR5SignalQuoteRepliesResolveFromV2OnV2Primary(t *testing.T) {
 		waitConfirmed("reply to own send", submitted.OutboxID, "1752800000002")
 
 		ref := lastTextReply()
-		want := bridge.MessageRef{RemoteID: "1752800000001", SentAt: occurredAt(own.LocalMessageID), Text: "r5 own outbox send"}
+		want := bridge.MessageRef{
+			RemoteID: "1752800000001",
+			AuthorID: r5SignalAccountAddress,
+			Outgoing: true,
+			SentAt:   occurredAt(own.LocalMessageID),
+			Text:     "r5 own outbox send",
+		}
 		if !r5MessageRefEqual(ref, want) {
 			t.Fatalf("reply ref = %+v, want %+v", ref, want)
 		}

@@ -3170,12 +3170,13 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	if gotSelfEdit.ReplyToRemoteID != nil {
 		t.Fatalf("phone-only edit established self-reply ReplyToRemoteID=%q, want nil", *gotSelfEdit.ReplyToRemoteID)
 	}
-	// Drain any prior change notification, then deliver an equal-watermark
-	// replay carrying a validated quote to absentTS (aciA) and verify Changes() fires.
-	select {
-	case <-h.worker.Changes():
-	default:
+	// Synchronize prior worker activity and capture the broadcast channel
+	// BEFORE appending the replay (Round 78 P2-4) so the test cannot miss its
+	// own notification.
+	if err := h.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("worker.Sync(before incoming enrich): %v", err)
 	}
+	incomingChanges := h.worker.Changes()
 	enrichEditLine := mustSignalJSON(t, map[string]any{
 		"account": signalSelf,
 		"envelope": map[string]any{
@@ -3201,7 +3202,7 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 		t.Fatalf("AppendIngress(enrichEdit): %v", err)
 	}
 	select {
-	case <-h.worker.Changes():
+	case <-incomingChanges:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("equal-watermark reply-only edit enrichment did not notify worker.Changes()")
 	}
@@ -3214,17 +3215,29 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	}
 
 	// Synced outgoing equal-watermark reply-only enrichment must also notify worker.Changes().
-	selfIdentID := "ident-r77-signal-self"
-	if err := h.store.UpsertIdentity(sqlite.Identity{
-		IdentityID:     selfIdentID,
-		AccountID:      signalDecoderAccountID,
-		Kind:           sqlite.IdentityKind("e164"),
-		CanonicalValue: signalSelf,
-		DisplayName:    "Me",
-		IsSelf:         true,
-	}); err != nil {
-		t.Fatalf("UpsertIdentity(signalSelf): %v", err)
+	selfIdent, selfErr := h.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), signalSelf)
+	if errors.Is(selfErr, sqlite.ErrNotFound) {
+		selfIdent = sqlite.Identity{
+			IdentityID:     "ident-r77-signal-self",
+			AccountID:      signalDecoderAccountID,
+			Kind:           sqlite.IdentityKind("e164"),
+			CanonicalValue: signalSelf,
+			RawValue:       signalSelf,
+			DisplayName:    "Me",
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+			UpdatedAtMS:    signalDecoderReceivedAt.UnixMilli(),
+		}
+		if err := h.store.UpsertIdentity(selfIdent); err != nil {
+			t.Fatalf("UpsertIdentity(signalSelf): %v", err)
+		}
+		selfIdent, selfErr = h.store.GetIdentityByCanonical(signalDecoderAccountID, sqlite.IdentityKind("e164"), signalSelf)
 	}
+	if selfErr != nil {
+		t.Fatalf("GetIdentityByCanonical(signalSelf): %v", selfErr)
+	}
+	selfIdentID := selfIdent.IdentityID
 	sentOrigTS := selfQuoteTargetTS + 30_000
 	sentOrigRID := strconv.FormatInt(sentOrigTS, 10)
 	if err := h.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
@@ -3272,10 +3285,10 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 		got, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, sentOrigRID)
 		return gErr == nil && got.Body == "synced outgoing edit v1"
 	})
-	select {
-	case <-h.worker.Changes():
-	default:
+	if err := h.worker.Sync(context.Background()); err != nil {
+		t.Fatalf("worker.Sync(before outgoing enrich): %v", err)
 	}
+	outgoingChanges := h.worker.Changes()
 	sentEdit2 := mustSignalJSON(t, map[string]any{
 		"account": signalSelf,
 		"envelope": map[string]any{
@@ -3307,7 +3320,7 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 		t.Fatalf("AppendIngress(sentEdit2): %v", err)
 	}
 	select {
-	case <-h.worker.Changes():
+	case <-outgoingChanges:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("synced outgoing equal-watermark reply-only enrichment did not notify worker.Changes()")
 	}

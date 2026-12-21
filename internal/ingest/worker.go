@@ -336,7 +336,9 @@ func (w *Worker) Run(ctx context.Context) error {
 					}
 				}
 				if !skipReplay {
-					w.handleRecord(ctx, item.inboxID, rec)
+					if w.handleRecord(ctx, item.inboxID, rec) {
+						w.signalChange()
+					}
 				}
 			}
 			w.drain(ctx)

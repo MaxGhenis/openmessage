@@ -1168,6 +1168,16 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	if _, found, err := msgsRepo.FindSignalTargetByEditTimestamp(ctx, accID, convID, remoteConv, MessageDirectionOutgoing, newAcct, "", editE, true, []string{newAcct}); err != nil || found {
 		t.Fatalf("FindSignalTargetByEditTimestamp(displaced senderless composite) = (found=%v, err=%v), want false", found, err)
 	}
+	// Round 78 P1-2: Pending outgoing edit resolution must also reject the
+	// displaced account's senderless composite even when active self ACI B exists.
+	const activeACIB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	mustExec(t, store.db, `
+		INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+		VALUES ('ident-active-b-aci', ?, 'signal_aci', ?, ?, 'Active B ACI', 1, '{}', 1, 1)
+	`, accID, activeACIB, activeACIB)
+	if _, found, err := msgsRepo.ResolveSignalPendingACIParent(ctx, accID, convID, activeACIB, editE, ""); err != nil || found {
+		t.Fatalf("ResolveSignalPendingACIParent(displaced senderless composite) = (found=%v, err=%v), want false", found, err)
+	}
 	applied, err := msgsRepo.ApplySignalEditMutation(
 		ctx,
 		accID,
@@ -1841,5 +1851,76 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 	}
 	if gotLen := len(regSeeds[mkNode("src:p", 777)]); gotLen != regK {
 		t.Fatalf("registered colliding originals = %d, want %d", gotLen, regK)
+	}
+
+	// 10. Round 78 P2-7 + P2-8: Shared phone funnel (P: 1000+i -> 3000,
+	// P: 3000 -> 4000, A_i: 4000 -> 5000+i) in BOTH forward and reversed edge
+	// orders must identify all K=200 final edits uniquely with linear work.
+	funnelKeys := make([][]string, K)
+	funnelSeeds := make(map[signalEditGraphNodeKey][]int)
+	funnelOv := make(map[signalEditGraphNodeKey]bool)
+	funnelEdges := make([]signalEditGraphEdge, 0, 2*K+1)
+	for i := 0; i < K; i++ {
+		ai := fmt.Sprintf("aci:f%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{ai, "src:p"}
+		funnelKeys[i] = aks
+		appendSignalEditBackfillOriginal(funnelSeeds, funnelOv, "acc", "conv", MessageDirectionIncoming, ts, aks, i)
+		funnelEdges = append(funnelEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p", targetTS: ts, editTS: 3000,
+		})
+	}
+	funnelEdges = append(funnelEdges, signalEditGraphEdge{
+		accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+		authorKey: "src:p", targetTS: 3000, editTS: 4000,
+	})
+	for i := 0; i < K; i++ {
+		funnelEdges = append(funnelEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: fmt.Sprintf("aci:f%04d", i), targetTS: 4000, editTS: int64(5000 + i),
+		})
+	}
+	gotFunnelFwd, fwWork := resolveSignalEditBackfillGraph(funnelKeys, funnelSeeds, funnelOv, funnelEdges)
+	if fwWork > 6*len(funnelEdges) {
+		t.Fatalf("shared-phone funnel (fwd) work = %d, want <= %d", fwWork, 6*len(funnelEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotFunnelFwd[K+1+i] != i {
+			t.Fatalf("shared-phone funnel (fwd) edge %d owner = %d, want %d", i, gotFunnelFwd[K+1+i], i)
+		}
+	}
+	revFunnel := make([]signalEditGraphEdge, len(funnelEdges))
+	for i := range funnelEdges {
+		revFunnel[len(funnelEdges)-1-i] = funnelEdges[i]
+	}
+	gotFunnelRev, revWork := resolveSignalEditBackfillGraph(funnelKeys, funnelSeeds, funnelOv, revFunnel)
+	if revWork > 6*len(revFunnel) {
+		t.Fatalf("shared-phone funnel (rev) work = %d, want <= %d", revWork, 6*len(revFunnel))
+	}
+	for i := 0; i < K; i++ {
+		if gotFunnelRev[K-1-i] != i {
+			t.Fatalf("shared-phone funnel (rev) edge %d owner = %d, want %d", i, gotFunnelRev[K-1-i], i)
+		}
+	}
+
+	// 11. Round 78 P2-7 (non-increasing edge isolation): Adding an unrelated
+	// non-increasing edge A:100->99 must NOT suppress any of 72 consecutive
+	// D-only edits.
+	nonIncEdges := append([]signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 99},
+	}, chainEdges...)
+	nonIncEdges = append(nonIncEdges, signalEditGraphEdge{
+		accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+		authorKey: "aci:d", targetTS: 471, editTS: 472,
+	})
+	gotNonInc, nonIncWork := resolveSignalEditBackfillGraph(chainKeys, chainSeeds, chainOv, nonIncEdges)
+	if nonIncWork > 10*len(nonIncEdges) {
+		t.Fatalf("non-increasing 72-edit chain work = %d, want <= %d", nonIncWork, 10*len(nonIncEdges))
+	}
+	for step := 0; step < 72; step++ {
+		if gotNonInc[6+step] != 3 {
+			t.Fatalf("non-increasing 72-edit chain step %d owner = %d, want 3", step, gotNonInc[6+step])
+		}
 	}
 }

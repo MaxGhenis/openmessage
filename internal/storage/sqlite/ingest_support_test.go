@@ -565,6 +565,10 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 		RemoteConversationID: "signal-group:r77",
 		Kind:                 ConversationKindGroup,
 		Title:                "R77",
+		NotificationMode:     NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          messageTestTimeMS,
+		UpdatedAtMS:          messageTestTimeMS,
 	}); err != nil {
 		t.Fatalf("UpsertConversation(): %v", err)
 	}
@@ -575,7 +579,11 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 		AccountID:      "sig-acct",
 		Kind:           IdentityKind("signal_aci"),
 		CanonicalValue: aciA,
+		RawValue:       aciA,
 		DisplayName:    "Alice",
+		MetadataJSON:   "{}",
+		CreatedAtMS:    messageTestTimeMS,
+		UpdatedAtMS:    messageTestTimeMS,
 	}); err != nil {
 		t.Fatalf("UpsertIdentity(Alice): %v", err)
 	}
@@ -584,8 +592,12 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 		AccountID:      "sig-acct",
 		Kind:           IdentityKind("signal_aci"),
 		CanonicalValue: aciSelf,
+		RawValue:       aciSelf,
 		DisplayName:    "Me",
 		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    messageTestTimeMS,
+		UpdatedAtMS:    messageTestTimeMS,
 	}); err != nil {
 		t.Fatalf("UpsertIdentity(Self): %v", err)
 	}
@@ -667,8 +679,10 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 		t.Fatalf("ResolveSignalPendingACIParent(exclude self) returned self: (%+v, %v, %v)", gotSelf, okSelf, err)
 	}
 
-	// P2-3 (outgoing): Late historical outgoing parent owned by aciSelf resolves
-	// through ResolveSignalPendingACIParent.
+	// P2-3 + Round 78 P2-1 (outgoing): Late confirmed outgoing parent whose
+	// occurred_at_ms retains enqueue time (outTS - 1) while remote_message_id
+	// holds the confirmed Signal timestamp (outTS) resolves in Tier 3 ahead of
+	// another outgoing message edited at outTS.
 	identSelf := "ident-self"
 	const outTS = int64(1_700_000_030_000)
 	if err := repo.ImportMessage(ctx, MessageProjection{
@@ -681,14 +695,30 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 			Direction:        MessageDirectionOutgoing,
 			Body:             "my late outgoing parent",
 			State:            MessageStateActive,
-			OccurredAtMS:     outTS,
+			OccurredAtMS:     outTS - 1,
 		},
 	}); err != nil {
 		t.Fatalf("ImportMessage(msg-out-self): %v", err)
 	}
+	if err := repo.ImportMessage(ctx, MessageProjection{
+		Message: Message{
+			MessageID:        "msg-out-edited-at-t",
+			ConversationID:   "conv-sig",
+			AccountID:        "sig-acct",
+			RemoteMessageID:  "1700000029000",
+			SenderIdentityID: &identSelf,
+			Direction:        MessageDirectionOutgoing,
+			Body:             "other outgoing edited at outTS",
+			State:            MessageStateEdited,
+			OccurredAtMS:     outTS - 1000,
+		},
+		SignalEditTimesMS: []int64{outTS},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-out-edited-at-t): %v", err)
+	}
 	outParent, outFound, err := repo.ResolveSignalPendingACIParent(ctx, "sig-acct", "conv-sig", aciSelf, outTS, "")
 	if err != nil || !outFound || outParent.MessageID != "msg-out-self" {
-		t.Fatalf("ResolveSignalPendingACIParent(late outgoing self) = (%+v, found=%v, err=%v), want msg-out-self", outParent, outFound, err)
+		t.Fatalf("ResolveSignalPendingACIParent(late confirmed outgoing self) = (%+v, found=%v, err=%v), want msg-out-self", outParent, outFound, err)
 	}
 
 	// P2-5: Verify EXPLAIN QUERY PLAN uses messages_conversation_time_idx after ANALYZE.
@@ -833,10 +863,13 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 		t.Fatalf("survivor attachment count after equal-watermark merge = (%d, %v), want 1 (no extra ordinal mixed in)", survAttCount, err)
 	}
 
-	// P2-9 + P2-10: Confirmation with BOTH a compatible numeric echo (901) AND
-	// a compatible verified composite echo (901:<hash>) carrying a validated
-	// reply must reconcile both into the single confirmed local row, transfer
-	// the echo's reply link, and leave ZERO duplicate remote representations.
+	// P2-9 + P2-10 + Round 78 P2-5 + P2-6: Confirmation with BOTH a compatible
+	// numeric echo (901) referencing its own composite self-alias AND holding
+	// active attachments [N0, N1], plus a compatible verified composite echo
+	// (901:<hash>) carrying a validated external reply and attachment [C0],
+	// must reconcile both into the single confirmed local row, ignore the
+	// self-alias to preserve reply120, keep [N0, N1] intact without mixing in
+	// C0, and leave ZERO duplicate remote representations.
 	outboxRepo, err := NewOutboxRepository(store, clock.Now)
 	if err != nil {
 		t.Fatalf("NewOutboxRepository(): %v", err)
@@ -845,6 +878,7 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 	const confirmRealID = "1700000050000"
 	compRemoteID := confirmRealID + ":" + v2keys.SignalIncomingSourceID("signal-group:r77", aciSelf, confirmTS)
 	reply120 := "1700000030000"
+	selfAliasReply := compRemoteID
 	if err := repo.ImportMessage(ctx, MessageProjection{
 		Message: Message{
 			MessageID:        "msg-num-echo",
@@ -854,8 +888,13 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 			SenderIdentityID: &identSelf,
 			Direction:        MessageDirectionOutgoing,
 			Body:             "echo body",
+			ReplyToRemoteID:  &selfAliasReply,
 			State:            MessageStateActive,
 			OccurredAtMS:     confirmTS,
+		},
+		Attachments: []MessageAttachment{
+			{Ordinal: 0, RemoteID: "n0", Filename: "n0.jpg", MIME: "image/jpeg", State: "pending"},
+			{Ordinal: 1, RemoteID: "n1", Filename: "n1.jpg", MIME: "image/jpeg", State: "pending"},
 		},
 	}); err != nil {
 		t.Fatalf("ImportMessage(numeric echo): %v", err)
@@ -872,6 +911,9 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 			ReplyToRemoteID:  &reply120,
 			State:            MessageStateActive,
 			OccurredAtMS:     confirmTS,
+		},
+		Attachments: []MessageAttachment{
+			{Ordinal: 0, RemoteID: "c0", Filename: "c0.jpg", MIME: "image/jpeg", State: "pending"},
 		},
 	}); err != nil {
 		t.Fatalf("ImportMessage(composite echo): %v", err)
@@ -933,5 +975,9 @@ func TestRound77SignalPendingResolutionMergeAndConfirm(t *testing.T) {
 	}
 	if _, err := repo.GetMessageByRemote(ctx, "sig-acct", "conv-sig", compRemoteID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("composite duplicate %q still exists after confirmation: err=%v", compRemoteID, err)
+	}
+	var att0Remote string
+	if err := store.db.QueryRowContext(ctx, `SELECT remote_id FROM message_attachments WHERE message_id = 'msg-local-confirm' AND ordinal = 0`).Scan(&att0Remote); err != nil || att0Remote != "n0" {
+		t.Fatalf("confirmed ordinal-0 attachment = (%q, %v), want 'n0' (no mixed [c0, n1] set)", att0Remote, err)
 	}
 }

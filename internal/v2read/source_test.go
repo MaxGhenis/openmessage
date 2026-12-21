@@ -869,4 +869,65 @@ func TestSourceResolvesReplyToLocalMessageID(t *testing.T) {
 			t.Fatalf("pending-ACI reply bypassed validation via raw remote-ID cache: ReplyToID = %q, want \"\"", r.ReplyToID)
 		}
 	}
+
+	// Round 78 P2-2: Pending-parent cache must key by excludeRemoteID so a
+	// message X whose self-exclusion yields a miss never poisons a subsequent
+	// message R quoting the same pending token in the same batch.
+	const aciOrder = "33333333-3333-4333-8333-333333333333"
+	aciOrderVal := aciOrder
+	orderToken := sqlite.FormatSignalPendingACIReply(aciOrder, 850)
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "msg-order-x",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-order-x",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "X edited at 850 and self-referencing pending token",
+		ReplyToRemoteID: &orderToken,
+		SignalAuthorACI: &aciOrderVal,
+		State:           sqlite.MessageStateEdited,
+		OccurredAtMS:    800,
+	})
+	if err := messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-order-x",
+			ConversationID:  "conv-signal-dm",
+			AccountID:       "signal-account",
+			RemoteMessageID: "remote-order-x",
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "X edited at 850 and self-referencing pending token",
+			ReplyToRemoteID: &orderToken,
+			SignalAuthorACI: &aciOrderVal,
+			State:           sqlite.MessageStateEdited,
+			OccurredAtMS:    800,
+		},
+		SignalEditTimesMS: []int64{850},
+	}); err != nil {
+		t.Fatalf("ImportMessage(msg-order-x edit time): %v", err)
+	}
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "msg-order-r",
+		ConversationID:  "conv-signal-dm",
+		AccountID:       "signal-account",
+		RemoteMessageID: "remote-order-r",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "R quoting pending token after X",
+		ReplyToRemoteID: &orderToken,
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    860,
+	})
+	rowsOrder, err := source.GetMessagesByConversation("conv-signal-dm", 30)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(order-independence): %v", err)
+	}
+	orderByID := map[string]*db.Message{}
+	for _, r := range rowsOrder {
+		orderByID[r.MessageID] = r
+	}
+	if got := orderByID["msg-order-x"].ReplyToID; got != "" {
+		t.Fatalf("self-quoting msg-order-x ReplyToID = %q, want \"\"", got)
+	}
+	if got := orderByID["msg-order-r"].ReplyToID; got != "msg-order-x" {
+		t.Fatalf("msg-order-r ReplyToID = %q, want msg-order-x (cache contaminated by X's exclusion)", got)
+	}
 }

@@ -1863,12 +1863,6 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 			}
 		}
 	}
-	if existedInTx && !phApplied && !copyMsg.Edited && exEdited && strings.TrimSpace(exMediaID) != "" {
-		copyMsg.MediaID = exMediaID
-		copyMsg.MimeType = exMimeType
-		copyMsg.DecryptionKey = exDecryptionKey
-		copyMsg.ThumbnailMediaID = exThumbnailMediaID
-	}
 	if !existedInTx && phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
 		copyMsg.Reactions = phReactions
 	}
