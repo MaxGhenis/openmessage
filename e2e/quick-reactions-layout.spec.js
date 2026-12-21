@@ -15,16 +15,20 @@ async function openThread(page, name) {
   await item.click();
   await expect(page.locator('#chat-header-name')).toHaveText(name);
   await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  // Let initial bottom-scroll and resize-observer RAFs settle before hovering messages.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
 }
 
 async function openQuickPicker(msg, { scrollIntoView = true } = {}) {
-  if (scrollIntoView) await msg.scrollIntoViewIfNeeded();
-  await msg.hover();
   const reactBtn = msg.locator(':scope > .msg-actions .action-react');
-  await expect(reactBtn).toBeVisible();
-  await reactBtn.click();
   const picker = msg.locator(':scope > .emoji-picker');
-  await expect(picker).toHaveClass(/show/);
+  await expect(async () => {
+    if (scrollIntoView) await msg.scrollIntoViewIfNeeded();
+    await msg.hover();
+    await expect(reactBtn).toBeVisible({ timeout: 500 });
+    await reactBtn.click({ timeout: 500 });
+    await expect(picker).toHaveClass(/show/, { timeout: 500 });
+  }).toPass({ timeout: 10_000 });
   return picker;
 }
 
