@@ -91,6 +91,20 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 		cancel()
 	})
 	deps := v2wire.Deps{Legacy: legacy, V2: stack.Store, Service: stack.Service, Registry: stack.Registry}
+	if err := stack.Store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "r5-signal-self-rollback",
+		AccountID:      r5SignalAccountID,
+		Kind:           "e164",
+		CanonicalValue: r5SignalAccountAddress,
+		RawValue:       r5SignalAccountAddress,
+		DisplayName:    "Me",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    time.Now().UnixMilli(),
+		UpdatedAtMS:    time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed Signal self identity: %v", err)
+	}
 	messages, err := sqlite.NewMessageRepository(stack.Store, time.Now)
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)

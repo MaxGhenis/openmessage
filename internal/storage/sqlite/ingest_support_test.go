@@ -535,7 +535,8 @@ func TestProjectAndImportPreserveEditedState(t *testing.T) {
 	newerEdit := lateEcho
 	newerEdit.State = MessageStateEdited
 	newerEdit.Body = "newer edited text"
-	newerEdit.SignalLastEditAtMS = pointer(int64(messageTestTimeMS + 400))
+	editMS := int64(messageTestTimeMS + 400)
+	newerEdit.SignalLastEditAtMS = &editMS
 	clock.Set(messageTestTimeMS + 400)
 	if err := repository.ImportMessage(context.Background(), MessageProjection{
 		Message: newerEdit,

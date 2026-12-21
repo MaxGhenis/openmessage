@@ -2999,8 +2999,112 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMessageByRemote(absentReply): %v", err)
 	}
-	wantAbsentHash := v2keys.SignalIncomingSourceID(remoteConvID, aciA, absentTS)
-	if gotAbsent.ReplyToRemoteID == nil || *gotAbsent.ReplyToRemoteID != wantAbsentHash {
-		t.Fatalf("quote against genuinely absent parent ReplyToRemoteID=%v, want %q", gotAbsent.ReplyToRemoteID, wantAbsentHash)
+	wantPendingToken := sqlite.FormatSignalPendingACIReply(aciA, absentTS)
+	if gotAbsent.ReplyToRemoteID == nil || *gotAbsent.ReplyToRemoteID != wantPendingToken {
+		t.Fatalf("quote against genuinely absent parent ReplyToRemoteID=%v, want %q", gotAbsent.ReplyToRemoteID, wantPendingToken)
+	}
+
+	// P2-9 (R76): Late contradictory parent arriving at A's hash carrying
+	// durable ACI B must NOT match the pending ACI-A reply; a legitimate late
+	// parent arriving under a phone-derived hash with durable ACI A MUST match.
+	lateContradictoryHash := v2keys.SignalIncomingSourceID(remoteConvID, aciA, absentTS)
+	if err := h.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-late-contradictory-b",
+			ConversationID:  convID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: lateContradictoryHash,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "late spoofed by B",
+			SignalAuthorACI: &aciBVal,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    absentTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(late contradictory B): %v", err)
+	}
+	if _, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS); err != nil || found {
+		t.Fatalf("ResolveSignalPendingACIParent(only contradictory B) = (found=%v, err=%v), want false", found, err)
+	}
+	aciAVal := aciA
+	phoneHashA := v2keys.SignalIncomingSourceID(remoteConvID, "+15557778888", absentTS)
+	if err := h.messages.ImportMessage(context.Background(), sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-late-legit-phone-a",
+			ConversationID:  convID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: phoneHashA,
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "late legitimate A via phone hash",
+			SignalAuthorACI: &aciAVal,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    absentTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(late legit A): %v", err)
+	}
+	if parent, found, err := h.messages.ResolveSignalPendingACIParent(context.Background(), signalDecoderAccountID, convID, aciA, absentTS); err != nil || !found || parent.MessageID != "msg-late-legit-phone-a" {
+		t.Fatalf("ResolveSignalPendingACIParent(legit A phone hash) = (%+v, found=%v, err=%v), want msg-late-legit-phone-a", parent, found, err)
+	}
+
+	// P2-10 (R76): V2 incoming edit carrying a nested validated quote must
+	// establish ReplyToRemoteID on an existing unlinked message.
+	editTargetTS := absentTS + 5_000
+	origNoQuoteLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    editTargetTS,
+			"dataMessage": map[string]any{
+				"timestamp": editTargetTS,
+				"message":   "original without quote",
+				"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, origNoQuoteLine)); err != nil {
+		t.Fatalf("AppendIngress(origNoQuote): %v", err)
+	}
+	editTargetRID := v2keys.SignalIncomingSourceID(remoteConvID, senderC, editTargetTS)
+	waitSignalCondition(t, "original unlinked message projected", func() bool {
+		_, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, editTargetRID)
+		return gErr == nil
+	})
+	editWithQuoteTS := editTargetTS + 1_000
+	editWithQuoteLine := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":       senderC,
+			"sourceNumber": senderC,
+			"timestamp":    editWithQuoteTS,
+			"editMessage": map[string]any{
+				"targetSentTimestamp": editTargetTS,
+				"dataMessage": map[string]any{
+					"timestamp": editWithQuoteTS,
+					"message":   "edited with validated quote",
+					"groupInfo": map[string]any{"groupId": "aci-rejected-hash-group"},
+					"quote": map[string]any{
+						"id":         absentTS,
+						"authorUuid": aciA,
+						"text":       "late legitimate A via phone hash",
+					},
+				},
+			},
+		},
+	})
+	if err := h.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, editWithQuoteLine)); err != nil {
+		t.Fatalf("AppendIngress(editWithQuote): %v", err)
+	}
+	waitSignalCondition(t, "edit with nested quote applied", func() bool {
+		got, gErr := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, editTargetRID)
+		return gErr == nil && got.Body == "edited with validated quote"
+	})
+	gotEdited, err := h.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, convID, editTargetRID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(edited): %v", err)
+	}
+	if gotEdited.ReplyToRemoteID == nil || *gotEdited.ReplyToRemoteID != phoneHashA {
+		t.Fatalf("edited message ReplyToRemoteID = %v, want %q", gotEdited.ReplyToRemoteID, phoneHashA)
 	}
 }

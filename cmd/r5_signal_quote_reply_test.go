@@ -90,6 +90,20 @@ func TestR5SignalQuoteRepliesResolveFromV2OnV2Primary(t *testing.T) {
 		},
 	})
 	deps := v2wire.NativeDeps{V2: stack.Store, Service: stack.Service, Registry: stack.Registry}
+	if err := stack.Store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "r5-signal-self-quote",
+		AccountID:      r5SignalAccountID,
+		Kind:           "e164",
+		CanonicalValue: r5SignalAccountAddress,
+		RawValue:       r5SignalAccountAddress,
+		DisplayName:    "Me",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    time.Now().UnixMilli(),
+		UpdatedAtMS:    time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed Signal self identity: %v", err)
+	}
 	signalConversation := v2keys.DeriveID("conversation", r5SignalAccountID, r5SignalConversation)
 
 	waitConfirmed := func(description, outboxID, remoteID string) {

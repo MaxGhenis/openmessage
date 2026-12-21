@@ -762,6 +762,63 @@ func TestSignalOutboxConfirmationPreservesDisplacedAccountNumericRow(t *testing.
 	if _, err := msgsRepo.GetMessage(ctx, "msg-echo-displaced-senderless-4"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("displaced senderless ACI echo should have been merged and deleted, got err=%v", err)
 	}
+
+	// P2-5 (R76): Even when the numeric slot is EMPTY, Signal confirmation must
+	// still locate and merge an existing verified ACI composite echo instead of
+	// creating a duplicate numeric row.
+	const sharedTS5 = "1700000205000"
+	emptySlotACICompID := sharedTS5 + ":" + v2keys.SignalIncomingSourceID(remoteConv, metaACI, 1700000205000)
+	mustExec(t, store.db, `
+		INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, sender_identity_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+		VALUES ('msg-echo-empty-num-slot-5', ?, ?, ?, NULL, 'outgoing', 'empty numeric slot echo', 'active', 1700000205000, 1, 1)
+	`, convID, accID, emptySlotACICompID)
+	item5, _, err := outboxRepo.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+		OutboxID:           "ob-empty-num-slot-5",
+		AccountID:          accID,
+		ConversationID:     convID,
+		Kind:               OutboxKindText,
+		IdempotencyKey:     "idem-empty-num-slot-5",
+		PayloadHash:        strings.Repeat("f", 64),
+		Operation:          "send_text",
+		LocalMessageID:     "msg-local-empty-slot-5",
+		TransportRequestID: "req-empty-num-slot-5",
+		ScheduledFor:       now,
+	}, Message{
+		MessageID:        "msg-local-empty-slot-5",
+		ConversationID:   convID,
+		AccountID:        accID,
+		RemoteMessageID:  "req-empty-num-slot-5",
+		SenderIdentityID: &phoneSenderID,
+		Direction:        MessageDirectionOutgoing,
+		Body:             "empty numeric slot echo",
+		State:            MessageStateActive,
+		OccurredAtMS:     now.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(5): %v", err)
+	}
+	leased5, err := outboxRepo.LeaseDue(ctx, LeaseRequest{Owner: "test", Now: now, Duration: time.Minute, Limit: 1})
+	if err != nil || len(leased5) != 1 || leased5[0].OutboxID != item5.OutboxID {
+		t.Fatalf("LeaseDue(5) = (%+v, %v)", leased5, err)
+	}
+	tok5 := mustLeaseToken(t, leased5[0].OutboxItem)
+	if err := outboxRepo.MarkTransportCalled(ctx, Attempt{OutboxID: item5.OutboxID, LeaseToken: tok5}); err != nil {
+		t.Fatalf("MarkTransportCalled(5): %v", err)
+	}
+	if err := outboxRepo.Confirm(ctx, Confirmation{
+		OutboxID:       item5.OutboxID,
+		LeaseToken:     tok5,
+		ResultRemoteID: sharedTS5,
+	}); err != nil {
+		t.Fatalf("Confirm(5 empty numeric slot): %v", err)
+	}
+	reusedEmptySlotRow, err := msgsRepo.GetMessage(ctx, "msg-local-empty-slot-5")
+	if err != nil || reusedEmptySlotRow.RemoteMessageID != emptySlotACICompID {
+		t.Fatalf("confirmed empty-slot row = (%+v, %v), want reused ACI composite %q", reusedEmptySlotRow, err, emptySlotACICompID)
+	}
+	if _, err := msgsRepo.GetMessage(ctx, "msg-echo-empty-num-slot-5"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty-slot echo composite should have been merged and deleted, got err=%v", err)
+	}
 }
 
 func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.T) {
@@ -902,8 +959,9 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 		INSERT INTO message_attachments (message_id, remote_id, ordinal, remote_ref, filename, mime, state, created_at_ms, updated_at_ms)
 		VALUES
 			('msg-eq-surv', 'surv-eq-att', 0, ?, 'surv-eq.jpg', 'image/jpeg', 'pending', 1, 1),
-			('msg-eq-dup',  'dup-eq-att',  0, ?, 'dup-eq.jpg',  'image/jpeg', 'pending', 1, 1)
-	`, []byte(`{"id":"surv-eq-att"}`), []byte(`{"id":"dup-eq-att"}`))
+			('msg-eq-dup',  'dup-eq-att',  0, ?, 'dup-eq.jpg',  'image/jpeg', 'pending', 1, 1),
+			('msg-eq-dup',  'dup-eq-att2', 1, ?, 'dup-eq2.jpg', 'image/jpeg', 'pending', 1, 1)
+	`, []byte(`{"id":"surv-eq-att"}`), []byte(`{"id":"dup-eq-att"}`), []byte(`{"id":"dup-eq-att2"}`))
 	txEq, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -918,6 +976,10 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	var eqAttRemoteID string
 	if err := store.db.QueryRow(`SELECT remote_id FROM message_attachments WHERE message_id = 'msg-eq-surv' AND ordinal = 0`).Scan(&eqAttRemoteID); err != nil || eqAttRemoteID != "surv-eq-att" {
 		t.Fatalf("equal-watermark survivor attachment remote_id = (%q, %v), want 'surv-eq-att' preserved", eqAttRemoteID, err)
+	}
+	var eqExtraAttCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM message_attachments WHERE message_id = 'msg-eq-surv' AND ordinal = 1`).Scan(&eqExtraAttCount); err != nil || eqExtraAttCount != 0 {
+		t.Fatalf("equal-watermark conflicting duplicate admitted extra ordinal 1 attachment: count=(%d, %v), want 0", eqExtraAttCount, err)
 	}
 
 	// 3. Stale same-direction projection from a different sender (stored ACI
@@ -1197,6 +1259,17 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	gotEqMut, err := msgsRepo.GetMessage(ctx, "msg-sender-a-edited")
 	if err != nil || gotEqMut.Body != "sender A edit at 800" {
 		t.Fatalf("equal-ts edit mutation overwrote body: (%+v, %v)", gotEqMut, err)
+	}
+
+	// 8. P2-11 (R76): Identical accepted outbound edit at the already-stored
+	// watermark (e.g. synced echo landed first) must return nil (idempotent
+	// success) while divergent content at the same watermark still returns
+	// ErrEditConflict.
+	if err := msgsRepo.ApplyOutboundEditWithTimestamp(ctx, accID, convID, "msg-meta-self-comp", "before meta edit", "after meta edit", metaCompTS+200); err != nil {
+		t.Fatalf("ApplyOutboundEditWithTimestamp(idempotent equal watermark) = %v, want nil", err)
+	}
+	if err := msgsRepo.ApplyOutboundEditWithTimestamp(ctx, accID, convID, "msg-meta-self-comp", "after meta edit", "divergent equal watermark", metaCompTS+200); !errors.Is(err, ErrEditConflict) {
+		t.Fatalf("ApplyOutboundEditWithTimestamp(divergent equal watermark) = %v, want ErrEditConflict", err)
 	}
 }
 
@@ -1575,6 +1648,93 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 	for i := 0; i < K; i++ {
 		if gotFan[2*K+i] != i {
 			t.Fatalf("shared fan-out ACI edge %d owner = %d, want %d", i, gotFan[2*K+i], i)
+		}
+	}
+
+	// 5. Round 76 P2-1: Double-overflow original registration across ALL 720
+	// registration orders must retain the 5th original (C, P) and mark
+	// C(300->400) ambiguous (-2).
+	type origDef struct {
+		ts   int64
+		keys []string
+	}
+	dblOrigs := []origDef{
+		{100, []string{"aci:a", "src:p"}},
+		{100, []string{"aci:b", "src:p"}},
+		{100, []string{"aci:c", "src:q"}},
+		{100, []string{"aci:c", "src:r"}},
+		{100, []string{"aci:c", "src:p"}},
+		{120, []string{"aci:c", "src:s"}},
+	}
+	dblEdges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: 100, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 300, editTS: 400},
+	}
+	dblPermCount := 0
+	permute([]int{0, 1, 2, 3, 4, 5}, 0, func(ord []int) {
+		dblPermCount++
+		keys := make([][]string, len(ord))
+		seeds := make(map[signalEditGraphNodeKey][]int)
+		ov := make(map[signalEditGraphNodeKey]bool)
+		for idx, oi := range ord {
+			keys[idx] = dblOrigs[oi].keys
+			for _, ak := range dblOrigs[oi].keys {
+				nk := mkNode(ak, dblOrigs[oi].ts)
+				seeds[nk] = append(seeds[nk], idx)
+				if len(seeds[nk]) > 2 {
+					ov[nk] = true
+				}
+			}
+		}
+		got, _ := resolveSignalEditBackfillGraph(keys, seeds, ov, dblEdges)
+		if got[2] != -2 {
+			t.Fatalf("double-overflow perm %v: C(300->400) owner = %d, want -2", ord, got[2])
+		}
+	})
+	if dblPermCount != 720 {
+		t.Fatalf("tested %d double-overflow permutations, want 720", dblPermCount)
+	}
+
+	// 6. Round 76 P2-2: Shared-timestamp isolation across K=200 independent
+	// authors sharing ts=3000 with an overflowing 3-witness phone component:
+	// ZERO independent chains suppressed and strictly linear edge visits.
+	isoKeys := [][]string{
+		{"aci:a", "src:p"},
+		{"aci:b", "src:p"},
+		{"aci:c", "src:p"},
+	}
+	isoSeeds := map[signalEditGraphNodeKey][]int{
+		mkNode("aci:a", 100): {0}, mkNode("src:p", 100): {0},
+		mkNode("aci:b", 110): {1}, mkNode("src:p", 110): {1},
+		mkNode("aci:c", 120): {2}, mkNode("src:p", 120): {2},
+	}
+	isoEdges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 3000},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:b", targetTS: 110, editTS: 3000},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 3000},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: 3000, editTS: 3500},
+	}
+	for i := 0; i < K; i++ {
+		oIdx := 3 + i
+		aciU := fmt.Sprintf("aci:u%04d", i)
+		phoneU := fmt.Sprintf("src:u%04d", i)
+		tsU := int64(1000 + i)
+		isoKeys = append(isoKeys, []string{aciU, phoneU})
+		isoSeeds[mkNode(aciU, tsU)] = []int{oIdx}
+		isoSeeds[mkNode(phoneU, tsU)] = []int{oIdx}
+		isoEdges = append(isoEdges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: aciU, targetTS: tsU, editTS: 3000},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: aciU, targetTS: 3000, editTS: int64(5000 + i)},
+		)
+	}
+	gotIso, isoWork := resolveSignalEditBackfillGraph(isoKeys, isoSeeds, nil, isoEdges)
+	if isoWork > 5*len(isoEdges) {
+		t.Fatalf("shared-ts isolation work = %d, want <= %d (5*E)", isoWork, 5*len(isoEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotIso[4+2*i+1] != 3+i {
+			t.Fatalf("shared-ts independent chain %d suppressed: got %d, want %d", i, gotIso[4+2*i+1], 3+i)
 		}
 	}
 }

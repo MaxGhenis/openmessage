@@ -262,42 +262,70 @@ func (s *Source) mapMessage(
 	}
 	if message.ReplyToRemoteID != nil {
 		replyRemote := *message.ReplyToRemoteID
-		dto.ReplyToID = replyRemote
-		if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, replyRemote); key != "" {
-			if localID, ok := localIDByRemote[key]; ok {
-				dto.ReplyToID = localID
-			} else if s.messages != nil {
-				trimmedRemote := strings.TrimSpace(replyRemote)
-				parent, err := s.messages.GetMessageByRemote(
-					context.Background(),
-					message.AccountID,
-					message.ConversationID,
-					trimmedRemote,
-				)
-				if err == nil {
-					dto.ReplyToID = parent.MessageID
-					if localIDByRemote != nil {
-						localIDByRemote[key] = parent.MessageID
+		trimmedRemote := strings.TrimSpace(replyRemote)
+		if pendingACI, pendingTS, isPendingACI := sqlite.ParseSignalPendingACIReply(trimmedRemote); isPendingACI {
+			dto.ReplyToID = ""
+			if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, trimmedRemote); key != "" {
+				if localID, ok := localIDByRemote[key]; ok {
+					dto.ReplyToID = localID
+				} else if s.messages != nil {
+					parent, found, pErr := s.messages.ResolveSignalPendingACIParent(
+						context.Background(),
+						message.AccountID,
+						message.ConversationID,
+						pendingACI,
+						pendingTS,
+					)
+					if pErr != nil {
+						return nil, fmt.Errorf("map message %q pending signal ACI reply %q: %w", message.MessageID, replyRemote, pErr)
 					}
-				} else if errors.Is(err, sqlite.ErrNotFound) {
-					if s.outbox != nil {
-						row, oErr := s.outbox.FindByTransportRequestID(context.Background(), message.AccountID, trimmedRemote)
-						if oErr == nil && row.LocalMessageID != nil && row.ConversationID == message.ConversationID {
-							outParent, mErr := s.messages.GetMessage(context.Background(), *row.LocalMessageID)
-							if mErr == nil && outParent.AccountID == message.AccountID && outParent.ConversationID == message.ConversationID {
-								dto.ReplyToID = outParent.MessageID
-								if localIDByRemote != nil {
-									localIDByRemote[key] = outParent.MessageID
-								}
-							} else if mErr != nil && !errors.Is(mErr, sqlite.ErrNotFound) {
-								return nil, fmt.Errorf("map message %q reply outbox parent %q: %w", message.MessageID, *row.LocalMessageID, mErr)
-							}
-						} else if oErr != nil && !errors.Is(oErr, sqlite.ErrNotFound) {
-							return nil, fmt.Errorf("map message %q reply outbox alias %q: %w", message.MessageID, replyRemote, oErr)
+					if found {
+						dto.ReplyToID = parent.MessageID
+						if localIDByRemote != nil {
+							localIDByRemote[key] = parent.MessageID
 						}
+					} else if localIDByRemote != nil {
+						localIDByRemote[key] = ""
 					}
-				} else {
-					return nil, fmt.Errorf("map message %q reply parent %q: %w", message.MessageID, replyRemote, err)
+				}
+			}
+		} else {
+			dto.ReplyToID = replyRemote
+			if key := replyRemoteLookupKey(message.AccountID, message.ConversationID, replyRemote); key != "" {
+				if localID, ok := localIDByRemote[key]; ok {
+					dto.ReplyToID = localID
+				} else if s.messages != nil {
+					parent, err := s.messages.GetMessageByRemote(
+						context.Background(),
+						message.AccountID,
+						message.ConversationID,
+						trimmedRemote,
+					)
+					if err == nil {
+						dto.ReplyToID = parent.MessageID
+						if localIDByRemote != nil {
+							localIDByRemote[key] = parent.MessageID
+						}
+					} else if errors.Is(err, sqlite.ErrNotFound) {
+						if s.outbox != nil {
+							row, oErr := s.outbox.FindByTransportRequestID(context.Background(), message.AccountID, trimmedRemote)
+							if oErr == nil && row.LocalMessageID != nil && row.ConversationID == message.ConversationID {
+								outParent, mErr := s.messages.GetMessage(context.Background(), *row.LocalMessageID)
+								if mErr == nil && outParent.AccountID == message.AccountID && outParent.ConversationID == message.ConversationID {
+									dto.ReplyToID = outParent.MessageID
+									if localIDByRemote != nil {
+										localIDByRemote[key] = outParent.MessageID
+									}
+								} else if mErr != nil && !errors.Is(mErr, sqlite.ErrNotFound) {
+									return nil, fmt.Errorf("map message %q reply outbox parent %q: %w", message.MessageID, *row.LocalMessageID, mErr)
+								}
+							} else if oErr != nil && !errors.Is(oErr, sqlite.ErrNotFound) {
+								return nil, fmt.Errorf("map message %q reply outbox alias %q: %w", message.MessageID, replyRemote, oErr)
+							}
+						}
+					} else {
+						return nil, fmt.Errorf("map message %q reply parent %q: %w", message.MessageID, replyRemote, err)
+					}
 				}
 			}
 		}

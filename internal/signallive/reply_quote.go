@@ -163,6 +163,9 @@ func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, accou
 		if rawTargetAuthor := normalizeSignalAddress(target.AuthorID); rawTargetAuthor != "" && !addressesMatch(rawTargetAuthor, author) {
 			nonSelfAliases = append(nonSelfAliases, rawTargetAuthor)
 		}
+		if targetAlias := normalizeSignalAddress(target.AuthorACI); targetAlias != "" && !addressesMatch(targetAlias, author) {
+			nonSelfAliases = append(nonSelfAliases, targetAlias)
+		}
 		if verifiedTS, ok := signalEditableTimestampForAliases(conversationID, nonSelfAliases, target.RemoteID); ok {
 			timestampMS = verifiedTS
 		} else {

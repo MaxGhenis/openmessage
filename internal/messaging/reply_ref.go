@@ -182,6 +182,9 @@ func (s *MessageService) replyTarget(
 	item sqlite.OutboxItem,
 	remoteID string,
 ) (sqlite.Message, bool, error) {
+	if pendingACI, pendingTS, ok := sqlite.ParseSignalPendingACIReply(remoteID); ok {
+		return s.messages.ResolveSignalPendingACIParent(ctx, item.AccountID, item.ConversationID, pendingACI, pendingTS)
+	}
 	target, err := s.messages.GetMessageByRemote(ctx, item.AccountID, item.ConversationID, remoteID)
 	if err == nil {
 		return target, true, nil
@@ -270,6 +273,15 @@ func (s *MessageService) messageAuthor(
 			identity.IdentityID,
 			identity.AccountID,
 		)
+	}
+	if target.Direction == sqlite.MessageDirectionOutgoing && !identity.IsSelf && authorACI == "" && s.store != nil {
+		// Carry a displaced historical outgoing sender's verified 1:1
+		// cross-kind alias (e.g., phone -> ACI or ACI -> phone) so downstream
+		// quote/reaction targeting can verify composites hashed with either
+		// spelling.
+		if alias, aErr := s.store.VerifiedSignalCrossKindAlias(item.AccountID, identity.CanonicalValue); aErr == nil && alias != "" {
+			authorACI = alias
+		}
 	}
 	return identity.CanonicalValue, authorACI, identity.IsSelf, nil
 }

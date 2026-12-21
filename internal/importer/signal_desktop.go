@@ -654,10 +654,9 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				continue
 			}
 			if survivorID != "" {
-				result.MessagesDuplicate++
-				skippedToSurvivor[msg.MessageID] = survivorID
-				if !incomingReceived && (explicitACI != "" || desktopEditTS > 0) {
-					if pErr := store.RecordSignalDesktopSkippedDuplicateProvenance(
+				verifiedSurvivor := true
+				if !incomingReceived {
+					matched, pErr := store.RecordSignalDesktopSkippedDuplicateProvenance(
 						survivorID,
 						msg.ConversationID,
 						msg.TimestampMS,
@@ -666,49 +665,56 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 						allowedSenderAliases,
 						explicitACI,
 						desktopEditTS,
-					); pErr != nil {
+					)
+					if pErr != nil {
 						result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, pErr))
 					}
+					verifiedSurvivor = matched
 				}
-				surv, survErr := store.GetMessageByID(survivorID)
-				if survErr != nil {
-					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, survErr))
+				if verifiedSurvivor {
+					result.MessagesDuplicate++
+					skippedToSurvivor[msg.MessageID] = survivorID
+					surv, survErr := store.GetMessageByID(survivorID)
+					if survErr != nil {
+						result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, survErr))
+						continue
+					}
+					survCompatible := surv != nil && surv.IsFromMe == msg.IsFromMe &&
+						surv.ConversationID == msg.ConversationID &&
+						surv.TimestampMS == msg.TimestampMS &&
+						((strings.TrimSpace(surv.SenderNumber) == "" && strings.TrimSpace(msg.SenderNumber) == "") ||
+							(strings.TrimSpace(surv.SenderNumber) != "" && strings.TrimSpace(msg.SenderNumber) != "" &&
+								signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx)))
+					if survCompatible && !surv.IsFromMe && explicitACI != "" {
+						if survACI, aErr := store.SignalMessageAuthorACI(survivorID); aErr != nil || (survACI != "" && !strings.EqualFold(survACI, explicitACI)) {
+							survCompatible = false
+						}
+					}
+					if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
+						if survCompatible {
+							if !insertedIDs[survivorID] {
+								if _, seen := replyBefore[survivorID]; !seen {
+									replyBefore[survivorID] = surv.ReplyToID
+								}
+							}
+							var replySenders []string
+							if survSender := strings.TrimSpace(surv.SenderNumber); survSender != "" {
+								replySenders = signalDesktopAccountAliases(survSender, aliasIdx)
+							} else if msgSender := strings.TrimSpace(msg.SenderNumber); msgSender != "" {
+								replySenders = signalDesktopAccountAliases(msgSender, aliasIdx)
+							}
+							deferredReplies = append(deferredReplies, deferredReply{
+								messageID:            survivorID,
+								expectedSourceID:     strings.TrimSpace(survivorSourceID),
+								expectedIsFromMe:     surv.IsFromMe,
+								expectedReplySenders: replySenders,
+								conversationID:       msg.ConversationID,
+								quoteJSON:            row.QuoteJSON,
+							})
+						}
+					}
 					continue
 				}
-				survCompatible := surv != nil && surv.IsFromMe == msg.IsFromMe &&
-					surv.ConversationID == msg.ConversationID &&
-					surv.TimestampMS == msg.TimestampMS &&
-					(strings.TrimSpace(surv.SenderNumber) == "" || strings.TrimSpace(msg.SenderNumber) == "" ||
-						signalDesktopSameAccount(surv.SenderNumber, msg.SenderNumber, aliasIdx))
-				if survCompatible && !surv.IsFromMe && explicitACI != "" {
-					if survACI, aErr := store.SignalMessageAuthorACI(survivorID); aErr != nil || (survACI != "" && !strings.EqualFold(survACI, explicitACI)) {
-						survCompatible = false
-					}
-				}
-				if quote := strings.TrimSpace(row.QuoteJSON); quote != "" && quote != "null" {
-					if survCompatible {
-						if !insertedIDs[survivorID] {
-							if _, seen := replyBefore[survivorID]; !seen {
-								replyBefore[survivorID] = surv.ReplyToID
-							}
-						}
-						var replySenders []string
-						if survSender := strings.TrimSpace(surv.SenderNumber); survSender != "" {
-							replySenders = signalDesktopAccountAliases(survSender, aliasIdx)
-						} else if msgSender := strings.TrimSpace(msg.SenderNumber); msgSender != "" {
-							replySenders = signalDesktopAccountAliases(msgSender, aliasIdx)
-						}
-						deferredReplies = append(deferredReplies, deferredReply{
-							messageID:            survivorID,
-							expectedSourceID:     strings.TrimSpace(survivorSourceID),
-							expectedIsFromMe:     surv.IsFromMe,
-							expectedReplySenders: replySenders,
-							conversationID:       msg.ConversationID,
-							quoteJSON:            row.QuoteJSON,
-						})
-					}
-				}
-				continue
 			}
 			result.MessagesImported++
 			upsertRes, err = store.UpsertSignalDesktopMessageWithAuthorACI(msg, importSender, allowedSenderAliases, isGenuineRow, receivedCollisionID, conflictFallbackID, receivedOutgoingFallbackID, mergedPlaceholderID, desktopReactions, desktopServerTS, desktopEditTS, explicitACI)

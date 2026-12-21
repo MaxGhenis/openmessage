@@ -2118,10 +2118,11 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 		return SignalDesktopUpsertResult{}, err
 	}
 	if !phApplied && existedInTx {
-		// An older Desktop snapshot must never overwrite a newer Desktop edit
-		// on a row whose messages.edited flag remains false, even when the
-		// newer edit removed a caption and left a placeholder body like "[Photo]".
-		if !exEdited && exDesktopEditTS > 0 && desktopEditTS < exDesktopEditTS && strings.TrimSpace(exBody) != "" {
+		// An older or equal-watermark Desktop snapshot must never overwrite a
+		// newer or conflicting Desktop edit on a row whose messages.edited flag
+		// remains false, even when the newer edit removed a caption and left a
+		// placeholder body like "[Photo]".
+		if !exEdited && exDesktopEditTS > 0 && (desktopEditTS < exDesktopEditTS || (desktopEditTS == exDesktopEditTS && strings.TrimSpace(exBody) != strings.TrimSpace(copyMsg.Body))) && strings.TrimSpace(exBody) != "" {
 			copyMsg.Body = exBody
 			copyMsg.MentionsMe = exMentionsMe
 		} else {
@@ -2331,7 +2332,9 @@ func (s *Store) upsertSignalDesktopMessage(m *Message, importSender string, allo
 // RecordSignalDesktopSkippedDuplicateProvenance atomically revalidates a
 // selected survivor's conversation, timestamp, direction, non-received status,
 // sender compatibility, and non-conflicting durable ACI inside one transaction
-// before recording explicitACI and/or desktopEditTS history.
+// before recording explicitACI and/or desktopEditTS history. It returns
+// matched=false if the survivor vanished or changed incompatibly so the caller
+// can fall back to normal insertion instead of silently skipping the message.
 func (s *Store) RecordSignalDesktopSkippedDuplicateProvenance(
 	survivorID string,
 	expectedConvID string,
@@ -2341,19 +2344,19 @@ func (s *Store) RecordSignalDesktopSkippedDuplicateProvenance(
 	allowedSenderAliases []string,
 	explicitACI string,
 	desktopEditTS int64,
-) error {
+) (bool, error) {
 	survivorID = strings.TrimSpace(survivorID)
 	expectedConvID = strings.TrimSpace(expectedConvID)
 	normACI := strings.ToLower(strings.TrimSpace(explicitACI))
 	if strings.HasPrefix(normACI, "+") {
 		normACI = ""
 	}
-	if survivorID == "" || expectedConvID == "" || expectedTimestampMS <= 0 || (normACI == "" && desktopEditTS <= 0) {
-		return nil
+	if survivorID == "" || expectedConvID == "" || expectedTimestampMS <= 0 {
+		return false, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 
@@ -2371,37 +2374,72 @@ func (s *Store) RecordSignalDesktopSkippedDuplicateProvenance(
 		WHERE message_id = ?`,
 		survivorID,
 	).Scan(&convID, &tsMS, &isFromMe, &sender, &platform, &sourceID); errors.Is(qErr, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	} else if qErr != nil {
-		return qErr
+		return false, qErr
 	}
 	if platform != "signal" ||
 		strings.TrimSpace(convID) != expectedConvID ||
 		tsMS != expectedTimestampMS ||
 		isFromMe != expectedIsFromMe ||
 		strings.HasPrefix(strings.TrimSpace(sourceID), "received:") {
-		return nil
+		return false, nil
 	}
 	sender = strings.TrimSpace(sender)
 	candSender := strings.TrimSpace(candidateSender)
-	if sender != "" && candSender != "" && !signalSenderMatchesAliases(sender, candSender, allowedSenderAliases) {
-		return nil
+	var storedACI string
+	if !isFromMe {
+		if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, survivorID).Scan(&storedACI); aErr != nil && !errors.Is(aErr, sql.ErrNoRows) {
+			return false, aErr
+		}
+		storedACI = strings.ToLower(strings.TrimSpace(storedACI))
+		if normACI != "" && storedACI != "" && storedACI != normACI {
+			return false, nil
+		}
+	}
+	if sender != "" && candSender != "" {
+		if !signalSenderMatchesAliases(sender, candSender, allowedSenderAliases) {
+			return false, nil
+		}
+	} else if sender == "" && candSender != "" {
+		// Survivor has a blank sender while the duplicate has a known sender:
+		// require independent affirmative provenance (durable ACI match for
+		// incoming, or verified composite hash match for outgoing) rather than
+		// attaching history to a blank-sender replacement.
+		if !isFromMe {
+			if normACI == "" || storedACI != normACI {
+				return false, nil
+			}
+		} else {
+			compositeOwned := false
+			if raw, ok := strings.CutPrefix(survivorID, "signal:"); ok {
+				if before, suffix, hasSep := strings.Cut(raw, ":"); hasSep && before != "" && suffix != "" && v2keys.IsSignalIncomingSourceID(suffix) {
+					if fbTS, parseErr := strconv.ParseInt(before, 10, 64); parseErr == nil && fbTS > 0 && strconv.FormatInt(fbTS, 10) == before {
+						if v2keys.SignalCompositeHashMatchesSeed(expectedConvID, candSender, fbTS, suffix) {
+							compositeOwned = true
+						} else {
+							for _, al := range allowedSenderAliases {
+								if a := strings.TrimSpace(al); a != "" && v2keys.SignalCompositeHashMatchesSeed(expectedConvID, a, fbTS, suffix) {
+									compositeOwned = true
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if !compositeOwned {
+				return false, nil
+			}
+		}
 	}
 	if !isFromMe && normACI != "" {
-		var storedACI string
-		if aErr := tx.QueryRow(`SELECT author_aci FROM signal_message_author_acis WHERE message_id = ?`, survivorID).Scan(&storedACI); aErr == nil {
-			if storedACI = strings.ToLower(strings.TrimSpace(storedACI)); storedACI != "" && storedACI != normACI {
-				return nil
-			}
-		} else if !errors.Is(aErr, sql.ErrNoRows) {
-			return aErr
-		}
 		if _, err := tx.Exec(`
 			INSERT OR IGNORE INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci)
 			VALUES (?, ?, ?, ?)`,
 			survivorID, convID, tsMS, normACI,
 		); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if desktopEditTS > 0 {
@@ -2409,10 +2447,13 @@ func (s *Store) RecordSignalDesktopSkippedDuplicateProvenance(
 			`INSERT OR IGNORE INTO signal_desktop_edit_history (message_id, edit_ts) VALUES (?, ?)`,
 			survivorID, desktopEditTS,
 		); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RecordSignalDesktopEditHistory preserves a validated historical Signal
@@ -2614,12 +2655,21 @@ func (s *Store) UpsertSignalMissingEditPlaceholderWithAuthorAndReplyAuth(placeho
 			return existingID, nil
 		}
 	}
-	var stored string
+	var stored, exBody, exMediaID string
 	var exEdited bool
-	if err := tx.QueryRow(`SELECT signal_edit_times, edited FROM messages WHERE message_id = ?`, placeholder.MessageID).Scan(&stored, &exEdited); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	exPlaceholderExists := false
+	if err := tx.QueryRow(`SELECT signal_edit_times, edited, body, media_id FROM messages WHERE message_id = ?`, placeholder.MessageID).Scan(&stored, &exEdited, &exBody, &exMediaID); err == nil {
+		exPlaceholderExists = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	if times := parseSignalEditTimes(stored); (len(times) == 0 && (!exEdited || editedMS > 0)) || (editedMS > 0 && len(times) > 0 && times[0] <= editedMS) {
+	times := parseSignalEditTimes(stored)
+	allowPlaceholderWrite := !exPlaceholderExists ||
+		(len(times) == 0 && (!exEdited || editedMS > 0)) ||
+		(editedMS > 0 && len(times) > 0 && editedMS > times[0]) ||
+		(editedMS > 0 && len(times) > 0 && editedMS == times[0] &&
+			placeholder.Body == exBody && (exMediaID == "" || placeholder.MediaID == "" || placeholder.MediaID == exMediaID))
+	if allowPlaceholderWrite {
 		copyMsg := *placeholder
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
@@ -2660,10 +2710,10 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 		return err
 	}
 	defer tx.Rollback()
-	var stored, exConv, exSender, exSourceID string
+	var stored, exConv, exSender, exSourceID, exBody, exMediaID string
 	var exIsFromMe, exEdited bool
-	err = tx.QueryRow(`SELECT signal_edit_times, conversation_id, sender_number, is_from_me, source_id, edited FROM messages WHERE message_id = ?`, m.MessageID).
-		Scan(&stored, &exConv, &exSender, &exIsFromMe, &exSourceID, &exEdited)
+	err = tx.QueryRow(`SELECT signal_edit_times, conversation_id, sender_number, is_from_me, source_id, edited, body, media_id FROM messages WHERE message_id = ?`, m.MessageID).
+		Scan(&stored, &exConv, &exSender, &exIsFromMe, &exSourceID, &exEdited, &exBody, &exMediaID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if requireExisting {
 			return ErrMessageNotFound
@@ -2712,9 +2762,14 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 		maxExistingEditTS = exDesktopEditTS
 	}
 	// Monotonic guard: once a dated edit watermark exists (or the row is
-	// already marked edited), never let an undated edit (editedMS <= 0) or an
-	// older dated edit overwrite newer text.
-	if (maxExistingEditTS == 0 && (!exEdited || editedMS > 0)) || (editedMS > 0 && maxExistingEditTS <= editedMS) {
+	// already marked edited), require a strictly newer edit timestamp to replace
+	// body or media content. Equal-timestamp replays may enrich missing metadata
+	// (such as reply_to_id or missing media on an identical body) without
+	// overwriting conflicting body or attachment content.
+	allowContentReplace := (maxExistingEditTS == 0 && (!exEdited || editedMS > 0)) ||
+		(editedMS > 0 && maxExistingEditTS > 0 && editedMS > maxExistingEditTS)
+	allowEqualEnrich := !allowContentReplace && editedMS > 0 && maxExistingEditTS == editedMS
+	if allowContentReplace || allowEqualEnrich {
 		copyMsg := *m
 		if copyMsg.ReplyToID != "" {
 			validReply, err := validateSignalReplyTargetForAuthorTx(tx, copyMsg.ConversationID, copyMsg.MessageID, copyMsg.ReplyToID, replyAuth)
@@ -2723,7 +2778,30 @@ func (s *Store) upsertSignalEditCore(m *Message, editedMS int64, keepTime, requi
 			}
 			copyMsg.ReplyToID = validReply
 		}
-		if requireExisting {
+		if allowEqualEnrich {
+			// Equal-timestamp replay: preserve existing body and existing media
+			// on conflict; allow filling empty reply_to_id or missing media on
+			// an identical body.
+			enrichMedia := copyMsg.Body == exBody && strings.TrimSpace(exMediaID) == "" && strings.TrimSpace(copyMsg.MediaID) != ""
+			if err := s.withSearchIndexSyncTx(tx, copyMsg.MessageID, func(bool) (bool, error) {
+				_, uErr := tx.Exec(`
+					UPDATE messages
+					SET edited = CASE WHEN ? != 0 THEN 1 ELSE edited END,
+						reply_to_id = CASE WHEN ? != '' AND (reply_to_id IS NULL OR trim(reply_to_id) = '') THEN ? ELSE reply_to_id END,
+						media_id = CASE WHEN ? != 0 THEN ? ELSE media_id END,
+						mime_type = CASE WHEN ? != 0 THEN ? ELSE mime_type END
+					WHERE message_id = ?`,
+					copyMsg.Edited,
+					copyMsg.ReplyToID, copyMsg.ReplyToID,
+					enrichMedia, copyMsg.MediaID,
+					enrichMedia, copyMsg.MimeType,
+					copyMsg.MessageID,
+				)
+				return uErr == nil, uErr
+			}); err != nil {
+				return err
+			}
+		} else if requireExisting {
 			// Update only edit-owned columns so concurrent metadata (source_id,
 			// reactions, signal_reaction_server_ts, transcript) cannot be
 			// overwritten by a stale target snapshot.

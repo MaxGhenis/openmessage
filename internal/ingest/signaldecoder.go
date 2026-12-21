@@ -395,7 +395,7 @@ func (d *SignalDecoder) Decode(
 
 	events := make([]bridge.Event, 0, 3)
 	if env.EditMessage != nil {
-		event, err := decodeSignalEdit(account, &env, source, frame.ResolvedConversationID)
+		event, err := decodeSignalEdit(account, &env, source, frame.ResolvedQuoteAuthor, frame.ResolvedConversationID)
 		if err != nil {
 			return nil, err
 		}
@@ -520,6 +520,7 @@ func decodeSignalEdit(
 	account string,
 	env *signallive.Envelope,
 	source string,
+	resolvedQuoteAuthor string,
 	resolvedConversationID string,
 ) (*bridge.Event, error) {
 	edit := env.EditMessage
@@ -551,6 +552,12 @@ func decodeSignalEdit(
 		targetAuthor = source
 		targetTimestampMS = edit.TargetSentTimestamp
 	}
+	replyToRemoteID, replyToAuthor, replyToTS := decodeSignalQuoteReply(
+		account,
+		conversationID,
+		edit.DataMessage.Quote,
+		resolvedQuoteAuthor,
+	)
 	return &bridge.Event{
 		Kind: bridge.EventMessageMutation,
 		MessageMutation: &bridge.MessageMutationEvent{
@@ -560,11 +567,14 @@ func decodeSignalEdit(
 				source,
 				edit.TargetSentTimestamp,
 			),
-			TargetAuthor:      targetAuthor,
-			TargetTimestampMS: targetTimestampMS,
-			Kind:              "edit",
-			Body:              edit.DataMessage.DisplayBody(),
-			OccurredAt:        time.UnixMilli(occurredAt),
+			TargetAuthor:       targetAuthor,
+			TargetTimestampMS:  targetTimestampMS,
+			Kind:               "edit",
+			Body:               edit.DataMessage.DisplayBody(),
+			ReplyToRemoteID:    replyToRemoteID,
+			ReplyToAuthor:      replyToAuthor,
+			ReplyToTimestampMS: replyToTS,
+			OccurredAt:         time.UnixMilli(occurredAt),
 		},
 	}, nil
 }

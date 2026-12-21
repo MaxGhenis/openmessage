@@ -1058,64 +1058,11 @@ func writeScheduled(
 	clockMS *int64,
 	report *Report,
 ) error {
-	// Resolve a provably unique Signal self sender identity (if one exists) so
-	// migrated pending Signal schedules preserve intended-account ownership;
-	// if ownership is missing or ambiguous across distinct self accounts,
-	// leave SenderIdentityID nil so dispatch refuses auto-send and requires
-	// fresh submission under the active account.
-	provableSignalSelfID := func(accountID string) *string {
-		var selfKeys []identityKey
-		for key, cand := range state.identities {
-			if key.AccountID == accountID && cand.IsSelf && strings.TrimSpace(key.Canonical) != "" {
-				selfKeys = append(selfKeys, key)
-			}
-		}
-		if len(selfKeys) == 0 {
-			return nil
-		}
-		sort.Slice(selfKeys, func(i, j int) bool { return identityID(selfKeys[i]) < identityID(selfKeys[j]) })
-		// Verify all self keys belong to one Signal account (either 1 key, or
-		// a single verified bidirectional cross-kind alias pair).
-		if len(selfKeys) > 2 {
-			return nil
-		}
-		if len(selfKeys) == 2 {
-			a := strings.ToLower(strings.TrimSpace(selfKeys[0].Canonical))
-			b := strings.ToLower(strings.TrimSpace(selfKeys[1].Canonical))
-			if a != b {
-				aliasOK := false
-				for _, al := range state.signalVerifiedAliases[a] {
-					if strings.EqualFold(al, b) {
-						aliasOK = true
-						break
-					}
-				}
-				if !aliasOK {
-					return nil
-				}
-			}
-		}
-		chosen := ""
-		for _, key := range selfKeys {
-			if key.Kind == "e164" {
-				chosen = identityID(key)
-				break
-			}
-		}
-		if chosen == "" {
-			for _, key := range selfKeys {
-				if key.Kind == "signal_aci" {
-					chosen = identityID(key)
-					break
-				}
-			}
-		}
-		if chosen == "" {
-			chosen = identityID(selfKeys[0])
-		}
-		return &chosen
-	}
-
+	// Legacy scheduled_messages rows carry no sender identity, so migrated
+	// Signal pending schedules cannot prove which Signal account scheduled them
+	// (an intervening account switch could have elected a newer self identity).
+	// Leave SenderIdentityID unset on migrated Signal schedules so dispatch
+	// refuses auto-send and requires fresh submission under the active account.
 	remoteByLegacyID := buildLegacyRemoteIDMap(dataset.messages, state.signalVerifiedAliases)
 	for _, scheduled := range dataset.scheduled {
 		conversation := state.conversations[scheduled.ConversationID]
@@ -1145,15 +1092,10 @@ func writeScheduled(
 				replyTo = &value
 			}
 		}
-		var schedSenderID *string
-		if conversation.Account.Platform == "signal" {
-			schedSenderID = provableSignalSelfID(conversation.Account.AccountID)
-		}
 		message := sqlite.Message{
 			MessageID: localMessageID, ConversationID: conversation.V2ID,
 			AccountID: conversation.Account.AccountID, RemoteMessageID: requestID,
-			SenderIdentityID: schedSenderID,
-			Direction:        sqlite.MessageDirectionOutgoing, Body: scheduled.Body,
+			Direction: sqlite.MessageDirectionOutgoing, Body: scheduled.Body,
 			ReplyToRemoteID: replyTo, State: sqlite.MessageStateActive,
 			OccurredAtMS: createdAt,
 		}

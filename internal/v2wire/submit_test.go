@@ -230,6 +230,21 @@ func newSubmitTestService(
 func TestSubmitTextSignalReplyIdempotentAfterLaterBareIngest(t *testing.T) {
 	legacy := openLegacyTestStore(t)
 	v2 := openV2TestStore(t)
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: signalAccountID, BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatalf("v2.UpsertAccount(signal): %v", err)
+	}
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: "signal-self-submit", AccountID: signalAccountID,
+		Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+		DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+		CreatedAtMS: 1_700_000_000_000, UpdatedAtMS: 1_700_000_000_000,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(self): %v", err)
+	}
 	const convID = "signal:+15551230000"
 	const bareTS = "1700000009999"
 	seedLegacyConversation(t, legacy, convID, "signal", false)

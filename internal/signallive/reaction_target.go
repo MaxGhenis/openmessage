@@ -103,9 +103,13 @@ func resolveReactionTargetForAliases(conversationID string, target ReactionTarge
 			timestampMS = ts
 		}
 	} else if target.DisplacedOutgoing && author != "" {
+		displacedSeeds := []string{author}
+		if aliasSeed := normalizeSignalAddress(target.AuthorACI); aliasSeed != "" && !addressesMatch(aliasSeed, author) {
+			displacedSeeds = append(displacedSeeds, aliasSeed)
+		}
 		if ts, ok := signalTimestampID(target.RemoteID); ok {
 			timestampMS = ts
-		} else if ts, ok := signalEditableTimestampForAliases(conversationID, []string{author}, target.RemoteID); ok {
+		} else if ts, ok := signalEditableTimestampForAliases(conversationID, displacedSeeds, target.RemoteID); ok {
 			timestampMS = ts
 		}
 	} else if v2keys.IsSignalIncomingSourceID(strings.TrimSpace(target.RemoteID)) && !target.SentAt.IsZero() {

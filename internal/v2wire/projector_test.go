@@ -1718,6 +1718,14 @@ func TestProjectorDoesNotProjectReverseSpacedSignalIntoNormalizedLegacyThread(t 
 	}); err != nil {
 		t.Fatalf("v2.UpsertAccount(): %v", err)
 	}
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: "signal-self-spaced", AccountID: signalAccountID,
+		Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+		DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(self): %v", err)
+	}
 	if err := v2.UpsertConversation(sqlite.Conversation{
 		ConversationID: spacedV2ID, AccountID: signalAccountID, RemoteConversationID: canonicalLegacyID,
 		Kind: sqlite.ConversationKindDirect, Title: "Signal Friend",
@@ -2979,6 +2987,14 @@ func TestProjectorSignalPrefixedReplyPreservesValidLegacyTarget(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("v2.UpsertAccount(): %v", err)
 	}
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID: "signal-self-prefixed", AccountID: signalAccountID,
+		Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+		DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("v2.UpsertIdentity(self): %v", err)
+	}
 	if err := v2.UpsertConversation(sqlite.Conversation{
 		ConversationID: sigV2ID, AccountID: signalAccountID, RemoteConversationID: sigLegacyID,
 		Kind: sqlite.ConversationKindDirect, Title: "Signal Peer",
@@ -3934,6 +3950,17 @@ func TestProjectorRefusesLateShadowingHashConversationForAdoptedWhatsAppAndSigna
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy, v2 := openMigratedTestStores(t)
+			if tc.accountID == signalAccountID {
+				nowSelfMS := time.Now().UnixMilli()
+				if err := v2.UpsertIdentity(sqlite.Identity{
+					IdentityID: "signal-self-late-shadow", AccountID: signalAccountID,
+					Kind: "e164", CanonicalValue: "+15550009999", RawValue: "+15550009999",
+					DisplayName: "Me", IsSelf: true, MetadataJSON: "{}",
+					CreatedAtMS: nowSelfMS, UpdatedAtMS: nowSelfMS,
+				}); err != nil {
+					t.Fatalf("v2.UpsertIdentity(self): %v", err)
+				}
+			}
 			v2HashID := v2keys.DeriveID("conversation", tc.accountID, tc.legacyID)
 
 			adapter := scripted.New(tc.accountID, tc.platform)

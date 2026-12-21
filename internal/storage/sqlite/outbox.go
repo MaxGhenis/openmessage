@@ -3461,6 +3461,123 @@ func (r *OutboxRepository) repointLocalMessage(
 				)
 			}
 		}
+	} else if errors.Is(err, sql.ErrNoRows) && isSignalBridgeKey(accountBridgeKey) {
+		// Even when the numeric slot is empty, an outgoing composite echo may
+		// already exist (e.g., created during a prior local-alias collision).
+		// Probe verified composite IDs before publishing realID so confirmation
+		// merges a unique compatible composite instead of duplicating it.
+		if ts, ok := parsePositiveSignalTimestamp(realID); ok && strings.TrimSpace(remoteConversationID) != "" {
+			seeds, seedErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, localSenderID)
+			if seedErr != nil {
+				return fmt.Errorf("repoint local message %q: resolve Signal sender seeds: %w", localMessageID, seedErr)
+			}
+			type matchedComposite struct {
+				messageID string
+				remoteID  string
+			}
+			var compatibleMatches []matchedComposite
+			seenComposite := map[string]bool{}
+			for _, seed := range seeds {
+				spellings := []string{seed}
+				if lower := strings.ToLower(seed); lower != seed {
+					spellings = append(spellings, lower)
+				}
+				if upper := strings.ToUpper(seed); upper != seed {
+					spellings = append(spellings, upper)
+				}
+				for _, sp := range spellings {
+					candRemoteID := realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, sp, ts)
+					if seenComposite[candRemoteID] {
+						continue
+					}
+					seenComposite[candRemoteID] = true
+					var (
+						fbID        string
+						fbDirection MessageDirection
+						fbSenderID  sql.NullString
+						fbAuthorACI sql.NullString
+					)
+					fbErr := tx.QueryRowContext(ctx, `
+						SELECT message_id, direction, sender_identity_id, signal_author_aci
+						FROM messages
+						WHERE account_id = ?
+						  AND conversation_id = ?
+						  AND remote_message_id = ?
+					`, accountID, localConversationID, candRemoteID).Scan(
+						&fbID,
+						&fbDirection,
+						&fbSenderID,
+						&fbAuthorACI,
+					)
+					if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
+						return fmt.Errorf("repoint local message %q: read existing composite: %w", localMessageID, fbErr)
+					}
+					if fbErr == nil && fbID != localMessageID {
+						fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
+							ctx,
+							tx,
+							accountID,
+							localDirection,
+							localSenderID,
+							localAuthorACI,
+							fbDirection,
+							fbSenderID,
+							fbAuthorACI,
+						)
+						if fbCompErr != nil {
+							return fmt.Errorf("repoint local message %q: check existing composite ownership: %w", localMessageID, fbCompErr)
+						}
+						if !fbCompat && localDirection == MessageDirectionOutgoing && fbDirection == MessageDirectionOutgoing &&
+							localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" &&
+							(!fbSenderID.Valid || strings.TrimSpace(fbSenderID.String) == "") &&
+							(!fbAuthorACI.Valid || strings.TrimSpace(fbAuthorACI.String) == "") {
+							fbCompat = true
+						}
+						if fbCompat {
+							compatibleMatches = append(compatibleMatches, matchedComposite{
+								messageID: fbID,
+								remoteID:  candRemoteID,
+							})
+						}
+					}
+				}
+			}
+			if len(compatibleMatches) > 1 {
+				return fmt.Errorf(
+					"repoint local message %q: ambiguous compatible signal fallback rows for %q",
+					localMessageID,
+					realID,
+				)
+			}
+			if len(compatibleMatches) == 1 {
+				targetRemoteID = compatibleMatches[0].remoteID
+				if err := mergeDuplicateMessage(
+					ctx,
+					tx,
+					compatibleMatches[0].messageID,
+					localMessageID,
+					nowMS,
+				); err != nil {
+					return fmt.Errorf(
+						"repoint local message %q: merge existing composite %q: %w",
+						localMessageID,
+						compatibleMatches[0].messageID,
+						mapConstraintError(err),
+					)
+				}
+				if _, err := tx.ExecContext(ctx, `
+					DELETE FROM messages
+					WHERE message_id = ?
+				`, compatibleMatches[0].messageID); err != nil {
+					return fmt.Errorf(
+						"repoint local message %q: delete existing composite %q: %w",
+						localMessageID,
+						compatibleMatches[0].messageID,
+						mapConstraintError(err),
+					)
+				}
+			}
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `

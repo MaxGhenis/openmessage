@@ -3329,18 +3329,58 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 	}); err != nil {
 		t.Fatalf("seed replyChildID: %v", err)
 	}
-	if updated, err := store.UpdateSignalMessageReplyToWithAuthor(replyChildID, "", blankParentID, []string{aciA}, false); err != nil || !updated {
-		t.Fatalf("UpdateSignalMessageReplyToWithAuthor(blank-sender durable ACI parent) = (%v, %v), want (true, nil)", updated, err)
+	if updated, err := store.SetSignalReplyToIfUnresolvedForSourceAndAuthor(replyChildID, "", blankParentID, []string{aciA}, false); err != nil || !updated {
+		t.Fatalf("SetSignalReplyToIfUnresolvedForSourceAndAuthor(blank-sender durable ACI parent) = (%v, %v), want (true, nil)", updated, err)
 	}
 
-	// P2-5 + P2-6: RecordSignalDesktopSkippedDuplicateProvenance revalidates
-	// conversation/timestamp atomically (rejecting replaced rows) and
-	// DeleteMessageByID cleans up signal_desktop_edit_history transactionally.
-	if err := store.RecordSignalDesktopSkippedDuplicateProvenance(ambDeskID, "signal:+19999999999", 1_700_000_138_100, true, newAcctB, []string{newAcctB}, "", ambEditTS+999); err != nil {
-		t.Fatalf("RecordSignalDesktopSkippedDuplicateProvenance(mismatched conv): %v", err)
+	// P2-3 + P2-4 + P2-5 + P2-6 + P2-7 (R76):
+	// 1) RecordSignalDesktopSkippedDuplicateProvenance rejects mismatched
+	//    conversations AND blank-sender replacements when candidate has a known sender.
+	// 2) SignalDuplicateSurvivorWithEditedAndACI separates opposite directions.
+	// 3) Equal-timestamp legacy UpdateExistingSignalEdit preserves existing body & media.
+	if matched, err := store.RecordSignalDesktopSkippedDuplicateProvenance(ambDeskID, "signal:+19999999999", 1_700_000_138_100, true, newAcctB, []string{newAcctB}, "", ambEditTS+999); err != nil || matched {
+		t.Fatalf("RecordSignalDesktopSkippedDuplicateProvenance(mismatched conv) = (%v, %v), want (false, nil)", matched, err)
 	}
 	if byWrong, err := store.SignalMessagesDesktopEditedAt(sepConv, ambEditTS+999); err != nil || len(byWrong) != 0 {
 		t.Fatalf("mismatched conv wrote desktop history: (%+v, %v), want none", byWrong, err)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET sender_number = '' WHERE message_id = ?`, ambDeskID); err != nil {
+		t.Fatalf("blank sender for P2-3 check: %v", err)
+	}
+	if matched, err := store.RecordSignalDesktopSkippedDuplicateProvenance(ambDeskID, sepConv, 1_700_000_138_100, true, newAcctB, []string{newAcctB}, "", ambEditTS+888); err != nil || matched {
+		t.Fatalf("RecordSignalDesktopSkippedDuplicateProvenance(blank-sender replacement) = (%v, %v), want (false, nil)", matched, err)
+	}
+	if byBlank, err := store.SignalMessagesDesktopEditedAt(sepConv, ambEditTS+888); err != nil || len(byBlank) != 0 {
+		t.Fatalf("blank-sender replacement wrote desktop history: (%+v, %v), want none", byBlank, err)
+	}
+	if survID, _, err := store.SignalDuplicateSurvivorWithEditedAndACI(&Message{
+		MessageID: "signal:incoming-same-ts-diff-dir", ConversationID: sepConv,
+		SenderNumber: newAcctB, Body: "incoming at same ts", TimestampMS: 1_700_000_138_000,
+		IsFromMe: false, SourcePlatform: "signal", SourceID: "incoming-same-ts-diff-dir",
+	}, 0, ""); err != nil || survID != "" {
+		t.Fatalf("SignalDuplicateSurvivorWithEditedAndACI(opposite direction) = (%q, %v), want \"\"", survID, err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:eq-legacy-edit", ConversationID: sepConv,
+		SenderNumber: newAcctB, Body: "before", MediaID: "old-media", MimeType: "image/jpeg",
+		TimestampMS: 1_700_000_141_000, IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: "eq-legacy-edit",
+	}); err != nil {
+		t.Fatalf("seed eq-legacy-edit: %v", err)
+	}
+	if err := store.AddSignalEditTime("signal:eq-legacy-edit", 1_700_000_141_800); err != nil {
+		t.Fatalf("AddSignalEditTime(eq-legacy-edit): %v", err)
+	}
+	if err := store.UpdateExistingSignalEdit(&Message{
+		MessageID: "signal:eq-legacy-edit", ConversationID: sepConv,
+		SenderNumber: newAcctB, Body: "after", MediaID: "new-media", MimeType: "image/png",
+		TimestampMS: 1_700_000_141_000, IsFromMe: true, Edited: true,
+		SourcePlatform: "signal", SourceID: "eq-legacy-edit",
+	}, 1_700_000_141_800, true); err != nil {
+		t.Fatalf("UpdateExistingSignalEdit(equal timestamp): %v", err)
+	}
+	if gotEq, err := store.GetMessageByID("signal:eq-legacy-edit"); err != nil || gotEq == nil || gotEq.Body != "before" || gotEq.MediaID != "old-media" {
+		t.Fatalf("equal-ts legacy edit overwrote content: (%+v, %v), want body='before' media='old-media'", gotEq, err)
 	}
 	if err := store.DeleteMessageByID(ambDeskID); err != nil {
 		t.Fatalf("DeleteMessageByID(ambDeskID): %v", err)

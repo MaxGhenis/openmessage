@@ -117,17 +117,19 @@ func mergeDuplicateRows(
 		survivorAuthorACI  sql.NullString
 		survivorState      MessageState
 		survivorEditAtMS   sql.NullInt64
+		survivorBody       string
 		duplicateDirection MessageDirection
 		duplicateRemoteID  string
 		duplicateSender    sql.NullString
 		duplicateAuthorACI sql.NullString
 		duplicateState     MessageState
 		duplicateEditAtMS  sql.NullInt64
+		duplicateBody      string
 	)
-	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorRemoteID, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorRemoteID, &survivorSender, &survivorAuthorACI, &survivorState, &survivorEditAtMS, &survivorBody); err != nil {
 		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, remote_message_id, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, body FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateRemoteID, &duplicateSender, &duplicateAuthorACI, &duplicateState, &duplicateEditAtMS, &duplicateBody); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
 	}
 	allowConflictingAttachmentReplace := true
@@ -140,6 +142,7 @@ func mergeDuplicateRows(
 			}
 		}
 	}
+	allowMoveUnoccupiedAttachments := allowConflictingAttachmentReplace || survivorBody == duplicateBody
 	compatible, err := messageAuthorsCompatibleForMergeTx(
 		ctx,
 		tx,
@@ -351,24 +354,26 @@ func mergeDuplicateRows(
 			`,
 		})
 	}
-	steps = append(steps, struct {
-		name  string
-		query string
-	}{
-		name: "move attachments",
-		query: `
-			UPDATE message_attachments
-			SET message_id = :survivor_id,
-				updated_at_ms = MAX(updated_at_ms, :now_ms)
-			WHERE message_id = :duplicate_id
-			  AND NOT EXISTS (
-				SELECT 1
-				FROM message_attachments AS survivor
-				WHERE survivor.message_id = :survivor_id
-				  AND survivor.ordinal = message_attachments.ordinal
-			  )
-		`,
-	})
+	if allowMoveUnoccupiedAttachments {
+		steps = append(steps, struct {
+			name  string
+			query string
+		}{
+			name: "move attachments",
+			query: `
+				UPDATE message_attachments
+				SET message_id = :survivor_id,
+					updated_at_ms = MAX(updated_at_ms, :now_ms)
+				WHERE message_id = :duplicate_id
+				  AND NOT EXISTS (
+					SELECT 1
+					FROM message_attachments AS survivor
+					WHERE survivor.message_id = :survivor_id
+					  AND survivor.ordinal = message_attachments.ordinal
+				  )
+			`,
+		})
+	}
 	for _, step := range steps {
 		if _, err := tx.ExecContext(ctx, step.query, arguments...); err != nil {
 			return fmt.Errorf("%s: %w", step.name, err)

@@ -46,6 +46,7 @@ const signalDuplicateAuthorPartitionExpr = `CASE
 		FROM messages AS m2
 		INNER JOIN signal_message_author_acis AS a2 ON a2.message_id = m2.message_id
 		WHERE m2.conversation_id = messages.conversation_id
+		  AND m2.is_from_me = messages.is_from_me
 		  AND m2.sender_number = messages.sender_number
 		  AND m2.timestamp_ms = messages.timestamp_ms
 		  AND m2.source_platform = 'signal'
@@ -75,7 +76,7 @@ const signalDuplicateRanks = `
 	FROM messages
 	WHERE ` + signalDuplicateEligible + `
 	WINDOW ranked AS (
-		PARTITION BY conversation_id, sender_number, timestamp_ms, ` + signalDuplicateAuthorPartitionExpr + `
+		PARTITION BY conversation_id, is_from_me, sender_number, timestamp_ms, ` + signalDuplicateAuthorPartitionExpr + `
 		ORDER BY ` + signalDuplicateEditRankExpr + ` DESC, ` + signalDuplicateMaxEditTSExpr + ` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 	)`
 
@@ -120,7 +121,7 @@ func (s *Store) dedupeSignalMessages() error {
 		SELECT EXISTS (
 			SELECT 1 FROM messages
 			WHERE ` + signalDuplicateEligible + `
-			GROUP BY conversation_id, sender_number, timestamp_ms
+			GROUP BY conversation_id, is_from_me, sender_number, timestamp_ms
 			HAVING count(*) > 1
 		)`).Scan(&found); err != nil {
 		return err
@@ -487,6 +488,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 			FROM messages AS m2
 			INNER JOIN signal_message_author_acis AS a ON a.message_id = m2.message_id
 			WHERE m2.conversation_id = ?
+			  AND m2.is_from_me = ?
 			  AND m2.sender_number = ?
 			  AND m2.timestamp_ms = ?
 			  AND m2.message_id != ?
@@ -494,7 +496,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 			  AND m2.timestamp_ms > 0
 			  AND m2.message_id NOT LIKE 'signal:missing-edit:%'
 			  AND trim(m2.source_id) NOT LIKE 'received:%'`,
-			m.ConversationID, m.SenderNumber, m.TimestampMS, m.MessageID,
+			m.ConversationID, m.IsFromMe, m.SenderNumber, m.TimestampMS, m.MessageID,
 		).Scan(&distinctACIs); err != nil {
 			return "", "", err
 		}
@@ -512,6 +514,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 				FROM messages AS m2
 				INNER JOIN signal_message_author_acis AS a2 ON a2.message_id = m2.message_id
 				WHERE m2.conversation_id = ?
+				  AND m2.is_from_me = ?
 				  AND m2.sender_number = ?
 				  AND m2.timestamp_ms = ?
 				  AND m2.message_id != ?
@@ -521,7 +524,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 				  AND trim(m2.source_id) NOT LIKE 'received:%'
 				  AND lower(a2.author_aci) != ?
 			)`,
-			m.ConversationID, m.SenderNumber, m.TimestampMS, m.MessageID, normACI,
+			m.ConversationID, m.IsFromMe, m.SenderNumber, m.TimestampMS, m.MessageID, normACI,
 		).Scan(&requireMatchingACI); err != nil {
 			return "", "", err
 		}
@@ -541,7 +544,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 		SELECT message_id, source_id FROM messages
 		WHERE `+signalDuplicateEligible+`
 			AND message_id NOT LIKE 'signal:missing-edit:%'
-			AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
+			AND conversation_id = ? AND is_from_me = ? AND sender_number = ? AND timestamp_ms = ?
 			AND message_id != ?
 			AND (
 				? = 0
@@ -561,7 +564,7 @@ func (s *Store) SignalDuplicateSurvivorWithEditedAndACI(m *Message, desktopEditT
 										OR (length(body) = length(?) AND message_id < ?))))))))
 		ORDER BY `+signalDuplicateEditRankExpr+` DESC, `+signalDuplicateMaxEditTSExpr+` DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		LIMIT 1`,
-		m.ConversationID, m.SenderNumber, m.TimestampMS,
+		m.ConversationID, m.IsFromMe, m.SenderNumber, m.TimestampMS,
 		m.MessageID,
 		requireMatchingFlag, normACI,
 		editedRank, editedRank,

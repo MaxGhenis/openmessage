@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -883,6 +884,205 @@ func (r *MessageRepository) GetMessage(
 		return Message{}, fmt.Errorf("get message %q: %w", messageID, err)
 	}
 	return message, nil
+}
+
+// ParseSignalPendingACIReply parses a structured pending explicit-ACI reply
+// reference ("signal-pending-aci:<aci>:<timestamp_ms>").
+func ParseSignalPendingACIReply(remoteID string) (authorACI string, targetTS int64, ok bool) {
+	rest, cut := strings.CutPrefix(strings.TrimSpace(remoteID), "signal-pending-aci:")
+	if !cut {
+		return "", 0, false
+	}
+	aciPart, tsPart, hasSep := strings.Cut(rest, ":")
+	if !hasSep {
+		return "", 0, false
+	}
+	aci := strings.ToLower(strings.TrimSpace(aciPart))
+	if aci == "" || strings.HasPrefix(aci, "+") {
+		return "", 0, false
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(tsPart), 10, 64)
+	if err != nil || ts <= 0 {
+		return "", 0, false
+	}
+	return aci, ts, true
+}
+
+// FormatSignalPendingACIReply encodes an unresolved explicit-ACI quote target
+// so later-arriving parents are revalidated against durable author ACI
+// provenance and uniqueness rather than blindly matched by raw hash.
+func FormatSignalPendingACIReply(authorACI string, targetTS int64) string {
+	aci := strings.ToLower(strings.TrimSpace(authorACI))
+	if aci == "" || strings.HasPrefix(aci, "+") || targetTS <= 0 {
+		return ""
+	}
+	return "signal-pending-aci:" + aci + ":" + strconv.FormatInt(targetTS, 10)
+}
+
+// ResolveSignalPendingACIParent resolves an explicit-ACI reply reference
+// ("signal-pending-aci:<aci>:<ts>") against the full conversation in SQLite,
+// enforcing affirmative non-contradictory ACI provenance and strict uniqueness
+// across both original send timestamps and recorded edit timestamps.
+func (r *MessageRepository) ResolveSignalPendingACIParent(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	authorACI string,
+	targetTS int64,
+) (Message, bool, error) {
+	normACI := strings.ToLower(strings.TrimSpace(authorACI))
+	if normACI == "" || strings.HasPrefix(normACI, "+") || targetTS <= 0 {
+		return Message{}, false, nil
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT
+			m.message_id,
+			m.conversation_id,
+			m.account_id,
+			m.remote_message_id,
+			m.sender_identity_id,
+			m.direction,
+			m.body,
+			m.reply_to_remote_id,
+			m.legacy_send_status,
+			m.signal_author_aci,
+			m.signal_last_edit_at_ms,
+			m.state,
+			m.occurred_at_ms,
+			m.created_at_ms,
+			m.updated_at_ms,
+			COALESCE(i.canonical_value, '')
+		FROM messages AS m
+		LEFT JOIN identities AS i
+			ON i.identity_id = m.sender_identity_id
+			AND i.account_id = m.account_id
+		WHERE m.account_id = ?
+		  AND m.conversation_id = ?
+		  AND m.direction = 'incoming'
+		  AND m.state != 'deleted'
+		  AND (
+			m.occurred_at_ms = ?
+			OR EXISTS (
+				SELECT 1
+				FROM signal_message_edits AS e
+				WHERE e.account_id = m.account_id
+				  AND e.conversation_id = m.conversation_id
+				  AND e.message_id = m.message_id
+				  AND e.edit_at_ms = ?
+			)
+		  )
+	`, accountID, conversationID, targetTS, targetTS)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent: %w", err)
+	}
+	defer rows.Close()
+
+	var matched []Message
+	for rows.Next() {
+		var (
+			msg             Message
+			senderID        sql.NullString
+			replyTo         sql.NullString
+			legacyStatus    sql.NullString
+			signalAuthorACI sql.NullString
+			signalLastEdit  sql.NullInt64
+			direction       string
+			state           string
+			senderCanon     string
+		)
+		if err := rows.Scan(
+			&msg.MessageID,
+			&msg.ConversationID,
+			&msg.AccountID,
+			&msg.RemoteMessageID,
+			&senderID,
+			&direction,
+			&msg.Body,
+			&replyTo,
+			&legacyStatus,
+			&signalAuthorACI,
+			&signalLastEdit,
+			&state,
+			&msg.OccurredAtMS,
+			&msg.CreatedAtMS,
+			&msg.UpdatedAtMS,
+			&senderCanon,
+		); err != nil {
+			return Message{}, false, fmt.Errorf("scan signal pending ACI parent: %w", err)
+		}
+		if senderID.Valid {
+			v := senderID.String
+			msg.SenderIdentityID = &v
+		}
+		msg.Direction = MessageDirection(direction)
+		if replyTo.Valid {
+			v := replyTo.String
+			msg.ReplyToRemoteID = &v
+		}
+		if legacyStatus.Valid {
+			v := legacyStatus.String
+			msg.LegacySendStatus = &v
+		}
+		if signalAuthorACI.Valid {
+			v := signalAuthorACI.String
+			msg.SignalAuthorACI = &v
+		}
+		if signalLastEdit.Valid {
+			v := signalLastEdit.Int64
+			msg.SignalLastEditAtMS = &v
+		}
+		msg.State = MessageState(state)
+
+		if msg.SignalAuthorACI != nil && strings.TrimSpace(*msg.SignalAuthorACI) != "" {
+			if !strings.EqualFold(strings.TrimSpace(*msg.SignalAuthorACI), normACI) {
+				continue
+			}
+		} else {
+			if !strings.EqualFold(strings.TrimSpace(senderCanon), normACI) {
+				continue
+			}
+		}
+		matched = append(matched, msg)
+		if len(matched) > 1 {
+			return Message{}, false, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Message{}, false, fmt.Errorf("iterate signal pending ACI parents: %w", err)
+	}
+	if len(matched) != 1 {
+		return Message{}, false, nil
+	}
+	return matched[0], true, nil
+}
+
+// VerifiedSignalCrossKindAlias returns the unique unambiguous bidirectional 1:1
+// cross-kind Signal alias (e164 <-> signal_aci) for canonicalValue on accountID,
+// or "" when none or ambiguous.
+func (s *Store) VerifiedSignalCrossKindAlias(accountID, canonicalValue string) (string, error) {
+	key := strings.ToLower(strings.TrimSpace(canonicalValue))
+	if key == "" || strings.TrimSpace(accountID) == "" {
+		return "", nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	edges, err := loadSignalCrossKindAliasEdgesTx(context.Background(), tx, accountID)
+	if err != nil {
+		return "", err
+	}
+	peers := edges[key]
+	if len(peers) != 1 {
+		return "", nil
+	}
+	for peer := range peers {
+		if len(edges[peer]) == 1 {
+			return peer, nil
+		}
+	}
+	return "", nil
 }
 
 // GetMessageByRemote returns the normalized message selected by the same

@@ -84,6 +84,9 @@ type MessageMutationEvent struct {
 	TargetTimestampMS    int64
 	Kind                 string // edit or delete
 	Body                 string
+	ReplyToRemoteID      string
+	ReplyToAuthor        string
+	ReplyToTimestampMS   int64
 	OccurredAt           time.Time
 }
 

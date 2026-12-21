@@ -1314,7 +1314,24 @@ func (w *Worker) applyEvents(
 				}
 				updated = false
 			} else {
-				updated, err = w.messages.ApplySignalEditMutation(
+				var editReplyRemoteID string
+				if strings.TrimSpace(mutation.ReplyToRemoteID) != "" {
+					var rErr error
+					editReplyRemoteID, rErr = w.resolveSignalReplyTargetRemoteID(
+						ctx,
+						accountID,
+						conversationID,
+						remoteConversationID,
+						targetRemoteID,
+						mutation.ReplyToRemoteID,
+						mutation.ReplyToAuthor,
+						mutation.ReplyToTimestampMS,
+					)
+					if rErr != nil {
+						return false, rErr
+					}
+				}
+				updated, err = w.messages.ApplySignalEditMutationWithReply(
 					ctx,
 					accountID,
 					conversationID,
@@ -1325,6 +1342,7 @@ func (w *Worker) applyEvents(
 					enforceSenderID,
 					explicitACI,
 					mutation.Body,
+					editReplyRemoteID,
 					inboxID,
 					editAtMS,
 				)
@@ -1363,7 +1381,7 @@ func (w *Worker) applyEvents(
 	// edit timestamps and update the owned outgoing row monotonically so
 	// subsequent quotes to the outgoing edit timestamp resolve in v2.
 	if !history && platform == bridge.PlatformSignal && len(events) == 0 && len(record.Payload) > 0 {
-		if seConv, seAccount, seTargetTS, seEditAtMS, seBody, ok := signalSentEditInfoFromPayload(record.Payload); ok {
+		if seConv, seAccount, seTargetTS, seEditAtMS, seBody, seReplyRemote, seReplyAuthor, seReplyTS, ok := signalSentEditInfoFromPayload(record.Payload); ok {
 			conversation, remoteConversationID, cErr := w.existingConversation(accountID, platform, seConv)
 			if cErr != nil && !errors.Is(cErr, sqlite.ErrNotFound) {
 				return false, cErr
@@ -1410,7 +1428,24 @@ func (w *Worker) applyEvents(
 					if target.SenderIdentityID != nil {
 						expectedOutSender = strings.TrimSpace(*target.SenderIdentityID)
 					}
-					updated, uErr := w.messages.ApplySignalEditMutation(
+					var editReplyRemoteID string
+					if strings.TrimSpace(seReplyRemote) != "" {
+						var rErr error
+						editReplyRemoteID, rErr = w.resolveSignalReplyTargetRemoteID(
+							ctx,
+							accountID,
+							conversation.ConversationID,
+							remoteConversationID,
+							target.RemoteMessageID,
+							seReplyRemote,
+							seReplyAuthor,
+							seReplyTS,
+						)
+						if rErr != nil {
+							return false, rErr
+						}
+					}
+					updated, uErr := w.messages.ApplySignalEditMutationWithReply(
 						ctx,
 						accountID,
 						conversation.ConversationID,
@@ -1421,6 +1456,7 @@ func (w *Worker) applyEvents(
 						true,
 						seAccount,
 						seBody,
+						editReplyRemoteID,
 						inboxID,
 						seEditAtMS,
 					)
@@ -2370,10 +2406,18 @@ func signalQuoteExplicitACIFromPayload(payload []byte) string {
 		return ""
 	}
 	var quote *signallive.QuotedMessage
-	if env.DataMessage != nil && env.DataMessage.Quote != nil {
+	if env.EditMessage != nil && env.EditMessage.DataMessage != nil && env.EditMessage.DataMessage.Quote != nil {
+		quote = env.EditMessage.DataMessage.Quote
+	} else if env.DataMessage != nil && env.DataMessage.Quote != nil {
 		quote = env.DataMessage.Quote
-	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil && env.SyncMessage.SentMessage.Quote != nil {
-		quote = env.SyncMessage.SentMessage.Quote
+	} else if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
+		if env.SyncMessage.SentMessage.EditMessage != nil &&
+			env.SyncMessage.SentMessage.EditMessage.DataMessage != nil &&
+			env.SyncMessage.SentMessage.EditMessage.DataMessage.Quote != nil {
+			quote = env.SyncMessage.SentMessage.EditMessage.DataMessage.Quote
+		} else if env.SyncMessage.SentMessage.Quote != nil {
+			quote = env.SyncMessage.SentMessage.Quote
+		}
 	}
 	if quote == nil {
 		return ""
@@ -2390,20 +2434,20 @@ func signalQuoteExplicitACIFromPayload(payload []byte) string {
 	return aci
 }
 
-func signalSentEditInfoFromPayload(payload []byte) (remoteConvID string, account string, targetSentTS int64, editAtMS int64, body string, ok bool) {
+func signalSentEditInfoFromPayload(payload []byte) (remoteConvID string, account string, targetSentTS int64, editAtMS int64, body string, replyToRemoteID string, replyToAuthor string, replyToTS int64, ok bool) {
 	var frame signalJSONRPCFrame
 	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Line) == 0 {
-		return "", "", 0, 0, "", false
+		return "", "", 0, 0, "", "", "", 0, false
 	}
 	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(frame.Account, frame.Line)
 	if err != nil || env.SyncMessage == nil || env.SyncMessage.SentMessage == nil ||
 		env.SyncMessage.SentMessage.EditMessage == nil || env.SyncMessage.SentMessage.EditMessage.DataMessage == nil {
-		return "", "", 0, 0, "", false
+		return "", "", 0, 0, "", "", "", 0, false
 	}
 	sent := env.SyncMessage.SentMessage
 	edit := sent.EditMessage
 	if edit.TargetSentTimestamp <= 0 {
-		return "", "", 0, 0, "", false
+		return "", "", 0, 0, "", "", "", 0, false
 	}
 	groupID := ""
 	if edit.DataMessage.GroupInfo != nil {
@@ -2414,7 +2458,7 @@ func signalSentEditInfoFromPayload(payload []byte) (remoteConvID string, account
 	}
 	dest := resolvedSignalAddress(frame.ResolvedDestination, signallive.SentTarget(sent))
 	if dest == "" && groupID == "" {
-		return "", "", 0, 0, "", false
+		return "", "", 0, 0, "", "", "", 0, false
 	}
 	remoteConvID = signallive.SignalConversationID(dest, groupID)
 	if groupID == "" && strings.TrimSpace(frame.ResolvedConversationID) != "" {
@@ -2427,7 +2471,264 @@ func signalSentEditInfoFromPayload(payload []byte) (remoteConvID string, account
 	if editAtMS <= 0 {
 		editAtMS = env.Timestamp
 	}
-	return remoteConvID, strings.TrimSpace(resolvedAccount), edit.TargetSentTimestamp, editAtMS, edit.DataMessage.DisplayBody(), true
+	acct := strings.TrimSpace(resolvedAccount)
+	replyRemote, replyAuthor, replyTS := decodeSignalQuoteReply(acct, remoteConvID, edit.DataMessage.Quote, frame.ResolvedQuoteAuthor)
+	return remoteConvID, acct, edit.TargetSentTimestamp, editAtMS, edit.DataMessage.DisplayBody(), replyRemote, replyAuthor, replyTS, true
+}
+
+func (w *Worker) resolveSignalReplyTargetRemoteID(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	selfRemoteMessageID string,
+	reply string,
+	rawReplyAuthor string,
+	replyTimestampMS int64,
+) (string, error) {
+	reply = strings.TrimSpace(reply)
+	replyAuthor := strings.TrimSpace(rawReplyAuthor)
+	if reply == "" || replyTimestampMS <= 0 || replyAuthor == "" {
+		return reply, nil
+	}
+	resolvedReply := reply
+	tsStr := strconv.FormatInt(replyTimestampMS, 10)
+	w.signalActiveMu.Lock()
+	explicitQuoteACI := w.currentSignalQuoteACI
+	w.signalActiveMu.Unlock()
+	if explicitQuoteACI == "" && !strings.HasPrefix(replyAuthor, "+") {
+		explicitQuoteACI = replyAuthor
+	}
+	outgoingCompatibleWithQuoteACI := func(target sqlite.Message) (bool, error) {
+		if explicitQuoteACI == "" {
+			return true, nil
+		}
+		if target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "" {
+			return w.signalRowOwnedBySender(target.SenderIdentityID, explicitQuoteACI)
+		}
+		_, aciIsSelf, aliasErr := w.signalSenderAliases(accountID, explicitQuoteACI)
+		if aliasErr != nil {
+			return false, aliasErr
+		}
+		return aciIsSelf && !w.isDisplacedByPinnedSignalAccount(accountID, explicitQuoteACI), nil
+	}
+	if reply == tsStr {
+		if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
+			ctx,
+			accountID,
+			conversationID,
+			remoteConversationID,
+			replyTimestampMS,
+			tsStr,
+			replyAuthor,
+			false,
+		); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
+			return "", nil
+		} else if outErr != nil {
+			return "", outErr
+		} else if found {
+			compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
+			if cErr != nil {
+				return "", cErr
+			}
+			if compat && outTarget.RemoteMessageID != selfRemoteMessageID {
+				return outTarget.RemoteMessageID, nil
+			}
+			return "", nil
+		} else if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
+			ctx,
+			accountID,
+			conversationID,
+			remoteConversationID,
+			replyTimestampMS,
+			replyAuthor,
+			false,
+		); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
+			return "", nil
+		} else if eErr != nil {
+			return "", eErr
+		} else if eFound && editedOut.RemoteMessageID != selfRemoteMessageID {
+			compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
+			if cErr != nil {
+				return "", cErr
+			}
+			if compat {
+				return editedOut.RemoteMessageID, nil
+			}
+			return "", nil
+		}
+		return "", nil
+	}
+
+	if explicitQuoteACI != "" {
+		ambiguous := false
+		matchedParent := false
+		if w.messages != nil {
+			if incomingTarget, found, incErr := w.resolveSignalIncomingParentByACI(
+				ctx,
+				accountID,
+				conversationID,
+				remoteConversationID,
+				explicitQuoteACI,
+				replyTimestampMS,
+			); errors.Is(incErr, sqlite.ErrAmbiguousSignalTarget) {
+				ambiguous = true
+			} else if incErr != nil {
+				return "", incErr
+			} else if found && incomingTarget.RemoteMessageID != selfRemoteMessageID {
+				resolvedReply = incomingTarget.RemoteMessageID
+				matchedParent = true
+			}
+		}
+		if !ambiguous && !matchedParent {
+			if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
+				ctx,
+				accountID,
+				conversationID,
+				remoteConversationID,
+				replyAuthor,
+				explicitQuoteACI,
+				replyTimestampMS,
+			); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
+				ambiguous = true
+			} else if eErr != nil {
+				return "", eErr
+			} else if eFound && editedIn.RemoteMessageID != selfRemoteMessageID {
+				resolvedReply = editedIn.RemoteMessageID
+				matchedParent = true
+			}
+		}
+		if !ambiguous && !matchedParent {
+			if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
+				ctx,
+				accountID,
+				conversationID,
+				remoteConversationID,
+				replyTimestampMS,
+				tsStr,
+				replyAuthor,
+				true,
+			); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
+				ambiguous = true
+			} else if outErr != nil {
+				return "", outErr
+			} else if found && outTarget.RemoteMessageID != selfRemoteMessageID {
+				compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
+				if cErr != nil {
+					return "", cErr
+				}
+				if compat {
+					resolvedReply = outTarget.RemoteMessageID
+					matchedParent = true
+				}
+			}
+		}
+		if !ambiguous && !matchedParent {
+			if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
+				ctx,
+				accountID,
+				conversationID,
+				remoteConversationID,
+				replyTimestampMS,
+				replyAuthor,
+				true,
+			); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
+				ambiguous = true
+			} else if eErr != nil {
+				return "", eErr
+			} else if eFound && editedOut.RemoteMessageID != selfRemoteMessageID {
+				compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
+				if cErr != nil {
+					return "", cErr
+				}
+				if compat {
+					resolvedReply = editedOut.RemoteMessageID
+					matchedParent = true
+				}
+			}
+		}
+		if ambiguous {
+			return "", nil
+		}
+		if !matchedParent {
+			if w.messages != nil && resolvedReply != "" {
+				if _, existErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, resolvedReply); existErr == nil {
+					// A row already occupies resolvedReply yet failed explicit
+					// ACI provenance validation; clear rather than linking to it.
+					return "", nil
+				} else if !errors.Is(existErr, sqlite.ErrNotFound) {
+					return "", existErr
+				}
+			}
+			// Parent is genuinely absent: persist structured explicit-ACI quote
+			// provenance so late parents are revalidated against durable ACI
+			// ownership and uniqueness regardless of remote-ID representation.
+			return sqlite.FormatSignalPendingACIReply(explicitQuoteACI, replyTimestampMS), nil
+		}
+		return resolvedReply, nil
+	}
+
+	if w.messages != nil {
+		if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
+			ambiguous := false
+			if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
+				ctx,
+				accountID,
+				conversationID,
+				remoteConversationID,
+				replyAuthor,
+				"",
+				replyTimestampMS,
+			); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
+				ambiguous = true
+			} else if eErr != nil {
+				return "", eErr
+			} else if eFound && editedIn.RemoteMessageID != selfRemoteMessageID {
+				resolvedReply = editedIn.RemoteMessageID
+			}
+			if !ambiguous && resolvedReply == reply {
+				if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
+					ctx,
+					accountID,
+					conversationID,
+					remoteConversationID,
+					replyTimestampMS,
+					tsStr,
+					replyAuthor,
+					true,
+				); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
+					ambiguous = true
+				} else if outErr != nil {
+					return "", outErr
+				} else if found && outTarget.RemoteMessageID != selfRemoteMessageID {
+					resolvedReply = outTarget.RemoteMessageID
+				}
+			}
+			if !ambiguous && resolvedReply == reply {
+				if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
+					ctx,
+					accountID,
+					conversationID,
+					remoteConversationID,
+					replyTimestampMS,
+					replyAuthor,
+					true,
+				); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
+					ambiguous = true
+				} else if eErr != nil {
+					return "", eErr
+				} else if eFound && editedOut.RemoteMessageID != selfRemoteMessageID {
+					resolvedReply = editedOut.RemoteMessageID
+				}
+			}
+			if ambiguous && resolvedReply == reply {
+				resolvedReply = ""
+			}
+		} else if getErr != nil {
+			return "", getErr
+		}
+	}
+	return resolvedReply, nil
 }
 
 func (w *Worker) resolveSignalIncomingParentByACI(
@@ -3244,245 +3545,19 @@ func (w *Worker) messageProjection(
 	if reply := strings.TrimSpace(event.ReplyToRemoteID); reply != "" {
 		resolvedReply := reply
 		if platform == bridge.PlatformSignal && event.ReplyToTimestampMS > 0 && strings.TrimSpace(event.ReplyToAuthor) != "" {
-			replyAuthor := strings.TrimSpace(event.ReplyToAuthor)
-			tsStr := strconv.FormatInt(event.ReplyToTimestampMS, 10)
-			w.signalActiveMu.Lock()
-			explicitQuoteACI := w.currentSignalQuoteACI
-			w.signalActiveMu.Unlock()
-			if explicitQuoteACI == "" && !strings.HasPrefix(replyAuthor, "+") {
-				explicitQuoteACI = replyAuthor
-			}
-			outgoingCompatibleWithQuoteACI := func(target sqlite.Message) (bool, error) {
-				if explicitQuoteACI == "" {
-					return true, nil
-				}
-				if target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "" {
-					return w.signalRowOwnedBySender(target.SenderIdentityID, explicitQuoteACI)
-				}
-				_, aciIsSelf, aliasErr := w.signalSenderAliases(accountID, explicitQuoteACI)
-				if aliasErr != nil {
-					return false, aliasErr
-				}
-				return aciIsSelf && !w.isDisplacedByPinnedSignalAccount(accountID, explicitQuoteACI), nil
-			}
-			if reply == tsStr {
-				if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
-					ctx,
-					accountID,
-					conversation.ConversationID,
-					remoteConversationID,
-					event.ReplyToTimestampMS,
-					tsStr,
-					replyAuthor,
-					false,
-				); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
-					resolvedReply = ""
-				} else if outErr != nil {
-					return sqlite.MessageProjection{}, nil, outErr
-				} else if found {
-					compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
-					if cErr != nil {
-						return sqlite.MessageProjection{}, nil, cErr
-					}
-					if compat && outTarget.RemoteMessageID != remoteMessageID {
-						resolvedReply = outTarget.RemoteMessageID
-					} else {
-						resolvedReply = ""
-					}
-				} else if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
-					ctx,
-					accountID,
-					conversation.ConversationID,
-					remoteConversationID,
-					event.ReplyToTimestampMS,
-					replyAuthor,
-					false,
-				); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
-					resolvedReply = ""
-				} else if eErr != nil {
-					return sqlite.MessageProjection{}, nil, eErr
-				} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
-					compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
-					if cErr != nil {
-						return sqlite.MessageProjection{}, nil, cErr
-					}
-					if compat {
-						resolvedReply = editedOut.RemoteMessageID
-					} else {
-						resolvedReply = ""
-					}
-				} else {
-					// Never persist an unresolved bare numeric timestamp: a
-					// later account switch could claim tsStr via
-					// signalOutgoingRemoteID and cross-link this quote to a
-					// different account's message.
-					resolvedReply = ""
-				}
-			} else {
-				if explicitQuoteACI != "" {
-					// Explicit ACI is present: require proven ACI match (and
-					// uniqueness) rather than accepting an unproven NULL-ACI
-					// phone-hash hit or leaving an unresolved phone hash that
-					// another phone owner could claim later.
-					ambiguous := false
-					matchedParent := false
-					if w.messages != nil {
-						if incomingTarget, found, incErr := w.resolveSignalIncomingParentByACI(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							explicitQuoteACI,
-							event.ReplyToTimestampMS,
-						); errors.Is(incErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if incErr != nil {
-							return sqlite.MessageProjection{}, nil, incErr
-						} else if found && incomingTarget.RemoteMessageID != remoteMessageID {
-							resolvedReply = incomingTarget.RemoteMessageID
-							matchedParent = true
-						}
-					}
-					if !ambiguous && !matchedParent {
-						if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							replyAuthor,
-							explicitQuoteACI,
-							event.ReplyToTimestampMS,
-						); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if eErr != nil {
-							return sqlite.MessageProjection{}, nil, eErr
-						} else if eFound && editedIn.RemoteMessageID != remoteMessageID {
-							resolvedReply = editedIn.RemoteMessageID
-							matchedParent = true
-						}
-					}
-					if !ambiguous && !matchedParent {
-						if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							event.ReplyToTimestampMS,
-							tsStr,
-							replyAuthor,
-							true,
-						); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if outErr != nil {
-							return sqlite.MessageProjection{}, nil, outErr
-						} else if found && outTarget.RemoteMessageID != remoteMessageID {
-							compat, cErr := outgoingCompatibleWithQuoteACI(outTarget)
-							if cErr != nil {
-								return sqlite.MessageProjection{}, nil, cErr
-							}
-							if compat {
-								resolvedReply = outTarget.RemoteMessageID
-								matchedParent = true
-							}
-						}
-					}
-					if !ambiguous && !matchedParent {
-						if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							event.ReplyToTimestampMS,
-							replyAuthor,
-							true,
-						); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if eErr != nil {
-							return sqlite.MessageProjection{}, nil, eErr
-						} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
-							compat, cErr := outgoingCompatibleWithQuoteACI(editedOut)
-							if cErr != nil {
-								return sqlite.MessageProjection{}, nil, cErr
-							}
-							if compat {
-								resolvedReply = editedOut.RemoteMessageID
-								matchedParent = true
-							}
-						}
-					}
-					if ambiguous || (!matchedParent && strings.HasPrefix(replyAuthor, "+")) {
-						resolvedReply = ""
-					} else if !matchedParent && resolvedReply != "" && w.messages != nil {
-						// Preserve an unresolved ACI hash only when the parent
-						// is genuinely absent (out-of-order delivery). If a row
-						// already exists at resolvedReply yet failed provenance
-						// checks above (e.g. contradictory durable ACI), clear
-						// resolvedReply so reads never resolve to the rejected
-						// row.
-						if _, existErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); existErr == nil {
-							resolvedReply = ""
-						} else if !errors.Is(existErr, sqlite.ErrNotFound) {
-							return sqlite.MessageProjection{}, nil, existErr
-						}
-					}
-				} else if _, getErr := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, resolvedReply); errors.Is(getErr, sqlite.ErrNotFound) {
-					ambiguous := false
-					if editedIn, eFound, eErr := w.resolveSignalIncomingParentByEditTS(
-						ctx,
-						accountID,
-						conversation.ConversationID,
-						remoteConversationID,
-						replyAuthor,
-						"",
-						event.ReplyToTimestampMS,
-					); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
-						ambiguous = true
-					} else if eErr != nil {
-						return sqlite.MessageProjection{}, nil, eErr
-					} else if eFound && editedIn.RemoteMessageID != remoteMessageID {
-						resolvedReply = editedIn.RemoteMessageID
-					}
-					if !ambiguous && resolvedReply == reply {
-						if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							event.ReplyToTimestampMS,
-							tsStr,
-							replyAuthor,
-							true,
-						); errors.Is(outErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if outErr != nil {
-							return sqlite.MessageProjection{}, nil, outErr
-						} else if found && outTarget.RemoteMessageID != remoteMessageID {
-							resolvedReply = outTarget.RemoteMessageID
-						}
-					}
-					if !ambiguous && resolvedReply == reply {
-						if editedOut, eFound, eErr := w.resolveSignalEditedOutgoingTarget(
-							ctx,
-							accountID,
-							conversation.ConversationID,
-							remoteConversationID,
-							event.ReplyToTimestampMS,
-							replyAuthor,
-							true,
-						); errors.Is(eErr, sqlite.ErrAmbiguousSignalTarget) {
-							ambiguous = true
-						} else if eErr != nil {
-							return sqlite.MessageProjection{}, nil, eErr
-						} else if eFound && editedOut.RemoteMessageID != remoteMessageID {
-							resolvedReply = editedOut.RemoteMessageID
-						}
-					}
-					if ambiguous && resolvedReply == reply {
-						resolvedReply = ""
-					}
-				} else if getErr != nil {
-					return sqlite.MessageProjection{}, nil, getErr
-				}
+			var rErr error
+			resolvedReply, rErr = w.resolveSignalReplyTargetRemoteID(
+				ctx,
+				accountID,
+				conversation.ConversationID,
+				remoteConversationID,
+				remoteMessageID,
+				reply,
+				event.ReplyToAuthor,
+				event.ReplyToTimestampMS,
+			)
+			if rErr != nil {
+				return sqlite.MessageProjection{}, nil, rErr
 			}
 		}
 		if resolvedReply != "" {
