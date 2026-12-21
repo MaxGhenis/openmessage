@@ -5099,6 +5099,7 @@ test('enforces queue ownership on stale HTTP responses, retires pre-click failur
     await page.goto('/');
     await setLocalReadReceipts(page, true);
     await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
     const snap = (await (await request.get('/api/settings')).json()).read_receipts;
     const baseRev = Number(snap.revision || 1);
     const offRev = baseRev + 1;
@@ -5138,6 +5139,7 @@ test('enforces queue ownership on stale HTTP responses, retires pre-click failur
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
+            ...baseStatus,
             connected: true,
             read_receipts: { global_default: false, revision: offRev, instance_id: snap.instance_id, temporary_pause: false },
           }),
@@ -5158,16 +5160,18 @@ test('enforces queue ownership on stale HTTP responses, retires pre-click failur
     releaseAbort();
     await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
 
-    await page.evaluate(({ inst, revOff, revOn }) => {
+    await page.evaluate(({ base, inst, revOff, revOn }) => {
       window.__openMessageTestHooks.applyAppStatus({
+        ...base,
         connected: true,
         read_receipts: { global_default: false, revision: revOff, instance_id: inst, temporary_pause: false },
       });
       window.__openMessageTestHooks.applyAppStatus({
+        ...base,
         connected: true,
         read_receipts: { global_default: true, revision: revOn, instance_id: inst, temporary_pause: false },
       });
-    }, { inst: snap.instance_id, revOff: offRev, revOn: onRev });
+    }, { base: baseStatus, inst: snap.instance_id, revOff: offRev, revOn: onRev });
 
     const r27_5Now = Date.now() + 97500;
     const r27_5Msg = await postSyntheticMessage(request, {
@@ -6208,6 +6212,744 @@ test('reconciles explicit Enable, confirmed temp Pause, multi-restart supersessi
     } else {
       expect(enableRevsSeen).toEqual([baseRev]);
     }
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+});
+
+test('prevents unintended receipt submission across 409 restart, cross-instance pre-click, second temp pause, and rejected Enable (Round 29 P1)', async ({ context, request }) => {
+  test.setTimeout(90000);
+
+  // (R29-1) Restart A -> B1 On before Pause 409 (identifying A3 On) arrives preserves conflict failure and stays paused.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA3 = Number(snap.revision || 1) + 2;
+
+    let release409;
+    const gate409 = new Promise((r) => { release409 = r; });
+    let pauseStarted;
+    const pauseStartedPromise = new Promise((r) => { pauseStarted = r; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        pauseStarted();
+        await gate409;
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'conflict',
+            read_receipts: { global_default: true, revision: revA3, instance_id: snap.instance_id, temporary_pause: false },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await pauseStartedPromise;
+
+    await page.evaluate(({ base, instA, rA3 }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: rA3, instance_id: instA, temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-1-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA3: revA3 });
+
+    release409();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-1-inst-b',
+      revision: 1,
+      pausedInTab: true,
+      failedPauseInTab: true,
+    });
+    await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+
+    const now = Date.now() + 99100;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-1 restart-409 ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`R29-1 restart-409 ${now}`);
+    await page.waitForTimeout(140);
+    expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-2) Delayed A3 On SSE followed by B1 On and B3 On does not defeat replacement-instance pre-click B1/B3 protection.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA3 = Number(snap.revision || 1) + 2;
+
+    let releaseAbort;
+    const abortGate = new Promise((r) => { releaseAbort = r; });
+    let pauseStarted;
+    const pauseStartedPromise = new Promise((r) => { pauseStarted = r; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        pauseStarted();
+        await abortGate;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    let phase = 'idle';
+    let preIdx = 0;
+    const releasePre = [];
+    const preDone = [false, false];
+    let twoStarted;
+    const twoStartedPromise = new Promise((r) => { twoStarted = r; });
+    await page.route('**/api/status', async (route) => {
+      if (phase === 'pre-click') {
+        const idx = preIdx++;
+        if (idx < 2) {
+          const gate = new Promise((r) => { releasePre[idx] = r; });
+          if (idx === 1) twoStarted();
+          await gate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ...baseStatus,
+              connected: true,
+              read_receipts: { global_default: true, revision: idx === 0 ? 1 : 3, instance_id: 'r29-2-inst-b', temporary_pause: false },
+            }),
+          });
+          preDone[idx] = true;
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    phase = 'pre-click';
+    await page.evaluate(() => window.__openMessageTestHooks.reconnectEventStream());
+    await page.evaluate(() => window.__openMessageTestHooks.reconnectEventStream());
+    await twoStartedPromise;
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await pauseStartedPromise;
+    phase = 'post-click';
+    releaseAbort();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    await page.evaluate(({ base, instA, rA3 }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: rA3, instance_id: instA, temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-2-inst-b', temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 3, instance_id: 'r29-2-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA3: revA3 });
+
+    const now = Date.now() + 99200;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-2 cross-inst-preclick ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`R29-2 cross-inst-preclick ${now}`);
+
+    releasePre[0]();
+    await expect.poll(() => preDone[0]).toBe(true);
+    releasePre[1]();
+    await expect.poll(() => preDone[1]).toBe(true);
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-2-inst-b',
+      revision: 3,
+      pausedInTab: true,
+      failedPauseInTab: true,
+    });
+    await page.waitForTimeout(140);
+    expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+    await page.unroute('**/api/status');
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-3) Second independent temporary opt-out replaces preserved origin mutation ID so C1 -> C2 On stays paused.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const baseRev = Number(snap.revision || 1);
+
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        const mutId = route.request().postDataJSON()?.read_receipts?.mutation_id || '';
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'persist failed',
+            read_receipts: { global_default: false, revision: baseRev + 1, instance_id: snap.instance_id, temporary_pause: true, last_mutation_id: mutId },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    await page.evaluate(({ base }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-3-inst-b', temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: false, revision: 2, instance_id: 'r29-3-inst-b', temporary_pause: true },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-3-inst-c', temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 2, instance_id: 'r29-3-inst-c', temporary_pause: false },
+      });
+    }, { base: baseStatus });
+
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-3-inst-c',
+      revision: 2,
+      pausedInTab: true,
+      failedPauseInTab: true,
+    });
+    const now = Date.now() + 99300;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-3 second-temp-optout ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`R29-3 second-temp-optout ${now}`);
+    await page.waitForTimeout(140);
+    expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-4) Rejected Enable (409 + fallback GET showing superseding A3 temporary Pause) retires outstanding Enable before B1 On restart.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA2 = Number(snap.revision || 1) + 1;
+    const revA3 = revA2 + 1;
+
+    await page.evaluate(({ base, instA, rA2 }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: false, revision: rA2, instance_id: instA, temporary_pause: true },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA2: revA2 });
+
+    const supersedingSnap = {
+      global_default: false,
+      revision: revA3,
+      instance_id: snap.instance_id,
+      temporary_pause: true,
+      last_mutation_id: 'other-tab-pause',
+    };
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'conflict', read_receipts: supersedingSnap }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ read_receipts: supersedingSnap }),
+      });
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    await page.evaluate(({ base }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-4-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus });
+
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-4-inst-b',
+      revision: 1,
+      pausedInTab: true,
+      failedPauseInTab: true,
+    });
+    const now = Date.now() + 99400;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-4 rejected-enable ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`R29-4 rejected-enable ${now}`);
+    await page.waitForTimeout(140);
+    expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+});
+
+test('reconciles late old-instance pre-click after B2 Enable, duplicate temp-pause status, late explicit Enable SSE, and predecessor SSE retry (Round 29 P2)', async ({ context, request }) => {
+  test.setTimeout(90000);
+
+  // (R29-5) Delayed A3 pre-click status arriving after genuine B2 On Enable does not re-pause the tab.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA3 = Number(snap.revision || 1) + 2;
+
+    let releaseAbort;
+    const abortGate = new Promise((r) => { releaseAbort = r; });
+    let pauseStarted;
+    const pauseStartedPromise = new Promise((r) => { pauseStarted = r; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        pauseStarted();
+        await abortGate;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    let phase = 'idle';
+    let releasePre;
+    const preGate = new Promise((r) => { releasePre = r; });
+    let preStarted;
+    const preStartedPromise = new Promise((r) => { preStarted = r; });
+    let preDone = false;
+    await page.route('**/api/status', async (route) => {
+      if (phase === 'pre-click') {
+        phase = 'idle';
+        preStarted();
+        await preGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ...baseStatus,
+            connected: true,
+            read_receipts: { global_default: true, revision: revA3, instance_id: snap.instance_id, temporary_pause: false },
+          }),
+        });
+        preDone = true;
+        return;
+      }
+      await route.continue();
+    });
+
+    phase = 'pre-click';
+    await page.evaluate(() => window.__openMessageTestHooks.reconnectEventStream());
+    await preStartedPromise;
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await pauseStartedPromise;
+    releaseAbort();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    await page.evaluate(({ base, instA, rA3 }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: rA3, instance_id: instA, temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-5-inst-b', temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 2, instance_id: 'r29-5-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA3: revA3 });
+
+    releasePre();
+    await expect.poll(() => preDone).toBe(true);
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-5-inst-b',
+      revision: 2,
+      globalDefault: true,
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    const now = Date.now() + 99500;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-5 late-old-preclick ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect.poll(() => askedMessageIDs(captured)).toContain(msg.v2_message_id);
+    await page.unroute('**/api/status');
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-6) Duplicate A2 temporary Pause status after HTTP settlement preserves mutation identity across B1 On -> B3 On.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA2 = Number(snap.revision || 1) + 1;
+
+    let mutId = '';
+    let release500;
+    const gate500 = new Promise((r) => { release500 = r; });
+    let pauseStarted;
+    const pauseStartedPromise = new Promise((r) => { pauseStarted = r; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        mutId = route.request().postDataJSON()?.read_receipts?.mutation_id || '';
+        pauseStarted();
+        await gate500;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'persist failed',
+            read_receipts: { global_default: false, revision: revA2, instance_id: snap.instance_id, temporary_pause: true, last_mutation_id: mutId },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    let dupStatus = false;
+    let statusFulfilled = false;
+    await page.route('**/api/status', async (route) => {
+      if (dupStatus) {
+        dupStatus = false;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ...baseStatus,
+            connected: true,
+            read_receipts: { global_default: false, revision: revA2, instance_id: snap.instance_id, temporary_pause: true, last_mutation_id: mutId },
+          }),
+        });
+        statusFulfilled = true;
+        return;
+      }
+      await route.continue();
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await pauseStartedPromise;
+    await page.evaluate(({ base, instA, rA2, mId }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: false, revision: rA2, instance_id: instA, temporary_pause: true, last_mutation_id: mId },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA2: revA2, mId: mutId });
+
+    release500();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    dupStatus = true;
+    await page.evaluate(() => window.__openMessageTestHooks.reconnectEventStream());
+    await expect.poll(() => statusFulfilled).toBe(true);
+
+    await page.evaluate(({ base }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-6-inst-b', temporary_pause: false },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 3, instance_id: 'r29-6-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus });
+
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-6-inst-b',
+      revision: 3,
+      globalDefault: true,
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    const now = Date.now() + 99600;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-6 dup-temp-status ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect.poll(() => askedMessageIDs(captured)).toContain(msg.v2_message_id);
+    await page.unroute('**/api/status');
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-7) Explicit Enable SSE confirmation arriving after Enable abort + fallback GET B1 clears preserved temporary Pause.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    const captured = await captureReadReceiptRequests(page);
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    await openConversation(page, 'Lisa Rodriguez');
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const revA2 = Number(snap.revision || 1) + 1;
+
+    await page.evaluate(({ base, instA, rA2 }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: false, revision: rA2, instance_id: instA, temporary_pause: true },
+      });
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 1, instance_id: 'r29-7-inst-b', temporary_pause: false },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA2: revA2 });
+
+    let enableMutId = '';
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        enableMutId = route.request().postDataJSON()?.read_receipts?.mutation_id || '';
+        await route.abort('failed');
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          read_receipts: { global_default: true, revision: 1, instance_id: 'r29-7-inst-b', temporary_pause: false },
+        }),
+      });
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq);
+
+    await page.evaluate(({ base, mId }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: true, revision: 2, instance_id: 'r29-7-inst-b', temporary_pause: false, last_mutation_id: mId },
+      });
+    }, { base: baseStatus, mId: enableMutId });
+
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      instanceId: 'r29-7-inst-b',
+      revision: 2,
+      globalDefault: true,
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    const now = Date.now() + 99700;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `R29-7 late-enable-sse ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect.poll(() => askedMessageIDs(captured)).toContain(msg.v2_message_id);
+    await page.unroute('**/api/settings');
+    await page.close();
+  }
+
+  // (R29-8) Predecessor A2 Pause SSE arriving while Enable fallback GET is in flight does not invalidate bounded 409 retry.
+  {
+    const page = await context.newPage();
+    await page.bringToFront();
+    await page.goto('/');
+    await setLocalReadReceipts(page, true);
+    const baseStatus = await (await request.get('/api/status')).json();
+    const snap = (await (await request.get('/api/settings')).json()).read_receipts;
+    const baseRev = Number(snap.revision || 1);
+
+    let pauseMutId = '';
+    let postCount = 0;
+    let getCount = 0;
+    let releasePause;
+    const pauseGate = new Promise((r) => { releasePause = r; });
+    let pauseStarted;
+    const pauseStartedPromise = new Promise((r) => { pauseStarted = r; });
+    let releaseFallbackGet;
+    const fallbackGetGate = new Promise((r) => { releaseFallbackGet = r; });
+    let fallbackGetStarted;
+    const fallbackGetStartedPromise = new Promise((r) => { fallbackGetStarted = r; });
+    const enableRevsSeen = [];
+
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        postCount += 1;
+        const body = route.request().postDataJSON();
+        if (postCount === 1) {
+          pauseMutId = body?.read_receipts?.mutation_id || '';
+          pauseStarted();
+          await pauseGate;
+          await route.abort('failed');
+          return;
+        }
+        enableRevsSeen.push(body?.read_receipts?.expected_revision);
+        if (body?.read_receipts?.expected_revision === baseRev) {
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'conflict' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            read_receipts: {
+              global_default: true,
+              revision: baseRev + 2,
+              instance_id: snap.instance_id,
+              temporary_pause: false,
+              last_mutation_id: body?.read_receipts?.mutation_id || '',
+            },
+          }),
+        });
+        return;
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            read_receipts: { global_default: true, revision: baseRev, instance_id: snap.instance_id, temporary_pause: false },
+          }),
+        });
+        return;
+      }
+      fallbackGetStarted();
+      await fallbackGetGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          read_receipts: { global_default: false, revision: baseRev + 1, instance_id: snap.instance_id, temporary_pause: false, last_mutation_id: pauseMutId },
+        }),
+      });
+    });
+
+    const beforeSeq = await page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq);
+    await page.locator('#read-receipts-btn').click();
+    await pauseStartedPromise;
+    await page.locator('#read-receipts-btn').click();
+    releasePause();
+    await fallbackGetStartedPromise;
+
+    await page.evaluate(({ base, instA, rA2, mId }) => {
+      window.__openMessageTestHooks.applyAppStatus({
+        ...base,
+        connected: true,
+        read_receipts: { global_default: false, revision: rA2, instance_id: instA, temporary_pause: false, last_mutation_id: mId },
+      });
+    }, { base: baseStatus, instA: snap.instance_id, rA2: baseRev + 1, mId: pauseMutId });
+
+    releaseFallbackGet();
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState().mutationCompletedSeq)).toBeGreaterThan(beforeSeq + 1);
+    await expect.poll(async () => page.evaluate(() => window.__openMessageTestHooks.readReceiptState())).toMatchObject({
+      revision: baseRev + 2,
+      globalDefault: true,
+      pausedInTab: false,
+      failedPauseInTab: false,
+    });
+    expect(enableRevsSeen).toEqual([baseRev, baseRev + 1]);
     await page.unroute('**/api/settings');
     await page.close();
   }
