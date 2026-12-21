@@ -169,7 +169,7 @@ echo "==> Creating DMG..."
 # (and vice versa) — uploading a stale DMG is the exact mistake this whole
 # bundle-identity scheme exists to prevent.
 rm -f "$BUILD_DIR/$APP_NAME.dmg" "$BUILD_DIR/$APP_NAME-dev.dmg"
-hdiutil create -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1 | tail -1
+hdiutil create -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1
 echo "   DMG: $(du -h "$DMG_PATH" | cut -f1)"
 
 # ── Sign the DMG itself ──
