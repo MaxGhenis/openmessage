@@ -40,6 +40,7 @@ func TestQuoteArgsRules(t *testing.T) {
 			name: "own outbox send quotes the transport timestamp, not the submit time",
 			target: ReplyTarget{
 				RemoteID: "1700000000555",
+				Outgoing: true,
 				SentAt:   time.UnixMilli(1_700_000_000_000),
 				Text:     "sent through the outbox",
 			},
@@ -49,6 +50,7 @@ func TestQuoteArgsRules(t *testing.T) {
 			name: "own message under a migrated local alias quotes its occurred time",
 			target: ReplyTarget{
 				RemoteID: "local:c88a3b1e5f4ec4fe43c3b85b7664cbe45b711735",
+				Outgoing: true,
 				SentAt:   time.UnixMilli(1_700_000_000_321),
 				Text:     "from the phone",
 			},
@@ -97,7 +99,7 @@ func TestQuoteArgsRules(t *testing.T) {
 		{
 			name: "body-less photo quotes a photo placeholder",
 			target: ReplyTarget{
-				RemoteID: "1700000000555", SentAt: time.UnixMilli(1), HasAttachment: true, AttachmentMIME: "image/png",
+				RemoteID: "1700000000555", Outgoing: true, SentAt: time.UnixMilli(1), HasAttachment: true, AttachmentMIME: "image/png",
 			},
 			want: quoteArgs("1700000000555", replyQuoteTestAccount, "[Photo]"),
 		},
@@ -120,7 +122,22 @@ func TestQuoteArgsRules(t *testing.T) {
 		},
 		{
 			name:    "own message whose request ID is not a timestamp and no occurred time",
-			target:  ReplyTarget{RemoteID: "0f1e2d3c4b5a69788796a5b4c3d2e1f0"},
+			target:  ReplyTarget{RemoteID: "0f1e2d3c4b5a69788796a5b4c3d2e1f0", Outgoing: true},
+			wantErr: "signal reply target timestamp is unavailable",
+		},
+		{
+			name:    "incoming message with missing author is never attributed to self",
+			target:  ReplyTarget{RemoteID: "f48818f15483f503bb133d92360ca8e2fbd8287e", SentAt: time.UnixMilli(1_700_000_000_123), Text: "no sender"},
+			wantErr: "signal reply target author is unavailable",
+		},
+		{
+			name:    "missing-edit placeholder remote ID is rejected",
+			target:  ReplyTarget{RemoteID: "signal:missing-edit:abc", AuthorID: "+15551234567", SentAt: time.UnixMilli(1_700_000_000_123), Text: "edited"},
+			wantErr: "signal reply target timestamp is unavailable",
+		},
+		{
+			name:    "bare missing-edit placeholder remote ID is rejected",
+			target:  ReplyTarget{RemoteID: "missing-edit:abc", AuthorID: "+15551234567", SentAt: time.UnixMilli(1_700_000_000_123), Text: "edited"},
 			wantErr: "signal reply target timestamp is unavailable",
 		},
 		{
@@ -144,7 +161,7 @@ func TestQuoteArgsRules(t *testing.T) {
 		})
 	}
 
-	if _, err := QuoteArgs(ReplyTarget{SentAt: time.UnixMilli(1)}, "", resolve); err == nil ||
+	if _, err := QuoteArgs(ReplyTarget{Outgoing: true, SentAt: time.UnixMilli(1)}, "", resolve); err == nil ||
 		err.Error() != "signal reply target author is unavailable" {
 		t.Fatalf("QuoteArgs() without an account = %v, want author unavailable", err)
 	}
@@ -178,6 +195,7 @@ func TestQuoteArgsInvariants(t *testing.T) {
 		target := ReplyTarget{
 			RemoteID:       remoteIDs[random.Intn(len(remoteIDs))],
 			AuthorID:       authors[random.Intn(len(authors))],
+			Outgoing:       random.Intn(2) == 0,
 			Text:           bodies[random.Intn(len(bodies))],
 			HasAttachment:  random.Intn(2) == 0,
 			AttachmentMIME: mimes[random.Intn(len(mimes))],
@@ -197,7 +215,13 @@ func TestQuoteArgsInvariants(t *testing.T) {
 		}
 
 		author := strings.TrimSpace(target.AuthorID)
-		self := author == "" || author == replyQuoteTestAccount
+		self := (author == "" && target.Outgoing) || author == replyQuoteTestAccount
+		if !self && author == "" {
+			if err == nil || err.Error() != "signal reply target author is unavailable" {
+				t.Fatalf("iteration %d: QuoteArgs(%+v) = %q, %v; want unavailable author", iteration, target, got, err)
+			}
+			continue
+		}
 		wantAuthor := replyQuoteTestAccount
 		if !self {
 			wantAuthor = "resolved:" + author
@@ -294,6 +318,7 @@ func TestReplyQuoteArgsUsesTheDescriptionWithoutALegacyRow(t *testing.T) {
 		bridge := &Bridge{account: replyQuoteTestAccount, connected: true, store: legacy, logger: zerolog.Nop()}
 		got, err := bridge.replyQuoteArgs(ReplyTarget{
 			RemoteID: "1700000000555",
+			Outgoing: true,
 			SentAt:   time.UnixMilli(1_700_000_000_000),
 			Text:     "only v2 holds this",
 		}, replyQuoteTestAccount)
@@ -354,8 +379,10 @@ func TestReplyQuoteArgsQuotesALegacyIDFromItsLegacyRow(t *testing.T) {
 		t.Fatalf("replyQuoteArgs(mirrored legacy ID) = %q, %v; want the legacy row's %q", got, err, want)
 	}
 
-	// Without a legacy row the description is all there is.
+	// Without a legacy row the description is all there is (only outgoing
+	// targets can default an empty author to self).
 	mirrored.RemoteID = "signal:1700000000701"
+	mirrored.Outgoing = true
 	mirrored.SentAt = time.UnixMilli(1_700_000_000_701)
 	got, err = bridge.replyQuoteArgs(mirrored, replyQuoteTestAccount)
 	if want := quoteArgs("1700000000701", replyQuoteTestAccount, "Attachment"); err != nil || !slices.Equal(got, want) {
@@ -392,6 +419,7 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 
 	ownSend := ReplyTarget{
 		RemoteID: "1700000000555",
+		Outgoing: true,
 		SentAt:   time.UnixMilli(1_700_000_000_000),
 		Text:     "sent through the v2 outbox",
 	}
@@ -463,9 +491,9 @@ func preChangeLegacyQuoteArgs(b *Bridge, target *db.Message, account string) ([]
 		return nil, errors.New("signal reply target timestamp is unavailable")
 	}
 	author := normalizeSignalAddress(target.SenderNumber)
-	if target.IsFromMe || addressesMatch(author, account) || author == "" {
+	if target.IsFromMe || addressesMatch(author, account) {
 		author = account
-	} else {
+	} else if author != "" {
 		author = b.resolveContactAddress(author)
 	}
 	if author == "" {
@@ -608,5 +636,56 @@ func TestLegacyQuoteOfZeroTimeNumericRowFailsAsOnMain(t *testing.T) {
 	got, err := bridge.signalQuoteArgs("signal:1700000000123", replyQuoteTestAccount)
 	if err == nil || !strings.Contains(err.Error(), "timestamp is unavailable") {
 		t.Fatalf("signalQuoteArgs() = %q, %v; want the missing timestamp named", got, err)
+	}
+}
+
+func TestQuoteAndReactionRejectMissingEditPlaceholderAndPreferDurableAuthorACIWithoutLegacyStore(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "placeholder-quote.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:missing-edit:deadbeef",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15551234567",
+		Body:           "edited without original",
+		TimestampMS:    1_700_000_000_555,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "missing-edit:deadbeef",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(placeholder): %v", err)
+	}
+	bridgeWithStore := &Bridge{account: replyQuoteTestAccount, connected: true, store: store, logger: zerolog.Nop()}
+	if got, err := bridgeWithStore.signalQuoteArgs("signal:missing-edit:deadbeef", replyQuoteTestAccount); err == nil || !strings.Contains(err.Error(), "timestamp is unavailable") {
+		t.Fatalf("signalQuoteArgs(missing-edit placeholder) = (%q, %v), want timestamp unavailable", got, err)
+	}
+
+	// V2-only bridge (store == nil) with an ambiguous phone must prefer
+	// target.AuthorACI for both quote construction and reaction dispatch.
+	const (
+		sharedPhone = "+15554443333"
+		aciA        = "aaaaaaaa-1111-4444-8888-111111111111"
+		aciB        = "bbbbbbbb-2222-4444-8888-222222222222"
+	)
+	v2OnlyBridge := &Bridge{
+		account:   replyQuoteTestAccount,
+		connected: true,
+		store:     nil,
+		logger:    zerolog.Nop(),
+		observedPhoneACIs: map[string]map[string]struct{}{
+			sharedPhone: {aciA: {}, aciB: {}},
+		},
+	}
+	spec, err := v2OnlyBridge.resolveQuoteSpecWithStore("signal-group:grp-ambig", ReplyTarget{
+		RemoteID:  "f48818f15483f503bb133d92360ca8e2fbd8287e",
+		AuthorID:  sharedPhone,
+		AuthorACI: aciA,
+		SentAt:    time.UnixMilli(1_700_000_000_777),
+		Text:      "group message",
+	}, replyQuoteTestAccount)
+	if err != nil || spec.author != aciA || spec.timestampMS != 1_700_000_000_777 {
+		t.Fatalf("resolveQuoteSpecWithStore(v2-only durable ACI) = (%+v, %v), want author=%q", spec, err, aciA)
 	}
 }

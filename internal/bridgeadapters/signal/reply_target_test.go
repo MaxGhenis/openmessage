@@ -19,6 +19,7 @@ func TestReplyTargetCarriesEveryMessageRefField(t *testing.T) {
 	ref := bridge.MessageRef{
 		RemoteID:            "f48818f15483f503bb133d92360ca8e2fbd8287e",
 		AuthorID:            "+15551234567",
+		AuthorACI:           "11111111-1111-4444-8888-111111111111",
 		Outgoing:            true,
 		DisplacedOutgoing:   true,
 		ProvisionalRemoteID: true,

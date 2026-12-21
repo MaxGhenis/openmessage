@@ -25,6 +25,7 @@ import (
 type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
+	AuthorACI           string
 	Outgoing            bool
 	DisplacedOutgoing   bool
 	ProvisionalRemoteID bool
@@ -109,13 +110,21 @@ func resolveQuoteSpec(conversationID string, target ReplyTarget, account string,
 
 func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, account string, aliases []string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
 	author := normalizeSignalAddress(target.AuthorID)
+	if author == "" && !target.Outgoing && !target.DisplacedOutgoing {
+		author = normalizeSignalAddress(target.AuthorACI)
+	}
 	resolvedAuthor := author
 	if author != "" && resolveAuthor != nil {
 		if r := normalizeSignalAddress(resolveAuthor(author)); r != "" {
 			resolvedAuthor = r
 		}
 	}
-	self := author == "" || addressesMatch(author, account) || (resolvedAuthor != "" && addressesMatch(resolvedAuthor, account))
+	// Require affirmative outgoing ownership before interpreting an empty
+	// author as self so an incoming message with a missing sender identity is
+	// never misattributed to the connected account.
+	self := (author == "" && target.Outgoing) ||
+		addressesMatch(author, account) ||
+		(resolvedAuthor != "" && addressesMatch(resolvedAuthor, account))
 	if !self && author != "" {
 		for _, alias := range aliases {
 			if addressesMatch(author, alias) || (resolvedAuthor != "" && addressesMatch(resolvedAuthor, alias)) {
@@ -132,8 +141,11 @@ func resolveQuoteSpecForAliases(conversationID string, target ReplyTarget, accou
 	if author == "" {
 		return signalQuoteSpec{}, errors.New("signal reply target author is unavailable")
 	}
-	if strings.HasPrefix(strings.TrimSpace(target.RemoteID), "received:") ||
-		strings.HasPrefix(strings.TrimSpace(target.RemoteID), "signal:received:") {
+	trimmedRemoteID := strings.TrimSpace(target.RemoteID)
+	if strings.HasPrefix(trimmedRemoteID, "received:") ||
+		strings.HasPrefix(trimmedRemoteID, "signal:received:") ||
+		strings.HasPrefix(trimmedRemoteID, "missing-edit:") ||
+		strings.HasPrefix(trimmedRemoteID, "signal:missing-edit:") {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
 
@@ -220,6 +232,12 @@ func (b *Bridge) resolveQuoteSpecWithStore(conversationID string, target ReplyTa
 	if !ambiguous {
 		return spec, nil
 	}
+	if !target.Outgoing && !target.DisplacedOutgoing {
+		if aci := normalizeSignalAddress(target.AuthorACI); aci != "" && !strings.HasPrefix(aci, "+") {
+			spec.author = aci
+			return spec, nil
+		}
+	}
 	if b.store != nil {
 		if remoteID := strings.TrimSpace(target.RemoteID); remoteID != "" {
 			msgID := remoteID
@@ -290,12 +308,21 @@ func legacySignalOutgoingTimestamp(target *db.Message) (int64, string, bool) {
 func legacyReplyTarget(target *db.Message) ReplyTarget {
 	authorID := target.SenderNumber
 	remoteID := ""
+	if trimmedMsgID := strings.TrimSpace(target.MessageID); strings.HasPrefix(trimmedMsgID, "signal:missing-edit:") {
+		remoteID = trimmedMsgID
+	} else if trimmedSourceID := strings.TrimSpace(target.SourceID); strings.HasPrefix(trimmedSourceID, "missing-edit:") ||
+		strings.HasPrefix(trimmedSourceID, "signal:missing-edit:") ||
+		strings.HasPrefix(trimmedSourceID, "received:") {
+		remoteID = trimmedSourceID
+	}
 	if target.IsFromMe {
 		authorID = ""
-		if _, rawID, ok := legacySignalOutgoingTimestamp(target); ok {
-			remoteID = rawID
-		} else if _, _, ok := signalFallbackTimestamp(target.SourceID); ok {
-			remoteID = strings.TrimSpace(target.SourceID)
+		if remoteID == "" {
+			if _, rawID, ok := legacySignalOutgoingTimestamp(target); ok {
+				remoteID = rawID
+			} else if _, _, ok := signalFallbackTimestamp(target.SourceID); ok {
+				remoteID = strings.TrimSpace(target.SourceID)
+			}
 		}
 	}
 	var sentAt time.Time

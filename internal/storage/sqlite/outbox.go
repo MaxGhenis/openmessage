@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // OutboxKind identifies the shape of an outbound intent.
@@ -3234,12 +3236,28 @@ func (r *OutboxRepository) repointLocalMessage(
 	// from the outbox row's. If the local row is gone there is nothing to
 	// repoint, and an echo row already holding realID is then the only copy
 	// of the sent message, so it stays.
-	var localConversationID string
+	var (
+		localConversationID  string
+		localDirection       MessageDirection
+		localSenderID        sql.NullString
+		localAuthorACI       sql.NullString
+		remoteConversationID string
+		accountBridgeKey     string
+	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT conversation_id
-		FROM messages
-		WHERE message_id = ? AND account_id = ?
-	`, localMessageID, accountID).Scan(&localConversationID)
+		SELECT m.conversation_id, m.direction, m.sender_identity_id, m.signal_author_aci, c.remote_conversation_id, a.bridge_key
+		FROM messages AS m
+		JOIN conversations AS c ON c.conversation_id = m.conversation_id
+		JOIN accounts AS a ON a.account_id = m.account_id
+		WHERE m.message_id = ? AND m.account_id = ?
+	`, localMessageID, accountID).Scan(
+		&localConversationID,
+		&localDirection,
+		&localSenderID,
+		&localAuthorACI,
+		&remoteConversationID,
+		&accountBridgeKey,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -3247,42 +3265,133 @@ func (r *OutboxRepository) repointLocalMessage(
 		return fmt.Errorf("repoint local message %q: read local row: %w", localMessageID, err)
 	}
 
-	var collisionMessageID string
+	targetRemoteID := realID
+	var (
+		collisionMessageID string
+		collisionDirection MessageDirection
+		collisionSenderID  sql.NullString
+		collisionAuthorACI sql.NullString
+	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT message_id
+		SELECT message_id, direction, sender_identity_id, signal_author_aci
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
-	`, accountID, localConversationID, realID).Scan(&collisionMessageID)
+	`, accountID, localConversationID, realID).Scan(
+		&collisionMessageID,
+		&collisionDirection,
+		&collisionSenderID,
+		&collisionAuthorACI,
+	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("repoint local message %q: read remote-ID collision: %w", localMessageID, err)
 	}
 	if err == nil && collisionMessageID != localMessageID {
-		if err := mergeDuplicateMessage(
+		compatible, compErr := messageAuthorsCompatibleForMergeTx(
 			ctx,
 			tx,
-			collisionMessageID,
-			localMessageID,
-			nowMS,
-		); err != nil {
-			return fmt.Errorf(
-				"repoint local message %q: merge echo duplicate %q: %w",
-				localMessageID,
-				collisionMessageID,
-				mapConstraintError(err),
-			)
+			accountID,
+			localDirection,
+			localSenderID,
+			localAuthorACI,
+			collisionDirection,
+			collisionSenderID,
+			collisionAuthorACI,
+		)
+		if compErr != nil {
+			return fmt.Errorf("repoint local message %q: check remote-ID collision ownership: %w", localMessageID, compErr)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM messages
-			WHERE message_id = ?
-		`, collisionMessageID); err != nil {
-			return fmt.Errorf(
-				"repoint local message %q: delete echo duplicate %q: %w",
-				localMessageID,
+		if !compatible && isSignalBridgeKey(accountBridgeKey) {
+			if ts, ok := parsePositiveSignalTimestamp(realID); ok {
+				seed, seedErr := resolveSignalDispatchSenderSeedTx(ctx, tx, accountID, localSenderID)
+				if seedErr != nil {
+					return fmt.Errorf("repoint local message %q: resolve Signal sender seed: %w", localMessageID, seedErr)
+				}
+				if seed == "" || strings.TrimSpace(remoteConversationID) == "" {
+					return fmt.Errorf(
+						"repoint local message %q: signal remote ID %q belongs to incompatible row %q and no verified dispatching sender identity exists",
+						localMessageID,
+						realID,
+						collisionMessageID,
+					)
+				}
+				targetRemoteID = realID + ":" + v2keys.SignalIncomingSourceID(remoteConversationID, seed, ts)
+				collisionMessageID = ""
+				var (
+					fbID        string
+					fbDirection MessageDirection
+					fbSenderID  sql.NullString
+					fbAuthorACI sql.NullString
+				)
+				fbErr := tx.QueryRowContext(ctx, `
+					SELECT message_id, direction, sender_identity_id, signal_author_aci
+					FROM messages
+					WHERE account_id = ?
+					  AND conversation_id = ?
+					  AND remote_message_id = ?
+				`, accountID, localConversationID, targetRemoteID).Scan(
+					&fbID,
+					&fbDirection,
+					&fbSenderID,
+					&fbAuthorACI,
+				)
+				if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
+					return fmt.Errorf("repoint local message %q: read fallback collision: %w", localMessageID, fbErr)
+				}
+				if fbErr == nil && fbID != localMessageID {
+					fbCompat, fbCompErr := messageAuthorsCompatibleForMergeTx(
+						ctx,
+						tx,
+						accountID,
+						localDirection,
+						localSenderID,
+						localAuthorACI,
+						fbDirection,
+						fbSenderID,
+						fbAuthorACI,
+					)
+					if fbCompErr != nil {
+						return fmt.Errorf("repoint local message %q: check fallback collision ownership: %w", localMessageID, fbCompErr)
+					}
+					if !fbCompat {
+						return fmt.Errorf(
+							"repoint local message %q: signal fallback remote ID %q occupied by incompatible row %q",
+							localMessageID,
+							targetRemoteID,
+							fbID,
+						)
+					}
+					collisionMessageID = fbID
+				}
+			}
+		}
+		if collisionMessageID != "" && collisionMessageID != localMessageID {
+			if err := mergeDuplicateMessage(
+				ctx,
+				tx,
 				collisionMessageID,
-				mapConstraintError(err),
-			)
+				localMessageID,
+				nowMS,
+			); err != nil {
+				return fmt.Errorf(
+					"repoint local message %q: merge echo duplicate %q: %w",
+					localMessageID,
+					collisionMessageID,
+					mapConstraintError(err),
+				)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM messages
+				WHERE message_id = ?
+			`, collisionMessageID); err != nil {
+				return fmt.Errorf(
+					"repoint local message %q: delete echo duplicate %q: %w",
+					localMessageID,
+					collisionMessageID,
+					mapConstraintError(err),
+				)
+			}
 		}
 	}
 
@@ -3291,14 +3400,85 @@ func (r *OutboxRepository) repointLocalMessage(
 		SET remote_message_id = ?,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ?
-	`, realID, nowMS, localMessageID); err != nil {
+	`, targetRemoteID, nowMS, localMessageID); err != nil {
 		return fmt.Errorf(
 			"repoint local message %q: update remote ID: %w",
 			localMessageID,
 			mapConstraintError(err),
 		)
 	}
+	if targetRemoteID != realID {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET result_remote_id = ?
+			WHERE account_id = ?
+			  AND local_message_id = ?
+			  AND result_remote_id = ?
+		`, targetRemoteID, accountID, localMessageID, realID); err != nil {
+			return fmt.Errorf(
+				"repoint local message %q: update outbox fallback remote ID: %w",
+				localMessageID,
+				mapConstraintError(err),
+			)
+		}
+	}
 	return nil
+}
+
+func isSignalBridgeKey(bridgeKey string) bool {
+	k := strings.ToLower(strings.TrimSpace(bridgeKey))
+	return k == "signal_cli" || k == "signal"
+}
+
+func parsePositiveSignalTimestamp(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	return ts, err == nil && ts > 0
+}
+
+func resolveSignalDispatchSenderSeedTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	localSenderID sql.NullString,
+) (string, error) {
+	if localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" {
+		var canonical string
+		err := tx.QueryRowContext(ctx, `
+			SELECT canonical_value
+			FROM identities
+			WHERE identity_id = ? AND account_id = ?
+		`, localSenderID.String, accountID).Scan(&canonical)
+		if err == nil && strings.TrimSpace(canonical) != "" {
+			return strings.TrimSpace(canonical), nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+	var canonical string
+	err := tx.QueryRowContext(ctx, `
+		SELECT canonical_value
+		FROM identities
+		WHERE account_id = ? AND is_self = 1
+		ORDER BY CASE WHEN kind = 'e164' THEN 0 WHEN kind = 'signal_aci' THEN 1 ELSE 2 END, identity_id ASC
+		LIMIT 1
+	`, accountID).Scan(&canonical)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(canonical), nil
 }
 
 // MarkStoreFailed records that the remote operation was accepted but its local

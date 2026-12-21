@@ -1199,14 +1199,19 @@ func (r *MessageRepository) ImportMessage(
 	if err := keepSentCaption(ctx, tx, &message); err != nil {
 		return fmt.Errorf("import message %q: %w", message.MessageID, err)
 	}
-	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
+	disp, err := r.upsertMessage(ctx, tx, message, nowMS)
+	if err != nil {
 		return err
 	}
-	if err := r.recordSignalEditTimes(ctx, tx, message, projection.SignalEditTimesMS); err != nil {
-		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	if disp.allowSignalEditTimes {
+		if err := r.recordSignalEditTimes(ctx, tx, message, projection.SignalEditTimesMS); err != nil {
+			return fmt.Errorf("import message %q: %w", message.MessageID, err)
+		}
 	}
-	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
-		return err
+	if disp.allowAttachments {
+		if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1390,7 +1395,7 @@ func (r *MessageRepository) ProjectMessage(
 		// Execute the same SQLite write inside the transaction that will be
 		// rolled back. This keeps SQLite authoritative for orphan/cross-account
 		// validation even when the source inbox has already been processed.
-		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
+		if _, err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
 			return err
 		}
 		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
@@ -1411,11 +1416,14 @@ func (r *MessageRepository) ProjectMessage(
 	if err != nil {
 		return err
 	}
-	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
+	disp, err := r.upsertMessage(ctx, tx, message, nowMS)
+	if err != nil {
 		return err
 	}
-	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
-		return err
+	if disp.allowAttachments {
+		if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
+			return err
+		}
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -1467,39 +1475,165 @@ func (r *MessageRepository) ProjectMessage(
 	return nil
 }
 
+type projectionDisposition struct {
+	contentApplied       bool
+	allowAttachments     bool
+	allowSignalEditTimes bool
+}
+
+func nullableStringFromPtr(value *string) sql.NullString {
+	if value == nil {
+		return sql.NullString{}
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: trimmed, Valid: true}
+}
+
 func (r *MessageRepository) upsertMessage(
 	ctx context.Context,
 	tx *sql.Tx,
 	message Message,
 	nowMS int64,
-) error {
-	if message.SignalAuthorACI != nil {
-		if incomingACI := strings.ToLower(strings.TrimSpace(*message.SignalAuthorACI)); incomingACI != "" {
-			var existingACI sql.NullString
-			checkErr := tx.QueryRowContext(ctx, `
-				SELECT signal_author_aci
-				FROM messages
-				WHERE account_id = ?
-				  AND conversation_id = ?
-				  AND remote_message_id = ?
-			`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&existingACI)
-			if checkErr == nil && existingACI.Valid && strings.TrimSpace(existingACI.String) != "" &&
-				!strings.EqualFold(strings.TrimSpace(existingACI.String), incomingACI) {
-				return fmt.Errorf(
-					"upsert message (%q, %q, %q): %w (existing %q != incoming %q)",
-					message.AccountID,
-					message.ConversationID,
-					message.RemoteMessageID,
-					ErrSignalAuthorConflict,
-					existingACI.String,
-					incomingACI,
-				)
+) (projectionDisposition, error) {
+	var accountBridgeKey string
+	if err := tx.QueryRowContext(ctx, `SELECT bridge_key FROM accounts WHERE account_id = ?`, message.AccountID).Scan(&accountBridgeKey); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return projectionDisposition{}, fmt.Errorf("upsert message %q: read account bridge key: %w", message.MessageID, err)
+	}
+	isSignal := isSignalBridgeKey(accountBridgeKey)
+
+	var (
+		exExists         bool
+		exDirection      MessageDirection
+		exSenderID       sql.NullString
+		exAuthorACI      sql.NullString
+		exState          MessageState
+		exSignalEditAtMS sql.NullInt64
+	)
+	checkErr := tx.QueryRowContext(ctx, `
+		SELECT direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&exDirection,
+		&exSenderID,
+		&exAuthorACI,
+		&exState,
+		&exSignalEditAtMS,
+	)
+	if checkErr == nil {
+		exExists = true
+	} else if !errors.Is(checkErr, sql.ErrNoRows) {
+		return projectionDisposition{}, fmt.Errorf("upsert message %q: read existing row: %w", message.MessageID, checkErr)
+	}
+
+	if exExists && message.SignalAuthorACI != nil {
+		if incomingACI := strings.ToLower(strings.TrimSpace(*message.SignalAuthorACI)); incomingACI != "" &&
+			exAuthorACI.Valid && strings.TrimSpace(exAuthorACI.String) != "" &&
+			!strings.EqualFold(strings.TrimSpace(exAuthorACI.String), incomingACI) {
+			return projectionDisposition{}, fmt.Errorf(
+				"upsert message (%q, %q, %q): %w (existing %q != incoming %q)",
+				message.AccountID,
+				message.ConversationID,
+				message.RemoteMessageID,
+				ErrSignalAuthorConflict,
+				exAuthorACI.String,
+				incomingACI,
+			)
+		}
+	}
+
+	if exExists {
+		// Ensure an incoming sender_identity_id FK exists in this account
+		// before taking any early-return disposition path so orphan or
+		// cross-account sender errors always surface through SQLite.
+		senderFKMissing := false
+		inSender := nullableStringFromPtr(message.SenderIdentityID)
+		if inSender.Valid {
+			var senderOK int
+			sErr := tx.QueryRowContext(ctx, `
+				SELECT 1 FROM identities WHERE identity_id = ? AND account_id = ?
+			`, inSender.String, message.AccountID).Scan(&senderOK)
+			if errors.Is(sErr, sql.ErrNoRows) {
+				senderFKMissing = true
+			} else if sErr != nil {
+				return projectionDisposition{}, fmt.Errorf("upsert message %q: check sender identity: %w", message.MessageID, sErr)
 			}
-			if checkErr != nil && !errors.Is(checkErr, sql.ErrNoRows) {
-				return fmt.Errorf("upsert message %q: check signal author aci: %w", message.MessageID, checkErr)
+		}
+
+		if !senderFKMissing {
+			// Reject stale active replays against an already-edited row on all
+			// platforms without mutating content, attachments, or edit history.
+			if exState == MessageStateEdited && message.State == MessageStateActive {
+				return projectionDisposition{}, nil
+			}
+			if isSignal {
+				inACI := nullableStringFromPtr(message.SignalAuthorACI)
+				compatible, compErr := messageAuthorsCompatibleForMergeTx(
+					ctx,
+					tx,
+					message.AccountID,
+					exDirection,
+					exSenderID,
+					exAuthorACI,
+					message.Direction,
+					inSender,
+					inACI,
+				)
+				if compErr != nil {
+					return projectionDisposition{}, fmt.Errorf("upsert message %q: check sender ownership: %w", message.MessageID, compErr)
+				}
+				// Never let a wrong-direction or incompatible-sender Signal
+				// projection overwrite content, enrich signal_author_aci, write
+				// attachments, or contribute signal_message_edits.
+				if !compatible {
+					return projectionDisposition{}, nil
+				}
+
+				// Determine whether sender ownership is affirmatively proven for
+				// historical timestamp enrichment when content is rejected as
+				// stale or unknown-order (requiring matching populated ACI,
+				// matching populated sender_identity_id, or both self outgoing
+				// identities).
+				affirmativeSameSender := false
+				if exDirection == message.Direction {
+					if exAuthorACI.Valid && inACI.Valid &&
+						strings.TrimSpace(exAuthorACI.String) != "" &&
+						strings.EqualFold(strings.TrimSpace(exAuthorACI.String), strings.TrimSpace(inACI.String)) {
+						affirmativeSameSender = true
+					} else if exSenderID.Valid && inSender.Valid &&
+						strings.TrimSpace(exSenderID.String) != "" &&
+						strings.TrimSpace(exSenderID.String) == strings.TrimSpace(inSender.String) {
+						affirmativeSameSender = true
+					} else if exDirection == MessageDirectionOutgoing && exSenderID.Valid && inSender.Valid && compatible {
+						affirmativeSameSender = true
+					}
+				}
+
+				if exState == MessageStateEdited && message.State == MessageStateEdited {
+					// For Signal edited rows, protect an existing unknown-order
+					// row (NULL watermark) against EVERY edited projection
+					// (both dated and undated, with or without existing edit
+					// history) and protect dated edited rows against
+					// older/undated projections.
+					if !exSignalEditAtMS.Valid ||
+						message.SignalLastEditAtMS == nil ||
+						*message.SignalLastEditAtMS < exSignalEditAtMS.Int64 {
+						return projectionDisposition{
+							contentApplied:       false,
+							allowAttachments:     false,
+							allowSignalEditTimes: affirmativeSameSender,
+						}, nil
+					}
+				}
 			}
 		}
 	}
+
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
@@ -1522,115 +1656,35 @@ func (r *MessageRepository) upsertMessage(
 			updated_at_ms
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
-			sender_identity_id = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.sender_identity_id
-				ELSE excluded.sender_identity_id
-			END,
-			direction = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.direction
-				ELSE excluded.direction
-			END,
-			body = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.body
-				ELSE excluded.body
-			END,
-			reply_to_remote_id = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.reply_to_remote_id
-				ELSE excluded.reply_to_remote_id
-			END,
-			legacy_send_status = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.legacy_send_status
-				ELSE excluded.legacy_send_status
-			END,
+			sender_identity_id = excluded.sender_identity_id,
+			direction = excluded.direction,
+			body = excluded.body,
+			reply_to_remote_id = excluded.reply_to_remote_id,
+			legacy_send_status = excluded.legacy_send_status,
 			signal_author_aci = CASE
-				WHEN messages.direction = excluded.direction
-				  AND messages.direction = 'incoming'
-				  AND NOT (
-					messages.state = 'edited'
-					AND excluded.state = 'edited'
-					AND (
-						(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-						OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-					)
-				  )
+				WHEN messages.direction = excluded.direction AND messages.direction = 'incoming'
 				THEN COALESCE(messages.signal_author_aci, excluded.signal_author_aci)
 				ELSE messages.signal_author_aci
 			END,
 			signal_last_edit_at_ms = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND messages.signal_last_edit_at_ms IS NULL
-				  AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id))
-				THEN NULL
 				WHEN excluded.signal_last_edit_at_ms IS NULL THEN messages.signal_last_edit_at_ms
 				WHEN messages.signal_last_edit_at_ms IS NULL THEN excluded.signal_last_edit_at_ms
 				ELSE MAX(messages.signal_last_edit_at_ms, excluded.signal_last_edit_at_ms)
 			END,
 			state = excluded.state,
-			occurred_at_ms = CASE
-				WHEN messages.state = 'edited'
-				  AND excluded.state = 'edited'
-				  AND (
-					(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-					OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-				  )
-				THEN messages.occurred_at_ms
-				ELSE excluded.occurred_at_ms
-			END,
+			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
 		WHERE (messages.state != 'edited' OR excluded.state != 'active')
 		  AND (
-			(
-				NOT (
-					messages.state = 'edited'
-					AND excluded.state = 'edited'
-					AND (
-						(messages.signal_last_edit_at_ms IS NOT NULL AND (excluded.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms < messages.signal_last_edit_at_ms))
-						OR (messages.signal_last_edit_at_ms IS NULL AND (excluded.signal_last_edit_at_ms IS NOT NULL OR EXISTS (SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)))
-					)
-				)
-				AND (
-					messages.sender_identity_id IS NOT excluded.sender_identity_id
-					OR messages.direction IS NOT excluded.direction
-					OR messages.body IS NOT excluded.body
-					OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
-					OR messages.legacy_send_status IS NOT excluded.legacy_send_status
-					OR messages.state IS NOT excluded.state
-					OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
-					OR (messages.direction = excluded.direction AND messages.direction = 'incoming' AND messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
-					OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
-				)
-			)
+			messages.sender_identity_id IS NOT excluded.sender_identity_id
+			OR messages.direction IS NOT excluded.direction
+			OR messages.body IS NOT excluded.body
+			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR messages.state IS NOT excluded.state
+			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+			OR (messages.direction = excluded.direction AND messages.direction = 'incoming' AND messages.signal_author_aci IS NULL AND excluded.signal_author_aci IS NOT NULL)
+			OR (excluded.signal_last_edit_at_ms IS NOT NULL AND (messages.signal_last_edit_at_ms IS NULL OR excluded.signal_last_edit_at_ms > messages.signal_last_edit_at_ms))
 		  )
 	`,
 		message.MessageID,
@@ -1649,9 +1703,13 @@ func (r *MessageRepository) upsertMessage(
 		nowMS,
 		nowMS,
 	); err != nil {
-		return r.mapMessageWriteError(ctx, tx, message, err)
+		return projectionDisposition{}, r.mapMessageWriteError(ctx, tx, message, err)
 	}
-	return nil
+	return projectionDisposition{
+		contentApplied:       true,
+		allowAttachments:     true,
+		allowSignalEditTimes: true,
+	}, nil
 }
 
 func (r *MessageRepository) recordSignalEditTimes(
@@ -1787,35 +1845,17 @@ func (r *MessageRepository) recordProjectionAttachments(
 	// upsertMessage preserves the first local message_id on a natural-key
 	// conflict. Resolve that effective parent inside this transaction so a
 	// duplicate inbound frame cannot point attachments at a discarded ID.
-	var (
-		attachmentMessageID string
-		existingState       string
-		existingEditAtMS    sql.NullInt64
-		hasExistingEdits    int
-	)
+	var attachmentMessageID string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT
-			message_id,
-			state,
-			signal_last_edit_at_ms,
-			EXISTS(SELECT 1 FROM signal_message_edits AS sme WHERE sme.message_id = messages.message_id)
+		SELECT message_id
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
 		  AND remote_message_id = ?
 	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
 		&attachmentMessageID,
-		&existingState,
-		&existingEditAtMS,
-		&hasExistingEdits,
 	); err != nil {
 		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
-	}
-	if existingState == string(MessageStateEdited) && (message.State == MessageStateActive ||
-		(message.State == MessageStateEdited && ((existingEditAtMS.Valid &&
-			(message.SignalLastEditAtMS == nil || *message.SignalLastEditAtMS < existingEditAtMS.Int64)) ||
-			(!existingEditAtMS.Valid && (message.SignalLastEditAtMS != nil || hasExistingEdits != 0))))) {
-		return nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
 	for _, attachment := range attachments {

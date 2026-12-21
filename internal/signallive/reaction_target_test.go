@@ -289,7 +289,7 @@ func TestReactionTargetArgsInvariants(t *testing.T) {
 		// reads an empty author as this account, which is how an own message
 		// reaches it. An incoming message stored under this account's own
 		// address is the one shape it reads differently, so it is left out.
-		quoted := ReplyTarget{RemoteID: target.RemoteID, AuthorID: target.AuthorID, SentAt: target.SentAt, Text: "quoted"}
+		quoted := ReplyTarget{RemoteID: target.RemoteID, AuthorID: target.AuthorID, Outgoing: target.Outgoing, SentAt: target.SentAt, Text: "quoted"}
 		if target.Outgoing {
 			quoted.AuthorID = ""
 		} else if wantAuthor == reactionTestAccount {

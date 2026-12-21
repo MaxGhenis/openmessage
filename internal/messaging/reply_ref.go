@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -152,7 +153,7 @@ func (s *MessageService) replyRefForLease(
 		}
 		resolvedRemoteID = aliasID
 	}
-	authorID, isSelf, err := s.messageAuthor(item, target)
+	authorID, authorACI, isSelf, err := s.messageAuthor(item, target)
 	if err != nil {
 		return nil, "load_reply_target_author", err
 	}
@@ -163,6 +164,7 @@ func (s *MessageService) replyRefForLease(
 	return &bridge.MessageRef{
 		RemoteID:          resolvedRemoteID,
 		AuthorID:          authorID,
+		AuthorACI:         authorACI,
 		Outgoing:          target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
 		DisplacedOutgoing: target.Direction == sqlite.MessageDirectionOutgoing && !isSelf,
 		SentAt:            time.UnixMilli(target.OccurredAtMS),
@@ -245,20 +247,29 @@ func (s *MessageService) ownSendRow(
 func (s *MessageService) messageAuthor(
 	item sqlite.OutboxItem,
 	target sqlite.Message,
-) (string, bool, error) {
+) (string, string, bool, error) {
+	authorACI := ""
+	if target.Direction == sqlite.MessageDirectionIncoming && target.SignalAuthorACI != nil {
+		if trimmed := strings.ToLower(strings.TrimSpace(*target.SignalAuthorACI)); trimmed != "" && !strings.HasPrefix(trimmed, "+") {
+			authorACI = trimmed
+		}
+	}
 	if target.SenderIdentityID == nil {
-		return "", target.Direction == sqlite.MessageDirectionOutgoing, nil
+		if target.Direction == sqlite.MessageDirectionOutgoing {
+			return "", "", true, nil
+		}
+		return authorACI, authorACI, false, nil
 	}
 	identity, err := s.store.GetIdentity(*target.SenderIdentityID)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	if identity.AccountID != item.AccountID {
-		return "", false, fmt.Errorf(
+		return "", "", false, fmt.Errorf(
 			"target author %q belongs to account %q",
 			identity.IdentityID,
 			identity.AccountID,
 		)
 	}
-	return identity.CanonicalValue, identity.IsSelf, nil
+	return identity.CanonicalValue, authorACI, identity.IsSelf, nil
 }

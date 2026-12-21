@@ -1126,8 +1126,9 @@ func (s *Store) GetAllMessagesByConversationAtTimestamp(conversationID string, t
 }
 
 // GetSignalCompositeFallbacksBySentTimestamp returns all outgoing non-received
-// Signal composite fallback rows ("signal:<sentTS>:<hash>") with a non-empty
-// sender_number in conversationID for sentTimestampMS, without truncation.
+// Signal composite fallback rows ("signal:<sentTS>:<hash>") in conversationID
+// for sentTimestampMS (including senderless rows whose hash suffix callers
+// verify against known account aliases), without truncation.
 func (s *Store) GetSignalCompositeFallbacksBySentTimestamp(conversationID string, sentTimestampMS int64) ([]*Message, error) {
 	if sentTimestampMS <= 0 {
 		return nil, nil
@@ -1142,7 +1143,6 @@ func (s *Store) GetSignalCompositeFallbacksBySentTimestamp(conversationID string
 			AND +conversation_id = ?
 			AND source_platform = 'signal'
 			AND is_from_me != 0
-			AND trim(sender_number) != ''
 			AND trim(source_id) NOT LIKE 'received:%'
 		ORDER BY message_id ASC
 	`, lo, hi, conversationID)

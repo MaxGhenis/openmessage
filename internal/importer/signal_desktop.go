@@ -1419,13 +1419,25 @@ func findUniqueOwnedSignalDesktopFallback(
 		return nil, 0
 	}
 	prefix := "signal:" + strconv.FormatInt(sentTimestampMS, 10) + ":"
+	ownerAliases := signalDesktopAccountAliases(importSender, aliasIdx)
 	var match *db.Message
 	for _, cand := range candidates {
 		if cand == nil || !cand.IsFromMe || cand.SourcePlatform != "signal" || !strings.HasPrefix(cand.MessageID, prefix) {
 			continue
 		}
-		if strings.TrimSpace(cand.SenderNumber) == "" ||
-			!signalDesktopSameAccount(cand.SenderNumber, importSender, aliasIdx) {
+		if strings.TrimSpace(cand.SenderNumber) == "" {
+			suffix := strings.TrimPrefix(cand.MessageID, prefix)
+			hashMatches := false
+			for _, alias := range ownerAliases {
+				if v2keys.SignalCompositeHashMatchesSeed(conversationID, alias, sentTimestampMS, suffix) {
+					hashMatches = true
+					break
+				}
+			}
+			if !hashMatches {
+				continue
+			}
+		} else if !signalDesktopSameAccount(cand.SenderNumber, importSender, aliasIdx) {
 			continue
 		}
 		if match != nil {
@@ -1521,11 +1533,12 @@ func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJ
 		// Some Note to Self messages are stored as received, and outgoing rows
 		// may carry either the phone number or unambiguous ACI alias of myAddress.
 		// Prefer verified account-specific numeric and composite fallback IDs
-		// before senderless local:<hash> aliases.
+		// before falling back to senderless local:<hash> aliases.
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
 		tsStr := strconv.FormatInt(quote.ID, 10)
 		ids = []string{"signal:" + tsStr}
-		seenFB := map[string]bool{}
+		seenAuthor := map[string]bool{}
+		seenSeed := map[string]bool{}
 		var altReceivedIDs []string
 		addCandidate := func(candidate string) {
 			candidate = strings.TrimSpace(candidate)
@@ -1533,15 +1546,27 @@ func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJ
 				return
 			}
 			key := strings.ToLower(candidate)
-			if seenFB[key] {
-				return
+			if !seenAuthor[key] {
+				seenAuthor[key] = true
+				authors = append(authors, candidate)
+				if !strings.EqualFold(candidate, author) {
+					altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
+					altReceivedIDs = append(altReceivedIDs, altReceived)
+				}
 			}
-			seenFB[key] = true
-			authors = append(authors, candidate)
-			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
-			if !strings.EqualFold(candidate, author) {
-				altReceived, _ := signalDesktopMessageIDs(conversationID, candidate, quote.ID, "", false)
-				altReceivedIDs = append(altReceivedIDs, altReceived)
+			variants := []string{candidate}
+			if lower := strings.ToLower(candidate); lower != candidate {
+				variants = append(variants, lower)
+			}
+			if upper := strings.ToUpper(candidate); upper != candidate {
+				variants = append(variants, upper)
+			}
+			for _, v := range variants {
+				if seenSeed[v] {
+					continue
+				}
+				seenSeed[v] = true
+				ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, v, quote.ID))
 			}
 		}
 		seedCandidates := append([]string{}, authors...)
@@ -1550,7 +1575,11 @@ func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJ
 			addCandidate(candidate)
 		}
 		if ownerAddr := firstNonEmpty(myAddress, author); ownerAddr != "" {
-			if fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, conversationID, ownerAddr, quote.ID, aliasIdx); fbCount == 1 && fb != nil {
+			fb, fbCount := findUniqueOwnedSignalDesktopFallback(store, conversationID, ownerAddr, quote.ID, aliasIdx)
+			if fbCount > 1 {
+				return "", nil, false
+			}
+			if fbCount == 1 && fb != nil {
 				ids = append(ids, fb.MessageID)
 			}
 		}
@@ -1569,15 +1598,31 @@ func signalDesktopReplyTargetWithAliases(store *db.Store, conversationID, quoteJ
 		for _, cand := range authors {
 			expanded = append(expanded, expandUnique(cand)...)
 		}
-		seenFB := map[string]bool{}
+		seenAuthor := map[string]bool{}
+		seenSeed := map[string]bool{}
 		for _, candidate := range expanded {
 			candidate = strings.TrimSpace(candidate)
-			if candidate == "" || seenFB[strings.ToLower(candidate)] {
+			if candidate == "" {
 				continue
 			}
-			seenFB[strings.ToLower(candidate)] = true
-			authors = append(authors, candidate)
-			ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, candidate, quote.ID))
+			if key := strings.ToLower(candidate); !seenAuthor[key] {
+				seenAuthor[key] = true
+				authors = append(authors, candidate)
+			}
+			variants := []string{candidate}
+			if lower := strings.ToLower(candidate); lower != candidate {
+				variants = append(variants, lower)
+			}
+			if upper := strings.ToUpper(candidate); upper != candidate {
+				variants = append(variants, upper)
+			}
+			for _, v := range variants {
+				if seenSeed[v] {
+					continue
+				}
+				seenSeed[v] = true
+				ids = append(ids, "signal:"+tsStr+":"+v2keys.SignalIncomingSourceID(conversationID, v, quote.ID))
+			}
 		}
 		localOutID, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", true)
 		ids = append(ids, localOutID)

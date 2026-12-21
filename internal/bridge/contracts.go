@@ -107,6 +107,7 @@ type ConversationRef struct {
 type MessageRef struct {
 	RemoteID          string
 	AuthorID          string
+	AuthorACI         string
 	Outgoing          bool
 	DisplacedOutgoing bool
 	// ProvisionalRemoteID is set for this account's own message while RemoteID

@@ -1693,7 +1693,12 @@ func (b *Bridge) SendReactionRequest(
 		}
 		if ambiguous {
 			resolvedACI := ""
-			if b.store != nil && strings.TrimSpace(target.RemoteID) != "" {
+			if !target.Outgoing && !target.DisplacedOutgoing {
+				if aci := normalizeSignalAddress(target.AuthorACI); aci != "" && !strings.HasPrefix(aci, "+") {
+					resolvedACI = aci
+				}
+			}
+			if resolvedACI == "" && b.store != nil && strings.TrimSpace(target.RemoteID) != "" {
 				msgID := strings.TrimSpace(target.RemoteID)
 				if !strings.HasPrefix(msgID, "signal:") {
 					msgID = "signal:" + msgID
@@ -3066,118 +3071,131 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	}
 	body := env.DataMessage.displayBody()
 	name := firstNonEmpty(strings.TrimSpace(env.SourceName), source)
-	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
-	messageID := "signal:" + sourceID
-	existingMsg, _ := b.store.GetMessageByID(messageID)
-	if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
-		// A colliding received-only row is a separate message that
-		// UpsertSignalMessage will relocate; never inherit its attachment or
-		// suppress unread count / incoming callbacks for the genuine message.
-		existingMsg = nil
-	}
-	if existingMsg != nil && !existingMsg.IsFromMe && explicitACI != "" && timestamp > 0 {
-		// If another ACI already owns this phone-keyed slot, resolve this
-		// author's distinct ACI-specific destination BEFORE computing unread
-		// count or inheriting attachment metadata.
-		if existingACI, aErr := b.store.SignalMessageAuthorACI(existingMsg.MessageID); aErr == nil &&
-			existingACI != "" && !strings.EqualFold(existingACI, explicitACI) {
-			sourceID = signalIncomingSourceID(conversationID, strings.ToLower(explicitACI), timestamp, "")
-			messageID = "signal:" + sourceID
-			existingMsg, _ = b.store.GetMessageByID(messageID)
-			if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
-				existingMsg = nil
-			}
+	var (
+		msg         *db.Message
+		existing    *db.Conversation
+		insertedNew bool
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		attemptConvID := conversationID
+		sourceID := signalIncomingSourceID(attemptConvID, source, timestamp, body)
+		messageID := "signal:" + sourceID
+		existingMsg, _ := b.store.GetMessageByID(messageID)
+		if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
+			// A colliding received-only row is a separate message that
+			// UpsertSignalMessage will relocate; never inherit its attachment or
+			// suppress unread count / incoming callbacks for the genuine message.
+			existingMsg = nil
 		}
-	}
-	if existingMsg == nil && explicitACI != "" && timestamp > 0 {
-		// If this message originally arrived when its phone was unambiguous
-		// (stored under the phone hash — and for direct chats, under the phone
-		// conversation ID) and is replayed after another ACI made the phone
-		// ambiguous, reuse the original stored conversation and message ID so
-		// replays update in place instead of creating a duplicate row.
-		byACI, aciErr := b.store.FindSignalMessageByAuthorACI(conversationID, explicitACI, timestamp)
-		if aciErr == nil && byACI == nil && groupID == "" {
-			if rawPhone := normalizeSignalAddress(env.SourceNumber); rawPhone != "" {
-				if phoneConv := signalConversationID(rawPhone, ""); phoneConv != "" && phoneConv != conversationID {
-					byACI, aciErr = b.store.FindSignalMessageByAuthorACI(phoneConv, explicitACI, timestamp)
+		if existingMsg != nil && !existingMsg.IsFromMe && explicitACI != "" && timestamp > 0 {
+			// If another ACI already owns this phone-keyed slot, resolve this
+			// author's distinct ACI-specific destination BEFORE computing unread
+			// count or inheriting attachment metadata.
+			if existingACI, aErr := b.store.SignalMessageAuthorACI(existingMsg.MessageID); aErr == nil &&
+				existingACI != "" && !strings.EqualFold(existingACI, explicitACI) {
+				sourceID = signalIncomingSourceID(attemptConvID, strings.ToLower(explicitACI), timestamp, "")
+				messageID = "signal:" + sourceID
+				existingMsg, _ = b.store.GetMessageByID(messageID)
+				if existingMsg != nil && strings.HasPrefix(strings.TrimSpace(existingMsg.SourceID), "received:") {
+					existingMsg = nil
 				}
 			}
 		}
-		if aciErr == nil && byACI != nil {
-			conversationID = byACI.ConversationID
-			existingMsg = byACI
-			messageID = byACI.MessageID
-			sourceID = byACI.SourceID
+		if existingMsg == nil && explicitACI != "" && timestamp > 0 {
+			// If this message originally arrived when its phone was unambiguous
+			// (stored under the phone hash — and for direct chats, under the phone
+			// conversation ID) and is replayed after another ACI made the phone
+			// ambiguous, reuse the original stored conversation and message ID so
+			// replays update in place instead of creating a duplicate row.
+			byACI, aciErr := b.store.FindSignalMessageByAuthorACI(attemptConvID, explicitACI, timestamp)
+			if aciErr == nil && byACI == nil && groupID == "" {
+				if rawPhone := normalizeSignalAddress(env.SourceNumber); rawPhone != "" {
+					if phoneConv := signalConversationID(rawPhone, ""); phoneConv != "" && phoneConv != attemptConvID {
+						byACI, aciErr = b.store.FindSignalMessageByAuthorACI(phoneConv, explicitACI, timestamp)
+					}
+				}
+			}
+			if aciErr == nil && byACI != nil {
+				attemptConvID = byACI.ConversationID
+				existingMsg = byACI
+				messageID = byACI.MessageID
+				sourceID = byACI.SourceID
+			}
 		}
-	}
 
-	existing, _ := b.store.GetConversation(conversationID)
-	convo := &db.Conversation{
-		ConversationID: conversationID,
-		Name:           name,
-		IsGroup:        groupID != "",
-		LastMessageTS:  timestamp,
-		UnreadCount:    1,
-		SourcePlatform: "signal",
-		Participants:   "[]",
-	}
-	if existing != nil {
-		*convo = *existing
-		convo.LastMessageTS = maxInt64(existing.LastMessageTS, timestamp)
-		convo.IsGroup = groupID != ""
-		convo.SourcePlatform = "signal"
-		convo.UnreadCount = existing.UnreadCount
-		if existingMsg == nil {
-			convo.UnreadCount = existing.UnreadCount + 1
+		existing, _ = b.store.GetConversation(attemptConvID)
+		convo := &db.Conversation{
+			ConversationID: attemptConvID,
+			Name:           name,
+			IsGroup:        groupID != "",
+			LastMessageTS:  timestamp,
+			UnreadCount:    1,
+			SourcePlatform: "signal",
+			Participants:   "[]",
 		}
-	}
-	if convo.IsGroup {
-		if groupTitle != "" {
-			convo.Name = groupTitle
-		} else if convo.Name == "" {
-			convo.Name = "Signal Group"
+		if existing != nil {
+			*convo = *existing
+			convo.LastMessageTS = maxInt64(existing.LastMessageTS, timestamp)
+			convo.IsGroup = groupID != ""
+			convo.SourcePlatform = "signal"
+			convo.UnreadCount = existing.UnreadCount
+			if existingMsg == nil {
+				convo.UnreadCount = existing.UnreadCount + 1
+			}
 		}
-	} else {
-		if convo.Name == "" {
-			convo.Name = source
+		if convo.IsGroup {
+			if groupTitle != "" {
+				convo.Name = groupTitle
+			} else if convo.Name == "" {
+				convo.Name = "Signal Group"
+			}
+		} else {
+			if convo.Name == "" {
+				convo.Name = source
+			}
+			if participants, err := marshalParticipants([]participantJSON{{
+				Name:   firstNonEmpty(name, source),
+				Number: source,
+			}}); err == nil {
+				convo.Participants = participants
+			}
 		}
-		if participants, err := marshalParticipants([]participantJSON{{
-			Name:   firstNonEmpty(name, source),
-			Number: source,
-		}}); err == nil {
-			convo.Participants = participants
-		}
-	}
 
-	replyToID, replyAuth := b.signalQuoteReplyTarget(conversationID, env.DataMessage.Quote, account)
-	if replyToID == messageID {
-		replyToID = ""
-		replyAuth = nil
+		replyToID, replyAuth := b.signalQuoteReplyTarget(attemptConvID, env.DataMessage.Quote, account)
+		if replyToID == messageID {
+			replyToID = ""
+			replyAuth = nil
+		}
+		msg = &db.Message{
+			MessageID:      messageID,
+			ConversationID: attemptConvID,
+			SenderName:     firstNonEmpty(name, convo.Name, source),
+			SenderNumber:   source,
+			Body:           body,
+			TimestampMS:    timestamp,
+			Status:         "received",
+			IsFromMe:       false,
+			MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
+			ReplyToID:      replyToID,
+			SourcePlatform: "signal",
+			SourceID:       sourceID,
+		}
+		b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
+		placeholderID := ""
+		if placeholder := b.findSignalMissingEditAliasWithACI(attemptConvID, timestamp, source, explicitACI, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
+			placeholderID = placeholder.MessageID
+		}
+		var upsertErr error
+		insertedNew, upsertErr = b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACIResult(msg, convo, placeholderID, true, replyAuth, explicitACI, attempt == 0)
+		if upsertErr != nil {
+			if attempt == 0 && errors.Is(upsertErr, db.ErrSignalIncomingAuthorConflict) {
+				continue
+			}
+			return upsertErr
+		}
+		conversationID = attemptConvID
+		break
 	}
-	msg := &db.Message{
-		MessageID:      messageID,
-		ConversationID: conversationID,
-		SenderName:     firstNonEmpty(name, convo.Name, source),
-		SenderNumber:   source,
-		Body:           body,
-		TimestampMS:    timestamp,
-		Status:         "received",
-		IsFromMe:       false,
-		MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
-		ReplyToID:      replyToID,
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
-	}
-	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
-	placeholderID := ""
-	if placeholder := b.findSignalMissingEditAliasWithACI(conversationID, timestamp, source, explicitACI, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
-		placeholderID = placeholder.MessageID
-	}
-	preTxMessageID := msg.MessageID
-	if err := b.store.UpsertSignalIncomingMessageAndConversationWithReplyAuthAndACI(msg, convo, placeholderID, true, replyAuth, explicitACI); err != nil {
-		return err
-	}
-	insertedNew := existingMsg == nil || msg.MessageID != preTxMessageID
 	b.recordHistorySyncProgress(existing == nil, insertedNew)
 	if liveDaemon != nil && b.callbacks.OnReadReceiptCandidate != nil &&
 		timestamp > 0 && source != "" && !bridge.IsReadReceiptPlaceholderBody(msg.Body) {
@@ -4144,9 +4162,27 @@ func (b *Bridge) findTimestampTargetWithACI(conversationID string, targetTimesta
 	}
 	var editedCandidates []*db.Message
 	if useEditTimes && (targetAuthor != "" || explicitACI != "") {
-		edited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
+		liveEdited, err := b.store.SignalMessagesEditedAt(conversationID, targetTimestamp)
 		if err != nil {
 			return nil, signalTargetNearby, err
+		}
+		desktopEdited, err := b.store.SignalMessagesDesktopEditedAt(conversationID, targetTimestamp)
+		if err != nil {
+			return nil, signalTargetNearby, err
+		}
+		edited := make([]*db.Message, 0, len(liveEdited)+len(desktopEdited))
+		seenEditedID := map[string]bool{}
+		for _, m := range liveEdited {
+			if m != nil && !seenEditedID[m.MessageID] {
+				seenEditedID[m.MessageID] = true
+				edited = append(edited, m)
+			}
+		}
+		for _, m := range desktopEdited {
+			if m != nil && !seenEditedID[m.MessageID] {
+				seenEditedID[m.MessageID] = true
+				edited = append(edited, m)
+			}
 		}
 		editedCandidates = edited
 		// Collect all matching edited messages across direct sender matching,
@@ -5713,22 +5749,49 @@ func (b *Bridge) signalQuoteReplyTarget(conversationID string, quote *signalQuot
 		mine = mine || addressesMatch(author, account) || b.ownsAddressForAccount(author, account)
 	}
 	tsStr := strconv.FormatInt(quote.SentAtMS, 10)
+	addCompositeSpellings := func(seed string, seenSeed map[string]bool) {
+		seed = strings.TrimSpace(seed)
+		if seed == "" {
+			return
+		}
+		variants := []string{seed}
+		if lower := strings.ToLower(seed); lower != seed {
+			variants = append(variants, lower)
+		}
+		if upper := strings.ToUpper(seed); upper != seed {
+			variants = append(variants, upper)
+		}
+		for _, v := range variants {
+			if seenSeed[v] {
+				continue
+			}
+			seenSeed[v] = true
+			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, v, quote.SentAtMS, ""))
+		}
+	}
 	if mine {
 		// Prefer verified account-specific numeric and composite fallback IDs
 		// before falling back to senderless local:<hash> aliases.
 		ids = append(ids, "signal:"+tsStr)
 		candidates := append(append([]string{}, authors...), b.accountAliases(account)...)
 		seenFB := map[string]bool{}
+		seenAuthor := map[string]bool{}
 		for _, author := range candidates {
 			author = normalizeSignalAddress(author)
-			if author == "" || seenFB[strings.ToLower(author)] {
+			if author == "" {
 				continue
 			}
-			seenFB[strings.ToLower(author)] = true
-			authors = append(authors, author)
-			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+			if !seenAuthor[strings.ToLower(author)] {
+				seenAuthor[strings.ToLower(author)] = true
+				authors = append(authors, author)
+			}
+			addCompositeSpellings(author, seenFB)
 		}
-		if ownedFallback, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, quote.SentAtMS); fbCount == 1 && ownedFallback != nil {
+		ownedFallback, fbCount := b.findUniqueOwnedSignalFallback(conversationID, account, quote.SentAtMS)
+		if fbCount > 1 {
+			return "", nil
+		}
+		if fbCount == 1 && ownedFallback != nil {
 			ids = append(ids, ownedFallback.MessageID)
 			if fbSender := normalizeSignalAddress(ownedFallback.SenderNumber); fbSender != "" {
 				authors = append(authors, fbSender)
@@ -5747,14 +5810,17 @@ func (b *Bridge) signalQuoteReplyTarget(conversationID string, quote *signalQuot
 			expanded = append(expanded, b.accountAliases(a)...)
 		}
 		seenFB := map[string]bool{}
+		seenAuthor := map[string]bool{}
 		for _, author := range expanded {
 			author = normalizeSignalAddress(author)
-			if author == "" || seenFB[strings.ToLower(author)] {
+			if author == "" {
 				continue
 			}
-			seenFB[strings.ToLower(author)] = true
-			authors = append(authors, author)
-			ids = append(ids, "signal:"+tsStr+":"+signalIncomingSourceID(conversationID, author, quote.SentAtMS, ""))
+			if !seenAuthor[strings.ToLower(author)] {
+				seenAuthor[strings.ToLower(author)] = true
+				authors = append(authors, author)
+			}
+			addCompositeSpellings(author, seenFB)
 		}
 		ids = append(ids, localOutgoingMessageID(conversationID, quote.SentAtMS, ""))
 	}
@@ -6619,7 +6685,10 @@ func (b *Bridge) signalQuoteSpec(conversationID, replyToID, account string) (sig
 	if target == nil || target.SourcePlatform != "signal" {
 		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
-	if strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") {
+	if strings.HasPrefix(strings.TrimSpace(target.MessageID), "signal:missing-edit:") ||
+		strings.HasPrefix(strings.TrimSpace(target.SourceID), "received:") ||
+		strings.HasPrefix(strings.TrimSpace(target.SourceID), "missing-edit:") ||
+		strings.HasPrefix(strings.TrimSpace(target.SourceID), "signal:missing-edit:") {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
 	if target.TimestampMS == 0 {

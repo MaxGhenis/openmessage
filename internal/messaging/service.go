@@ -243,6 +243,10 @@ func (s *MessageService) SendText(
 		return Submission{}, fmt.Errorf("send text: hash payload: %w", err)
 	}
 
+	senderIdentityID, err := s.signalDispatchSenderIdentityID(cmd.AccountID)
+	if err != nil {
+		return Submission{}, fmt.Errorf("send text: resolve sender identity: %w", err)
+	}
 	item, disposition, err := s.outbox.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
 		OutboxID:                     outboxID,
 		AccountID:                    cmd.AccountID,
@@ -258,15 +262,16 @@ func (s *MessageService) SendText(
 		TransportRequestID:           requestID,
 		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
-		MessageID:       localMessageID,
-		ConversationID:  cmd.ConversationID,
-		AccountID:       cmd.AccountID,
-		RemoteMessageID: requestID,
-		Direction:       sqlite.MessageDirectionOutgoing,
-		Body:            cmd.Body,
-		ReplyToRemoteID: replyToRemoteID,
-		State:           sqlite.MessageStateActive,
-		OccurredAtMS:    now.UnixMilli(),
+		MessageID:        localMessageID,
+		ConversationID:   cmd.ConversationID,
+		AccountID:        cmd.AccountID,
+		RemoteMessageID:  requestID,
+		SenderIdentityID: senderIdentityID,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             cmd.Body,
+		ReplyToRemoteID:  replyToRemoteID,
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     now.UnixMilli(),
 	})
 	if err != nil {
 		return Submission{}, mapEnqueueError("send text", err)
@@ -376,6 +381,10 @@ func (s *MessageService) SendMedia(
 		return Submission{}, fmt.Errorf("send media: hash payload: %w", err)
 	}
 
+	senderIdentityID, err := s.signalDispatchSenderIdentityID(cmd.AccountID)
+	if err != nil {
+		return Submission{}, fmt.Errorf("send media: resolve sender identity: %w", err)
+	}
 	item, disposition, err := s.outbox.EnqueueOutgoingMediaMessage(ctx, sqlite.NewOutboxItem{
 		OutboxID:                     outboxID,
 		AccountID:                    cmd.AccountID,
@@ -391,15 +400,16 @@ func (s *MessageService) SendMedia(
 		TransportRequestID:           requestID,
 		ScheduledFor:                 scheduledFor,
 	}, sqlite.Message{
-		MessageID:       localMessageID,
-		ConversationID:  cmd.ConversationID,
-		AccountID:       cmd.AccountID,
-		RemoteMessageID: requestID,
-		Direction:       sqlite.MessageDirectionOutgoing,
-		Body:            cmd.Caption,
-		ReplyToRemoteID: replyToRemoteID,
-		State:           sqlite.MessageStateActive,
-		OccurredAtMS:    now.UnixMilli(),
+		MessageID:        localMessageID,
+		ConversationID:   cmd.ConversationID,
+		AccountID:        cmd.AccountID,
+		RemoteMessageID:  requestID,
+		SenderIdentityID: senderIdentityID,
+		Direction:        sqlite.MessageDirectionOutgoing,
+		Body:             cmd.Caption,
+		ReplyToRemoteID:  replyToRemoteID,
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     now.UnixMilli(),
 	}, sqlite.OutboxAttachment{
 		BlobHash:  ref.Hash,
 		SizeBytes: ref.Size,
@@ -1441,4 +1451,53 @@ func mapEnqueueError(op string, err error) error {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
+}
+
+// signalDispatchSenderIdentityID resolves the active dispatching self identity
+// for a Signal account so locally enqueued outgoing sends carry positive
+// ownership provenance when confirming remote IDs.
+func (s *MessageService) signalDispatchSenderIdentityID(accountID string) (*string, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	acct, err := s.store.GetAccount(accountID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	bridgeKey := strings.ToLower(strings.TrimSpace(acct.BridgeKey))
+	if bridgeKey != "signal_cli" && bridgeKey != "signal" {
+		return nil, nil
+	}
+	identities, err := s.store.ListSelfIdentities(accountID)
+	if err != nil {
+		return nil, err
+	}
+	if len(identities) == 0 {
+		return nil, nil
+	}
+	chosen := ""
+	for _, ident := range identities {
+		if ident.Kind == "e164" && strings.TrimSpace(ident.CanonicalValue) != "" {
+			chosen = ident.IdentityID
+			break
+		}
+	}
+	if chosen == "" {
+		for _, ident := range identities {
+			if ident.Kind == "signal_aci" && strings.TrimSpace(ident.CanonicalValue) != "" {
+				chosen = ident.IdentityID
+				break
+			}
+		}
+	}
+	if chosen == "" {
+		chosen = identities[0].IdentityID
+	}
+	if chosen == "" {
+		return nil, nil
+	}
+	return &chosen, nil
 }

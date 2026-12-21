@@ -648,17 +648,17 @@ func TestSignalLiveOutgoingSyncDoesNotHijackPreviousAccountEditedNumericRow(t *t
 	}
 
 	sentAt := time.UnixMilli(chainStart)
-	quoteArgs, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, chainMe, nil)
+	quoteArgs, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, Outgoing: true, SentAt: sentAt, Text: "quoted"}, chainMe, nil)
 	if err != nil {
 		t.Fatalf("QuoteArgsForConversation(fallback) = %v, want nil", err)
 	}
 	if strings.Join(quoteArgs, " ") != "--quote-timestamp 1700000000000 --quote-author "+chainMe+" --quote-message quoted" {
 		t.Fatalf("QuoteArgsForConversation(fallback) = %q", quoteArgs)
 	}
-	if _, err := QuoteArgsForConversation("signal:+15558887777", ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, chainMe, nil); err == nil {
+	if _, err := QuoteArgsForConversation("signal:+15558887777", ReplyTarget{RemoteID: currentMsg.SourceID, Outgoing: true, SentAt: sentAt, Text: "quoted"}, chainMe, nil); err == nil {
 		t.Fatal("QuoteArgsForConversation(wrong chat) succeeded, want error")
 	}
-	if _, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, SentAt: sentAt, Text: "quoted"}, oldMe, nil); err == nil {
+	if _, err := QuoteArgsForConversation(thread, ReplyTarget{RemoteID: currentMsg.SourceID, Outgoing: true, SentAt: sentAt, Text: "quoted"}, oldMe, nil); err == nil {
 		t.Fatal("QuoteArgsForConversation(wrong account) succeeded, want error")
 	}
 

@@ -16,6 +16,7 @@ import (
 type ReactionTarget struct {
 	RemoteID          string
 	AuthorID          string
+	AuthorACI         string
 	Outgoing          bool
 	DisplacedOutgoing bool
 	SentAt            time.Time
@@ -78,6 +79,9 @@ func resolveReactionTarget(conversationID string, target ReactionTarget, account
 
 func resolveReactionTargetForAliases(conversationID string, target ReactionTarget, account string, aliases []string) (string, int64, error) {
 	author := normalizeSignalAddress(target.AuthorID)
+	if author == "" && !target.Outgoing && !target.DisplacedOutgoing {
+		author = normalizeSignalAddress(target.AuthorACI)
+	}
 	var timestampMS int64
 	if target.Outgoing {
 		if author != "" {

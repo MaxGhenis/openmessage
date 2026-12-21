@@ -110,22 +110,42 @@ func mergeDuplicateRows(
 			)
 		}
 	}
-	var survivorSender, duplicateSender sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT sender_identity_id FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorSender); err != nil {
+	var (
+		survivorDirection  MessageDirection
+		survivorSender     sql.NullString
+		survivorAuthorACI  sql.NullString
+		duplicateDirection MessageDirection
+		duplicateSender    sql.NullString
+		duplicateAuthorACI sql.NullString
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci FROM messages WHERE message_id = ?`, survivorID).Scan(&survivorDirection, &survivorSender, &survivorAuthorACI); err != nil {
 		return fmt.Errorf("read survivor sender ownership %q: %w", survivorID, err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT sender_identity_id FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateSender); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT direction, sender_identity_id, signal_author_aci FROM messages WHERE message_id = ?`, duplicateID).Scan(&duplicateDirection, &duplicateSender, &duplicateAuthorACI); err != nil {
 		return fmt.Errorf("read duplicate sender ownership %q: %w", duplicateID, err)
 	}
-	if survivorSender.Valid && duplicateSender.Valid &&
-		strings.TrimSpace(survivorSender.String) != "" &&
-		strings.TrimSpace(duplicateSender.String) != "" &&
-		survivorSender.String != duplicateSender.String {
+	compatible, err := messageAuthorsCompatibleForMergeTx(
+		ctx,
+		tx,
+		survivorAccountID,
+		survivorDirection,
+		survivorSender,
+		survivorAuthorACI,
+		duplicateDirection,
+		duplicateSender,
+		duplicateAuthorACI,
+	)
+	if err != nil {
+		return fmt.Errorf("validate duplicate sender ownership %q -> %q: %w", duplicateID, survivorID, err)
+	}
+	if !compatible {
 		return fmt.Errorf(
-			"cannot merge duplicate message %q (sender %q) into survivor %q (conflicting sender %q)",
+			"cannot merge duplicate message %q (direction=%q sender=%q) into survivor %q (direction=%q sender=%q)",
 			duplicateID,
+			duplicateDirection,
 			duplicateSender.String,
 			survivorID,
+			survivorDirection,
 			survivorSender.String,
 		)
 	}
@@ -235,8 +255,9 @@ func mergeDuplicateRows(
 						  AND (
 							messages.state = 'active'
 							OR (
-								d.signal_last_edit_at_ms IS NOT NULL
-								AND (messages.signal_last_edit_at_ms IS NULL OR d.signal_last_edit_at_ms > messages.signal_last_edit_at_ms)
+								messages.signal_last_edit_at_ms IS NOT NULL
+								AND d.signal_last_edit_at_ms IS NOT NULL
+								AND d.signal_last_edit_at_ms > messages.signal_last_edit_at_ms
 							)
 						  )
 					), body),
@@ -253,6 +274,7 @@ func mergeDuplicateRows(
 						SELECT d.signal_author_aci FROM messages AS d WHERE d.message_id = :duplicate_id
 					)),
 					signal_last_edit_at_ms = CASE
+						WHEN messages.state = 'edited' AND messages.signal_last_edit_at_ms IS NULL THEN NULL
 						WHEN (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id) IS NULL THEN signal_last_edit_at_ms
 						WHEN signal_last_edit_at_ms IS NULL THEN (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id)
 						ELSE MAX(signal_last_edit_at_ms, (SELECT d.signal_last_edit_at_ms FROM messages AS d WHERE d.message_id = :duplicate_id))
@@ -433,3 +455,83 @@ const readCursorDeviceOutsideQuery = `
 	ORDER BY device_id
 	LIMIT 1
 `
+
+// messageAuthorsCompatibleForMergeTx reports whether two message rows in the
+// same account represent compatible ownership for duplicate/echo merging.
+// Directions must match, populated signal_author_aci values must agree,
+// conflicting non-self identities never merge, and a senderless outgoing row
+// (active self) never merges with a non-self (displaced previous-account) row.
+func messageAuthorsCompatibleForMergeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	dirA MessageDirection,
+	senderA sql.NullString,
+	aciA sql.NullString,
+	dirB MessageDirection,
+	senderB sql.NullString,
+	aciB sql.NullString,
+) (bool, error) {
+	if dirA != dirB {
+		return false, nil
+	}
+	normACIA := strings.ToLower(strings.TrimSpace(aciA.String))
+	normACIB := strings.ToLower(strings.TrimSpace(aciB.String))
+	if aciA.Valid && aciB.Valid && normACIA != "" && normACIB != "" && normACIA != normACIB {
+		return false, nil
+	}
+	idA := ""
+	if senderA.Valid {
+		idA = strings.TrimSpace(senderA.String)
+	}
+	idB := ""
+	if senderB.Valid {
+		idB = strings.TrimSpace(senderB.String)
+	}
+	if idA == "" && idB == "" {
+		return true, nil
+	}
+	if idA != "" && idB != "" && idA == idB {
+		return true, nil
+	}
+	lookupIsSelf := func(identityID string) (bool, bool, error) {
+		var isSelf int
+		err := tx.QueryRowContext(ctx, `
+			SELECT is_self
+			FROM identities
+			WHERE identity_id = ? AND account_id = ?
+		`, identityID, accountID).Scan(&isSelf)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		return isSelf != 0, true, nil
+	}
+	if idA != "" && idB != "" {
+		selfA, okA, err := lookupIsSelf(idA)
+		if err != nil {
+			return false, err
+		}
+		selfB, okB, err := lookupIsSelf(idB)
+		if err != nil {
+			return false, err
+		}
+		// Two distinct sender identities are compatible only when both belong
+		// to the active self account (for example phone + ACI self aliases).
+		return okA && okB && selfA && selfB, nil
+	}
+	nonEmptyID := idA
+	if nonEmptyID == "" {
+		nonEmptyID = idB
+	}
+	if dirA == MessageDirectionOutgoing {
+		isSelf, ok, err := lookupIsSelf(nonEmptyID)
+		if err != nil {
+			return false, err
+		}
+		return ok && isSelf, nil
+	}
+	return true, nil
+}

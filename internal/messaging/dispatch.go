@@ -1133,7 +1133,7 @@ func (s *MessageService) targetRefForLease(
 		)
 	}
 
-	authorID, isSelf, err := s.messageAuthor(item, target)
+	authorID, authorACI, isSelf, err := s.messageAuthor(item, target)
 	if err != nil {
 		return bridge.MessageRef{}, nil, "load_target_author", err
 	}
@@ -1146,6 +1146,7 @@ func (s *MessageService) targetRefForLease(
 	return bridge.MessageRef{
 		RemoteID:            target.RemoteMessageID,
 		AuthorID:            authorID,
+		AuthorACI:           authorACI,
 		Outgoing:            target.Direction == sqlite.MessageDirectionOutgoing && isSelf,
 		DisplacedOutgoing:   target.Direction == sqlite.MessageDirectionOutgoing && !isSelf,
 		ProvisionalRemoteID: provisional,

@@ -1119,23 +1119,19 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	// 2. Register authoritative original sends by (account, conv, direction,
-	// authorKey, sendTS). Ambiguous sends at the same key store -2.
-	type nodeKey struct {
-		accountID    string
-		remoteConvID string
-		direction    MessageDirection
-		authorKey    string
-		ts           int64
-	}
-	const ambiguousOwner = -2
-	origOwner := make(map[nodeKey]int)
-	registerOrig := func(k nodeKey, msgIdx int) {
-		prev, exists := origOwner[k]
-		if !exists {
-			origOwner[k] = msgIdx
-		} else if prev != msgIdx {
-			origOwner[k] = ambiguousOwner
+	// authorKey, sendTS), retaining up to 2 concrete message witnesses per key.
+	origSeeds := make(map[signalEditGraphNodeKey][]int)
+	registerOrig := func(k signalEditGraphNodeKey, msgIdx int) {
+		lst := origSeeds[k]
+		if len(lst) >= 2 {
+			return
 		}
+		for _, existing := range lst {
+			if existing == msgIdx {
+				return
+			}
+		}
+		origSeeds[k] = append(lst, msgIdx)
 	}
 	msgAuthorKeys := make([][]string, len(msgs))
 	for i := range msgs {
@@ -1157,7 +1153,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			}
 			ak := "acct:" + strings.ToLower(ownerAcct)
 			msgAuthorKeys[i] = []string{ak}
-			registerOrig(nodeKey{
+			registerOrig(signalEditGraphNodeKey{
 				accountID:    m.accountID,
 				remoteConvID: m.remoteConvID,
 				direction:    MessageDirectionOutgoing,
@@ -1183,7 +1179,7 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 			}
 			msgAuthorKeys[i] = aks
 			for _, ak := range aks {
-				registerOrig(nodeKey{
+				registerOrig(signalEditGraphNodeKey{
 					accountID:    m.accountID,
 					remoteConvID: m.remoteConvID,
 					direction:    MessageDirectionIncoming,
@@ -1194,171 +1190,23 @@ func backfillSignalProvenanceFromInbox(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
-	// 3. Index edges by target nodeKey and run strict O(N + E) bounded-state
-	// propagation. Each node's adjacency list is expanded at most twice total
-	// (once on first unique assignment, once on transition to ambiguous),
-	// propagating unequal-depth ambiguity to all descendants while preserving
-	// authoritative original-send precedence.
-	edgesByTarget := make(map[nodeKey][]int, len(allEdges))
-	for idx, e := range allEdges {
-		tk := nodeKey{
+	// 3. Run strict O(N + E) bounded 2-witness concrete-owner propagation.
+	// Each node and edge records at most 2 distinct reaching originals and only
+	// expands through each witness's own author keys into reachable target
+	// keys, guaranteeing order independence, linear time/space even under
+	// high-degree shared historical phones, and isolation of unrelated authors.
+	graphEdges := make([]signalEditGraphEdge, len(allEdges))
+	for i, e := range allEdges {
+		graphEdges[i] = signalEditGraphEdge{
 			accountID:    e.accountID,
 			remoteConvID: e.remoteConvID,
 			direction:    e.direction,
 			authorKey:    e.authorKey,
-			ts:           e.targetTS,
-		}
-		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
-	}
-
-	edgeOwner := make([]int, len(allEdges))
-	for i := range edgeOwner {
-		edgeOwner[i] = -1
-	}
-	editOwner := make(map[nodeKey]int)
-	expandedUnique := make(map[nodeKey]bool)
-	expandedAmbig := make(map[nodeKey]bool)
-	type nodeExpand struct {
-		key   nodeKey
-		owner int
-	}
-	var nodeQueue []nodeExpand
-	recordNodeOwner := func(k nodeKey, owner int) {
-		// Authoritative send-time precedence: never expand edits whose target
-		// timestamp belongs to an authoritative original send.
-		if _, isOrig := origOwner[k]; isOrig {
-			return
-		}
-		prev, exists := editOwner[k]
-		if !exists {
-			editOwner[k] = owner
-			if owner == ambiguousOwner {
-				if !expandedAmbig[k] {
-					expandedAmbig[k] = true
-					nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: ambiguousOwner})
-				}
-			} else if !expandedUnique[k] {
-				expandedUnique[k] = true
-				nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: owner})
-			}
-			return
-		}
-		if prev != owner && prev != ambiguousOwner {
-			editOwner[k] = ambiguousOwner
-			if !expandedAmbig[k] {
-				expandedAmbig[k] = true
-				nodeQueue = append(nodeQueue, nodeExpand{key: k, owner: ambiguousOwner})
-			}
+			targetTS:     e.targetTS,
+			editTS:       e.editTS,
 		}
 	}
-	// Build order-independent sibling author-key map per (account, conv, dir)
-	// so ambiguous propagation always fans out across every applicable key of
-	// an author regardless of whether an edge first acquired a unique owner.
-	type siblingScope struct {
-		accountID    string
-		remoteConvID string
-		direction    MessageDirection
-		authorKey    string
-	}
-	siblingAuthorKeys := make(map[siblingScope]map[string]bool)
-	linkSiblingKeys := func(accountID, remoteConvID string, dir MessageDirection, keys []string) {
-		if len(keys) <= 1 {
-			return
-		}
-		for _, k1 := range keys {
-			sc := siblingScope{accountID: accountID, remoteConvID: remoteConvID, direction: dir, authorKey: k1}
-			if siblingAuthorKeys[sc] == nil {
-				siblingAuthorKeys[sc] = make(map[string]bool)
-			}
-			for _, k2 := range keys {
-				siblingAuthorKeys[sc][k2] = true
-			}
-		}
-	}
-	for i := range msgs {
-		m := &msgs[i]
-		if len(msgAuthorKeys[i]) > 1 {
-			linkSiblingKeys(m.accountID, m.remoteConvID, m.direction, msgAuthorKeys[i])
-		}
-	}
-	for _, e := range allEdges {
-		if len(e.allKeys) > 1 {
-			linkSiblingKeys(e.accountID, e.remoteConvID, e.direction, e.allKeys)
-		}
-	}
-
-	applyEdgeOwner := func(edgeIdx int, owner int) {
-		prev := edgeOwner[edgeIdx]
-		if prev == ambiguousOwner || prev == owner {
-			return
-		}
-		nextOwner := owner
-		if prev >= 0 && prev != owner {
-			nextOwner = ambiguousOwner
-		}
-		edgeOwner[edgeIdx] = nextOwner
-		e := allEdges[edgeIdx]
-		if nextOwner >= 0 {
-			for _, ak := range msgAuthorKeys[nextOwner] {
-				recordNodeOwner(nodeKey{
-					accountID:    e.accountID,
-					remoteConvID: e.remoteConvID,
-					direction:    e.direction,
-					authorKey:    ak,
-					ts:           e.editTS,
-				}, nextOwner)
-			}
-		} else {
-			ambigKeys := map[string]bool{e.authorKey: true}
-			for _, ak := range e.allKeys {
-				ambigKeys[ak] = true
-			}
-			if prev >= 0 {
-				for _, ak := range msgAuthorKeys[prev] {
-					ambigKeys[ak] = true
-				}
-			}
-			for ak := range siblingAuthorKeys[siblingScope{
-				accountID:    e.accountID,
-				remoteConvID: e.remoteConvID,
-				direction:    e.direction,
-				authorKey:    e.authorKey,
-			}] {
-				ambigKeys[ak] = true
-			}
-			for ak := range ambigKeys {
-				recordNodeOwner(nodeKey{
-					accountID:    e.accountID,
-					remoteConvID: e.remoteConvID,
-					direction:    e.direction,
-					authorKey:    ak,
-					ts:           e.editTS,
-				}, ambiguousOwner)
-			}
-		}
-	}
-	for idx, e := range allEdges {
-		tk := nodeKey{
-			accountID:    e.accountID,
-			remoteConvID: e.remoteConvID,
-			direction:    e.direction,
-			authorKey:    e.authorKey,
-			ts:           e.targetTS,
-		}
-		if owner, isOrig := origOwner[tk]; isOrig {
-			applyEdgeOwner(idx, owner)
-		}
-	}
-	for head := 0; head < len(nodeQueue); head++ {
-		item := nodeQueue[head]
-		owner := item.owner
-		if cur, ok := editOwner[item.key]; ok && cur == ambiguousOwner {
-			owner = ambiguousOwner
-		}
-		for _, nextEdgeIdx := range edgesByTarget[item.key] {
-			applyEdgeOwner(nextEdgeIdx, owner)
-		}
-	}
+	edgeOwner, _ := resolveSignalEditBackfillGraph(msgAuthorKeys, origSeeds, graphEdges)
 
 	// 4. Aggregate uniquely owned edits per message and apply monotonically.
 	type msgRecovery struct {
@@ -1625,4 +1473,137 @@ func (s *Store) BumpConversationRecency(conversationID string, atMS int64) error
 		return fmt.Errorf("bump conversation recency %q: %w", conversationID, err)
 	}
 	return nil
+}
+
+type signalEditGraphNodeKey struct {
+	accountID    string
+	remoteConvID string
+	direction    MessageDirection
+	authorKey    string
+	ts           int64
+}
+
+type signalEditGraphEdge struct {
+	accountID    string
+	remoteConvID string
+	direction    MessageDirection
+	authorKey    string
+	targetTS     int64
+	editTS       int64
+}
+
+// resolveSignalEditBackfillGraph resolves edit-chain ownership in strict
+// O(N + E) time and space using 2-witness concrete-owner propagation. Each
+// node and edge stores at most 2 distinct reaching original message indices
+// (1 = unique owner, 2 = ambiguous, 0 = unreached) and only expands through
+// each concrete witness's own author keys into reachable target keys present
+// in edgesByTarget. Returns edgeOwner (-1 = unreached, -2 = ambiguous, >=0 =
+// unique msgIdx) and the total queue expansion count.
+func resolveSignalEditBackfillGraph(
+	msgAuthorKeys [][]string,
+	origSeeds map[signalEditGraphNodeKey][]int,
+	edges []signalEditGraphEdge,
+) ([]int, int) {
+	const ambiguousOwner = -2
+	edgesByTarget := make(map[signalEditGraphNodeKey][]int, len(edges))
+	for idx, e := range edges {
+		tk := signalEditGraphNodeKey{
+			accountID:    e.accountID,
+			remoteConvID: e.remoteConvID,
+			direction:    e.direction,
+			authorKey:    e.authorKey,
+			ts:           e.targetTS,
+		}
+		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
+	}
+
+	edgeWitnesses := make([][2]int, len(edges))
+	edgeWitnessCount := make([]int, len(edges))
+	type nodeWitness struct {
+		owners [2]int
+		count  int
+	}
+	editWitnesses := make(map[signalEditGraphNodeKey]*nodeWitness)
+	type queueItem struct {
+		key   signalEditGraphNodeKey
+		owner int
+	}
+	var queue []queueItem
+
+	deliverNode := func(k signalEditGraphNodeKey, owner int) {
+		// Authoritative send-time precedence: never expand edits whose target
+		// timestamp belongs to an authoritative original send.
+		if _, isOrig := origSeeds[k]; isOrig {
+			return
+		}
+		// Only allocate and expand nodes that actually have outgoing edges.
+		if len(edgesByTarget[k]) == 0 {
+			return
+		}
+		w := editWitnesses[k]
+		if w == nil {
+			w = &nodeWitness{}
+			editWitnesses[k] = w
+		}
+		if w.count >= 2 || (w.count == 1 && w.owners[0] == owner) {
+			return
+		}
+		w.owners[w.count] = owner
+		w.count++
+		queue = append(queue, queueItem{key: k, owner: owner})
+	}
+
+	deliverEdge := func(edgeIdx int, owner int) {
+		cnt := edgeWitnessCount[edgeIdx]
+		if cnt >= 2 || (cnt == 1 && edgeWitnesses[edgeIdx][0] == owner) {
+			return
+		}
+		edgeWitnesses[edgeIdx][cnt] = owner
+		edgeWitnessCount[edgeIdx] = cnt + 1
+		e := edges[edgeIdx]
+		for _, ak := range msgAuthorKeys[owner] {
+			deliverNode(signalEditGraphNodeKey{
+				accountID:    e.accountID,
+				remoteConvID: e.remoteConvID,
+				direction:    e.direction,
+				authorKey:    ak,
+				ts:           e.editTS,
+			}, owner)
+		}
+	}
+
+	for idx, e := range edges {
+		tk := signalEditGraphNodeKey{
+			accountID:    e.accountID,
+			remoteConvID: e.remoteConvID,
+			direction:    e.direction,
+			authorKey:    e.authorKey,
+			ts:           e.targetTS,
+		}
+		for _, owner := range origSeeds[tk] {
+			deliverEdge(idx, owner)
+		}
+	}
+
+	expansions := 0
+	for head := 0; head < len(queue); head++ {
+		item := queue[head]
+		expansions++
+		for _, nextEdgeIdx := range edgesByTarget[item.key] {
+			deliverEdge(nextEdgeIdx, item.owner)
+		}
+	}
+
+	edgeOwner := make([]int, len(edges))
+	for i := range edges {
+		switch edgeWitnessCount[i] {
+		case 0:
+			edgeOwner[i] = -1
+		case 1:
+			edgeOwner[i] = edgeWitnesses[i][0]
+		default:
+			edgeOwner[i] = ambiguousOwner
+		}
+	}
+	return edgeOwner, expansions
 }

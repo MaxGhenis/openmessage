@@ -2770,8 +2770,9 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	); err != nil {
 		t.Fatal(err)
 	}
-	// Group 2: two duplicate copies carry conflicting author ACIs (aciA vs aciB);
-	// startup dedupe must reject conflicting evidence on the survivor.
+	// Group 2: two rows at the same (conv, phone, ts) carry conflicting proven
+	// author ACIs (aciA vs aciB); startup dedupe must keep both authors separate
+	// across reopen rather than deleting either copy or dropping their ACIs.
 	for _, m := range []*Message{
 		{
 			MessageID: "signal:200000000000000000000000000000000000b001", ConversationID: convID,
@@ -2795,6 +2796,42 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 	); err != nil {
 		t.Fatal(err)
 	}
+	// Group 3: two copies of author A (A1 rank 1 with no media, A2 rank 2 with
+	// image-A) alongside one copy of conflicting author B (B1 rank 1 with
+	// image-B). Startup dedupe must transfer A2's attachment to A1 (grouped by
+	// kept_id), delete A2, and preserve B1 intact.
+	const tsAttach = int64(1_700_000_072_000)
+	for _, m := range []*Message{
+		{
+			MessageID: "signal:300000000000000000000000000000000000c001", ConversationID: convID,
+			SenderNumber: phone, Body: "author A surviving longer copy", TimestampMS: tsAttach,
+			SourcePlatform: "signal", SourceID: "300000000000000000000000000000000000c001",
+		},
+		{
+			MessageID: "signal:300000000000000000000000000000000000c002", ConversationID: convID,
+			SenderNumber: phone, Body: "author A shorter", TimestampMS: tsAttach,
+			MediaID: "signalatt:image-A", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: "300000000000000000000000000000000000c002",
+		},
+		{
+			MessageID: "signal:300000000000000000000000000000000000c003", ConversationID: convID,
+			SenderNumber: phone, Body: "author B message", TimestampMS: tsAttach,
+			MediaID: "signalatt:image-B", MimeType: "image/png",
+			SourcePlatform: "signal", SourceID: "300000000000000000000000000000000000c003",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)`,
+		"signal:300000000000000000000000000000000000c001", convID, tsAttach, aciA,
+		"signal:300000000000000000000000000000000000c002", convID, tsAttach, aciA,
+		"signal:300000000000000000000000000000000000c003", convID, tsAttach, aciB,
+	); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2809,12 +2846,58 @@ func TestSignalStartupDedupeTransfersConsistentAuthorACIAndRejectsConflict(t *te
 		t.Fatalf("FindSignalMessageByAuthorACI(transferred) = (%+v, %v), want survivor", foundClean, err)
 	}
 	foundConfA, err := store.FindSignalMessageByAuthorACI(convID, aciA, tsConf)
-	if err != nil || foundConfA != nil {
-		t.Fatalf("FindSignalMessageByAuthorACI(conflicting A) = (%+v, %v), want nil", foundConfA, err)
+	if err != nil || foundConfA == nil || foundConfA.MessageID != "signal:200000000000000000000000000000000000b001" {
+		t.Fatalf("FindSignalMessageByAuthorACI(conflicting A) = (%+v, %v), want b001 preserved", foundConfA, err)
 	}
 	foundConfB, err := store.FindSignalMessageByAuthorACI(convID, aciB, tsConf)
-	if err != nil || foundConfB != nil {
-		t.Fatalf("FindSignalMessageByAuthorACI(conflicting B) = (%+v, %v), want nil", foundConfB, err)
+	if err != nil || foundConfB == nil || foundConfB.MessageID != "signal:200000000000000000000000000000000000b002" {
+		t.Fatalf("FindSignalMessageByAuthorACI(conflicting B) = (%+v, %v), want b002 preserved", foundConfB, err)
+	}
+	gotA1, err := store.GetMessageByID("signal:300000000000000000000000000000000000c001")
+	if err != nil || gotA1 == nil || gotA1.MediaID != "signalatt:image-A" || gotA1.MimeType != "image/jpeg" {
+		t.Fatalf("post-dedupe A1 = (%+v, %v), want inherited image-A", gotA1, err)
+	}
+	if gotA2, err := store.GetMessageByID("signal:300000000000000000000000000000000000c002"); err != nil || gotA2 != nil {
+		t.Fatalf("post-dedupe A2 = (%+v, %v), want deleted", gotA2, err)
+	}
+	gotB1, err := store.GetMessageByID("signal:300000000000000000000000000000000000c003")
+	if err != nil || gotB1 == nil || gotB1.MediaID != "signalatt:image-B" || gotB1.MimeType != "image/png" {
+		t.Fatalf("post-dedupe B1 = (%+v, %v), want preserved image-B", gotB1, err)
+	}
+
+	// Survivor prediction with an existing proven A and longer unproven U in
+	// the same slot must NOT fold incoming author B into U, because startup
+	// dedupe would separate A, U, and B into three partitions once B exists.
+	const tsPred = int64(1_700_000_073_000)
+	for _, m := range []*Message{
+		{
+			MessageID: "signal:400000000000000000000000000000000000d001", ConversationID: convID,
+			SenderNumber: phone, Body: "proven A", TimestampMS: tsPred,
+			SourcePlatform: "signal", SourceID: "400000000000000000000000000000000000d001",
+		},
+		{
+			MessageID: "signal:400000000000000000000000000000000000d002", ConversationID: convID,
+			SenderNumber: phone, Body: "much longer unproven message U", TimestampMS: tsPred,
+			SourcePlatform: "signal", SourceID: "400000000000000000000000000000000000d002",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO signal_message_author_acis (message_id, conversation_id, timestamp_ms, author_aci) VALUES (?, ?, ?, ?)`,
+		"signal:400000000000000000000000000000000000d001", convID, tsPred, aciA,
+	); err != nil {
+		t.Fatal(err)
+	}
+	candB := &Message{
+		MessageID: "signal:400000000000000000000000000000000000d003", ConversationID: convID,
+		SenderNumber: phone, Body: "short B", TimestampMS: tsPred,
+		SourcePlatform: "signal", SourceID: "400000000000000000000000000000000000d003",
+	}
+	if survID, _, err := store.SignalDuplicateSurvivorWithEditedAndACI(candB, 0, aciB); err != nil || survID != "" {
+		t.Fatalf("SignalDuplicateSurvivorWithEditedAndACI(conflicting B against A+U) = (%q, %v), want \"\"", survID, err)
 	}
 }
 

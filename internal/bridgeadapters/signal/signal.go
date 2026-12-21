@@ -207,6 +207,7 @@ func ReplyTarget(ref *bridge.MessageRef) signallive.ReplyTarget {
 	return signallive.ReplyTarget{
 		RemoteID:            ref.RemoteID,
 		AuthorID:            ref.AuthorID,
+		AuthorACI:           ref.AuthorACI,
 		Outgoing:            ref.Outgoing,
 		DisplacedOutgoing:   ref.DisplacedOutgoing,
 		ProvisionalRemoteID: ref.ProvisionalRemoteID,
@@ -225,6 +226,7 @@ func ReactionTarget(ref bridge.MessageRef) signallive.ReactionTarget {
 	return signallive.ReactionTarget{
 		RemoteID:          ref.RemoteID,
 		AuthorID:          ref.AuthorID,
+		AuthorACI:         ref.AuthorACI,
 		Outgoing:          ref.Outgoing,
 		DisplacedOutgoing: ref.DisplacedOutgoing,
 		SentAt:            ref.SentAt,
