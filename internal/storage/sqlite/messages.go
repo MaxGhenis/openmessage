@@ -946,6 +946,31 @@ func (idx *SignalAliasIndex) IsSelf(canonicalValue string) bool {
 	return idx.selfKeys[strings.ToLower(strings.TrimSpace(canonicalValue))]
 }
 
+// HasUniqueSelfClass reports whether canonicalValue (or its verified 1:1
+// cross-kind peer) is an active self identity AND every active self identity on
+// the account belongs to that single equivalence class. This prevents
+// attributing senderless numeric/local-alias rows when unrelated self accounts
+// are concurrently marked active.
+func (idx *SignalAliasIndex) HasUniqueSelfClass(canonicalValue string) bool {
+	if idx == nil || len(idx.selfKeys) == 0 {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimSpace(canonicalValue))
+	if norm == "" {
+		return false
+	}
+	peer := idx.uniquePeer[norm]
+	matched := false
+	for k := range idx.selfKeys {
+		if k == norm || (peer != "" && k == peer) {
+			matched = true
+			continue
+		}
+		return false
+	}
+	return matched
+}
+
 // LoadSignalAliasIndex loads the bidirectional cross-kind alias graph and
 // active self identities for accountID in a single pass.
 func (s *Store) LoadSignalAliasIndex(ctx context.Context, accountID string) (*SignalAliasIndex, error) {
@@ -1394,12 +1419,14 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 	}
 
 	// Fast indexed outgoing-candidate probes before loading the account alias
-	// index: absent incoming references skip identities entirely.
+	// index: absent incoming references, incoming-only numeric collisions, and
+	// self-excluded composites skip identities entirely.
 	tsStr := strconv.FormatInt(targetTS, 10)
 	numericCand, numericFound, numErr := probeOutgoingByRemote(tsStr)
 	if numErr != nil {
 		return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (outgoing numeric): %w", numErr)
 	}
+	numericIsOutgoing := numericFound && numericCand.msg.Direction == MessageDirectionOutgoing
 	var (
 		aliasCand  pendingCandidate
 		aliasFound bool
@@ -1412,11 +1439,11 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (outgoing alias): %w", aErr)
 		}
 	}
+	aliasIsOutgoing := aliasFound && aliasCand.msg.Direction == MessageDirectionOutgoing
 	hasCompositeCandidate := false
 	if remoteConversationID != "" {
-		var exists int
-		cErr := r.store.db.QueryRowContext(ctx, `
-			SELECT 1
+		cRows, cErr := r.store.db.QueryContext(ctx, `
+			SELECT remote_message_id
 			FROM messages
 			WHERE account_id = ?
 			  AND conversation_id = ?
@@ -1424,15 +1451,29 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 			  AND remote_message_id < ?
 			  AND direction = 'outgoing'
 			  AND state != 'deleted'
-			LIMIT 1
-		`, accountID, conversationID, tsStr+":", tsStr+";").Scan(&exists)
-		if cErr == nil {
-			hasCompositeCandidate = true
-		} else if !errors.Is(cErr, sql.ErrNoRows) {
+			LIMIT 2
+		`, accountID, conversationID, tsStr+":", tsStr+";")
+		if cErr != nil {
 			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (probe outgoing composites): %w", cErr)
 		}
+		for cRows.Next() {
+			var compID string
+			if sErr := cRows.Scan(&compID); sErr != nil {
+				cRows.Close()
+				return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (scan outgoing composite): %w", sErr)
+			}
+			if excludeRemoteID == "" || compID != excludeRemoteID {
+				hasCompositeCandidate = true
+				break
+			}
+		}
+		if err := cRows.Err(); err != nil {
+			cRows.Close()
+			return Message{}, false, fmt.Errorf("resolve signal pending ACI parent (iterate outgoing composites): %w", err)
+		}
+		cRows.Close()
 	}
-	if !numericFound && !aliasFound && !hasCompositeCandidate && len(outgoingEdits) == 0 {
+	if !numericIsOutgoing && !aliasIsOutgoing && !hasCompositeCandidate && len(outgoingEdits) == 0 {
 		return Message{}, false, nil
 	}
 
@@ -1451,7 +1492,8 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 		}
 	}
 	verifiedAlias := aliasIndex.UniquePeer(normACI)
-	allowSenderless := aliasIndex.IsSelf(normACI) || (verifiedAlias != "" && aliasIndex.IsSelf(verifiedAlias))
+	isSelfMember := aliasIndex.IsSelf(normACI) || (verifiedAlias != "" && aliasIndex.IsSelf(verifiedAlias))
+	hasUniqueSelfClass := aliasIndex.HasUniqueSelfClass(normACI)
 	authorSeeds := []string{normACI}
 	if verifiedAlias != "" {
 		authorSeeds = append(authorSeeds, verifiedAlias)
@@ -1469,11 +1511,14 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 		}
 		// Enforce composite hash ownership on senderless outgoing composites
 		// (matching FindSignalTargetByEditTimestamp) so a displaced account's
-		// senderless composite is never attributed to the active self account.
+		// senderless composite is never attributed to the active self account,
+		// while preserving verified composite evidence even if multiple self
+		// identities exist. Unproven senderless numeric/local-alias rows require
+		// a single verified self-equivalence class.
 		if isComp, owned := signalCompositeOwnedByAnySeed(remoteConversationID, c.msg.RemoteMessageID, authorSeeds); isComp {
-			return allowSenderless && owned
+			return isSelfMember && owned
 		}
-		return allowSenderless
+		return hasUniqueSelfClass
 	}
 
 	// Tier 3: Outgoing originals probed by authoritative natural-key remote ID
@@ -1502,7 +1547,7 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 	}
 	displacedNumeric := false
 	if numericFound {
-		if numericCand.msg.Direction == MessageDirectionOutgoing && outgoingOwnedByACI(numericCand) {
+		if numericIsOutgoing && outgoingOwnedByACI(numericCand) {
 			matchedAuth[numericCand.msg.MessageID] = numericCand.msg
 		} else {
 			displacedNumeric = true
@@ -1516,9 +1561,9 @@ func (r *MessageRepository) ResolveSignalPendingACIParentCached(
 			return m, true, nil
 		}
 	}
-	if aliasFound && aliasCand.msg.Direction == MessageDirectionOutgoing {
+	if aliasIsOutgoing {
 		hasSender := aliasCand.msg.SenderIdentityID != nil && strings.TrimSpace(*aliasCand.msg.SenderIdentityID) != ""
-		if (hasSender || (!displacedNumeric && allowSenderless)) && outgoingOwnedByACI(aliasCand) {
+		if (hasSender || (!displacedNumeric && hasUniqueSelfClass)) && outgoingOwnedByACI(aliasCand) {
 			return aliasCand.msg, true, nil
 		}
 	}

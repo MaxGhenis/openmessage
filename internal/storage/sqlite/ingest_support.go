@@ -1958,7 +1958,6 @@ func resolveSignalEditBackfillGraph(
 	edgesByTarget := make(map[signalEditGraphNodeKey][]int, len(edges))
 	edgesByTargetCompTS := make(map[compTSScope][]int)
 	compEdges := make(map[authorKeyID]int)
-	compHasNonIncreasing := make(map[authorKeyID]bool)
 	for idx, e := range edges {
 		tk := signalEditGraphNodeKey{
 			accountID:    e.accountID,
@@ -1970,9 +1969,6 @@ func resolveSignalEditBackfillGraph(
 		edgesByTarget[tk] = append(edgesByTarget[tk], idx)
 		c := keyComp(e.accountID, e.remoteConvID, e.direction, e.authorKey)
 		compEdges[c]++
-		if e.targetTS >= e.editTS {
-			compHasNonIncreasing[c] = true
-		}
 		ctk := compTSScope{comp: c, ts: e.targetTS}
 		edgesByTargetCompTS[ctk] = append(edgesByTargetCompTS[ctk], idx)
 	}
@@ -2121,6 +2117,7 @@ func resolveSignalEditBackfillGraph(
 	}
 
 	suspectByComp := make(map[authorKeyID][]int)
+	suspectNodes := make(map[signalEditGraphNodeKey]bool)
 	if len(taintedCompTS) > 0 {
 		for idx, e := range edges {
 			if edgeOverflowed[idx] || edgeWitnessCount[idx] >= 2 {
@@ -2129,6 +2126,13 @@ func resolveSignalEditBackfillGraph(
 			c := keyComp(e.accountID, e.remoteConvID, e.direction, e.authorKey)
 			if taintedCompTS[compTSScope{comp: c, ts: e.targetTS}] {
 				suspectByComp[c] = append(suspectByComp[c], idx)
+				suspectNodes[signalEditGraphNodeKey{
+					accountID:    e.accountID,
+					remoteConvID: e.remoteConvID,
+					direction:    e.direction,
+					authorKey:    e.authorKey,
+					ts:           e.targetTS,
+				}] = true
 			}
 		}
 	}
@@ -2152,6 +2156,7 @@ func resolveSignalEditBackfillGraph(
 				tsKeysPresent[ctk] = p
 			}
 		}
+		allSingleKeyNodes := make(map[signalEditGraphNodeKey]authorKeyID)
 		for idx, e := range edges {
 			c := keyComp(e.accountID, e.remoteConvID, e.direction, e.authorKey)
 			if _, hasSuspects := suspectByComp[c]; !hasSuspects {
@@ -2159,6 +2164,13 @@ func resolveSignalEditBackfillGraph(
 			}
 			ctk := compTSScope{comp: c, ts: e.editTS}
 			edgesByEditCompTS[ctk] = append(edgesByEditCompTS[ctk], idx)
+			tk := signalEditGraphNodeKey{
+				accountID:    e.accountID,
+				remoteConvID: e.remoteConvID,
+				direction:    e.direction,
+				authorKey:    e.authorKey,
+				ts:           e.targetTS,
+			}
 			ek := signalEditGraphNodeKey{
 				accountID:    e.accountID,
 				remoteConvID: e.remoteConvID,
@@ -2169,11 +2181,14 @@ func resolveSignalEditBackfillGraph(
 			edgesByEditKey[ek] = append(edgesByEditKey[ek], idx)
 			markTSKey(c, e.targetTS, e.authorKey)
 			markTSKey(c, e.editTS, e.authorKey)
+			allSingleKeyNodes[tk] = c
+			allSingleKeyNodes[ek] = c
 		}
 		for nk := range origSeeds {
 			c := keyComp(nk.accountID, nk.remoteConvID, nk.direction, nk.authorKey)
 			if _, hasSuspects := suspectByComp[c]; hasSuspects {
 				markTSKey(c, nk.ts, nk.authorKey)
+				allSingleKeyNodes[nk] = c
 			}
 		}
 
@@ -2243,8 +2258,70 @@ func resolveSignalEditBackfillGraph(
 			}
 		}
 
-		// Pure single-key chain compression: contract maximal unbranched
-		// single-key internal chains (no other key touches their timestamps) so
+		// O(E) dead-end & dead-start peeling per single key: non-port nodes
+		// (not in origSeeds, touched by only one author key in the component,
+		// and not a suspect target) with 0 live outgoing or 0 live incoming
+		// single-key edges can never lie on any path between ports. Peeling
+		// them collapses branched terminal trees into compressible chains.
+		isPortNode := func(c authorKeyID, nk signalEditGraphNodeKey) bool {
+			if _, isOrig := origSeeds[nk]; isOrig {
+				return true
+			}
+			if suspectNodes[nk] {
+				return true
+			}
+			p := tsKeysPresent[compTSScope{comp: c, ts: nk.ts}]
+			return p.multi
+		}
+		deadNode := make(map[signalEditGraphNodeKey]bool)
+		liveOutDeg := make(map[signalEditGraphNodeKey]int, len(allSingleKeyNodes))
+		liveInDeg := make(map[signalEditGraphNodeKey]int, len(allSingleKeyNodes))
+		type peelItem struct {
+			c  authorKeyID
+			nk signalEditGraphNodeKey
+		}
+		var peelQ []peelItem
+		for nk, c := range allSingleKeyNodes {
+			od := len(edgesByTarget[nk])
+			id := len(edgesByEditKey[nk])
+			liveOutDeg[nk] = od
+			liveInDeg[nk] = id
+			if !isPortNode(c, nk) && (od == 0 || id == 0) {
+				deadNode[nk] = true
+				peelQ = append(peelQ, peelItem{c: c, nk: nk})
+			}
+		}
+		for pHead := 0; pHead < len(peelQ); pHead++ {
+			item := peelQ[pHead]
+			totalWork++
+			for _, eIdx := range edgesByEditKey[item.nk] {
+				pk := item.nk
+				pk.ts = edges[eIdx].targetTS
+				if deadNode[pk] {
+					continue
+				}
+				liveOutDeg[pk]--
+				if !isPortNode(item.c, pk) && liveOutDeg[pk] == 0 {
+					deadNode[pk] = true
+					peelQ = append(peelQ, peelItem{c: item.c, nk: pk})
+				}
+			}
+			for _, eIdx := range edgesByTarget[item.nk] {
+				nxtk := item.nk
+				nxtk.ts = edges[eIdx].editTS
+				if deadNode[nxtk] {
+					continue
+				}
+				liveInDeg[nxtk]--
+				if !isPortNode(item.c, nxtk) && liveInDeg[nxtk] == 0 {
+					deadNode[nxtk] = true
+					peelQ = append(peelQ, peelItem{c: item.c, nk: nxtk})
+				}
+			}
+		}
+
+		// Pure single-key chain compression over live (non-dead) edges:
+		// contract maximal unbranched single-key internal chains so
 		// bidirectional reachability crosses arbitrary-length shared chains in O(1).
 		type chainPos struct {
 			cid int
@@ -2253,7 +2330,12 @@ func resolveSignalEditBackfillGraph(
 		chainNext := make(map[signalEditGraphNodeKey]int64)
 		chainPrev := make(map[signalEditGraphNodeKey]int64)
 		chainInfo := make(map[signalEditGraphNodeKey]chainPos)
-		isPureInternal := func(c authorKeyID, k signalEditGraphNodeKey) bool {
+		liveSinglePred := make(map[signalEditGraphNodeKey]int64)
+		liveSingleSucc := make(map[signalEditGraphNodeKey]int64)
+		isLivePureInternal := func(c authorKeyID, k signalEditGraphNodeKey) bool {
+			if deadNode[k] {
+				return false
+			}
 			if _, isOrig := origSeeds[k]; isOrig {
 				return false
 			}
@@ -2261,31 +2343,61 @@ func resolveSignalEditBackfillGraph(
 			if p.multi || p.first != k.authorKey {
 				return false
 			}
-			inc := edgesByEditKey[k]
-			out := edgesByTarget[k]
-			if len(inc) != 1 || len(out) != 1 {
+			if liveInDeg[k] != 1 || liveOutDeg[k] != 1 {
 				return false
 			}
-			return edges[inc[0]].targetTS != k.ts && edges[out[0]].editTS != k.ts
+			if _, ok := liveSinglePred[k]; ok {
+				return true
+			}
+			var (
+				pTS, nTS     int64
+				pFound, nFnd bool
+			)
+			for _, eIdx := range edgesByEditKey[k] {
+				cand := edges[eIdx].targetTS
+				pk := k
+				pk.ts = cand
+				if deadNode[pk] {
+					continue
+				}
+				if pFound && pTS != cand {
+					return false
+				}
+				pTS, pFound = cand, true
+			}
+			for _, eIdx := range edgesByTarget[k] {
+				cand := edges[eIdx].editTS
+				nk := k
+				nk.ts = cand
+				if deadNode[nk] {
+					continue
+				}
+				if nFnd && nTS != cand {
+					return false
+				}
+				nTS, nFnd = cand, true
+			}
+			if !pFound || !nFnd || pTS == k.ts || nTS == k.ts {
+				return false
+			}
+			liveSinglePred[k] = pTS
+			liveSingleSucc[k] = nTS
+			return true
 		}
 		visitedChain := make(map[signalEditGraphNodeKey]bool)
 		nextChainID := 1
-		for k := range edgesByTarget {
-			c := keyComp(k.accountID, k.remoteConvID, k.direction, k.authorKey)
-			if _, hasSuspects := suspectByComp[c]; !hasSuspects {
-				continue
-			}
-			if visitedChain[k] || !isPureInternal(c, k) {
+		for k, c := range allSingleKeyNodes {
+			if visitedChain[k] || !isLivePureInternal(c, k) {
 				continue
 			}
 			cur := k
 			seenWalk := map[int64]bool{cur.ts: true}
 			var headTS int64
 			for {
-				prevTS := edges[edgesByEditKey[cur][0]].targetTS
+				prevTS := liveSinglePred[cur]
 				prevKey := cur
 				prevKey.ts = prevTS
-				if seenWalk[prevTS] || !isPureInternal(c, prevKey) {
+				if seenWalk[prevTS] || !isLivePureInternal(c, prevKey) {
 					headTS = prevTS
 					break
 				}
@@ -2294,12 +2406,11 @@ func resolveSignalEditBackfillGraph(
 			}
 			var nodes []signalEditGraphNodeKey
 			seenFwd := make(map[int64]bool)
-			for !seenFwd[cur.ts] && isPureInternal(c, cur) {
+			for !seenFwd[cur.ts] && isLivePureInternal(c, cur) {
 				seenFwd[cur.ts] = true
 				visitedChain[cur] = true
 				nodes = append(nodes, cur)
-				nextTS := edges[edgesByTarget[cur][0]].editTS
-				cur.ts = nextTS
+				cur.ts = liveSingleSucc[cur]
 			}
 			tailTS := cur.ts
 			cid := nextChainID
@@ -2309,6 +2420,54 @@ func resolveSignalEditBackfillGraph(
 				chainNext[nk] = tailTS
 				chainPrev[nk] = headTS
 			}
+		}
+
+		// Lazy shared single-key backward reachability cache: when multiple
+		// distinct originals query the same targetTS through a shared key k
+		// (e.g., a diamond or cyclic shared-phone subgraph), materialize the
+		// exact set of timestamps reaching targetTS via k-only edges ONCE so
+		// all subsequent originals resolve in O(1).
+		sharedBwdReach := make(map[signalEditGraphNodeKey]map[int64]bool)
+		getOrBuildSharedBwd := func(skey signalEditGraphNodeKey) map[int64]bool {
+			if reached, ok := sharedBwdReach[skey]; ok {
+				return reached
+			}
+			reached := map[int64]bool{skey.ts: true}
+			bq := []int64{skey.ts}
+			for bHead := 0; bHead < len(bq); bHead++ {
+				v := bq[bHead]
+				vk := skey
+				vk.ts = v
+				if head, hasChain := chainPrev[vk]; hasChain {
+					totalWork++
+					if !reached[head] {
+						reached[head] = true
+						hk := skey
+						hk.ts = head
+						if _, isOrig := origSeeds[hk]; !isOrig {
+							bq = append(bq, head)
+						}
+					}
+					continue
+				}
+				for _, eIdx := range edgesByEditKey[vk] {
+					totalWork++
+					pts := edges[eIdx].targetTS
+					pk := skey
+					pk.ts = pts
+					if deadNode[pk] {
+						continue
+					}
+					if !reached[pts] {
+						reached[pts] = true
+						if _, isOrig := origSeeds[pk]; !isOrig {
+							bq = append(bq, pts)
+						}
+					}
+				}
+			}
+			sharedBwdReach[skey] = reached
+			return reached
 		}
 
 		// Per-original positive reachability cache: timestamps proven reachable
@@ -2322,11 +2481,10 @@ func resolveSignalEditBackfillGraph(
 			}
 			m[ts] = true
 		}
+		targetQueryCount := make(map[compTSScope]int)
 
-		// Bidirectional min-degree BFS with single-key chain jumping for testing
-		// whether original o reaches (targetAK, targetTS). Works identically on
-		// DAGs and graphs with non-increasing/cyclic timestamps without shared
-		// component-budget contamination.
+		// Bidirectional min-degree BFS with dead-end pruning, single-key chain
+		// jumping, and lazy shared-key backward reachability caching.
 		origReachesTarget := func(o int, acct, rconv string, dir MessageDirection, targetAK string, targetTS int64, comp authorKeyID) (bool, bool) {
 			startKey := signalEditGraphNodeKey{
 				accountID:    acct,
@@ -2352,6 +2510,23 @@ func resolveSignalEditBackfillGraph(
 					ts:           ts,
 				}
 			}
+			targetQueryCount[compTSScope{comp: comp, ts: targetTS}]++
+			for _, k := range aks {
+				if sbr := sharedBwdReach[mkKey(k, targetTS)]; sbr != nil && sbr[info.ts] && info.ts != targetTS && origOwnsSeed(mkKey(k, info.ts), o) {
+					markOrigReach(o, targetTS)
+					return true, false
+				}
+			}
+			hitsSharedBwd := func(ts int64) bool {
+				for _, k2 := range aks {
+					if sbr := sharedBwdReach[mkKey(k2, targetTS)]; sbr != nil && sbr[ts] {
+						if _, isOrig := origSeeds[mkKey(k2, ts)]; !isOrig {
+							return true
+						}
+					}
+				}
+				return false
+			}
 			targetChain, targetOnChain := chainInfo[startKey]
 
 			fwdVis := make(map[int64]bool)
@@ -2364,7 +2539,11 @@ func resolveSignalEditBackfillGraph(
 				for _, eIdx := range edgesByTarget[sk] {
 					totalWork++
 					nxt := edges[eIdx].editTS
-					if nxt == targetTS {
+					nk := mkKey(k, nxt)
+					if deadNode[nk] {
+						continue
+					}
+					if nxt == targetTS || hitsSharedBwd(nxt) {
 						markOrigReach(o, targetTS)
 						return true, false
 					}
@@ -2373,7 +2552,6 @@ func resolveSignalEditBackfillGraph(
 						markOrigReach(o, nxt)
 						fwdQ = append(fwdQ, nxt)
 					}
-					nk := mkKey(k, nxt)
 					if tail, hasChain := chainNext[nk]; hasChain {
 						if targetOnChain && k == targetAK {
 							if cInfo := chainInfo[nk]; cInfo.cid == targetChain.cid && cInfo.pos <= targetChain.pos {
@@ -2381,7 +2559,7 @@ func resolveSignalEditBackfillGraph(
 								return true, false
 							}
 						}
-						if tail == targetTS {
+						if tail == targetTS || hitsSharedBwd(tail) {
 							markOrigReach(o, targetTS)
 							return true, false
 						}
@@ -2404,7 +2582,7 @@ func resolveSignalEditBackfillGraph(
 				for _, k := range aks {
 					uk := mkKey(k, u)
 					if _, isOrig := origSeeds[uk]; !isOrig {
-						d += len(edgesByTarget[uk])
+						d += liveOutDeg[uk]
 					}
 				}
 				return d
@@ -2412,17 +2590,44 @@ func resolveSignalEditBackfillGraph(
 			bwdDeg := func(v int64) int {
 				d := 0
 				for _, k := range aks {
-					d += len(edgesByEditKey[mkKey(k, v)])
+					d += liveInDeg[mkKey(k, v)]
 				}
 				return d
 			}
 
 			budget := 64 * (compMsgs[comp] + compEdges[comp] + 1)
 			work := 0
+			builtShared := false
 			fwdHead, bwdHead := 0, 0
 			for fwdHead < len(fwdQ) && bwdHead < len(bwdQ) {
 				if work > budget {
 					return false, true
+				}
+				if !builtShared && work > 16 && targetQueryCount[compTSScope{comp: comp, ts: targetTS}] >= 2 {
+					builtShared = true
+					for _, k := range aks {
+						akID := authorKeyID{accountID: acct, remoteConvID: rconv, direction: dir, authorKey: k}
+						if len(activeOrigsByKey[akID]) <= 1 {
+							continue
+						}
+						skey := mkKey(k, targetTS)
+						if _, exists := sharedBwdReach[skey]; exists {
+							continue
+						}
+						sbr := getOrBuildSharedBwd(skey)
+						if sbr[info.ts] && info.ts != targetTS && origOwnsSeed(mkKey(k, info.ts), o) {
+							markOrigReach(o, targetTS)
+							return true, false
+						}
+						for fu := range fwdVis {
+							if sbr[fu] {
+								if _, isOrig := origSeeds[mkKey(k, fu)]; !isOrig {
+									markOrigReach(o, targetTS)
+									return true, false
+								}
+							}
+						}
+					}
 				}
 				if fwdDeg(fwdQ[fwdHead]) <= bwdDeg(bwdQ[bwdHead]) {
 					u := fwdQ[fwdHead]
@@ -2441,7 +2646,7 @@ func resolveSignalEditBackfillGraph(
 									return true, false
 								}
 							}
-							if bwdVis[tail] {
+							if bwdVis[tail] || hitsSharedBwd(tail) {
 								markOrigReach(o, targetTS)
 								return true, false
 							}
@@ -2459,7 +2664,11 @@ func resolveSignalEditBackfillGraph(
 								return false, true
 							}
 							nxt := edges[eIdx].editTS
-							if bwdVis[nxt] {
+							nk := mkKey(k, nxt)
+							if deadNode[nk] {
+								continue
+							}
+							if bwdVis[nxt] || hitsSharedBwd(nxt) {
 								markOrigReach(o, targetTS)
 								return true, false
 							}
@@ -2468,7 +2677,6 @@ func resolveSignalEditBackfillGraph(
 								markOrigReach(o, nxt)
 								fwdQ = append(fwdQ, nxt)
 							}
-							nk := mkKey(k, nxt)
 							if tail, hasChain := chainNext[nk]; hasChain {
 								if targetOnChain && k == targetAK {
 									if cInfo := chainInfo[nk]; cInfo.cid == targetChain.cid && cInfo.pos <= targetChain.pos {
@@ -2476,7 +2684,7 @@ func resolveSignalEditBackfillGraph(
 										return true, false
 									}
 								}
-								if bwdVis[tail] {
+								if bwdVis[tail] || hitsSharedBwd(tail) {
 									markOrigReach(o, targetTS)
 									return true, false
 								}
@@ -2522,6 +2730,9 @@ func resolveSignalEditBackfillGraph(
 							}
 							prev := edges[eIdx].targetTS
 							pk := mkKey(k, prev)
+							if deadNode[pk] {
+								continue
+							}
 							if _, isOrig := origSeeds[pk]; isOrig {
 								if origOwnsSeed(pk, o) {
 									markOrigReach(o, targetTS)
@@ -2815,58 +3026,99 @@ func resolveSignalEditBackfillGraph(
 			compBudget := 64 * (compMsgs[comp] + compEdges[comp] + 1)
 			const localMinBudget = 64
 			compWork := 0
-			isDAG := !compHasNonIncreasing[comp]
 			memo := make(map[backState]backResult)
 
-			type dagFrame struct {
-				st     backState
-				cursor predCursor
-				acc    backResult
+			// Iterative Tarjan SCC condensation over backState: memoizes every
+			// acyclic state AND every strongly connected cycle exactly in one
+			// pass, so unrelated non-increasing edges elsewhere in the component
+			// never disable memoization.
+			type tarjanFrame struct {
+				st         backState
+				cursor     predCursor
+				hasChild   bool
+				childState backState
 			}
-
-			evalDAG := func(acct, rconv string, dir MessageDirection, root backState) (backResult, bool) {
+			evalTarjan := func(acct, rconv string, dir MessageDirection, root backState) (backResult, bool) {
 				if cached, ok := memo[root]; ok {
 					return cached, false
 				}
 				localWork := 0
-				stack := []dagFrame{{
+				nextIdx := 0
+				idxMap := map[backState]int{root: 0}
+				lowMap := map[backState]int{root: 0}
+				nextIdx = 1
+				onSCC := map[backState]bool{root: true}
+				sccStack := []backState{root}
+				accMap := map[backState]backResult{root: {}}
+				callStack := []tarjanFrame{{
 					st:     root,
 					cursor: initPredCursor(comp, acct, rconv, dir, root),
 				}}
-				for len(stack) > 0 {
-					top := &stack[len(stack)-1]
-					if cached, ok := memo[top.st]; ok {
-						stack = stack[:len(stack)-1]
-						if len(stack) > 0 {
-							mergeBackResult(&stack[len(stack)-1].acc, cached)
+
+				for len(callStack) > 0 {
+					top := &callStack[len(callStack)-1]
+					st := top.st
+					if top.hasChild {
+						ch := top.childState
+						top.hasChild = false
+						acc := accMap[st]
+						if cached, ok := memo[ch]; ok {
+							mergeBackResult(&acc, cached)
+						} else {
+							if lowMap[ch] < lowMap[st] {
+								lowMap[st] = lowMap[ch]
+							}
+							mergeBackResult(&acc, accMap[ch])
+						}
+						accMap[st] = acc
+					}
+
+					// Short-circuit a high-fan-in state once ambiguity is proven
+					// and it has no open back-edge into a strict ancestor SCC.
+					if accMap[st].ambig && lowMap[st] == idxMap[st] {
+						callStack = callStack[:len(callStack)-1]
+						ambigRes := backResult{ambig: true}
+						for {
+							w := sccStack[len(sccStack)-1]
+							sccStack = sccStack[:len(sccStack)-1]
+							delete(onSCC, w)
+							memo[w] = ambigRes
+							if w == st {
+								break
+							}
 						}
 						continue
 					}
-					if top.acc.ambig {
-						res := top.acc
-						memo[top.st] = res
-						stack = stack[:len(stack)-1]
-						if len(stack) > 0 {
-							mergeBackResult(&stack[len(stack)-1].acc, res)
-						}
-						continue
-					}
+
 					peIdx, hasNext, aborted := nextPred(&top.cursor, &compWork, &localWork, compBudget, localMinBudget)
 					if aborted {
 						return backResult{}, true
 					}
 					if !hasNext {
-						res := top.acc
-						memo[top.st] = res
-						stack = stack[:len(stack)-1]
-						if len(stack) > 0 {
-							mergeBackResult(&stack[len(stack)-1].acc, res)
+						callStack = callStack[:len(callStack)-1]
+						if lowMap[st] == idxMap[st] {
+							var sccNodes []backState
+							var sccAcc backResult
+							for {
+								w := sccStack[len(sccStack)-1]
+								sccStack = sccStack[:len(sccStack)-1]
+								delete(onSCC, w)
+								sccNodes = append(sccNodes, w)
+								mergeBackResult(&sccAcc, accMap[w])
+								if w == st {
+									break
+								}
+							}
+							for _, w := range sccNodes {
+								memo[w] = sccAcc
+							}
 						}
 						continue
 					}
+
 					pe := edges[peIdx]
 					pak := pe.authorKey
-					nr1, nr2 := top.st.req1, top.st.req2
+					nr1, nr2 := st.req1, st.req2
 					if nr2 == "" && pak != nr1 {
 						a, b := nr1, pak
 						if b < a {
@@ -2874,6 +3126,7 @@ func resolveSignalEditBackfillGraph(
 						}
 						nr1, nr2 = a, b
 					}
+					acc := accMap[st]
 					if nr2 == "" {
 						nk := signalEditGraphNodeKey{
 							accountID:    acct,
@@ -2883,13 +3136,13 @@ func resolveSignalEditBackfillGraph(
 							ts:           pe.targetTS,
 						}
 						if origOverflow[nk] || len(origSeeds[nk]) > 2 {
-							top.acc.ambig = true
-							continue
-						}
-						for _, o := range origsByKeyTS[nk] {
-							addBackOwner(&top.acc, o)
-							if top.acc.ambig {
-								break
+							acc.ambig = true
+						} else {
+							for _, o := range origsByKeyTS[nk] {
+								addBackOwner(&acc, o)
+								if acc.ambig {
+									break
+								}
 							}
 						}
 					} else {
@@ -2902,15 +3155,17 @@ func resolveSignalEditBackfillGraph(
 							ts:           pe.targetTS,
 						}
 						for _, o := range origsByPairTS[ptk] {
-							addBackOwner(&top.acc, o)
-							if top.acc.ambig {
+							addBackOwner(&acc, o)
+							if acc.ambig {
 								break
 							}
 						}
 					}
-					if top.acc.ambig {
+					accMap[st] = acc
+					if acc.ambig && lowMap[st] == idxMap[st] {
 						continue
 					}
+
 					peStartKey := signalEditGraphNodeKey{
 						accountID:    acct,
 						remoteConvID: rconv,
@@ -2921,9 +3176,22 @@ func resolveSignalEditBackfillGraph(
 					if _, isOrig := origSeeds[peStartKey]; !isOrig {
 						child := backState{ts: pe.targetTS, req1: nr1, req2: nr2}
 						if cached, ok := memo[child]; ok {
-							mergeBackResult(&top.acc, cached)
+							mergeBackResult(&acc, cached)
+							accMap[st] = acc
+						} else if onSCC[child] {
+							if idxMap[child] < lowMap[st] {
+								lowMap[st] = idxMap[child]
+							}
 						} else {
-							stack = append(stack, dagFrame{
+							idxMap[child] = nextIdx
+							lowMap[child] = nextIdx
+							nextIdx++
+							sccStack = append(sccStack, child)
+							onSCC[child] = true
+							accMap[child] = backResult{}
+							top.hasChild = true
+							top.childState = child
+							callStack = append(callStack, tarjanFrame{
 								st:     child,
 								cursor: initPredCursor(comp, acct, rconv, dir, child),
 							})
@@ -2936,97 +3204,7 @@ func resolveSignalEditBackfillGraph(
 			for _, sIdx := range highSuspects {
 				se := edges[sIdx]
 				initState := backState{ts: se.targetTS, req1: se.authorKey, req2: ""}
-				if isDAG {
-					res, aborted := evalDAG(se.accountID, se.remoteConvID, se.direction, initState)
-					if aborted || res.ambig {
-						edgeOverflowed[sIdx] = true
-					} else if res.count == 1 {
-						edgeWitnesses[sIdx][0] = res.owners[0]
-						edgeWitnessCount[sIdx] = 1
-					}
-					continue
-				}
-
-				localWork := 0
-				aborted := false
-				var res backResult
-				visited := map[backState]bool{initState: true}
-				bQueue := []backState{initState}
-				for bHead := 0; bHead < len(bQueue) && !res.ambig && !aborted; bHead++ {
-					cur := bQueue[bHead]
-					cursor := initPredCursor(comp, se.accountID, se.remoteConvID, se.direction, cur)
-					for {
-						peIdx, hasNext, pAborted := nextPred(&cursor, &compWork, &localWork, compBudget, localMinBudget)
-						if pAborted {
-							aborted = true
-							break
-						}
-						if !hasNext {
-							break
-						}
-						pe := edges[peIdx]
-						pak := pe.authorKey
-						nr1, nr2 := cur.req1, cur.req2
-						if nr2 == "" && pak != nr1 {
-							a, b := nr1, pak
-							if b < a {
-								a, b = b, a
-							}
-							nr1, nr2 = a, b
-						}
-						if nr2 == "" {
-							nk := signalEditGraphNodeKey{
-								accountID:    se.accountID,
-								remoteConvID: se.remoteConvID,
-								direction:    se.direction,
-								authorKey:    nr1,
-								ts:           pe.targetTS,
-							}
-							if origOverflow[nk] || len(origSeeds[nk]) > 2 {
-								res.ambig = true
-								break
-							}
-							for _, o := range origsByKeyTS[nk] {
-								addBackOwner(&res, o)
-								if res.ambig {
-									break
-								}
-							}
-						} else {
-							ptk := pairTSScope{
-								accountID:    se.accountID,
-								remoteConvID: se.remoteConvID,
-								direction:    se.direction,
-								k1:           nr1,
-								k2:           nr2,
-								ts:           pe.targetTS,
-							}
-							for _, o := range origsByPairTS[ptk] {
-								addBackOwner(&res, o)
-								if res.ambig {
-									break
-								}
-							}
-						}
-						if res.ambig {
-							break
-						}
-						peStartKey := signalEditGraphNodeKey{
-							accountID:    se.accountID,
-							remoteConvID: se.remoteConvID,
-							direction:    se.direction,
-							authorKey:    pak,
-							ts:           pe.targetTS,
-						}
-						if _, isOrig := origSeeds[peStartKey]; !isOrig {
-							nextState := backState{ts: pe.targetTS, req1: nr1, req2: nr2}
-							if !visited[nextState] {
-								visited[nextState] = true
-								bQueue = append(bQueue, nextState)
-							}
-						}
-					}
-				}
+				res, aborted := evalTarjan(se.accountID, se.remoteConvID, se.direction, initState)
 				if aborted || res.ambig {
 					edgeOverflowed[sIdx] = true
 				} else if res.count == 1 {

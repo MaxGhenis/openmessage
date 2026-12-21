@@ -3259,11 +3259,12 @@ func (r *OutboxRepository) repointLocalMessage(
 		localSenderID        sql.NullString
 		localAuthorACI       sql.NullString
 		localReplyTo         sql.NullString
+		localOccurredAtMS    int64
 		remoteConversationID string
 		accountBridgeKey     string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT m.conversation_id, m.remote_message_id, m.direction, m.sender_identity_id, m.signal_author_aci, m.reply_to_remote_id, c.remote_conversation_id, a.bridge_key
+		SELECT m.conversation_id, m.remote_message_id, m.direction, m.sender_identity_id, m.signal_author_aci, m.reply_to_remote_id, m.occurred_at_ms, c.remote_conversation_id, a.bridge_key
 		FROM messages AS m
 		JOIN conversations AS c ON c.conversation_id = m.conversation_id
 		JOIN accounts AS a ON a.account_id = m.account_id
@@ -3275,6 +3276,7 @@ func (r *OutboxRepository) repointLocalMessage(
 		&localSenderID,
 		&localAuthorACI,
 		&localReplyTo,
+		&localOccurredAtMS,
 		&remoteConversationID,
 		&accountBridgeKey,
 	)
@@ -3287,13 +3289,14 @@ func (r *OutboxRepository) repointLocalMessage(
 
 	targetRemoteID := realID
 	type confirmCandidate struct {
-		messageID string
-		remoteID  string
-		direction MessageDirection
-		senderID  sql.NullString
-		authorACI sql.NullString
-		state     MessageState
-		editAtMS  sql.NullInt64
+		messageID    string
+		remoteID     string
+		direction    MessageDirection
+		senderID     sql.NullString
+		authorACI    sql.NullString
+		state        MessageState
+		editAtMS     sql.NullInt64
+		occurredAtMS int64
 	}
 	var (
 		numericRow        confirmCandidate
@@ -3301,7 +3304,7 @@ func (r *OutboxRepository) repointLocalMessage(
 		numericCompatible bool
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
+		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, occurred_at_ms
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
@@ -3313,6 +3316,7 @@ func (r *OutboxRepository) repointLocalMessage(
 		&numericRow.authorACI,
 		&numericRow.state,
 		&numericRow.editAtMS,
+		&numericRow.occurredAtMS,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("repoint local message %q: read remote-ID collision: %w", localMessageID, err)
@@ -3370,7 +3374,7 @@ func (r *OutboxRepository) repointLocalMessage(
 						seenComposite[candRemoteID] = true
 						var fb confirmCandidate
 						fbErr := tx.QueryRowContext(ctx, `
-							SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
+							SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, occurred_at_ms
 							FROM messages
 							WHERE account_id = ?
 							  AND conversation_id = ?
@@ -3382,6 +3386,7 @@ func (r *OutboxRepository) repointLocalMessage(
 							&fb.authorACI,
 							&fb.state,
 							&fb.editAtMS,
+							&fb.occurredAtMS,
 						)
 						if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
 							return fmt.Errorf("repoint local message %q: read composite collision: %w", localMessageID, fbErr)
@@ -3535,9 +3540,10 @@ func (r *OutboxRepository) repointLocalMessage(
 
 	if len(duplicatesToMerge) > 0 {
 		// Validate reply provenance against the complete confirmation
-		// equivalence set (local row, targetRemoteID, and all soon-to-be-retired
-		// duplicate representations) so no echo can transfer a retired self alias
-		// or block a valid external reply from another duplicate.
+		// equivalence set (local row, targetRemoteID, all soon-to-be-retired
+		// duplicate representations, and their verified Signal ACI + timestamp
+		// provenance for pending ACI tokens) so no echo can transfer a self
+		// alias or suppress a valid external reply from another duplicate.
 		excludedSelfRemotes := map[string]bool{
 			strings.TrimSpace(localRemoteID):  true,
 			strings.TrimSpace(targetRemoteID): true,
@@ -3545,22 +3551,171 @@ func (r *OutboxRepository) repointLocalMessage(
 		excludedSelfMessageIDs := map[string]bool{
 			localMessageID: true,
 		}
+		excludedSelfACIs := make(map[string]bool)
+		excludedSelfTimestamps := make(map[int64]bool)
+		if localOccurredAtMS > 0 {
+			excludedSelfTimestamps[localOccurredAtMS] = true
+		}
+		if ts, ok := parsePositiveSignalTimestamp(realID); ok {
+			excludedSelfTimestamps[ts] = true
+		}
+		if ts, ok := parsePositiveSignalTimestamp(targetRemoteID); ok {
+			excludedSelfTimestamps[ts] = true
+		}
+		if localAuthorACI.Valid {
+			if a := strings.ToLower(strings.TrimSpace(localAuthorACI.String)); a != "" && !strings.HasPrefix(a, "+") {
+				excludedSelfACIs[a] = true
+			}
+		}
+		addSenderACISeeds := func(sid sql.NullString) error {
+			if !isSignalBridgeKey(accountBridgeKey) || !sid.Valid || strings.TrimSpace(sid.String) == "" {
+				return nil
+			}
+			seeds, sErr := resolveSignalDispatchSenderSeedsTx(ctx, tx, accountID, sid)
+			if sErr != nil {
+				return sErr
+			}
+			for _, seed := range seeds {
+				if low := strings.ToLower(strings.TrimSpace(seed)); low != "" && !strings.HasPrefix(low, "+") {
+					excludedSelfACIs[low] = true
+				}
+			}
+			return nil
+		}
+		if err := addSenderACISeeds(localSenderID); err != nil {
+			return fmt.Errorf("repoint local message %q: resolve local self ACI seeds: %w", localMessageID, err)
+		}
+		addEditTimestamps := func(msgID string) error {
+			if !isSignalBridgeKey(accountBridgeKey) {
+				return nil
+			}
+			eRows, eErr := tx.QueryContext(ctx, `SELECT edit_at_ms FROM signal_message_edits WHERE message_id = ?`, msgID)
+			if eErr != nil {
+				return eErr
+			}
+			defer eRows.Close()
+			for eRows.Next() {
+				var editTS int64
+				if sErr := eRows.Scan(&editTS); sErr != nil {
+					return sErr
+				}
+				if editTS > 0 {
+					excludedSelfTimestamps[editTS] = true
+				}
+			}
+			return eRows.Err()
+		}
+		if err := addEditTimestamps(localMessageID); err != nil {
+			return fmt.Errorf("repoint local message %q: load local edit timestamps: %w", localMessageID, err)
+		}
 		for _, dup := range duplicatesToMerge {
 			if r := strings.TrimSpace(dup.remoteID); r != "" {
 				excludedSelfRemotes[r] = true
 			}
 			excludedSelfMessageIDs[dup.messageID] = true
-		}
-		if localReplyTo.Valid {
-			if lr := strings.TrimSpace(localReplyTo.String); lr != "" && excludedSelfRemotes[lr] {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE messages
-					SET reply_to_remote_id = NULL,
-						updated_at_ms = MAX(updated_at_ms, ?)
-					WHERE message_id = ?
-				`, nowMS, localMessageID); err != nil {
-					return fmt.Errorf("repoint local message %q: clear self-alias reply: %w", localMessageID, err)
+			if dup.occurredAtMS > 0 {
+				excludedSelfTimestamps[dup.occurredAtMS] = true
+			}
+			if dup.editAtMS.Valid && dup.editAtMS.Int64 > 0 {
+				excludedSelfTimestamps[dup.editAtMS.Int64] = true
+			}
+			if dup.authorACI.Valid {
+				if a := strings.ToLower(strings.TrimSpace(dup.authorACI.String)); a != "" && !strings.HasPrefix(a, "+") {
+					excludedSelfACIs[a] = true
 				}
+			}
+			if err := addSenderACISeeds(dup.senderID); err != nil {
+				return fmt.Errorf("repoint local message %q: resolve duplicate self ACI seeds: %w", localMessageID, err)
+			}
+			if err := addEditTimestamps(dup.messageID); err != nil {
+				return fmt.Errorf("repoint local message %q: load duplicate edit timestamps: %w", localMessageID, err)
+			}
+		}
+		if isSignalBridgeKey(accountBridgeKey) && len(excludedSelfACIs) == 0 && localDirection == MessageDirectionOutgoing {
+			// For a senderless outgoing confirmation, include an active self
+			// ACI ONLY when all active self identities on the account belong to
+			// a single verified equivalence class (matching P2-1).
+			selfRows, sErr := tx.QueryContext(ctx, `SELECT canonical_value FROM identities WHERE account_id = ? AND is_self = 1`, accountID)
+			if sErr != nil {
+				return fmt.Errorf("repoint local message %q: load active self identities: %w", localMessageID, sErr)
+			}
+			var selfVals []string
+			for selfRows.Next() {
+				var v string
+				if scErr := selfRows.Scan(&v); scErr != nil {
+					selfRows.Close()
+					return fmt.Errorf("repoint local message %q: scan active self identity: %w", localMessageID, scErr)
+				}
+				if low := strings.ToLower(strings.TrimSpace(v)); low != "" {
+					selfVals = append(selfVals, low)
+				}
+			}
+			selfRows.Close()
+			if err := selfRows.Err(); err != nil {
+				return fmt.Errorf("repoint local message %q: iterate active self identities: %w", localMessageID, err)
+			}
+			if len(selfVals) > 0 {
+				aliasEdges, eErr := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
+				if eErr != nil {
+					return fmt.Errorf("repoint local message %q: load self alias graph: %w", localMessageID, eErr)
+				}
+				var selfACI string
+				uniqueClass := true
+				for _, v := range selfVals {
+					if !strings.HasPrefix(v, "+") {
+						if selfACI != "" && selfACI != v {
+							uniqueClass = false
+							break
+						}
+						selfACI = v
+					}
+				}
+				if uniqueClass && selfACI != "" {
+					var peerPhone string
+					if peers := aliasEdges[selfACI]; len(peers) == 1 {
+						for p := range peers {
+							if len(aliasEdges[p]) == 1 {
+								peerPhone = p
+							}
+						}
+					}
+					for _, v := range selfVals {
+						if v != selfACI && (peerPhone == "" || v != peerPhone) {
+							uniqueClass = false
+							break
+						}
+					}
+					if uniqueClass {
+						excludedSelfACIs[selfACI] = true
+					}
+				}
+			}
+		}
+		isSelfReplyRef := func(ref string) bool {
+			ref = strings.TrimSpace(ref)
+			if ref == "" {
+				return false
+			}
+			if excludedSelfRemotes[ref] {
+				return true
+			}
+			if isSignalBridgeKey(accountBridgeKey) {
+				if pACI, pTS, ok := ParseSignalPendingACIReply(ref); ok {
+					if excludedSelfACIs[pACI] && excludedSelfTimestamps[pTS] {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if localReplyTo.Valid && isSelfReplyRef(localReplyTo.String) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET reply_to_remote_id = NULL,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE message_id = ?
+			`, nowMS, localMessageID); err != nil {
+				return fmt.Errorf("repoint local message %q: clear self-alias reply: %w", localMessageID, err)
 			}
 		}
 		multiDup := len(duplicatesToMerge) > 1
@@ -3576,6 +3731,8 @@ func (r *OutboxRepository) repointLocalMessage(
 			opts := mergeDuplicateOptions{
 				excludedSelfRemotes:         excludedSelfRemotes,
 				excludedSelfMessageIDs:      excludedSelfMessageIDs,
+				excludedSelfACIs:            excludedSelfACIs,
+				excludedSelfTimestamps:      excludedSelfTimestamps,
 				preserveExistingAttachments: multiDup && (localHadAttachments || idx > 0),
 			}
 			if err := mergeDuplicateRowsWithOptions(

@@ -1170,6 +1170,8 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	}
 	// Round 78 P1-2: Pending outgoing edit resolution must also reject the
 	// displaced account's senderless composite even when active self ACI B exists.
+	// Remove ident-active-b-aci immediately afterward so subsequent metadata-only
+	// alias fixtures in this test retain a single active self identity (Round 79 P1-1).
 	const activeACIB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	mustExec(t, store.db, `
 		INSERT INTO identities (identity_id, account_id, kind, canonical_value, raw_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
@@ -1178,6 +1180,7 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 	if _, found, err := msgsRepo.ResolveSignalPendingACIParent(ctx, accID, convID, activeACIB, editE, ""); err != nil || found {
 		t.Fatalf("ResolveSignalPendingACIParent(displaced senderless composite) = (found=%v, err=%v), want false", found, err)
 	}
+	mustExec(t, store.db, `DELETE FROM identities WHERE identity_id = 'ident-active-b-aci'`)
 	applied, err := msgsRepo.ApplySignalEditMutation(
 		ctx,
 		accID,
@@ -1921,6 +1924,131 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 	for step := 0; step < 72; step++ {
 		if gotNonInc[6+step] != 3 {
 			t.Fatalf("non-increasing 72-edit chain step %d owner = %d, want 3", step, gotNonInc[6+step])
+		}
+	}
+
+	// 12. Round 79 P2-4: High-candidate (>8 active originals for D) component
+	// with an unrelated non-increasing edge A:100->99 and a 200-edit D chain
+	// must resolve all 200 D edits uniquely in BOTH forward and reversed order.
+	hcKeys := [][]string{
+		{"aci:a", "src:p"},
+		{"aci:b", "src:p"},
+		{"aci:c", "src:p"},
+		{"aci:d", "src:p"},
+	}
+	hcSeeds := make(map[signalEditGraphNodeKey][]int)
+	hcOv := make(map[signalEditGraphNodeKey]bool)
+	for o, ts := range []int64{100, 110, 120, 130} {
+		appendSignalEditBackfillOriginal(hcSeeds, hcOv, "acc", "conv", MessageDirectionIncoming, ts, hcKeys[o], o)
+	}
+	for i := 0; i < 8; i++ {
+		oIdx := 4 + i
+		hcKeys = append(hcKeys, []string{"aci:d", "src:p"})
+		appendSignalEditBackfillOriginal(hcSeeds, hcOv, "acc", "conv", MessageDirectionIncoming, int64(140+i), hcKeys[oIdx], oIdx)
+	}
+	hcEdges := []signalEditGraphEdge{
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 99},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:a", targetTS: 100, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:b", targetTS: 110, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:c", targetTS: 120, editTS: 300},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: 300, editTS: 400},
+		{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "aci:d", targetTS: 130, editTS: 400},
+	}
+	for i := 0; i < 8; i++ {
+		hcEdges = append(hcEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "aci:d", targetTS: int64(140 + i), editTS: int64(10000 + i),
+		})
+	}
+	const hcChainLen = 200
+	for j := 0; j < hcChainLen; j++ {
+		hcEdges = append(hcEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "aci:d", targetTS: int64(400 + j), editTS: int64(401 + j),
+		})
+	}
+	gotHCFwd, hcFwdWork := resolveSignalEditBackfillGraph(hcKeys, hcSeeds, hcOv, hcEdges)
+	if hcFwdWork > 8*len(hcEdges) {
+		t.Fatalf("high-candidate non-inc (fwd) work = %d, want <= %d", hcFwdWork, 8*len(hcEdges))
+	}
+	for j := 0; j < hcChainLen; j++ {
+		if gotHCFwd[14+j] != 3 {
+			t.Fatalf("high-candidate non-inc (fwd) step %d owner = %d, want 3", j, gotHCFwd[14+j])
+		}
+	}
+	revHCEdges := make([]signalEditGraphEdge, len(hcEdges))
+	for i := range hcEdges {
+		revHCEdges[len(hcEdges)-1-i] = hcEdges[i]
+	}
+	gotHCRev, hcRevWork := resolveSignalEditBackfillGraph(hcKeys, hcSeeds, hcOv, revHCEdges)
+	if hcRevWork > 8*len(revHCEdges) {
+		t.Fatalf("high-candidate non-inc (rev) work = %d, want <= %d", hcRevWork, 8*len(revHCEdges))
+	}
+	for j := 0; j < hcChainLen; j++ {
+		if gotHCRev[hcChainLen-1-j] != 3 {
+			t.Fatalf("high-candidate non-inc (rev) step %d owner = %d, want 3", j, gotHCRev[hcChainLen-1-j])
+		}
+	}
+
+	// 13. Round 79 P2-5: Branched shared P chain (terminal branches on every
+	// internal vertex) AND diamond shared P chain (non-terminal parallel
+	// branches) must both stay strictly linear with exact ownership.
+	brKeys := make([][]string, K)
+	brSeeds := make(map[signalEditGraphNodeKey][]int)
+	brOv := make(map[signalEditGraphNodeKey]bool)
+	brEdges := make([]signalEditGraphEdge, 0, 4*K+1)
+	for i := 0; i < K; i++ {
+		ai := fmt.Sprintf("aci:br%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{ai, "src:p"}
+		brKeys[i] = aks
+		appendSignalEditBackfillOriginal(brSeeds, brOv, "acc", "conv", MessageDirectionIncoming, ts, aks, i)
+		brEdges = append(brEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p", targetTS: ts, editTS: 3000,
+		})
+	}
+	for i := 0; i < K; i++ {
+		brEdges = append(brEdges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: int64(3000 + i), editTS: int64(3001 + i)},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p", targetTS: int64(3000 + i), editTS: int64(6000 + i)},
+		)
+	}
+	brEdges = append(brEdges, signalEditGraphEdge{
+		accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+		authorKey: "src:p", targetTS: int64(3000 + K), editTS: 4000,
+	})
+	for i := 0; i < K; i++ {
+		brEdges = append(brEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: fmt.Sprintf("aci:br%04d", i), targetTS: 4000, editTS: int64(5000 + i),
+		})
+	}
+	gotBr, brWork := resolveSignalEditBackfillGraph(brKeys, brSeeds, brOv, brEdges)
+	if brWork > 8*len(brEdges) {
+		t.Fatalf("branched shared P chain work = %d, want <= %d", brWork, 8*len(brEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotBr[3*K+1+i] != i {
+			t.Fatalf("branched shared P chain exit %d owner = %d, want %d", i, gotBr[3*K+1+i], i)
+		}
+	}
+	// Diamond variant: connect every 6000+i back into 3001+i (non-terminal).
+	diaEdges := make([]signalEditGraphEdge, len(brEdges), len(brEdges)+K)
+	copy(diaEdges, brEdges)
+	for i := 0; i < K; i++ {
+		diaEdges = append(diaEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p", targetTS: int64(6000 + i), editTS: int64(3001 + i),
+		})
+	}
+	gotDia, diaWork := resolveSignalEditBackfillGraph(brKeys, brSeeds, brOv, diaEdges)
+	if diaWork > 10*len(diaEdges) {
+		t.Fatalf("diamond shared P chain work = %d, want <= %d", diaWork, 10*len(diaEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotDia[3*K+1+i] != i {
+			t.Fatalf("diamond shared P chain exit %d owner = %d, want %d", i, gotDia[3*K+1+i], i)
 		}
 	}
 }

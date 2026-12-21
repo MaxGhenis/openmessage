@@ -73,6 +73,8 @@ func mergeDuplicateMessage(
 type mergeDuplicateOptions struct {
 	excludedSelfRemotes         map[string]bool
 	excludedSelfMessageIDs      map[string]bool
+	excludedSelfACIs            map[string]bool
+	excludedSelfTimestamps      map[int64]bool
 	preserveExistingAttachments bool
 }
 
@@ -187,7 +189,10 @@ func mergeDuplicateRowsWithOptions(
 			!opts.excludedSelfRemotes[candReply] {
 			validCand := true
 			if strings.HasPrefix(candReply, "signal-pending-aci:") {
-				if _, _, ok := ParseSignalPendingACIReply(candReply); !ok {
+				pendingACI, pendingTS, ok := ParseSignalPendingACIReply(candReply)
+				if !ok {
+					validCand = false
+				} else if opts.excludedSelfACIs[pendingACI] && opts.excludedSelfTimestamps[pendingTS] {
 					validCand = false
 				}
 			}

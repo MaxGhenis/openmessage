@@ -3432,6 +3432,38 @@ func TestSignalQuotedMessageIDRejectsTiedLiveAndDesktopEditsAndUsesIndexedPlans(
 		t.Fatalf("equal-ts placeholder overwrote body or copied media: (%+v, %v), want body='desktop winning body' media=''", gotPHEq, err)
 	}
 
+	// Round 79 P2-3: Replaying an unedited original with old media against an
+	// exact-target dated live edit with new media must preserve the edited media.
+	const exactEditMediaID = "signal:1700000144000"
+	const exactEditMediaTS = int64(1_700_000_144_000)
+	if err := store.UpsertMessage(&Message{
+		MessageID: exactEditMediaID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "original caption", MediaID: "old.jpg", MimeType: "image/jpeg",
+		TimestampMS: exactEditMediaTS, IsFromMe: false,
+		SourcePlatform: "signal", SourceID: "1700000144000",
+	}); err != nil {
+		t.Fatalf("seed exactEditMediaID: %v", err)
+	}
+	if err := store.UpdateExistingSignalEdit(&Message{
+		MessageID: exactEditMediaID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "edited caption", MediaID: "new.png", MimeType: "image/png",
+		TimestampMS: exactEditMediaTS, IsFromMe: false, Edited: true,
+		SourcePlatform: "signal", SourceID: "1700000144000",
+	}, exactEditMediaTS+200, true); err != nil {
+		t.Fatalf("UpdateExistingSignalEdit(exactEditMediaID): %v", err)
+	}
+	if err := store.UpsertSignalMessageCompletingPlaceholder(&Message{
+		MessageID: exactEditMediaID, ConversationID: sepConv, SenderNumber: newAcctB,
+		Body: "original caption", MediaID: "old.jpg", MimeType: "image/jpeg",
+		TimestampMS: exactEditMediaTS, IsFromMe: false,
+		SourcePlatform: "signal", SourceID: "1700000144000",
+	}, "", true); err != nil {
+		t.Fatalf("UpsertSignalMessageCompletingPlaceholder(replay original): %v", err)
+	}
+	if gotExact, err := store.GetMessageByID(exactEditMediaID); err != nil || gotExact == nil || gotExact.Body != "edited caption" || gotExact.MediaID != "new.png" || gotExact.MimeType != "image/png" {
+		t.Fatalf("original replay overwrote exact edited media: (%+v, %v), want body='edited caption' media='new.png' mime='image/png'", gotExact, err)
+	}
+
 	if err := store.DeleteMessageByID(ambDeskID); err != nil {
 		t.Fatalf("DeleteMessageByID(ambDeskID): %v", err)
 	}

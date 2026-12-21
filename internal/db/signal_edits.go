@@ -1863,6 +1863,15 @@ func (s *Store) upsertSignalMessageWithConvo(m *Message, convo *Conversation, al
 			}
 		}
 	}
+	// Preserve authoritative edited media when an unedited original is replayed
+	// against an exact, dated edit (exEditTimes non-empty), while allowing a
+	// live copy to reclaim media from an undated nearby-message heuristic edit.
+	if existedInTx && !phApplied && !copyMsg.Edited && exEdited && len(parseSignalEditTimes(exEditTimes)) > 0 && strings.TrimSpace(exMediaID) != "" {
+		copyMsg.MediaID = exMediaID
+		copyMsg.MimeType = exMimeType
+		copyMsg.DecryptionKey = exDecryptionKey
+		copyMsg.ThumbnailMediaID = exThumbnailMediaID
+	}
 	if !existedInTx && phMerged && strings.TrimSpace(copyMsg.Reactions) == "" && phReactions != "" {
 		copyMsg.Reactions = phReactions
 	}
