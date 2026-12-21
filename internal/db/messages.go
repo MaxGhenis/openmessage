@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -951,7 +952,8 @@ func getMessagesByConversationAfterExec(exec sqlExecer, conversationID string, a
 // GetConversationMessagesWithIdempotencyKeys reads conversation messages and
 // attaches confirmed outgoing idempotency keys within a single SQLite read-only
 // snapshot so concurrent canonical ID reuse cannot pair a newer key with an
-// older message snapshot without acquiring a SQLite write lock.
+// older message snapshot without acquiring a SQLite write lock. It returns a
+// thread page, so it leaves out repeated notices.
 func (s *Store) GetConversationMessagesWithIdempotencyKeys(ctx context.Context, conversationID string, afterMS int64, afterID string, beforeMS int64, beforeID string, limit int, attachKeys bool) ([]*Message, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -969,7 +971,18 @@ func (s *Store) GetConversationMessagesWithIdempotencyKeys(ctx context.Context, 
 	case beforeMS > 0:
 		msgs, err = getMessagesByConversationBeforeExec(tx, conversationID, beforeMS, beforeID, limit)
 	default:
-		msgs, err = getMessagesByConversationExec(tx, conversationID, limit)
+		// The newest page: everything before a time no message can have.
+		msgs, err = getMessagesByConversationBeforeExec(tx, conversationID, math.MaxInt64, "", limit)
+		if err == nil && limit == 1 && len(msgs) == 1 {
+			// The browser asks for one message when it shows a notification.
+			// If the newest one is a repeated notice, there is nothing to
+			// show, and the message before it is old.
+			var newest []*Message
+			newest, err = getMessagesByConversationExec(tx, conversationID, 1)
+			if len(newest) == 1 && newest[0].MessageID != msgs[0].MessageID {
+				msgs = nil
+			}
+		}
 	}
 	if err != nil {
 		return nil, err

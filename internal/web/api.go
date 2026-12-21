@@ -13,7 +13,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1376,18 +1375,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		case beforeMS > 0:
 			msgs, err = reads.GetMessagesByConversationBefore(convID, beforeMS, beforeID, limit)
 		default:
-			// The newest page: everything before a time no message can have.
-			msgs, err = reads.GetMessagesByConversationBefore(convID, math.MaxInt64, "", limit)
-			if err == nil && limit == 1 && len(msgs) == 1 {
-				// The browser asks for one message when it shows a notification.
-				// If the newest one is a repeated notice, there is nothing to
-				// show, and the message before it is old.
-				var newest []*db.Message
-				newest, err = reads.GetMessagesByConversation(convID, 1)
-				if len(newest) == 1 && newest[0].MessageID != msgs[0].MessageID {
-					msgs = nil
-				}
-			}
+			msgs, err = reads.GetMessagesByConversation(convID, limit)
 		}
 		if err != nil {
 			httpError(w, "get messages: "+err.Error(), 500)
