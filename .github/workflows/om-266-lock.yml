@@ -27,6 +27,7 @@ jobs:
         working-directory: site
         run: |
           npm install --package-lock-only --ignore-scripts --no-fund
+          npm update cross-spawn --package-lock-only --ignore-scripts --no-fund
           npm ci --ignore-scripts --no-fund
           npm audit || true
           npm ls next react postcss sharp zod undici nanoid || true

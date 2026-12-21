@@ -2,8 +2,6 @@ module github.com/maxghenis/openmessage
 
 go 1.26.12
 
-toolchain go1.26.12
-
 require (
 	github.com/google/uuid v1.6.0
 	github.com/mark3labs/mcp-go v0.47.1
