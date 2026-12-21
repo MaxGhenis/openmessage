@@ -31,6 +31,11 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 	}
 
 	receivedID, _ := signalDesktopMessageIDs(thread, me, sent, "", false)
+	// Desktop can give a note a type of its own, and it's then stored as received.
+	note := signalDesktopMessageRow{ID: "note", ConversationID: "self", Type: "text", Body: "note", SentAt: sent}
+	noteReply := reply(sent, myACI)
+	noteReply.ConversationID, noteReply.Type = "self", "outgoing"
+	chats := map[string]string{"peer": thread, "self": "signal:" + me}
 
 	for _, tc := range []struct {
 		name   string
@@ -50,6 +55,7 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 			[]signalDesktopMessageRow{reply(edited, taylor)}, "live"},
 		{"theirs, imported after it, when I sent one at the same time", live(fmt.Sprintf("signal:%d", sent), "live", me, sent, true),
 			[]signalDesktopMessageRow{reply(sent, taylor), theirs}, "theirs"},
+		{"my Note to Self, imported after it", nil, []signalDesktopMessageRow{noteReply, note}, "note"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
@@ -73,7 +79,7 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 			if err != nil || len(result.Errors) != 0 {
 				t.Fatalf("ImportFromDB = %+v, %v", result, err)
 			}
-			messages, err := store.GetMessagesByConversation(thread, 10)
+			messages, err := store.GetMessagesByConversation(chats[tc.rows[0].ConversationID], 10)
 			if err != nil {
 				t.Fatal(err)
 			}

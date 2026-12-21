@@ -55,6 +55,9 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainMe)}}, "mine"},
 		{"my edited reply whose first version never arrived", nil, []chainStep{theirs,
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", mine: true, quote: quoteOf(0, chainTaylor)}}, "theirs"},
+		{"an edited reply whose first version arrives after the edit", nil, []chainStep{theirs,
+			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)},
+			{at: 2 * m, body: "first try", quote: quoteOf(0, chainTaylor)}}, "theirs"},
 		{"an edited reply that never arrived, sent seconds after the message it quotes", nil, []chainStep{theirs,
 			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, ""},
 		{"theirs, named only by author", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "author": chainTaylor})}, "theirs"},
@@ -119,37 +122,54 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 	}
 }
 
-// Two of my replies can have the same text, and a phone send is matched to a
-// stored one by its text. The one it finds keeps its own link.
+// Two of my sends can have the same text, and a phone send is matched to a
+// stored one by its text. The one it finds keeps its own link, or stays without
+// one, also when an edit of the phone send came first and was stored by itself.
 func TestSignalSendMatchedByTextKeepsItsReplyLink(t *testing.T) {
 	const thread = "signal:" + chainTaylor
-	b := openChainBridge(t, t.TempDir())
-	first, second := chainStep{body: "first"}, chainStep{at: 1_000, body: "second"}
-	first.receive(b)
-	second.receive(b)
-	quoted := map[int64]string{}
-	for _, at := range []int64{0, 1_000} {
-		quoted[at] = "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+at, "")
-		if m, err := b.store.GetMessageByID(quoted[at]); err != nil || m == nil {
-			t.Fatalf("the message sent at %d isn't stored: %v", at, err)
-		}
-		sent := chainStart + 60_000 + 5*at
-		if err := b.store.UpsertMessage(&db.Message{
-			MessageID: localOutgoingMessageID(thread, sent, ""), ConversationID: thread, Body: "yes", TimestampMS: sent,
-			SenderNumber: chainMe, IsFromMe: true, ReplyToID: quoted[at], SourcePlatform: "signal",
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	chainStep{at: 60_000, body: "yes", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
-	for _, at := range []int64{0, 1_000} {
-		reply, err := b.store.GetMessageByID(localOutgoingMessageID(thread, chainStart+60_000+5*at, ""))
-		if err != nil || reply == nil {
-			t.Fatalf("the reply to the message sent at %d is gone: %v", at, err)
-		}
-		if reply.ReplyToID != quoted[at] {
-			t.Errorf("the reply to the message sent at %d points at %q, want %q", at, reply.ReplyToID, quoted[at])
-		}
+	first := "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart, "")
+	second := "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart+1_000, "")
+	for _, tc := range []struct {
+		name      string
+		editFirst bool
+		links     map[int64]string // my stored sends by time, and what each replies to
+	}{
+		{"two replies", false, map[int64]string{60_000: first, 65_000: second}},
+		{"a reply and a plain message", false, map[int64]string{60_000: first, 65_000: ""}},
+		{"another reply, after an edit", true, map[int64]string{65_000: second}},
+		{"a plain message, after an edit", true, map[int64]string{65_000: ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := openChainBridge(t, t.TempDir())
+			chainStep{body: "first"}.receive(b)
+			chainStep{at: 1_000, body: "second"}.receive(b)
+			for _, id := range []string{first, second} {
+				if m, err := b.store.GetMessageByID(id); err != nil || m == nil {
+					t.Fatalf("the quoted message %s isn't stored: %v", id, err)
+				}
+			}
+			if tc.editFirst {
+				chainStep{at: 90_000, target: 60_000, body: "yes", kind: "edit", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
+			}
+			for at, link := range tc.links {
+				if err := b.store.UpsertMessage(&db.Message{
+					MessageID: localOutgoingMessageID(thread, chainStart+at, ""), ConversationID: thread, Body: "yes", TimestampMS: chainStart + at,
+					SenderNumber: chainMe, IsFromMe: true, ReplyToID: link, SourcePlatform: "signal",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chainStep{at: 60_000, body: "yes", mine: true, quote: quoteOf(0, chainTaylor)}.receive(b)
+			for at, link := range tc.links {
+				m, err := b.store.GetMessageByID(localOutgoingMessageID(thread, chainStart+at, ""))
+				if err != nil || m == nil {
+					t.Fatalf("my message sent at %d is gone: %v", at, err)
+				}
+				if m.ReplyToID != link || m.Edited != tc.editFirst {
+					t.Errorf("my message sent at %d = %+v, want the link %q and edited %v", at, m, link, tc.editFirst)
+				}
+			}
+		})
 	}
 }
 

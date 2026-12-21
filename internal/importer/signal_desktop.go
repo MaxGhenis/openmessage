@@ -758,6 +758,9 @@ func signalDesktopReplyToID(store *db.Store, conversationID, quoteJSON string, b
 		// Some Note to Self messages are stored as received.
 		received, _ := signalDesktopMessageIDs(conversationID, author, quote.ID, "", false)
 		ids = []string{"signal:" + strconv.FormatInt(quote.ID, 10), id, received}
+		if conversationID == "signal:"+author {
+			id = received
+		}
 	}
 	authors := []string{author, strings.TrimSpace(quote.AuthorAci), strings.TrimSpace(quote.Author)}
 	if stored, err := store.SignalQuotedMessageID(conversationID, ids, authors, mine, quote.ID); err == nil && stored != "" {

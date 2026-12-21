@@ -6,8 +6,9 @@ import (
 )
 
 // The cleanup at startup keeps one of several copies of a Signal message. The
-// photo can be on a copy that it removes, and replies can link to one.
-func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
+// photo can be on a copy that it removes, and replies can link to one. Those
+// replies lose their link, so that they can still be edited.
+func TestStartupKeepsThePhotoAndUnlinksRepliesOfADuplicateSignalMessage(t *testing.T) {
 	row := func(id, body string, edited bool, media string) Message {
 		m := Message{MessageID: "signal:" + id, Body: body, Edited: edited}
 		if media != "" {
@@ -45,17 +46,23 @@ func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var gone string // a copy that the cleanup deletes
 			for i, m := range tc.stored {
+				if m.MessageID != tc.wantID {
+					gone = m.MessageID
+				}
 				m.ConversationID, m.SenderNumber, m.TimestampMS = "signal:chat", "+1555", 1700000000123
 				save(m)
-				save(Message{MessageID: "reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID})
+				save(Message{MessageID: "their reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID})
+				save(Message{MessageID: "my reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1777", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID, IsFromMe: true})
 			}
-			// Each of these differs from the duplicates in one way, and has no photo.
+			// Each of these differs from the duplicates in one way, and has no
+			// photo. The cleanup leaves links in other chats and apps alone.
 			others := []Message{
-				{MessageID: "other chat", ConversationID: "signal:other", SenderNumber: "+1555", TimestampMS: 1700000000123},
+				{MessageID: "other chat", ConversationID: "signal:other", SenderNumber: "+1555", TimestampMS: 1700000000123, ReplyToID: gone},
 				{MessageID: "other sender", ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000000123},
 				{MessageID: "other time", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000124},
-				{MessageID: "other app", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000123, SourcePlatform: "whatsapp"},
+				{MessageID: "other app", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000123, SourcePlatform: "whatsapp", ReplyToID: gone},
 			}
 			for _, m := range others {
 				m.Body = "text"
@@ -74,8 +81,14 @@ func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, m := range tc.stored {
-				if reply, err := store.GetMessageByID("reply to " + m.MessageID); err != nil || reply == nil || reply.ReplyToID != tc.wantID {
-					t.Fatalf("the reply to %s = %+v, %v, want a link to %s", m.MessageID, reply, err, tc.wantID)
+				wantLink := ""
+				if m.MessageID == tc.wantID {
+					wantLink = tc.wantID
+				}
+				for _, id := range []string{"their reply to " + m.MessageID, "my reply to " + m.MessageID} {
+					if reply, err := store.GetMessageByID(id); err != nil || reply == nil || reply.ReplyToID != wantLink {
+						t.Fatalf("%s = %+v, %v, want the link %q", id, reply, err, wantLink)
+					}
 				}
 				got, err := store.GetMessageByID(m.MessageID)
 				if err != nil {
@@ -94,7 +107,7 @@ func TestStartupKeepsThePhotoAndRepliesOfADuplicateSignalMessage(t *testing.T) {
 			}
 			for _, m := range others {
 				got, err := store.GetMessageByID(m.MessageID)
-				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" {
+				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" || got.ReplyToID != m.ReplyToID {
 					t.Fatalf("%s = %+v, %v; want it unchanged", m.MessageID, got, err)
 				}
 			}

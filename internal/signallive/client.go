@@ -3387,12 +3387,14 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 	return alias
 }
 
+// mergeSignalMissingEditPlaceholder adds an edit that arrived first to target.
+// It leaves target's reply link alone: the message brings its own quote, and a
+// stored send that was matched by its text can be a different reply, or none.
 func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	if target == nil || placeholder == nil {
 		return
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
-	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
 	if placeholder.Edited {
 		target.Edited = true
 	}
