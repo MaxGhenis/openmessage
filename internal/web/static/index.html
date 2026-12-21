@@ -6696,20 +6696,6 @@ html[data-theme="light"] .theme-icon-moon {
   }
 }
 
-@container chat-pane (max-width: 300px) {
-  .emoji-picker {
-    gap: 1px;
-    padding: 3px 4px;
-  }
-  .emoji-picker button[data-emoji],
-  .emoji-picker .emoji-plus {
-    width: 32px;
-    height: 32px;
-    flex-basis: 32px;
-    font-size: 20px;
-  }
-}
-
 @media (max-height: 500px) {
   .chat-header {
     padding-top: 6px;
@@ -6782,7 +6768,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 }
 
-@media (max-width: 580px), (hover: none) and (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) {
   .emoji-picker {
     gap: 2px;
     padding: 4px 6px;
@@ -6799,6 +6785,20 @@ html[data-theme="light"] .theme-icon-moon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+  }
+}
+
+@container chat-pane (max-width: 300px) {
+  .emoji-picker {
+    gap: 1px;
+    padding: 3px 4px;
+  }
+  .emoji-picker button[data-emoji],
+  .emoji-picker .emoji-plus {
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+    font-size: 20px;
   }
 }
 
@@ -20916,9 +20916,10 @@ html[data-theme="light"] .theme-icon-moon {
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
-        if (input) { input.value = ''; input.focus(); }
+        if (input) input.value = '';
         filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
         syncMessageEmojiPopoverPosition(panel);
+        if (input) input.focus({ preventScroll: true });
       } else {
         resetMessageEmojiPopoverPosition(panel);
       }

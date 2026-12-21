@@ -17,8 +17,8 @@ async function openThread(page, name) {
   await expect(page.locator('#messages-area .msg').first()).toBeVisible();
 }
 
-async function openQuickPicker(msg) {
-  await msg.scrollIntoViewIfNeeded();
+async function openQuickPicker(msg, { scrollIntoView = true } = {}) {
+  if (scrollIntoView) await msg.scrollIntoViewIfNeeded();
   await msg.hover();
   const reactBtn = msg.locator(':scope > .msg-actions .action-react');
   await expect(reactBtn).toBeVisible();
@@ -181,12 +181,15 @@ test('group chat avatar offset and topmost message clamp reaction popovers insid
   const groupReceivedMsg = page.locator('#messages-area .msg-row.received .msg').first();
   await expect(groupReceivedMsg).toBeVisible();
 
-  for (const viewport of [{ width: 360, height: 780 }, { width: 310, height: 700 }]) {
+  for (const viewport of [{ width: 360, height: 780 }, { width: 310, height: 700 }, { width: 290, height: 700 }]) {
     await page.setViewportSize(viewport);
     const picker = await openQuickPicker(groupReceivedMsg);
     const metrics = await pickerLayoutMetrics(page, picker);
     expect(metrics.visibleEmojis).toEqual(TOP_SIX_EMOJIS);
     expectInsideHorizontalBounds(metrics);
+    if (viewport.width <= 300) {
+      expect(metrics.plusRect.right - metrics.plusRect.left).toBeLessThanOrEqual(33);
+    }
 
     await picker.locator('.emoji-plus').click();
     const fullPanel = groupReceivedMsg.locator(':scope > .emoji-full-panel');
@@ -206,23 +209,55 @@ test('group chat avatar offset and topmost message clamp reaction popovers insid
     await page.keyboard.press('Escape');
   }
 
-  // Position the message right at the top edge of #messages-area so opening the picker flips it below.
+  // Position the message right at the top edge of a scrolled #messages-area so both popovers flip below without jumping scrollTop.
   await page.setViewportSize({ width: 360, height: 780 });
-  await page.evaluate(() => {
+  await page.waitForTimeout(250);
+  const initialScrollTop = await page.evaluate(async () => {
     const area = document.getElementById('messages-area');
-    const pad = document.createElement('div');
-    pad.style.height = '1200px';
-    pad.style.flexShrink = '0';
-    area.appendChild(pad);
+    const topPad = document.createElement('div');
+    topPad.style.height = '600px';
+    topPad.style.flexShrink = '0';
+    area.insertBefore(topPad, area.firstChild);
+    const bottomPad = document.createElement('div');
+    bottomPad.style.height = '1200px';
+    bottomPad.style.flexShrink = '0';
+    area.appendChild(bottomPad);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    area.dispatchEvent(new WheelEvent('wheel', { deltaY: -500 }));
     const msg = area.querySelector('.msg-row.received .msg');
     const areaTop = area.getBoundingClientRect().top;
     const msgTop = msg.getBoundingClientRect().top;
-    area.scrollTop += (msgTop - areaTop - 4);
+    // Leave 20px above .msg so .action-react (top: -16px) is already inside #messages-area
+    // and Playwright doesn't auto-scroll the message to the center, while .emoji-picker (~44px) still clips.
+    area.scrollTop += (msgTop - areaTop - 20);
+    area.dispatchEvent(new Event('scroll'));
+    await new Promise(r => requestAnimationFrame(r));
+    return area.scrollTop;
   });
+  expect(initialScrollTop).toBeGreaterThan(100);
 
-  const flippedPicker = await openQuickPicker(groupReceivedMsg);
+  const flippedPicker = await openQuickPicker(groupReceivedMsg, { scrollIntoView: false });
   const flippedMetrics = await pickerLayoutMetrics(page, flippedPicker);
   expect(flippedMetrics.flipBelow).toBe(true);
   expect(flippedMetrics.pickerRect.top).toBeGreaterThanOrEqual(flippedMetrics.areaRect.top - 1);
   expectInsideHorizontalBounds(flippedMetrics);
+
+  await flippedPicker.locator('.emoji-plus').click();
+  const flippedFullPanel = groupReceivedMsg.locator(':scope > .emoji-full-panel');
+  await expect(flippedFullPanel).toHaveClass(/show/);
+  await expect(flippedFullPanel.locator('.emoji-search input')).toBeFocused();
+  const fullFlipMetrics = await flippedFullPanel.evaluate((el) => {
+    const area = document.getElementById('messages-area');
+    const areaRect = area.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return {
+      flipBelow: el.classList.contains('flip-below'),
+      top: rect.top,
+      areaTop: areaRect.top,
+      scrollTop: area.scrollTop,
+    };
+  });
+  expect(fullFlipMetrics.flipBelow).toBe(true);
+  expect(fullFlipMetrics.top).toBeGreaterThanOrEqual(fullFlipMetrics.areaTop - 1);
+  expect(Math.abs(fullFlipMetrics.scrollTop - initialScrollTop)).toBeLessThanOrEqual(2);
 });
