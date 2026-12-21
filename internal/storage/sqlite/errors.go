@@ -89,4 +89,9 @@ var (
 	// ErrConversationBindingChanged means a conversation's remote binding
 	// changed between dispatch preparation and the transport-call boundary.
 	ErrConversationBindingChanged = errors.New("conversation remote binding changed")
+
+	// ErrExpectedTargetChanged means a conversation's kind, remote binding, or
+	// active peer roster no longer matches an outbox item's persisted
+	// expected_target_json.
+	ErrExpectedTargetChanged = errors.New("conversation expected target changed")
 )

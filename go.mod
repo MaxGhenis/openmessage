@@ -1,6 +1,6 @@
 module github.com/maxghenis/openmessage
 
-go 1.26.0
+go 1.26.12
 
 toolchain go1.26.12
 

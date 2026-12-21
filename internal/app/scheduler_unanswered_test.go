@@ -18,6 +18,7 @@ import (
 type fakeGoogleSend struct {
 	lookupErr error
 	sendErr   error
+	lookups   int
 	sends     int
 	uploads   int
 }
@@ -29,6 +30,7 @@ func installFakeGoogleSend(t *testing.T, fake *fakeGoogleSend) {
 		getGoogleConversationForSend, sendGoogleTextPayload, uploadGoogleMedia = lookup, send, upload
 	})
 	getGoogleConversationForSend = func(*App, string) (*gmproto.Conversation, error) {
+		fake.lookups++
 		if fake.lookupErr != nil {
 			return nil, fake.lookupErr
 		}
@@ -44,6 +46,36 @@ func installFakeGoogleSend(t *testing.T, fake *fakeGoogleSend) {
 	uploadGoogleMedia = func(*App, []byte, string, string) (*gmproto.MediaContent, error) {
 		fake.uploads++
 		return &gmproto.MediaContent{MediaID: "media"}, nil
+	}
+}
+
+func TestScheduledReplyToSavedMessageFailsBeforeGoogle(t *testing.T) {
+	for _, kind := range []string{"text", "media"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newSchedulerTestApp(t)
+			fake := &fakeGoogleSend{}
+			installFakeGoogleSend(t, fake)
+			now := time.Now().UnixMilli()
+			sm := &db.ScheduledMessage{
+				ID: "s1", ConversationID: "c1", Body: "reply",
+				ReplyToID: "saved:700:0123456789abcdef", SendAt: now - 1000, CreatedAt: now,
+			}
+			if kind == "media" {
+				sm.MediaData, sm.MediaFilename, sm.MediaMime = []byte("picture"), "pic.png", "image/png"
+			}
+			if err := a.Store.CreateScheduledMessage(sm); err != nil {
+				t.Fatal(err)
+			}
+
+			a.processDueScheduledMessages()
+			got, err := a.Store.GetScheduledMessage(sm.ID)
+			if err != nil || got == nil || got.Status != db.ScheduleStatusFailed || got.LastError != db.ErrSavedMessageTarget.Error() {
+				t.Fatalf("scheduled reply = %+v, err = %v, want permanent failure for saved message", got, err)
+			}
+			if fake.lookups != 0 || fake.uploads != 0 || fake.sends != 0 {
+				t.Fatalf("unexpected Google calls: %+v", fake)
+			}
+		})
 	}
 }
 

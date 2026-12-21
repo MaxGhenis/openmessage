@@ -12,6 +12,13 @@ import (
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
+// The scheduler's WhatsApp calls, replaced in tests.
+var (
+	whatsAppConnected = func(a *App) bool { return a.WhatsAppStatus().Connected }
+	sendWhatsAppText  = (*App).SendWhatsAppText
+	sendWhatsAppMedia = (*App).SendWhatsAppMedia
+)
+
 func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 	a.whatsAppMu.Lock()
 	defer a.whatsAppMu.Unlock()
@@ -125,11 +132,15 @@ func (a *App) UsesWhatsAppLiveBridge() bool {
 }
 
 func (a *App) SendWhatsAppText(conversationID, body, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppTextWithID(conversationID, body, replyToID, "")
+}
+
+func (a *App) SendWhatsAppTextWithID(conversationID, body, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
-	return bridge.SendText(conversationID, body, replyToID)
+	return bridge.SendTextWithID(conversationID, body, replyToID, requestID)
 }
 
 func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -137,11 +148,15 @@ func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mi
 }
 
 func (a *App) SendWhatsAppMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, "")
+}
+
+func (a *App) SendWhatsAppMediaContextWithID(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
-		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+		return nil, fmt.Errorf("%w: init WhatsApp bridge: %w", whatsapplive.ErrSendNotDispatched, err)
 	}
-	return bridge.SendMediaContext(ctx, conversationID, data, filename, mime, caption, replyToID)
+	return bridge.SendMediaContextWithID(ctx, conversationID, data, filename, mime, caption, replyToID, requestID)
 }
 
 func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action string) error {

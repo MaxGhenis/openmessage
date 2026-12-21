@@ -302,6 +302,71 @@ func TestHandleReceiptServerErrorPreservesMonotonicStatus(t *testing.T) {
 	assertStatus("delivered")
 }
 
+func TestHandleReceiptRecordsDeliveryEvidenceBeforeMessageStored(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const (
+		convID     = "whatsapp:15551234567@s.whatsapp.net"
+		earlyRawID = "3EB0EARLYWA00000001"
+		earlyWire  = "whatsapp:" + earlyRawID
+		failRawID  = "3EB0EARLYWA00000002"
+		failWire   = "whatsapp:" + failRawID
+	)
+	bridge := &Bridge{store: store}
+
+	// 1. Early Delivered receipt arrives before messages row exists; ReadSelf is ignored.
+	if _, _, err := store.ClaimOutgoingSendKey("wa_key_early", convID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindOutgoingSendKeyWireID("wa_key_early", earlyWire); err != nil {
+		t.Fatal(err)
+	}
+	bridge.handleReceipt(&waevents.Receipt{
+		MessageIDs: []watypes.MessageID{earlyRawID},
+		Type:       watypes.ReceiptTypeReadSelf,
+	})
+	if got, err := store.GetOutgoingSendKey("wa_key_early"); err != nil || got.DeliveryStatus != "" {
+		t.Fatalf("ReadSelf must not record outgoing delivery evidence: (%+v, %v)", got, err)
+	}
+	bridge.handleReceipt(&waevents.Receipt{
+		MessageIDs: []watypes.MessageID{earlyRawID},
+		Type:       watypes.ReceiptTypeDelivered,
+	})
+	if got, err := store.GetOutgoingSendKey("wa_key_early"); err != nil || got.DeliveryStatus != db.OutgoingSendDeliveryDelivered || got.MessageID != earlyWire {
+		t.Fatalf("early Delivered receipt key = (%+v, %v), want delivered / %s", got, err, earlyWire)
+	}
+	// Stale ServerError after Delivered must not downgrade delivery_status.
+	bridge.handleReceipt(&waevents.Receipt{
+		MessageIDs: []watypes.MessageID{earlyRawID},
+		Type:       watypes.ReceiptTypeServerError,
+	})
+	if got, err := store.GetOutgoingSendKey("wa_key_early"); err != nil || got.DeliveryStatus != db.OutgoingSendDeliveryDelivered {
+		t.Fatalf("stale ServerError downgraded early Delivered key: (%+v, %v)", got, err)
+	}
+
+	// 2. ServerError receipt on an unconfirmed send records 'failed'.
+	if _, _, err := store.ClaimOutgoingSendKey("wa_key_fail", convID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindOutgoingSendKeyWireID("wa_key_fail", failWire); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("wa_key_fail", failWire, failWire, db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	bridge.handleReceipt(&waevents.Receipt{
+		MessageIDs: []watypes.MessageID{failRawID},
+		Type:       watypes.ReceiptTypeServerError,
+	})
+	if got, err := store.GetOutgoingSendKey("wa_key_fail"); err != nil || got.DeliveryStatus != db.OutgoingSendDeliveryFailed {
+		t.Fatalf("ServerError receipt key = (%+v, %v), want failed", got, err)
+	}
+}
+
 func TestHandleMessageCanonicalizesLIDMention(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {

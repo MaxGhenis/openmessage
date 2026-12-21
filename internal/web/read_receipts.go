@@ -206,6 +206,8 @@ type readReceiptDispatcher struct {
 	v2                      *V2Options
 	v2Primary               bool
 	tracker                 *ReadReceiptTracker
+	googleReceipts          *GoogleReadReceipts
+	googlePhone             GoogleReadPhone
 	logger                  zerolog.Logger
 	sendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	sendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
@@ -217,6 +219,8 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
 		tracker:                 opts.ReadReceiptTracker,
+		googleReceipts:          opts.GoogleReadReceipts,
+		googlePhone:             opts.GooglePhone,
 		logger:                  logger,
 		sendWhatsAppReadReceipt: opts.SendWhatsAppReadReceipt,
 		sendSignalReadReceipt:   opts.SendSignalReadReceipt,
@@ -258,10 +262,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		httpError(w, "load conversation: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Stage 1 (#395): Google Messages' MarkRead is a cursor that cannot prove
-	// earlier messages were shown when startup backfill keeps only 20 messages.
-	// Explicitly skip Google and every non-WhatsApp/Signal platform.
-	if platform != "whatsapp" && platform != "signal" {
+	if platform != "whatsapp" && platform != "signal" && platform != "sms" {
 		writeJSON(w, map[string]any{
 			"status":           "ok",
 			"skipped_platform": platform,
@@ -284,6 +285,11 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		doneIDs = append(doneIDs, id)
 	}
 
+	if platform == "sms" {
+		sent := d.googleReceipts.send(ctx, d.googlePhone, remoteConvID, req.Messages, markDone)
+		writeJSON(w, map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs})
+		return
+	}
 	if d.tracker == nil {
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
 		return
@@ -496,6 +502,13 @@ func isClientChangedOrUnsupportedErr(err error) bool {
 	}
 	var opErr bridge.OpError
 	return errors.As(err, &opErr) && opErr.Class == bridge.FailureUnsupported
+}
+
+// signalSendNeverLeft reports whether a failed Signal send is known not to have
+// gone out. Signal's bridge wraps every failure from its daemon in a
+// CommandError, so any other error came before the daemon was asked.
+func signalSendNeverLeft(err error) bool {
+	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
 }
 
 func nothingWentOut(err error) bool {

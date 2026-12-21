@@ -44,3 +44,15 @@ Use this before shipping a TestFlight/App Store build, public website update, or
 - No failing required CI checks.
 - Release artifacts are generated from the intended commit.
 - Rollback path is known before promoting a website deployment or public build.
+
+## 7. Homebrew Cask
+
+Do this after the release workflow has published the release. Get the DMG's hash from GitHub:
+
+```bash
+gh release view vX.Y.Z --repo MaxGhenis/openmessage --json assets \
+  --jq '.assets[] | select(.name == "OpenMessage.dmg") | .digest | ltrimstr("sha256:")'
+```
+
+- In `Casks/openmessage.rb`, set `sha256` to that hash and `version` to the tag without its `v`. If `LSMinimumSystemVersion` in `macos/OpenMessage/Sources/Info.plist` changed, update `depends_on macos:` too. Then open a PR.
+- Never replace a published DMG. If the cask pins that version, Homebrew rejects the new bytes and `brew install` fails. Publish a new version instead.

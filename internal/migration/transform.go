@@ -497,7 +497,7 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, report *R
 				platform := conversation.Account.Platform
 				normalizedActor := normalizeLegacyReactionActor(platform, actor)
 				switch {
-				case strings.EqualFold(actor, "me") || isOwnReactionActor(platform, actor, normalizedActor, ownNumbers[platform]):
+				case strings.EqualFold(actor, "me") || isOwnReactionActor(normalizedActor, ownNumbers[platform]):
 					row.ReactorKey, row.ReactorIsSelf, row.ReactorLabel = sqlite.SelfReactorKey, true, sqlite.SelfReactorLabel
 				case actor == "":
 					row.ReactorKey = "anon:" + emoji
@@ -571,16 +571,9 @@ func normalizeLegacyReactionActor(platform, actor string) string {
 	return actor
 }
 
-func isOwnReactionActor(platform, raw, normalized string, own map[string]struct{}) bool {
-	if _, ok := own[normalized]; ok {
-		return true
-	}
-	if platform == "whatsapp" {
-		user := strings.SplitN(strings.TrimSpace(raw), "@", 2)[0]
-		_, ok := own["+"+user]
-		return ok
-	}
-	return false
+func isOwnReactionActor(normalized string, own map[string]struct{}) bool {
+	_, ok := own[normalized]
+	return ok
 }
 
 func writeReactions(
@@ -768,14 +761,18 @@ func writeHistory(
 			senderID = &value
 		}
 		var replyTo *string
-		if strings.TrimSpace(legacy.ReplyToID) != "" {
-			value := remoteByLegacyID[legacy.ReplyToID]
+		var value string
+		if conversation.Account.Platform == "whatsapp" {
+			value = strings.TrimSpace(dataset.whatsappReplyQuoteStanzas[legacy.ID])
+		}
+		if value == "" && strings.TrimSpace(legacy.ReplyToID) != "" {
+			value = remoteByLegacyID[legacy.ReplyToID]
 			if value == "" {
 				value = stripPlatformPrefix(legacy.ReplyToID)
 			}
-			if strings.TrimSpace(value) != "" {
-				replyTo = &value
-			}
+		}
+		if strings.TrimSpace(value) != "" {
+			replyTo = &value
 		}
 		direction := sqlite.MessageDirectionIncoming
 		if legacy.IsFromMe {

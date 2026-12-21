@@ -13,6 +13,13 @@ type ReadReceiptCandidate struct {
 	Client               any
 }
 
+type GoogleReadMessage struct {
+	ID          string
+	TimestampUS int64
+	FromMe      bool
+	System      bool
+}
+
 var readReceiptPlaceholderBodies = map[string]struct{}{
 	"[photo]":                         {},
 	"[video]":                         {},

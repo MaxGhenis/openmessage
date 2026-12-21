@@ -85,6 +85,9 @@ type ConversationRef struct {
 	// nothing about the remote conversation's roster.
 	Peers []IdentityRef
 	Self  []IdentityRef
+	// ExactPeers requires the remote conversation's peer set to equal Peers
+	// exactly (including for groups) rather than allowing partial overlap.
+	ExactPeers bool
 }
 
 // MessageRef names a stored message an operation refers to: a reaction or
@@ -188,6 +191,13 @@ type MediaRequest struct {
 	// stopped waiting for SendMedia. A sender that sends the caption inside
 	// the media message need not call it.
 	MediaSent func()
+	// StartPreCaptionCheck, when set, is called after the media part is
+	// accepted and before any pre-caption recipient verification runs. It
+	// returns a gate function that the sender must call immediately before
+	// transmitting the separate caption message; if the dispatcher already
+	// abandoned the call while pre-caption verification was running, the gate
+	// returns false and the sender must withhold the caption.
+	StartPreCaptionCheck func() func() bool
 }
 
 type MediaSender interface {
