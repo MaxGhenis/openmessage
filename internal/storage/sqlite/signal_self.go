@@ -10,6 +10,93 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
+// signalSelfCacheEntry records the reconciled active Signal self state for one
+// account so routine frames skip rescanning the full identities roster in O(1)
+// unless an identity write touches the active self class, an alias neighbor, or
+// another is_self=1 identity.
+type signalSelfCacheEntry struct {
+	activeCanon     string
+	keepMeta        map[string]string
+	directNeighbors map[string]struct{}
+	relevantKeys    map[string]struct{}
+	version         uint64
+}
+
+func (s *Store) invalidateSignalSelfCache(accountID string) {
+	if s == nil {
+		return
+	}
+	s.signalSelfMu.Lock()
+	if s.signalSelfVersions == nil {
+		s.signalSelfVersions = make(map[string]uint64)
+	}
+	s.signalSelfVersions[accountID]++
+	delete(s.signalSelfCache, accountID)
+	s.signalSelfMu.Unlock()
+}
+
+// noteSignalIdentityWrite invalidates the cached Signal self reconciliation for
+// accountID ONLY when the written identity could affect active self ownership
+// or its 1:1 cross-kind alias equivalence class. Routine contact upserts and
+// unchanged active-self upserts keep the cache hot.
+func (s *Store) noteSignalIdentityWrite(accountID, canonicalValue string, isSelf bool, metadataJSON string) {
+	if s == nil {
+		return
+	}
+	canon := strings.ToLower(strings.TrimSpace(canonicalValue))
+	s.signalSelfMu.Lock()
+	defer s.signalSelfMu.Unlock()
+	if s.signalSelfVersions == nil {
+		s.signalSelfVersions = make(map[string]uint64)
+	}
+	entry, ok := s.signalSelfCache[accountID]
+	if !ok {
+		// Bump version even on a miss so any concurrent in-flight
+		// ReconcileActiveSignalSelf refuses to publish a stale snapshot.
+		s.signalSelfVersions[accountID]++
+		return
+	}
+	if prevMeta, inKeep := entry.keepMeta[canon]; inKeep {
+		if isSelf && metadataJSON == prevMeta {
+			return
+		}
+		s.signalSelfVersions[accountID]++
+		delete(s.signalSelfCache, accountID)
+		return
+	}
+	if isSelf {
+		s.signalSelfVersions[accountID]++
+		delete(s.signalSelfCache, accountID)
+		return
+	}
+	if _, inRelevant := entry.relevantKeys[canon]; inRelevant {
+		s.signalSelfVersions[accountID]++
+		delete(s.signalSelfCache, accountID)
+		return
+	}
+	if strings.Contains(metadataJSON, "signal_aliases") {
+		var meta struct {
+			SignalAliases []string `json:"signal_aliases"`
+		}
+		if json.Unmarshal([]byte(metadataJSON), &meta) != nil {
+			s.signalSelfVersions[accountID]++
+			delete(s.signalSelfCache, accountID)
+			return
+		}
+		for _, alias := range meta.SignalAliases {
+			aliasLower := strings.ToLower(strings.TrimSpace(alias))
+			if aKey, err := v2keys.IdentityKey(accountID, "signal", alias); err == nil {
+				aliasLower = strings.ToLower(strings.TrimSpace(aKey.Canonical))
+			}
+			if _, touches := entry.directNeighbors[aliasLower]; touches {
+				s.signalSelfVersions[accountID]++
+				delete(s.signalSelfCache, accountID)
+				return
+			}
+		}
+	}
+}
+
 // ReconcileActiveSignalSelf updates stored Signal self identities for accountID
 // so only activeRaw (along with keepIdentityIDs and any unambiguous 1:1
 // verified cross-kind e164 <-> signal_aci alias) carries is_self=1.
@@ -34,6 +121,24 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 		}
 	}
 
+	activeKey, activeKeyErr := v2keys.IdentityKey(accountID, "signal", activeRaw)
+	activeLower := ""
+	if activeKeyErr == nil {
+		activeLower = strings.ToLower(activeKey.Canonical)
+	}
+	cacheable := activeKeyErr == nil && activeLower != "" && len(keepIDs) == 0
+	var startVersion uint64
+	if cacheable {
+		s.signalSelfMu.Lock()
+		startVersion = s.signalSelfVersions[accountID]
+		if entry, ok := s.signalSelfCache[accountID]; ok && entry.activeCanon == activeLower && entry.version == startVersion {
+			s.signalSelfMu.Unlock()
+			return nil
+		}
+		s.signalSelfMu.Unlock()
+	}
+
+	s.signalSelfFullScans.Add(1)
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -55,14 +160,13 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	}
 
 	keepCanon := map[string]bool{}
-	if activeKey, activeKeyErr := v2keys.IdentityKey(accountID, "signal", activeRaw); activeKeyErr == nil {
-		activeLower := strings.ToLower(activeKey.Canonical)
+	edges := map[string]map[string]struct{}{}
+	if activeKeyErr == nil {
 		keepCanon[activeLower] = true
 		// Build a strict 1:1 cross-kind (e164 <-> signal_aci) verified alias
 		// graph across all stored Signal identities so reconnecting an account
 		// restores is_self=1 on its verified aliases even after both were
 		// previously demoted, without ever conflating ambiguous links.
-		edges := map[string]map[string]struct{}{}
 		addEdge := func(a, b string) {
 			aLower := strings.ToLower(strings.TrimSpace(a))
 			bLower := strings.ToLower(strings.TrimSpace(b))
@@ -114,7 +218,7 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	// Materialize the connected Signal account's identity row if it does not
 	// exist yet so subsequent self reactions have a concrete owner to demote
 	// cleanly when switching away to another account later.
-	if activeKey, activeKeyErr := v2keys.IdentityKey(accountID, "signal", activeRaw); activeKeyErr == nil {
+	if activeKeyErr == nil {
 		foundActive := false
 		for _, ident := range allIdentities {
 			if strings.EqualFold(strings.TrimSpace(ident.CanonicalValue), activeKey.Canonical) {
@@ -177,9 +281,58 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 			return fmt.Errorf("reconcile active signal self: update identity %q: %w", ident.IdentityID, err)
 		}
 	}
+	publishCache := func(mutated bool) {
+		if !cacheable {
+			s.invalidateSignalSelfCache(accountID)
+			return
+		}
+		keepMeta := make(map[string]string, len(keepCanon))
+		for _, ident := range activeSelf {
+			keepMeta[strings.ToLower(strings.TrimSpace(ident.CanonicalValue))] = ident.MetadataJSON
+		}
+		directNeighbors := map[string]struct{}{activeLower: {}}
+		relevantKeys := map[string]struct{}{activeLower: {}}
+		for k := range keepCanon {
+			relevantKeys[k] = struct{}{}
+		}
+		for nb := range edges[activeLower] {
+			directNeighbors[nb] = struct{}{}
+			relevantKeys[nb] = struct{}{}
+			for nb2 := range edges[nb] {
+				relevantKeys[nb2] = struct{}{}
+			}
+		}
+		s.signalSelfMu.Lock()
+		if s.signalSelfVersions == nil {
+			s.signalSelfVersions = make(map[string]uint64)
+		}
+		if s.signalSelfVersions[accountID] == startVersion {
+			nextVersion := startVersion
+			if mutated {
+				nextVersion++
+				s.signalSelfVersions[accountID] = nextVersion
+			}
+			if s.signalSelfCache == nil {
+				s.signalSelfCache = make(map[string]signalSelfCacheEntry)
+			}
+			s.signalSelfCache[accountID] = signalSelfCacheEntry{
+				activeCanon:     activeLower,
+				keepMeta:        keepMeta,
+				directNeighbors: directNeighbors,
+				relevantKeys:    relevantKeys,
+				version:         nextVersion,
+			}
+		} else if mutated {
+			s.signalSelfVersions[accountID]++
+			delete(s.signalSelfCache, accountID)
+		}
+		s.signalSelfMu.Unlock()
+	}
+
 	if len(demoted) == 0 && len(promoted) == 0 && !materialized {
 		// Connected self identities are already reconciled; avoid scanning the
 		// reactions table on unchanged routine calls.
+		publishCache(false)
 		return nil
 	}
 
@@ -318,5 +471,6 @@ func (s *Store) ReconcileActiveSignalSelf(accountID, activeRaw string, keepIdent
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reconcile active signal self: commit: %w", err)
 	}
+	publishCache(true)
 	return nil
 }

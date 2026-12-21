@@ -568,8 +568,23 @@ func TestLiveSelfSendVerification(t *testing.T) {
 	}
 
 	now := time.Now().UnixMilli()
-	seedAccountAndConversation(t, store, now, signalAccountID, "conv-signal-self", signalSelfConvRemote, "Note to Self (Signal)")
-	seedAccountAndConversation(t, store, now, googleAccountID, "conv-google-self", googleSelfConvRemote, "Self thread (Google)")
+	signalSelfConv := signalSelfConvRemote
+	signalConnectedAccount := ""
+	if signalOK {
+		signalConnectedAccount = strings.TrimSpace(signalBridge.Status().Account)
+		if signalConnectedAccount != "" {
+			signalSelfConv = "signal:" + signalConnectedAccount
+		} else {
+			signalConnectedAccount = strings.TrimPrefix(signalSelfConvRemote, "signal:")
+		}
+	}
+	seedAccountAndConversation(t, store, now, signalAccountID, "signal_cli", "conv-signal-self", envOr("LIVE_SIGNAL_CONV", signalSelfConv), "Note to Self (Signal)")
+	if signalOK && signalConnectedAccount != "" {
+		if err := store.ReconcileActiveSignalSelf(signalAccountID, signalConnectedAccount); err != nil {
+			t.Fatalf("ReconcileActiveSignalSelf(%q): %v", signalConnectedAccount, err)
+		}
+	}
+	seedAccountAndConversation(t, store, now, googleAccountID, "google_messages", "conv-google-self", googleSelfConvRemote, "Self thread (Google)")
 	_ = googleAnchorMessageID
 	if err := store.UpsertDevice(sqlite.Device{
 		DeviceID: "live-harness-device", AccountID: googleAccountID,
@@ -741,10 +756,10 @@ func waitOnline(t *testing.T, sup *bridge.Supervisor, label string) bool {
 	return false
 }
 
-func seedAccountAndConversation(t *testing.T, store *sqlite.Store, nowMS int64, accountID, conversationID, remote, title string) {
+func seedAccountAndConversation(t *testing.T, store *sqlite.Store, nowMS int64, accountID, bridgeKey, conversationID, remote, title string) {
 	t.Helper()
 	if err := store.UpsertAccount(sqlite.Account{
-		AccountID: accountID, BridgeKey: accountID, DisplayName: accountID,
+		AccountID: accountID, BridgeKey: bridgeKey, DisplayName: accountID,
 		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: `{}`,
 		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
 	}); err != nil {

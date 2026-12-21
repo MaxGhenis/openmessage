@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
@@ -47,6 +48,11 @@ var openMu sync.Mutex
 // Store owns a connection pool for an OpenMessage SQLite database.
 type Store struct {
 	db *sql.DB
+
+	signalSelfMu        sync.Mutex
+	signalSelfCache     map[string]signalSelfCacheEntry
+	signalSelfVersions  map[string]uint64
+	signalSelfFullScans atomic.Int64
 }
 
 // Open opens path, configures SQLite, and migrates the database to the latest

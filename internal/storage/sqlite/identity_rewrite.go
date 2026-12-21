@@ -134,6 +134,7 @@ func (s *Store) ApplyIdentityRewrites(ctx context.Context, accountID string, rew
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("apply identity rewrites: commit: %w", err)
 	}
+	s.invalidateSignalSelfCache(accountID)
 	return nil
 }
 

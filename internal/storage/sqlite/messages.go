@@ -552,6 +552,7 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 	explicitACI string,
 	editAtMS int64,
 	allowSenderlessOutgoing bool,
+	allowSenderlessComposite bool,
 	outgoingAuthors []string,
 ) (Message, bool, error) {
 	accountID = strings.TrimSpace(accountID)
@@ -648,7 +649,7 @@ func (r *MessageRepository) FindSignalTargetByEditTimestamp(
 		if cand.msg.Direction == MessageDirectionOutgoing {
 			if cand.msg.SenderIdentityID == nil || strings.TrimSpace(*cand.msg.SenderIdentityID) == "" {
 				if isComp, owned := signalCompositeOwnedByAnySeed(remoteConversationID, cand.msg.RemoteMessageID, append([]string{targetAuthor}, outgoingAuthors...)); isComp {
-					isMatch = allowSenderlessOutgoing && owned
+					isMatch = allowSenderlessComposite && owned
 				} else {
 					isMatch = allowSenderlessOutgoing
 				}
@@ -2224,6 +2225,13 @@ func parseSignalCompositeRemoteID(remoteID string) (int64, string, bool) {
 		return 0, "", false
 	}
 	return ts, suffix, true
+}
+
+// SignalCompositeOwnedByAnySeed reports whether remoteID is a composite
+// Signal outgoing fallback ID (`<ts>:<hash>`) and, if so, whether its hash
+// matches any candidate seed for remoteConvID.
+func SignalCompositeOwnedByAnySeed(remoteConvID, remoteID string, seeds []string) (bool, bool) {
+	return signalCompositeOwnedByAnySeed(remoteConvID, remoteID, seeds)
 }
 
 func signalCompositeOwnedByAnySeed(remoteConvID, remoteID string, seeds []string) (bool, bool) {

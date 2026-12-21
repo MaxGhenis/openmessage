@@ -2512,11 +2512,20 @@ func (w *Worker) resolveSignalReplyTargetRemoteID(
 		if target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "" {
 			return w.signalRowOwnedBySender(target.SenderIdentityID, explicitQuoteACI)
 		}
-		_, aciIsSelf, aliasErr := w.signalSenderAliases(accountID, explicitQuoteACI)
+		if w.isDisplacedByPinnedSignalAccount(accountID, explicitQuoteACI) {
+			return false, nil
+		}
+		authorCandidates, aciIsSelf, aliasErr := w.signalSenderAliases(accountID, explicitQuoteACI)
 		if aliasErr != nil {
 			return false, aliasErr
 		}
-		return aciIsSelf && !w.isDisplacedByPinnedSignalAccount(accountID, explicitQuoteACI), nil
+		if isComp, owned := sqlite.SignalCompositeOwnedByAnySeed(remoteConversationID, target.RemoteMessageID, authorCandidates); isComp {
+			return aciIsSelf && owned, nil
+		}
+		if !aciIsSelf {
+			return false, nil
+		}
+		return w.signalHasUniqueSelfClass(ctx, accountID, explicitQuoteACI)
 	}
 	if reply == tsStr {
 		if outTarget, found, outErr := w.resolveSignalOutgoingReactionTarget(
@@ -2830,6 +2839,7 @@ func (w *Worker) resolveSignalIncomingParentByEditTS(
 		explicitACI,
 		editTS,
 		false,
+		false,
 		nil,
 	)
 }
@@ -3076,25 +3086,36 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 		return sqlite.Message{}, false, aErr
 	}
 	trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
-	allowSenderless := false
+	allowSenderlessComposite := false
+	allowSenderlessUnproven := false
 	if trimmedTargetAuthor == "" {
-		allowSenderless = !requireKnownOwner
+		allowSenderlessComposite = !requireKnownOwner
+		allowSenderlessUnproven = !requireKnownOwner
 	} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
 		if targetAuthorIsSelf {
-			allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+			allowSenderlessComposite = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+			if allowSenderlessComposite {
+				uniqueClass, uErr := w.signalHasUniqueSelfClass(ctx, accountID, trimmedTargetAuthor)
+				if uErr != nil {
+					return sqlite.Message{}, false, uErr
+				}
+				allowSenderlessUnproven = uniqueClass
+			}
 		} else if !requireKnownOwner {
-			allowSenderless = true
+			allowUnseeded := true
 			if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
-				allowSenderless = false
+				allowUnseeded = false
 			} else if w.store != nil {
 				selfIdents, sErr := w.store.ListSelfIdentities(accountID)
 				if sErr != nil {
 					return sqlite.Message{}, false, sErr
 				}
 				if len(selfIdents) > 0 {
-					allowSenderless = false
+					allowUnseeded = false
 				}
 			}
+			allowSenderlessComposite = allowUnseeded
+			allowSenderlessUnproven = allowUnseeded
 		}
 	}
 	matchedAuth := make(map[string]sqlite.Message)
@@ -3117,7 +3138,7 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 				if fallback.Direction != sqlite.MessageDirectionOutgoing {
 					continue
 				}
-				if !allowSenderless && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
+				if !allowSenderlessComposite && (fallback.SenderIdentityID == nil || strings.TrimSpace(*fallback.SenderIdentityID) == "") {
 					continue
 				}
 				owned, oerr := w.signalRowOwnedBySender(fallback.SenderIdentityID, targetAuthor)
@@ -3141,7 +3162,7 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 	)
 	if err == nil {
 		allowRow := target.Direction == sqlite.MessageDirectionOutgoing &&
-			(allowSenderless || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
+			(allowSenderlessUnproven || (target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != ""))
 		if allowRow {
 			owned, derr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
 			if derr != nil {
@@ -3177,7 +3198,7 @@ func (w *Worker) resolveSignalOutgoingReactionTarget(
 		if target.Direction != sqlite.MessageDirectionOutgoing {
 			return sqlite.Message{}, false, nil
 		}
-		if (displacedNumeric || !allowSenderless) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
+		if (displacedNumeric || !allowSenderlessUnproven) && (target.SenderIdentityID == nil || strings.TrimSpace(*target.SenderIdentityID) == "") {
 			return sqlite.Message{}, false, nil
 		}
 		owned, aerr := w.signalRowOwnedBySender(target.SenderIdentityID, targetAuthor)
@@ -3209,25 +3230,36 @@ func (w *Worker) resolveSignalEditedOutgoingTarget(
 		return sqlite.Message{}, false, aErr
 	}
 	trimmedTargetAuthor := strings.TrimSpace(targetAuthor)
-	allowSenderless := false
+	allowSenderlessComposite := false
+	allowSenderlessUnproven := false
 	if trimmedTargetAuthor == "" {
-		allowSenderless = !requireKnownOwner
+		allowSenderlessComposite = !requireKnownOwner
+		allowSenderlessUnproven = !requireKnownOwner
 	} else if !w.isDisplacedByPinnedSignalAccount(accountID, trimmedTargetAuthor) {
 		if targetAuthorIsSelf {
-			allowSenderless = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+			allowSenderlessComposite = !requireKnownOwner || !strings.HasPrefix(trimmedTargetAuthor, "+")
+			if allowSenderlessComposite {
+				uniqueClass, uErr := w.signalHasUniqueSelfClass(ctx, accountID, trimmedTargetAuthor)
+				if uErr != nil {
+					return sqlite.Message{}, false, uErr
+				}
+				allowSenderlessUnproven = uniqueClass
+			}
 		} else if !requireKnownOwner {
-			allowSenderless = true
+			allowUnseeded := true
 			if !w.canReconcileSignalSelf(accountID, trimmedTargetAuthor, 0) {
-				allowSenderless = false
+				allowUnseeded = false
 			} else if w.store != nil {
 				selfIdents, sErr := w.store.ListSelfIdentities(accountID)
 				if sErr != nil {
 					return sqlite.Message{}, false, sErr
 				}
 				if len(selfIdents) > 0 {
-					allowSenderless = false
+					allowUnseeded = false
 				}
 			}
+			allowSenderlessComposite = allowUnseeded
+			allowSenderlessUnproven = allowUnseeded
 		}
 	}
 	return w.messages.FindSignalTargetByEditTimestamp(
@@ -3239,7 +3271,8 @@ func (w *Worker) resolveSignalEditedOutgoingTarget(
 		trimmedTargetAuthor,
 		"",
 		editAtMS,
-		allowSenderless,
+		allowSenderlessUnproven,
+		allowSenderlessComposite,
 		authorCandidates,
 	)
 }
@@ -3750,6 +3783,37 @@ func (w *Worker) signalSenderAliases(accountID, senderRaw string) ([]string, boo
 	return candidates, isSelf, nil
 }
 
+// signalHasUniqueSelfClass reports whether candidateRaw belongs to the sole
+// verified active self equivalence class on accountID, matching
+// SignalAliasIndex.HasUniqueSelfClass so immediate ingestion never attributes
+// unproven senderless numeric/local-alias rows across unrelated active self
+// accounts.
+func (w *Worker) signalHasUniqueSelfClass(ctx context.Context, accountID, candidateRaw string) (bool, error) {
+	candidate := strings.TrimSpace(candidateRaw)
+	if w == nil || w.store == nil || candidate == "" {
+		return false, nil
+	}
+	norm := candidate
+	if key, err := v2keys.IdentityKey(accountID, "signal", candidate); err == nil && strings.TrimSpace(key.Canonical) != "" {
+		norm = strings.TrimSpace(key.Canonical)
+	}
+	selfIdents, err := w.store.ListSelfIdentities(accountID)
+	if err != nil {
+		return false, err
+	}
+	if len(selfIdents) == 0 {
+		return false, nil
+	}
+	if len(selfIdents) == 1 && strings.EqualFold(strings.TrimSpace(selfIdents[0].CanonicalValue), norm) {
+		return true, nil
+	}
+	aliasIdx, err := w.store.LoadSignalAliasIndex(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return aliasIdx.HasUniqueSelfClass(norm), nil
+}
+
 func (w *Worker) signalOutgoingRemoteID(
 	ctx context.Context,
 	accountID string,
@@ -3785,7 +3849,13 @@ func (w *Worker) signalOutgoingRemoteID(
 		// senderless row even during startup recovery of older frames.
 		if w.isDisplacedByPinnedSignalAccount(accountID, sender) {
 			allowSenderlessClaim = false
-		} else if !senderIsSelf {
+		} else if senderIsSelf {
+			uniqueClass, uErr := w.signalHasUniqueSelfClass(ctx, accountID, sender)
+			if uErr != nil {
+				return "", nil, uErr
+			}
+			allowSenderlessClaim = uniqueClass
+		} else {
 			if !w.canReconcileSignalSelf(accountID, sender, 0) {
 				allowSenderlessClaim = false
 			} else if w.store != nil {

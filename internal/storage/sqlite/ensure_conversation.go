@@ -98,6 +98,11 @@ func (s *Store) EnsureSeededConversation(
 	if err != nil {
 		return Conversation{}, err
 	}
+	noteSeededIdentities := func() {
+		for _, ident := range resolvedIdentities {
+			s.noteSignalIdentityWrite(accountID, ident.CanonicalValue, ident.IsSelf, ident.MetadataJSON)
+		}
+	}
 	if req.RequireVerifiedPeers && len(seedPeerIDs) == 0 {
 		return Conversation{}, fmt.Errorf("ensure seeded conversation %q: no verified peer participants", remoteID)
 	}
@@ -143,6 +148,7 @@ func (s *Store) EnsureSeededConversation(
 			if err := tx.Commit(); err != nil {
 				return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 			}
+			noteSeededIdentities()
 			return existing, nil
 		}
 
@@ -160,6 +166,7 @@ func (s *Store) EnsureSeededConversation(
 		if err := tx.Commit(); err != nil {
 			return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 		}
+		noteSeededIdentities()
 		return existing, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
@@ -186,6 +193,7 @@ func (s *Store) EnsureSeededConversation(
 			if err := tx.Commit(); err != nil {
 				return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 			}
+			noteSeededIdentities()
 			return rebound, nil
 		}
 	}
@@ -197,6 +205,7 @@ func (s *Store) EnsureSeededConversation(
 	if err := tx.Commit(); err != nil {
 		return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 	}
+	noteSeededIdentities()
 	return created, nil
 }
 

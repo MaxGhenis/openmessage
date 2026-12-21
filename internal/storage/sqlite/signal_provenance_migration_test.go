@@ -229,12 +229,12 @@ func TestSignalProvenanceMigrationAppliesToBlankAndExistingDatabase(t *testing.T
 		if gotDeskAfterImport, err := repo.GetMessage(context.Background(), "msg-desktop-unknown"); err != nil || gotDeskAfterImport.Body != "desktop edited body not in inbox" || gotDeskAfterImport.SignalLastEditAtMS != nil {
 			t.Fatalf("post-import unknown-order Desktop edit = (%+v, %v), want preserved body with NULL watermark", gotDeskAfterImport, err)
 		}
-		found300, ok300, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionIncoming, "+15559997777", "", 300, false, nil)
+		found300, ok300, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionIncoming, "+15559997777", "", 300, false, false, nil)
 		if err != nil || !ok300 || found300.MessageID != "msg-1" {
 			t.Fatalf("FindSignalTargetByEditTimestamp(immediately post-upgrade 300) = (%+v, %v, %v), want msg-1", found300, ok300, err)
 		}
 		// Outgoing edit lookup must NEVER match an incoming row.
-		if foundOut, okOut, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionOutgoing, "+15559997777", "", 300, true, []string{"+15559997777"}); err != nil || okOut {
+		if foundOut, okOut, err := repo.FindSignalTargetByEditTimestamp(context.Background(), "sig", "conv-dm", "signal:+15559997777", MessageDirectionOutgoing, "+15559997777", "", 300, true, true, []string{"+15559997777"}); err != nil || okOut {
 			t.Fatalf("FindSignalTargetByEditTimestamp(outgoing filter on incoming row) = (%+v, %v, %v), want not found", foundOut, okOut, err)
 		}
 		// Replaying edit 200 after v14->v15 upgrade must refuse to overwrite body from edit 300.
@@ -1165,7 +1165,7 @@ func TestSignalUnknownOrderEditsMergeAndRejectedProjectionProvenance(t *testing.
 		INSERT INTO inbox (inbox_id, account_id, generation, dedupe_key, codec, codec_version, received_at_ms, payload)
 		VALUES ('inbox-displaced-edit', ?, 1, 'dedupe-displaced-edit', 'signal_cli', 1, ?, ?)
 	`, accID, editE+100, []byte(`{}`))
-	if _, found, err := msgsRepo.FindSignalTargetByEditTimestamp(ctx, accID, convID, remoteConv, MessageDirectionOutgoing, newAcct, "", editE, true, []string{newAcct}); err != nil || found {
+	if _, found, err := msgsRepo.FindSignalTargetByEditTimestamp(ctx, accID, convID, remoteConv, MessageDirectionOutgoing, newAcct, "", editE, true, true, []string{newAcct}); err != nil || found {
 		t.Fatalf("FindSignalTargetByEditTimestamp(displaced senderless composite) = (found=%v, err=%v), want false", found, err)
 	}
 	// Round 78 P1-2: Pending outgoing edit resolution must also reject the
@@ -2049,6 +2049,163 @@ func TestSignalEditBackfillGraphOrderIndependentAndLinear(t *testing.T) {
 	for i := 0; i < K; i++ {
 		if gotDia[3*K+1+i] != i {
 			t.Fatalf("diamond shared P chain exit %d owner = %d, want %d", i, gotDia[3*K+1+i], i)
+		}
+	}
+
+	// 14. Round 80 P2-4: 200 ACIs sharing P with 9 active originals per ACI
+	// (1 entering a 2,000-edge shared P chain + 8 independent ACI edits) AND
+	// the harder variant where all 9 originals reach separate suspects and
+	// exit at distinct points on the shared P chain must resolve every exit
+	// uniquely in linear work in both forward and reversed edge orders.
+	const p24ACIs = 200
+	const p24ChainLen = 2000
+	p24Keys := make([][]string, 0, p24ACIs*9)
+	p24Seeds := make(map[signalEditGraphNodeKey][]int)
+	p24Ov := make(map[signalEditGraphNodeKey]bool)
+	p24Edges := make([]signalEditGraphEdge, 0, p24ACIs*9+p24ChainLen+p24ACIs)
+	for i := 0; i < p24ACIs; i++ {
+		ai := fmt.Sprintf("aci:p24_%04d", i)
+		base := int64(10000 + i*20)
+		o0 := len(p24Keys)
+		aks := []string{ai, "src:p24"}
+		p24Keys = append(p24Keys, aks)
+		appendSignalEditBackfillOriginal(p24Seeds, p24Ov, "acc", "conv", MessageDirectionIncoming, base, aks, o0)
+		p24Edges = append(p24Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p24", targetTS: base, editTS: 3000,
+		})
+		for j := 1; j < 9; j++ {
+			oj := len(p24Keys)
+			p24Keys = append(p24Keys, aks)
+			appendSignalEditBackfillOriginal(p24Seeds, p24Ov, "acc", "conv", MessageDirectionIncoming, base+int64(j), aks, oj)
+			p24Edges = append(p24Edges, signalEditGraphEdge{
+				accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+				authorKey: ai, targetTS: base + int64(j), editTS: int64(20000 + i*20 + j),
+			})
+		}
+	}
+	for step := 0; step < p24ChainLen; step++ {
+		p24Edges = append(p24Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p24", targetTS: int64(3000 + step), editTS: int64(3001 + step),
+		})
+	}
+	p24ExitStart := len(p24Edges)
+	for i := 0; i < p24ACIs; i++ {
+		p24Edges = append(p24Edges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: fmt.Sprintf("aci:p24_%04d", i), targetTS: int64(3000 + p24ChainLen), editTS: int64(6000 + i),
+		})
+	}
+	gotP24Fwd, p24FwdWork := resolveSignalEditBackfillGraph(p24Keys, p24Seeds, p24Ov, p24Edges)
+	if p24FwdWork > 8*len(p24Edges) {
+		t.Fatalf("R80 P2-4 (fwd) work = %d, want <= %d", p24FwdWork, 8*len(p24Edges))
+	}
+	for i := 0; i < p24ACIs; i++ {
+		if gotP24Fwd[p24ExitStart+i] != i*9 {
+			t.Fatalf("R80 P2-4 (fwd) exit %d owner = %d, want %d", i, gotP24Fwd[p24ExitStart+i], i*9)
+		}
+	}
+	revP24 := make([]signalEditGraphEdge, len(p24Edges))
+	for i := range p24Edges {
+		revP24[len(p24Edges)-1-i] = p24Edges[i]
+	}
+	gotP24Rev, p24RevWork := resolveSignalEditBackfillGraph(p24Keys, p24Seeds, p24Ov, revP24)
+	if p24RevWork > 8*len(revP24) {
+		t.Fatalf("R80 P2-4 (rev) work = %d, want <= %d", p24RevWork, 8*len(revP24))
+	}
+	for i := 0; i < p24ACIs; i++ {
+		revIdx := len(p24Edges) - 1 - (p24ExitStart + i)
+		if gotP24Rev[revIdx] != i*9 {
+			t.Fatalf("R80 P2-4 (rev) exit %d owner = %d, want %d", i, gotP24Rev[revIdx], i*9)
+		}
+	}
+
+	// 15. Round 80 P2-5: Reversed historical fan-out with K dead-end branches
+	// must stay linear after materializing live adjacency slices.
+	p25Keys := make([][]string, K)
+	p25Seeds := make(map[signalEditGraphNodeKey][]int)
+	p25Ov := make(map[signalEditGraphNodeKey]bool)
+	p25Edges := make([]signalEditGraphEdge, 0, 3*K)
+	for i := 0; i < K; i++ {
+		ai := fmt.Sprintf("aci:p25_%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{ai, "src:p25"}
+		p25Keys[i] = aks
+		appendSignalEditBackfillOriginal(p25Seeds, p25Ov, "acc", "conv", MessageDirectionIncoming, ts, aks, i)
+		p25Edges = append(p25Edges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p25", targetTS: ts, editTS: 3000},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p25", targetTS: 3000, editTS: int64(4000 + i)},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: ai, targetTS: 3000, editTS: int64(5000 + i)},
+		)
+	}
+	revP25 := make([]signalEditGraphEdge, len(p25Edges))
+	for i := range p25Edges {
+		revP25[len(p25Edges)-1-i] = p25Edges[i]
+	}
+	gotP25Rev, p25RevWork := resolveSignalEditBackfillGraph(p25Keys, p25Seeds, p25Ov, revP25)
+	if p25RevWork > 8*len(revP25) {
+		t.Fatalf("R80 P2-5 reversed fan-out work = %d, want <= %d", p25RevWork, 8*len(revP25))
+	}
+	for i := 0; i < K; i++ {
+		exitRevIdx := len(p25Edges) - 1 - (3*i + 2)
+		if gotP25Rev[exitRevIdx] != i {
+			t.Fatalf("R80 P2-5 reversed fan-out exit %d owner = %d, want %d", i, gotP25Rev[exitRevIdx], i)
+		}
+	}
+
+	// 16. Round 80 P2-6: Shared P chain and diamond with DISTINCT exit
+	// timestamps per vertex (defeating exact-target sharedBwdReach and
+	// mixed-key chain compression) must stay linear via sharedFwdReach.
+	p26Keys := make([][]string, K)
+	p26Seeds := make(map[signalEditGraphNodeKey][]int)
+	p26Ov := make(map[signalEditGraphNodeKey]bool)
+	p26ChainEdges := make([]signalEditGraphEdge, 0, 3*K)
+	for i := 0; i < K; i++ {
+		ai := fmt.Sprintf("aci:p26_%04d", i)
+		ts := int64(1000 + i)
+		aks := []string{ai, "src:p26"}
+		p26Keys[i] = aks
+		appendSignalEditBackfillOriginal(p26Seeds, p26Ov, "acc", "conv", MessageDirectionIncoming, ts, aks, i)
+		p26ChainEdges = append(p26ChainEdges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: ts, editTS: 3000},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: int64(3000 + i), editTS: int64(3001 + i)},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: ai, targetTS: int64(3001 + i), editTS: int64(5000 + i)},
+		)
+	}
+	gotP26Chain, p26ChainWork := resolveSignalEditBackfillGraph(p26Keys, p26Seeds, p26Ov, p26ChainEdges)
+	if p26ChainWork > 10*len(p26ChainEdges) {
+		t.Fatalf("R80 P2-6 distinct-exit chain work = %d, want <= %d", p26ChainWork, 10*len(p26ChainEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotP26Chain[3*i+2] != i {
+			t.Fatalf("R80 P2-6 distinct-exit chain exit %d owner = %d, want %d", i, gotP26Chain[3*i+2], i)
+		}
+	}
+	p26DiaEdges := make([]signalEditGraphEdge, 0, 6*K)
+	for i := 0; i < K; i++ {
+		p26DiaEdges = append(p26DiaEdges, signalEditGraphEdge{
+			accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming,
+			authorKey: "src:p26", targetTS: int64(1000 + i), editTS: 3000,
+		})
+	}
+	for i := 0; i < K; i++ {
+		base := int64(3000 + 3*i)
+		p26DiaEdges = append(p26DiaEdges,
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: base, editTS: base + 1},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: base, editTS: base + 2},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: base + 1, editTS: base + 3},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: "src:p26", targetTS: base + 2, editTS: base + 3},
+			signalEditGraphEdge{accountID: "acc", remoteConvID: "conv", direction: MessageDirectionIncoming, authorKey: fmt.Sprintf("aci:p26_%04d", i), targetTS: base + 3, editTS: int64(20000 + i)},
+		)
+	}
+	gotP26Dia, p26DiaWork := resolveSignalEditBackfillGraph(p26Keys, p26Seeds, p26Ov, p26DiaEdges)
+	if p26DiaWork > 10*len(p26DiaEdges) {
+		t.Fatalf("R80 P2-6 distinct-exit diamond work = %d, want <= %d", p26DiaWork, 10*len(p26DiaEdges))
+	}
+	for i := 0; i < K; i++ {
+		if gotP26Dia[K+5*i+4] != i {
+			t.Fatalf("R80 P2-6 distinct-exit diamond exit %d owner = %d, want %d", i, gotP26Dia[K+5*i+4], i)
 		}
 	}
 }

@@ -424,6 +424,7 @@ func (s *Store) UpsertIdentity(identity Identity) error {
 	if err != nil {
 		return fmt.Errorf("upsert identity %q: %w", identity.IdentityID, mapConstraintError(err))
 	}
+	s.noteSignalIdentityWrite(identity.AccountID, identity.CanonicalValue, identity.IsSelf, identity.MetadataJSON)
 	return nil
 }
 

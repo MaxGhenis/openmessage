@@ -1055,11 +1055,11 @@ func TestMigratedSignalDesktopAuthorACIAndEditTimesResolveWithoutInbox(t *testin
 	if foundB, okB, err := msgRepo.FindSignalIncomingTargetByAuthorACI(context.Background(), "signal-primary", convID, thread, aciB, sentTS); err != nil || okB {
 		t.Fatalf("FindSignalIncomingTargetByAuthorACI(migrated Desktop row, B) = (%+v, %v, %v), want not found", foundB, okB, err)
 	}
-	foundByEdit, okEdit, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, sqlite.MessageDirectionIncoming, aciA, aciA, editTS, false, nil)
+	foundByEdit, okEdit, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, sqlite.MessageDirectionIncoming, aciA, aciA, editTS, false, false, nil)
 	if err != nil || !okEdit || foundByEdit.RemoteMessageID != srcID {
 		t.Fatalf("FindSignalTargetByEditTimestamp(migrated Desktop edit_ts, A) = (%+v, %v, %v), want remote=%q", foundByEdit, okEdit, err, srcID)
 	}
-	if foundByEditB, okEditB, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, sqlite.MessageDirectionIncoming, aciB, aciB, editTS, false, nil); err != nil || okEditB {
+	if foundByEditB, okEditB, err := msgRepo.FindSignalTargetByEditTimestamp(context.Background(), "signal-primary", convID, thread, sqlite.MessageDirectionIncoming, aciB, aciB, editTS, false, false, nil); err != nil || okEditB {
 		t.Fatalf("FindSignalTargetByEditTimestamp(migrated Desktop edit_ts, B) = (%+v, %v, %v), want not found", foundByEditB, okEditB, err)
 	}
 }

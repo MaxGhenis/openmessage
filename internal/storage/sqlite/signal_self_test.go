@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -342,5 +343,150 @@ func TestSignalReceivePathQueryPlanUsesInboxDedupeIndex(t *testing.T) {
 	}
 	if after.UpdatedAtMS != before.UpdatedAtMS || !after.IsSelf {
 		t.Fatalf("unchanged ReconcileActiveSignalSelf mutated identity: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestReconcileActiveSignalSelfCachesRoutineCallsAndInvalidatesOnChange(t *testing.T) {
+	clock := newMessageTestClock(reactionTestTimeMS)
+	store, _ := openReactionTestRepository(t, clock.Now)
+	seedReactionGraph(t, store, "signal-cache-msg-1")
+
+	const (
+		activePhone = "+15554441111"
+		activeACI   = "aaaaaaaa-1111-4111-8111-111111111111"
+		otherPhone  = "+15554442222"
+	)
+	for i := 0; i < 200; i++ {
+		num := fmt.Sprintf("+1555999%04d", i)
+		if err := store.UpsertIdentity(Identity{
+			IdentityID:     fmt.Sprintf("ident-peer-%04d", i),
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: num,
+			RawValue:       num,
+			DisplayName:    "Peer",
+			IsSelf:         false,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    reactionTestTimeMS,
+			UpdatedAtMS:    reactionTestTimeMS,
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(peer %d): %v", i, err)
+		}
+	}
+	for _, ident := range []Identity{
+		{
+			IdentityID:     "ident-cache-phone",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: activePhone,
+			RawValue:       activePhone,
+			DisplayName:    "Me",
+			IsSelf:         true,
+			MetadataJSON:   `{"signal_aliases":["` + activeACI + `"]}`,
+			CreatedAtMS:    reactionTestTimeMS,
+			UpdatedAtMS:    reactionTestTimeMS,
+		},
+		{
+			IdentityID:     "ident-cache-aci",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("signal_aci"),
+			CanonicalValue: activeACI,
+			RawValue:       activeACI,
+			DisplayName:    "Me ACI",
+			IsSelf:         false,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    reactionTestTimeMS,
+			UpdatedAtMS:    reactionTestTimeMS,
+		},
+	} {
+		if err := store.UpsertIdentity(ident); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", ident.IdentityID, err)
+		}
+	}
+
+	store.signalSelfFullScans.Store(0)
+	if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
+		t.Fatalf("first ReconcileActiveSignalSelf(): %v", err)
+	}
+	if scans := store.signalSelfFullScans.Load(); scans != 1 {
+		t.Fatalf("scans after first reconcile = %d, want 1", scans)
+	}
+	aciRow, err := store.GetIdentity("ident-cache-aci")
+	if err != nil || !aciRow.IsSelf {
+		t.Fatalf("active ACI row after first reconcile = (%+v, %v), want is_self=true", aciRow, err)
+	}
+
+	// Routine calls interleaved with unrelated contact upserts (including
+	// unrelated signal_aliases) and unchanged self upserts must stay cached.
+	for i := 0; i < 25; i++ {
+		if err := store.UpsertIdentity(Identity{
+			IdentityID:     "ident-peer-0001",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: "+15559990001",
+			RawValue:       "+15559990001",
+			DisplayName:    fmt.Sprintf("Peer Updated %d", i),
+			IsSelf:         false,
+			MetadataJSON:   `{"signal_aliases":["cccccccc-cccc-4ccc-8ccc-cccccccccccc"]}`,
+			CreatedAtMS:    reactionTestTimeMS,
+			UpdatedAtMS:    reactionTestTimeMS + int64(i+1),
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(routine peer): %v", err)
+		}
+		if err := store.UpsertIdentity(Identity{
+			IdentityID:     "ident-cache-phone",
+			AccountID:      "account-a",
+			Kind:           IdentityKind("e164"),
+			CanonicalValue: activePhone,
+			RawValue:       activePhone,
+			DisplayName:    fmt.Sprintf("Me %d", i),
+			IsSelf:         true,
+			MetadataJSON:   `{"signal_aliases":["` + activeACI + `"]}`,
+			CreatedAtMS:    reactionTestTimeMS,
+			UpdatedAtMS:    reactionTestTimeMS + int64(i+1),
+		}); err != nil {
+			t.Fatalf("UpsertIdentity(routine self): %v", err)
+		}
+		if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
+			t.Fatalf("routine ReconcileActiveSignalSelf(%d): %v", i, err)
+		}
+	}
+	if scans := store.signalSelfFullScans.Load(); scans != 1 {
+		t.Fatalf("scans after 25 routine frames = %d, want 1 (cached)", scans)
+	}
+
+	// Adding a conflicting alias pointing at activeACI must invalidate the cache
+	// and demote the now-ambiguous ACI on the next reconcile.
+	if err := store.UpsertIdentity(Identity{
+		IdentityID:     "ident-conflict-peer",
+		AccountID:      "account-a",
+		Kind:           IdentityKind("e164"),
+		CanonicalValue: "+15559998888",
+		RawValue:       "+15559998888",
+		DisplayName:    "Conflict",
+		IsSelf:         false,
+		MetadataJSON:   `{"signal_aliases":["` + activeACI + `"]}`,
+		CreatedAtMS:    reactionTestTimeMS,
+		UpdatedAtMS:    reactionTestTimeMS + 100,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(conflict alias): %v", err)
+	}
+	if err := store.ReconcileActiveSignalSelf("account-a", activePhone); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(after conflict): %v", err)
+	}
+	if scans := store.signalSelfFullScans.Load(); scans != 2 {
+		t.Fatalf("scans after alias invalidation = %d, want 2", scans)
+	}
+	aciRow, err = store.GetIdentity("ident-cache-aci")
+	if err != nil || aciRow.IsSelf {
+		t.Fatalf("active ACI row after alias conflict = (%+v, %v), want is_self=false", aciRow, err)
+	}
+
+	// Switching to a different active account must also bypass cache.
+	if err := store.ReconcileActiveSignalSelf("account-a", otherPhone); err != nil {
+		t.Fatalf("ReconcileActiveSignalSelf(otherPhone): %v", err)
+	}
+	if scans := store.signalSelfFullScans.Load(); scans != 3 {
+		t.Fatalf("scans after account switch = %d, want 3", scans)
 	}
 }

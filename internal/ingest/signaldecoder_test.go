@@ -3332,3 +3332,183 @@ func TestSignalExplicitACIQuoteClearsRejectedParentHash(t *testing.T) {
 		t.Fatalf("synced outgoing enrichment state = %+v, want body='synced outgoing edit v1' reply=%q", gotSentEnriched, phoneHashA)
 	}
 }
+
+func TestSignalImmediateQuoteRequiresUniqueSelfClassForSenderlessRows(t *testing.T) {
+	h := newSignalWorkerHarness(t, "r80-p21-unique-self-class.sqlite")
+	ctx := context.Background()
+
+	const (
+		groupID      = "r80-p21-multi-self-group"
+		remoteConvID = "signal-group:" + groupID
+		aciA         = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		aciB         = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		otherAcct    = "+15550007777"
+		peerPhone    = "+15550008888"
+		peerACI      = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	)
+	nowMS := signalDecoderReceivedAt.UnixMilli()
+	convID := v2keys.DeriveID("conversation", signalDecoderAccountID, remoteConvID)
+	if err := h.store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       convID,
+		AccountID:            signalDecoderAccountID,
+		RemoteConversationID: remoteConvID,
+		Kind:                 sqlite.ConversationKindGroup,
+		Title:                "R80 P2-1 Multi Self",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Seed two unrelated active self ACIs A and B (no alias linking them).
+	for _, ident := range []sqlite.Identity{
+		{
+			IdentityID:     "ident-r80-p21-a",
+			AccountID:      signalDecoderAccountID,
+			Kind:           sqlite.IdentityKind("signal_aci"),
+			CanonicalValue: aciA,
+			RawValue:       aciA,
+			DisplayName:    "Self A",
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    nowMS,
+			UpdatedAtMS:    nowMS,
+		},
+		{
+			IdentityID:     "ident-r80-p21-b",
+			AccountID:      signalDecoderAccountID,
+			Kind:           sqlite.IdentityKind("signal_aci"),
+			CanonicalValue: aciB,
+			RawValue:       aciB,
+			DisplayName:    "Self B",
+			IsSelf:         true,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    nowMS,
+			UpdatedAtMS:    nowMS,
+		},
+	} {
+		if err := h.store.UpsertIdentity(ident); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", ident.IdentityID, err)
+		}
+	}
+
+	// Seed (1) a senderless outgoing numeric row with an edit timestamp, and
+	// (2) a senderless outgoing composite row affirmatively hashed for A.
+	const numTS = int64(1_700_000_100_000)
+	numEditTS := numTS + 1_000
+	const compTS = int64(1_700_000_200_000)
+	compRemoteA := strconv.FormatInt(compTS, 10) + ":" + v2keys.SignalIncomingSourceID(remoteConvID, aciA, compTS)
+	if err := h.messages.ImportMessage(ctx, sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:          "msg-r80-p21-num",
+			ConversationID:     convID,
+			AccountID:          signalDecoderAccountID,
+			RemoteMessageID:    strconv.FormatInt(numTS, 10),
+			Direction:          sqlite.MessageDirectionOutgoing,
+			Body:               "senderless numeric",
+			State:              sqlite.MessageStateEdited,
+			SignalLastEditAtMS: &numEditTS,
+			OccurredAtMS:       numTS,
+		},
+		SignalEditTimesMS: []int64{numEditTS},
+	}); err != nil {
+		t.Fatalf("ImportMessage(senderless numeric): %v", err)
+	}
+	if err := h.messages.ImportMessage(ctx, sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID:       "msg-r80-p21-comp-a",
+			ConversationID:  convID,
+			AccountID:       signalDecoderAccountID,
+			RemoteMessageID: compRemoteA,
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "senderless composite A",
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    compTS,
+		},
+	}); err != nil {
+		t.Fatalf("ImportMessage(senderless composite A): %v", err)
+	}
+
+	// Append explicit-ACI quote frames from another account BEFORE starting the
+	// worker so they drain as unpinned startup recovery (where
+	// canReconcileSignalSelf preserves the existing multi-self roster).
+	appendQuote := func(msgTS, quoteTS int64, quoteACI, body string) string {
+		t.Helper()
+		line := mustSignalJSON(t, map[string]any{
+			"account": otherAcct,
+			"envelope": map[string]any{
+				"source":       peerPhone,
+				"sourceNumber": peerPhone,
+				"sourceUuid":   peerACI,
+				"timestamp":    msgTS,
+				"dataMessage": map[string]any{
+					"timestamp": msgTS,
+					"message":   body,
+					"groupInfo": map[string]any{"groupId": groupID},
+					"quote": map[string]any{
+						"id":         quoteTS,
+						"authorUuid": quoteACI,
+						"text":       "quoted",
+					},
+				},
+			},
+		})
+		if err := h.sink.AppendIngress(ctx, mustBuildSignalRecord(t, line)); err != nil {
+			t.Fatalf("AppendIngress(%s): %v", body, err)
+		}
+		return v2keys.SignalIncomingSourceID(remoteConvID, peerPhone, msgTS)
+	}
+
+	ridNumA := appendQuote(numTS+5_000, numTS, aciA, "quote num A")
+	ridNumB := appendQuote(numTS+6_000, numTS, aciB, "quote num B")
+	ridEditA := appendQuote(numTS+7_000, numEditTS, aciA, "quote edit A")
+	ridCompA := appendQuote(compTS+5_000, compTS, aciA, "quote comp A")
+	ridCompB := appendQuote(compTS+6_000, compTS, aciB, "quote comp B")
+
+	h.start(t)
+	waitSignalCondition(t, "startup recovery quote frames projected", func() bool {
+		_, gErr := h.messages.GetMessageByRemote(ctx, signalDecoderAccountID, convID, ridCompB)
+		return gErr == nil
+	})
+	if err := h.worker.Sync(ctx); err != nil {
+		t.Fatalf("worker.Sync(): %v", err)
+	}
+
+	mustGet := func(rid, label string) sqlite.Message {
+		t.Helper()
+		got, err := h.messages.GetMessageByRemote(ctx, signalDecoderAccountID, convID, rid)
+		if err != nil {
+			t.Fatalf("GetMessageByRemote(%s): %v", label, err)
+		}
+		return got
+	}
+
+	// Unproven senderless numeric & its edit must NOT resolve to either A or B.
+	gotNumA := mustGet(ridNumA, "quote num A")
+	wantNumA := sqlite.FormatSignalPendingACIReply(aciA, numTS)
+	if gotNumA.ReplyToRemoteID == nil || *gotNumA.ReplyToRemoteID != wantNumA {
+		t.Fatalf("quote senderless numeric as A = %v, want pending %q", gotNumA.ReplyToRemoteID, wantNumA)
+	}
+	gotNumB := mustGet(ridNumB, "quote num B")
+	wantNumB := sqlite.FormatSignalPendingACIReply(aciB, numTS)
+	if gotNumB.ReplyToRemoteID == nil || *gotNumB.ReplyToRemoteID != wantNumB {
+		t.Fatalf("quote senderless numeric as B = %v, want pending %q", gotNumB.ReplyToRemoteID, wantNumB)
+	}
+	gotEditA := mustGet(ridEditA, "quote edit A")
+	wantEditA := sqlite.FormatSignalPendingACIReply(aciA, numEditTS)
+	if gotEditA.ReplyToRemoteID == nil || *gotEditA.ReplyToRemoteID != wantEditA {
+		t.Fatalf("quote senderless numeric edit as A = %v, want pending %q", gotEditA.ReplyToRemoteID, wantEditA)
+	}
+
+	// Affirmative composite hash for A must still resolve for A, and NOT for B.
+	gotCompA := mustGet(ridCompA, "quote comp A")
+	if gotCompA.ReplyToRemoteID == nil || *gotCompA.ReplyToRemoteID != compRemoteA {
+		t.Fatalf("quote verified composite A = %v, want %q", gotCompA.ReplyToRemoteID, compRemoteA)
+	}
+	gotCompB := mustGet(ridCompB, "quote comp B")
+	wantCompB := sqlite.FormatSignalPendingACIReply(aciB, compTS)
+	if gotCompB.ReplyToRemoteID == nil || *gotCompB.ReplyToRemoteID != wantCompB {
+		t.Fatalf("quote A's composite as B = %v, want pending %q", gotCompB.ReplyToRemoteID, wantCompB)
+	}
+}

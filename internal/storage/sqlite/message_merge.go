@@ -648,25 +648,22 @@ func messageAuthorsCompatibleForMergeTx(
 		return strings.TrimSpace(canonical), isSelfInt != 0, true, nil
 	}
 	if idA != "" && idB != "" {
-		canonA, selfA, okA, err := lookupIdentity(idA)
+		canonA, _, okA, err := lookupIdentity(idA)
 		if err != nil {
 			return false, err
 		}
-		canonB, selfB, okB, err := lookupIdentity(idB)
+		canonB, _, okB, err := lookupIdentity(idB)
 		if err != nil {
 			return false, err
 		}
 		if !okA || !okB {
 			return false, nil
 		}
-		// Two distinct sender identities are compatible when both belong to
-		// the active self account, OR on outgoing Signal messages when their
-		// canonical values match or share a verified unambiguous 1:1
-		// bidirectional cross-kind alias (preserving delayed confirmation for
-		// displaced historical accounts).
-		if selfA && selfB {
-			return true, nil
-		}
+		// Two distinct Signal sender identities are compatible on outgoing
+		// messages ONLY when their canonical values match or share a verified
+		// unambiguous 1:1 bidirectional cross-kind alias (treating unrelated
+		// active self identities as distinct owners while preserving delayed
+		// confirmation for displaced historical accounts).
 		if dirA == MessageDirectionOutgoing {
 			lowA := strings.ToLower(canonA)
 			lowB := strings.ToLower(canonB)
@@ -690,11 +687,22 @@ func messageAuthorsCompatibleForMergeTx(
 		nonEmptyID = idB
 	}
 	if dirA == MessageDirectionOutgoing {
-		_, isSelf, ok, err := lookupIdentity(nonEmptyID)
+		canon, isSelf, ok, err := lookupIdentity(nonEmptyID)
 		if err != nil {
 			return false, err
 		}
-		return ok && isSelf, nil
+		if !ok || !isSelf {
+			return false, nil
+		}
+		selfPhone, selfACI, unique, err := resolveUniqueActiveSignalSelfClassTx(ctx, tx, accountID)
+		if err != nil {
+			return false, err
+		}
+		if !unique {
+			return false, nil
+		}
+		low := strings.ToLower(canon)
+		return low != "" && (low == selfPhone || low == selfACI), nil
 	}
 	return true, nil
 }

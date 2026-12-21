@@ -3259,12 +3259,11 @@ func (r *OutboxRepository) repointLocalMessage(
 		localSenderID        sql.NullString
 		localAuthorACI       sql.NullString
 		localReplyTo         sql.NullString
-		localOccurredAtMS    int64
 		remoteConversationID string
 		accountBridgeKey     string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT m.conversation_id, m.remote_message_id, m.direction, m.sender_identity_id, m.signal_author_aci, m.reply_to_remote_id, m.occurred_at_ms, c.remote_conversation_id, a.bridge_key
+		SELECT m.conversation_id, m.remote_message_id, m.direction, m.sender_identity_id, m.signal_author_aci, m.reply_to_remote_id, c.remote_conversation_id, a.bridge_key
 		FROM messages AS m
 		JOIN conversations AS c ON c.conversation_id = m.conversation_id
 		JOIN accounts AS a ON a.account_id = m.account_id
@@ -3276,7 +3275,6 @@ func (r *OutboxRepository) repointLocalMessage(
 		&localSenderID,
 		&localAuthorACI,
 		&localReplyTo,
-		&localOccurredAtMS,
 		&remoteConversationID,
 		&accountBridgeKey,
 	)
@@ -3289,14 +3287,13 @@ func (r *OutboxRepository) repointLocalMessage(
 
 	targetRemoteID := realID
 	type confirmCandidate struct {
-		messageID    string
-		remoteID     string
-		direction    MessageDirection
-		senderID     sql.NullString
-		authorACI    sql.NullString
-		state        MessageState
-		editAtMS     sql.NullInt64
-		occurredAtMS int64
+		messageID string
+		remoteID  string
+		direction MessageDirection
+		senderID  sql.NullString
+		authorACI sql.NullString
+		state     MessageState
+		editAtMS  sql.NullInt64
 	}
 	var (
 		numericRow        confirmCandidate
@@ -3304,7 +3301,7 @@ func (r *OutboxRepository) repointLocalMessage(
 		numericCompatible bool
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, occurred_at_ms
+		SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
 		FROM messages
 		WHERE account_id = ?
 		  AND conversation_id = ?
@@ -3316,7 +3313,6 @@ func (r *OutboxRepository) repointLocalMessage(
 		&numericRow.authorACI,
 		&numericRow.state,
 		&numericRow.editAtMS,
-		&numericRow.occurredAtMS,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("repoint local message %q: read remote-ID collision: %w", localMessageID, err)
@@ -3374,7 +3370,7 @@ func (r *OutboxRepository) repointLocalMessage(
 						seenComposite[candRemoteID] = true
 						var fb confirmCandidate
 						fbErr := tx.QueryRowContext(ctx, `
-							SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms, occurred_at_ms
+							SELECT message_id, direction, sender_identity_id, signal_author_aci, state, signal_last_edit_at_ms
 							FROM messages
 							WHERE account_id = ?
 							  AND conversation_id = ?
@@ -3386,7 +3382,6 @@ func (r *OutboxRepository) repointLocalMessage(
 							&fb.authorACI,
 							&fb.state,
 							&fb.editAtMS,
-							&fb.occurredAtMS,
 						)
 						if fbErr != nil && !errors.Is(fbErr, sql.ErrNoRows) {
 							return fmt.Errorf("repoint local message %q: read composite collision: %w", localMessageID, fbErr)
@@ -3553,15 +3548,21 @@ func (r *OutboxRepository) repointLocalMessage(
 		}
 		excludedSelfACIs := make(map[string]bool)
 		excludedSelfTimestamps := make(map[int64]bool)
-		if localOccurredAtMS > 0 {
-			excludedSelfTimestamps[localOccurredAtMS] = true
+		addAuthoritativeRemoteTS := func(remoteID string) {
+			remoteID = strings.TrimSpace(remoteID)
+			if ts, ok := parsePositiveSignalTimestamp(remoteID); ok {
+				excludedSelfTimestamps[ts] = true
+				return
+			}
+			if ts, _, ok := parseSignalCompositeRemoteID(remoteID); ok && ts > 0 {
+				excludedSelfTimestamps[ts] = true
+			}
 		}
-		if ts, ok := parsePositiveSignalTimestamp(realID); ok {
-			excludedSelfTimestamps[ts] = true
-		}
-		if ts, ok := parsePositiveSignalTimestamp(targetRemoteID); ok {
-			excludedSelfTimestamps[ts] = true
-		}
+		// Only authoritative Signal wire timestamps and recorded edit
+		// timestamps identify this message; optimistic enqueue occurred_at_ms
+		// can collide with an earlier distinct parent's wire timestamp.
+		addAuthoritativeRemoteTS(realID)
+		addAuthoritativeRemoteTS(targetRemoteID)
 		if localAuthorACI.Valid {
 			if a := strings.ToLower(strings.TrimSpace(localAuthorACI.String)); a != "" && !strings.HasPrefix(a, "+") {
 				excludedSelfACIs[a] = true
@@ -3611,11 +3612,9 @@ func (r *OutboxRepository) repointLocalMessage(
 		for _, dup := range duplicatesToMerge {
 			if r := strings.TrimSpace(dup.remoteID); r != "" {
 				excludedSelfRemotes[r] = true
+				addAuthoritativeRemoteTS(r)
 			}
 			excludedSelfMessageIDs[dup.messageID] = true
-			if dup.occurredAtMS > 0 {
-				excludedSelfTimestamps[dup.occurredAtMS] = true
-			}
 			if dup.editAtMS.Valid && dup.editAtMS.Int64 > 0 {
 				excludedSelfTimestamps[dup.editAtMS.Int64] = true
 			}
@@ -3632,63 +3631,16 @@ func (r *OutboxRepository) repointLocalMessage(
 			}
 		}
 		if isSignalBridgeKey(accountBridgeKey) && len(excludedSelfACIs) == 0 && localDirection == MessageDirectionOutgoing {
-			// For a senderless outgoing confirmation, include an active self
-			// ACI ONLY when all active self identities on the account belong to
-			// a single verified equivalence class (matching P2-1).
-			selfRows, sErr := tx.QueryContext(ctx, `SELECT canonical_value FROM identities WHERE account_id = ? AND is_self = 1`, accountID)
+			// For a senderless outgoing confirmation, derive the active self
+			// ACI (including via a sole phone's verified 1:1 metadata alias)
+			// ONLY when all active self identities on the account belong to a
+			// single verified equivalence class.
+			_, selfACI, uniqueClass, sErr := resolveUniqueActiveSignalSelfClassTx(ctx, tx, accountID)
 			if sErr != nil {
-				return fmt.Errorf("repoint local message %q: load active self identities: %w", localMessageID, sErr)
+				return fmt.Errorf("repoint local message %q: resolve active self equivalence class: %w", localMessageID, sErr)
 			}
-			var selfVals []string
-			for selfRows.Next() {
-				var v string
-				if scErr := selfRows.Scan(&v); scErr != nil {
-					selfRows.Close()
-					return fmt.Errorf("repoint local message %q: scan active self identity: %w", localMessageID, scErr)
-				}
-				if low := strings.ToLower(strings.TrimSpace(v)); low != "" {
-					selfVals = append(selfVals, low)
-				}
-			}
-			selfRows.Close()
-			if err := selfRows.Err(); err != nil {
-				return fmt.Errorf("repoint local message %q: iterate active self identities: %w", localMessageID, err)
-			}
-			if len(selfVals) > 0 {
-				aliasEdges, eErr := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
-				if eErr != nil {
-					return fmt.Errorf("repoint local message %q: load self alias graph: %w", localMessageID, eErr)
-				}
-				var selfACI string
-				uniqueClass := true
-				for _, v := range selfVals {
-					if !strings.HasPrefix(v, "+") {
-						if selfACI != "" && selfACI != v {
-							uniqueClass = false
-							break
-						}
-						selfACI = v
-					}
-				}
-				if uniqueClass && selfACI != "" {
-					var peerPhone string
-					if peers := aliasEdges[selfACI]; len(peers) == 1 {
-						for p := range peers {
-							if len(aliasEdges[p]) == 1 {
-								peerPhone = p
-							}
-						}
-					}
-					for _, v := range selfVals {
-						if v != selfACI && (peerPhone == "" || v != peerPhone) {
-							uniqueClass = false
-							break
-						}
-					}
-					if uniqueClass {
-						excludedSelfACIs[selfACI] = true
-					}
-				}
+			if uniqueClass && selfACI != "" {
+				excludedSelfACIs[selfACI] = true
 			}
 		}
 		isSelfReplyRef := func(ref string) bool {
@@ -3975,6 +3927,82 @@ func verifyAndBindSignalDispatchSenderTx(
 	return nil
 }
 
+// resolveUniqueActiveSignalSelfClassTx reports whether all active (is_self=1)
+// Signal identities on accountID belong to a single verified equivalence class
+// (a sole E.164 phone, a sole Signal ACI, or a verified bidirectional 1:1
+// phone <-> ACI pair). When only one side is present as an active row, its
+// verified 1:1 metadata alias peer is derived automatically.
+func resolveUniqueActiveSignalSelfClassTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (phone string, aci string, unique bool, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT canonical_value FROM identities WHERE account_id = ? AND is_self = 1`, accountID)
+	if err != nil {
+		return "", "", false, err
+	}
+	var selfVals []string
+	for rows.Next() {
+		var v string
+		if sErr := rows.Scan(&v); sErr != nil {
+			rows.Close()
+			return "", "", false, sErr
+		}
+		if low := strings.ToLower(strings.TrimSpace(v)); low != "" {
+			selfVals = append(selfVals, low)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", "", false, err
+	}
+	if len(selfVals) == 0 {
+		return "", "", false, nil
+	}
+	for _, v := range selfVals {
+		if strings.HasPrefix(v, "+") {
+			if phone != "" && phone != v {
+				return "", "", false, nil
+			}
+			phone = v
+		} else {
+			if aci != "" && aci != v {
+				return "", "", false, nil
+			}
+			aci = v
+		}
+	}
+	aliasEdges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
+	if err != nil {
+		return "", "", false, err
+	}
+	if phone != "" && aci != "" {
+		peers := aliasEdges[phone]
+		if len(peers) != 1 || !peers[aci] || len(aliasEdges[aci]) != 1 {
+			return "", "", false, nil
+		}
+		return phone, aci, true, nil
+	}
+	if phone != "" {
+		if peers := aliasEdges[phone]; len(peers) == 1 {
+			for p := range peers {
+				if !strings.HasPrefix(p, "+") && len(aliasEdges[p]) == 1 {
+					aci = p
+				}
+			}
+		}
+		return phone, aci, true, nil
+	}
+	if peers := aliasEdges[aci]; len(peers) == 1 {
+		for p := range peers {
+			if strings.HasPrefix(p, "+") && len(aliasEdges[p]) == 1 {
+				phone = p
+			}
+		}
+	}
+	return phone, aci, true, nil
+}
+
 func resolveSignalDispatchSenderSeedsTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -3991,67 +4019,49 @@ func resolveSignalDispatchSenderSeedsTx(
 		seen[v] = true
 		seeds = append(seeds, v)
 	}
-	localIsSelf := true
 	if localSenderID.Valid && strings.TrimSpace(localSenderID.String) != "" {
-		var (
-			canonical string
-			isSelfInt int
-		)
+		var canonical string
 		err := tx.QueryRowContext(ctx, `
-			SELECT canonical_value, is_self
+			SELECT canonical_value
 			FROM identities
 			WHERE identity_id = ? AND account_id = ?
-		`, localSenderID.String, accountID).Scan(&canonical, &isSelfInt)
+		`, localSenderID.String, accountID).Scan(&canonical)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 		if err == nil {
 			addSeed(canonical)
-			localIsSelf = isSelfInt != 0
 		}
-	}
-	if localIsSelf {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT canonical_value
-			FROM identities
-			WHERE account_id = ? AND is_self = 1
-			ORDER BY CASE WHEN kind = 'e164' THEN 0 WHEN kind = 'signal_aci' THEN 1 ELSE 2 END, identity_id ASC
-		`, accountID)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var canonical string
-			if err := rows.Scan(&canonical); err != nil {
-				rows.Close()
+		// Expand ONLY verified bidirectional 1:1 signal_aliases metadata for
+		// the recorded sender (never unrelated active self identities).
+		if len(seeds) > 0 {
+			edges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
+			if err != nil {
 				return nil, err
 			}
-			addSeed(canonical)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	}
-	// Expand verified bidirectional 1:1 signal_aliases metadata for BOTH active
-	// and displaced senders so metadata-only ACI/phone aliases match ingestion.
-	if len(seeds) > 0 {
-		edges, err := loadSignalCrossKindAliasEdgesTx(ctx, tx, accountID)
-		if err != nil {
-			return nil, err
-		}
-		baseSeeds := append([]string(nil), seeds...)
-		for _, base := range baseSeeds {
-			key := strings.ToLower(base)
-			if peers := edges[key]; len(peers) == 1 {
-				for peerKey := range peers {
-					if len(edges[peerKey]) == 1 {
-						addSeed(peerKey)
+			baseSeeds := append([]string(nil), seeds...)
+			for _, base := range baseSeeds {
+				key := strings.ToLower(base)
+				if peers := edges[key]; len(peers) == 1 {
+					for peerKey := range peers {
+						if len(edges[peerKey]) == 1 {
+							addSeed(peerKey)
+						}
 					}
 				}
 			}
 		}
+		return seeds, nil
+	}
+	// Senderless outgoing row: expand ONLY when all active self identities on
+	// the account belong to a single verified equivalence class.
+	selfPhone, selfACI, unique, err := resolveUniqueActiveSignalSelfClassTx(ctx, tx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if unique {
+		addSeed(selfPhone)
+		addSeed(selfACI)
 	}
 	return seeds, nil
 }
