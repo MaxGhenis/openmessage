@@ -107,9 +107,10 @@ type Message struct {
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
 
-	// IdempotencyKey attaches the caller's confirmed outgoing_send_keys key on
-	// legacy message reads so clients can reconcile in-flight or timed-out
-	// sends. Populated at read time; not a messages table column.
+	// IdempotencyKey is the key of the send this message certainly came from,
+	// from outgoing_send_keys on legacy reads and the outbox on v2 reads, so
+	// clients can reconcile in-flight or timed-out sends. Populated at read
+	// time; not a messages table column.
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 
 	// ThumbnailMediaID holds the raw Google thumbnail media ID (if any) so

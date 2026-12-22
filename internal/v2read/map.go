@@ -93,7 +93,6 @@ func (s *Source) mapConversation(
 		IsGroup:          conversation.Kind == sqlite.ConversationKindGroup,
 		Participants:     participants,
 		LastMessageTS:    conversation.LastMessageAtMS,
-		UnreadCount:      0,
 		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
@@ -143,6 +142,10 @@ func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) str
 	var addresses []string
 	for _, info := range infos {
 		address := strings.TrimSpace(info.dto.Number)
+		// IdentityKey can strip the domain from a plus-prefixed email.
+		if raw := strings.TrimSpace(info.raw); strings.Contains(raw, "@") {
+			address = strings.ToLower(raw)
+		}
 		if info.isActive && !info.isSelf && address != "" && !strings.HasPrefix(address, legacyParticipantPrefix) {
 			addresses = append(addresses, address)
 		}
@@ -153,6 +156,18 @@ func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) str
 	sort.Strings(addresses)
 	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(addresses), "\x1f")))
 	return "direct:" + hex.EncodeToString(sum[:16])
+}
+
+// GoogleRecipients is the db.Conversation.Recipients value of a Google chat
+// with these peers, its active participants other than the account itself.
+func GoogleRecipients(kind sqlite.ConversationKind, peers []sqlite.Identity) string {
+	infos := make([]participantInfo, 0, len(peers))
+	for _, peer := range peers {
+		infos = append(infos, participantInfo{
+			dto: participantDTO{Number: peer.CanonicalValue}, raw: peer.RawValue, isActive: true,
+		})
+	}
+	return googleRecipients(kind, infos)
 }
 
 type participantInfo struct {
@@ -210,17 +225,20 @@ func participantsJSON(conversationID string, infos []participantInfo) (string, e
 
 // directPeerName picks the display name for a direct conversation from its
 // remote peer, preferring the peer's name and falling back to the canonical
-// address so the thread is at least addressable by number.
+// address so the thread is at least addressable by number. A peer who left
+// names it only if nobody else can: googleRecipients counts the active ones.
 func directPeerName(infos []participantInfo) string {
-	for _, info := range infos {
-		if info.isSelf {
-			continue
-		}
-		if name := strings.TrimSpace(info.dto.Name); name != "" {
-			return name
-		}
-		if number := strings.TrimSpace(info.dto.Number); number != "" {
-			return number
+	for _, active := range []bool{true, false} {
+		for _, info := range infos {
+			if info.isSelf || info.isActive != active {
+				continue
+			}
+			if name := strings.TrimSpace(info.dto.Name); name != "" {
+				return name
+			}
+			if number := strings.TrimSpace(info.dto.Number); number != "" {
+				return number
+			}
 		}
 	}
 	return ""
@@ -297,12 +315,17 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)
+		status, sentAtMS, repairedRemoteID, idempotencyKey, err := s.sendInfoForMessage(message)
 		if err != nil {
 			return nil, err
 		}
 		dto.Status = status
 		dto.SentAtMS = sentAtMS
+		// A Google row looks the same whether the phone's echo was matched by
+		// our ID or by its content, so Google messages get no key.
+		if dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal" {
+			dto.IdempotencyKey = idempotencyKey
+		}
 		if repairedRemoteID != "" {
 			dto.SourceID = repairedRemoteID
 		}
@@ -420,9 +443,17 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // rejected/canceled read "failed". Migrated outgoing rows without an outbox
 // row preserve their carried legacy send status; incoming or non-migrated rows
 // with no outbox row carry no status.
-func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
+//
+// The last string is the client's idempotency key, given only when the send
+// went out and the message is certainly its own: confirmed with the remote ID
+// the message has, or store_failed (accepted, but not yet recorded on the
+// message). The outbox row is read after the message. That can't give a wrong
+// key: from these states a row only goes from store_failed to confirmed, or
+// gets the ID the phone gave the message, and stays the same send with the same
+// key. A message read before its confirmation gets the key next time.
+func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
@@ -430,7 +461,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		message.MessageID,
 	)
 	if err != nil {
-		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return "", 0, "", "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
 		if message.LegacySendStatus != nil {
@@ -438,32 +469,38 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 			if raw != "" {
 				switch {
 				case bridge.IsFailedSendStatus(raw):
-					return db.OutgoingSendStatusFailed, 0, "", nil
+					return db.OutgoingSendStatusFailed, 0, "", "", nil
 				case bridge.IsSendingSendStatus(raw):
-					return db.OutgoingSendStatusSending, 0, "", nil
+					return db.OutgoingSendStatusSending, 0, "", "", nil
 				default:
-					return raw, 0, "", nil
+					return raw, 0, "", "", nil
 				}
 			}
 		}
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, 0, "", nil
+		return db.OutgoingSendStatusSending, 0, "", "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
 		if delivery.ConfirmedAtMS > message.OccurredAtMS {
 			sentAtMS = delivery.ConfirmedAtMS
 		}
+		idempotencyKey := delivery.IdempotencyKey
+		if strings.HasPrefix(idempotencyKey, "internal/") ||
+			strings.HasPrefix(idempotencyKey, "sched:") || // a migrated scheduled send's own ID
+			(delivery.State == sqlite.OutboxConfirmed && delivery.ResultRemoteID != message.RemoteMessageID) {
+			idempotencyKey = ""
+		}
 		repairedRemoteID := ""
 		if delivery.State == sqlite.OutboxStoreFailed {
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
-		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
+		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, idempotencyKey, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, 0, "", nil
+		return db.OutgoingSendStatusFailed, 0, "", "", nil
 	default:
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 }

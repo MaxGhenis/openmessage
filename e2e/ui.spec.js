@@ -12,7 +12,6 @@ const primaryRegressionSpecs = new Set([
   // These controls submit v2 conversation IDs to handlers whose mutation
   // dependencies are still the legacy store, so the primary read model cannot
   // observe (and in several cases cannot resolve) the mutation.
-  'lets you leave a WhatsApp group from the thread header',
   'starts a new WhatsApp chat with a number from the platform picker',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
@@ -20,8 +19,6 @@ const primaryRegressionSpecs = new Set([
   // message's mentions_me flag, and v2 keeps none: its messages table has no
   // such column and ingest drops the flag.
   'supports mentions-only notifications from the conversation context menu',
-  // The v2 reads give every conversation an unread count of 0.
-  'shows unread counts on a conversation row and its favorite chip',
   // Draft display/deletion still use the legacy fixture successfully, but the
   // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
   'sends an AI draft from the thread banner',
@@ -546,11 +543,11 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#sidebar-source-filters')).toContainText('Signal');
   // One duplicate WhatsApp direct chat coalesces into a multi-route row in
   // the primary lane, so the WhatsApp chip counts one fewer thread.
-  await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /WhatsApp 7/i })).toBeVisible();
 
-  await page.getByRole('button', { name: /WhatsApp 6/i }).click();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
 
-  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(6);
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(7);
   await expect(page.locator('#conversation-list')).toContainText('Weekend Hiking Group');
   await expect(page.locator('#conversation-list')).toContainText('Lisa Rodriguez');
   await expect(page.locator('#conversation-list')).toContainText('Jordan Rivera');
@@ -792,18 +789,72 @@ test('lets you scroll the platforms screen when pairing cards expand', async ({ 
     .toBeGreaterThan(30);
 });
 
-test('lets you leave a WhatsApp group from the thread header', async ({ page }) => {
-  page.on('dialog', (dialog) => dialog.accept());
-
-  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
-  await openConversation(page, 'Weekend Hiking Group');
-
+// Opens the one fixture group with a WhatsApp ID. The page asks before it
+// leaves; the result collects what it asked.
+async function openLeavableGroup(page) {
+  const questions = [];
+  page.on('dialog', (dialog) => {
+    questions.push(dialog.message());
+    dialog.accept();
+  });
+  // The outbox button shows once the page knows which store serves it.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Pottery Class');
   await expect(page.locator('#chat-header-leave-group-btn')).toBeVisible();
+  return questions;
+}
+
+test('lets you leave a WhatsApp group from the thread header', async ({ page, request }) => {
+  await resetChats(request, await conversationIDNamed(page, 'Pottery Class'));
+  await page.reload();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
+  const questions = await openLeavableGroup(page);
+
   await page.locator('#chat-header-leave-group-btn').click();
 
-  await expect(page.locator('#thread-feedback')).toContainText('Left WhatsApp group.');
-  await expect(page.locator('#conversation-list')).not.toContainText('Weekend Hiking Group');
+  await expect(page.locator('#thread-feedback')).toHaveText('Left the group. The chat is in Archive.');
+  expect(questions).toEqual(['Leave Pottery Class on WhatsApp? The chat moves to Archive.']);
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
   await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+
+  // A reload drops what the page itself remembers.
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-item').first()).toBeVisible();
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
+  await page.locator('#sidebar-tabs .sidebar-tab[data-tab="archive"]').click();
+  await openConversation(page, 'Pottery Class');
+  await expect(page.locator('#messages-area')).toContainText('The kiln is free on Thursday');
+});
+
+test('asks nothing about leaving a group until the page knows where the chat will go', async ({ page }) => {
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  let asked = false;
+  page.on('dialog', (dialog) => {
+    asked = true;
+    dialog.dismiss();
+  });
+  await openConversation(page, 'Pottery Class');
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('OpenMessage is still starting up. Try again in a moment.');
+  expect(asked).toBe(false);
+});
+
+test('says what went wrong when you leave a WhatsApp group', async ({ page }) => {
+  const answers = [
+    { status: 502, json: { error: 'leave WhatsApp group: info query timed out' } },
+    { json: { success: true, archived: false } },
+  ];
+  await page.route('**/api/whatsapp/leave-group', route => route.fulfill(answers.shift()));
+  await openLeavableGroup(page);
+  const feedback = page.locator('#thread-feedback');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText('leave WhatsApp group: info query timed out');
+  await expect(page.locator('#chat-header-name')).toHaveText('Pottery Class');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
 });
 
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
@@ -1108,8 +1159,6 @@ test('opens contact details from the thread header name', async ({ page }) => {
 });
 
 test('shows the group member count and member list from the header', async ({ page }) => {
-  // Weekend Plans rather than Weekend Hiking Group: the leave-group test
-  // earlier in this file removes the hiking group from the shared server.
   await openConversation(page, 'Weekend Plans');
 
   await expect(page.locator('#chat-header-status')).toHaveText('2 members');
@@ -1352,27 +1401,79 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+async function markChatsRead(request) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  for (const { ConversationID, UnreadCount } of conversations) {
+    if (!UnreadCount) continue;
+    const response = await request.post('/api/mark-read', { data: { conversation_id: ConversationID } });
+    expect(response.status()).toBe(200);
+  }
+}
+
+// Adds a message to Marcus Johnson's chat just after its newest one: it is new
+// whatever times other tests used there, and the list keeps its order.
+async function receiveFromMarcus(page, request, body) {
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const [newest] = await (await request.get(`/api/conversations/${encodeURIComponent(id)}/messages?limit=1`)).json();
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv2',
+      body,
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: newest.TimestampMS + 1,
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+}
+
+async function storedUnreadCount(request, name) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  return conversations.find(conversation => conversation.Name === name).UnreadCount;
+}
+
+test('a message in another chat counts as unread until that chat is opened', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+
+  await receiveFromMarcus(page, request, `Unread check ${Date.now()}`);
+  await expect(row.locator('.convo-unread')).toHaveText('1');
+  await expect(page).toHaveTitle('(1) OpenMessage');
+
+  await row.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+
+  // Reload on another chat, so that the page doesn't open this one again.
+  await openConversation(page, 'Sarah Chen');
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+});
+
 test('shows unread counts on a conversation row and its favorite chip', async ({ page, request }) => {
   await resetChats(request, 'conv2');
   await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
   await page.reload();
 
   await openConversation(page, 'Sarah Chen');
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv2',
-      body: `Favorite badge check ${Date.now()}`,
-      sender_name: 'Marcus Johnson',
-      sender_number: '+12125550106',
-      timestamp_ms: 1738956601000,
-    },
-  });
+  await receiveFromMarcus(page, request, `Favorite badge check ${Date.now()}`);
 
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
   await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
   await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"] .favorite-unread')).toHaveText('1');
+  await markChatsRead(request);
 });
 
 test('archives a chat from its row menu and brings it back', async ({ page, request }) => {
@@ -2794,7 +2895,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
+  // In a pane under 352px, min(320px, calc(100cqw - 32px)) shrinks the reaction panel to fit inside it while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
@@ -3175,12 +3276,11 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
-  const target = page.locator('#messages-area .msg.received').last();
+// Opens the quick reaction bar of the message that is the target now, even if
+// others arrive after it.
+async function openReactionBar(page, target) {
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-  const answered = page.waitForResponse(response =>
-    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
@@ -3193,10 +3293,98 @@ async function reactToLastReceivedMessage(page) {
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  return { messageID, message, picker, panel: message.locator('.emoji-full-panel') };
+}
+
+async function reactToLastReceivedMessage(page) {
+  const { message, picker } = await openReactionBar(page, page.locator('#messages-area .msg.received').last());
+  const answered = page.waitForResponse(response =>
+    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
+  const emoji = (await picker.locator('button').first().textContent()).trim();
+  await picker.locator('button').first().click();
   return { message, emoji, response: await answered };
 }
+
+// Measures against the area's content, not the screen: focus in the search box can
+// scroll the area sideways, and a panel that runs past the edge then looks inside.
+async function expectInsideMessagesArea(locator) {
+  const space = await locator.evaluate(el => {
+    const area = document.getElementById('messages-area');
+    const start = area.getBoundingClientRect().left - area.scrollLeft;
+    const box = el.getBoundingClientRect();
+    return { left: box.left - start, right: start + area.clientWidth - box.right };
+  });
+  expect(space.left).toBeGreaterThanOrEqual(0);
+  expect(space.right).toBeGreaterThanOrEqual(0);
+}
+
+for (const width of [360, 300]) {
+  for (const [kind, thread, body] of [
+    ['a sent message', 'Paged Thread', 'Paged message 150'],
+    ['a received message', 'Paged Thread', 'Paged message 149'],
+    ['a group message', 'Strategy Lab', 'recent logistics outage'],
+  ]) {
+    test(`fits the reaction bar and the full panel beside ${kind} at ${width}px`, async ({ page }) => {
+      await openConversation(page, thread);
+      await page.setViewportSize({ width, height: 780 });
+      const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: body }));
+      const more = picker.getByRole('button', { name: 'More reactions' });
+
+      await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+      await expectInsideMessagesArea(picker);
+      await expectInsideMessagesArea(more);
+      await more.click();
+      await expect(panel).toHaveClass(/\bshow\b/);
+      await expectInsideMessagesArea(panel);
+    });
+  }
+}
+
+test('offers every quick reaction a phone hides in the full panel and sends the one chosen', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/react', async route => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { success: true, state: 'confirmed' } });
+  });
+  await openConversation(page, 'Paged Thread');
+  await page.setViewportSize({ width: 360, height: 780 });
+  const { messageID, picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  const hidden = await picker.locator('button[data-emoji]').evaluateAll(buttons =>
+    buttons.filter(button => getComputedStyle(button).display === 'none').map(button => button.dataset.emoji));
+  expect(hidden.length).toBeGreaterThan(0);
+
+  await picker.locator('.emoji-plus').click();
+  const offered = await panel.locator('.emoji-grid button').evaluateAll(buttons => buttons.map(button => button.dataset.emoji));
+  expect(offered).toEqual(expect.arrayContaining(hidden));
+
+  await panel.locator('.emoji-search input').fill('flame');
+  await panel.locator('.emoji-grid button[data-emoji="🔥"]').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ message_id: messageID, emoji: '🔥', action: 'add' });
+});
+
+test('shows all twelve quick reactions in a wide pane with a mouse', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openConversation(page, 'Paged Thread');
+  const { picker } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(12);
+});
+
+test.describe('quick reactions on a wide touch screen', () => {
+  test.use({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true });
+
+  test('shows six and a "+" of about 36px', async ({ page }) => {
+    await openConversation(page, 'Paged Thread');
+    // Too wide for the narrow-pane rule, so only the touch rule can hide the rest.
+    expect(await page.locator('#chat-pane').evaluate(el => el.clientWidth)).toBeGreaterThan(580);
+    const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+    await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('width', '36px');
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('height', '36px');
+    await picker.locator('.emoji-plus').tap();
+    await expect(panel).toHaveClass(/\bshow\b/);
+  });
+});
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
@@ -16645,6 +16833,7 @@ test.describe('a chat whose people change', () => {
   test.afterEach(resetPeople);
 
   const nextSend = page => page.waitForResponse('**/api/v1/outbox/messages');
+  const recipientsSent = response => response.request().postDataJSON().expected_recipients;
   const storedBodies = page => page.evaluate(async () => {
     const id = new URLSearchParams(location.search).get('conversation');
     const response = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
@@ -16666,17 +16855,95 @@ test.describe('a chat whose people change', () => {
     const refused = nextSend(page);
     await page.locator('#send-btn').click();
     const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
     expect(answer.status()).toBe(409);
     expect(await answer.json()).toEqual({ error: 'recipients_changed' });
     await expect(header).toHaveText(group);
     await expect(bubble).toContainText(notSent);
     expect(await storedBodies(page)).not.toContain(outbound);
 
+    // The people change once more before Retry, which goes by the header too.
+    await setPeople(request, 'Emily Zhang', emily);
+    const refusedAgain = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    const second = await refusedAgain;
+    expect(recipientsSent(second)).toBe('group');
+    expect(second.status()).toBe(409);
+    await expect(header).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+
     const sent = nextSend(page);
     await bubble.locator('.msg-retry-send').click();
-    expect((await sent).ok()).toBe(true);
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(recipientsSent(accepted)).not.toBe(recipientsSent(answer));
+    expect(accepted.ok()).toBe(true);
     await expect.poll(() => storedBodies(page)).toContain(outbound);
     await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  });
+
+  test('refuses a private message once the chat is with someone else', async ({ page, request }) => {
+    const outbound = `Only for Rachel ${Date.now()}`;
+    await openConversation(page, 'Rachel Green');
+    await setPeople(request, 'Emily Zhang', emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  for (const stored of [true, false]) test(`knows who a new chat reaches when the list leaves it out and the server ${stored ? 'has' : 'lacks'} it`, async ({ page }) => {
+    await openConversation(page, 'Rachel Green');
+    const id = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+    const { recipients } = await page.evaluate(async chat => (await fetch(`/api/conversations/${encodeURIComponent(chat)}`)).json(), id);
+    expect(recipients).toMatch(/^direct:[0-9a-f]{32}$/);
+    const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+      json: chats.filter(chat => chat.ConversationID !== id),
+    }));
+    if (!stored) await page.route(url => url.pathname === `/api/conversations/${encodeURIComponent(id)}`, route => route.fulfill({ status: 404, json: { error: 'not found' } }));
+    let answer;
+    const picked = new Promise(resolve => { answer = resolve; });
+    await page.route('**/api/new-conversation', async route => {
+      await picked;
+      await route.fulfill({ json: { conversation_id: id, name: 'Rachel Green' } });
+    });
+    await page.goto('/');
+    await page.locator('#new-msg-btn').click();
+    await page.locator('#new-msg-phone').fill('+14155550123');
+    await expect(page.locator('#new-msg-go')).toHaveText('Start conversation');
+    await page.locator('#new-msg-go').click();
+    await expect(page.locator('#new-msg-go')).toBeDisabled();
+    // Picking another platform while waiting doesn't change what was asked for.
+    await page.locator('.new-msg-platform-chip[data-platform="signal"]').click();
+    answer();
+
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+    await page.locator('#compose-input').fill(`New chat ${Date.now()}`);
+    const sent = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect(recipientsSent(await sent)).toBe(stored ? recipients : 'direct');
+  });
+
+  test('shows who is in a refused chat when the list does not load, so Retry can send', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `List is old ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({ status: 500, json: { error: 'busy' } }));
+    await setPeople(request, group, rachel, emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    expect(recipientsSent(await sent)).toBe('group');
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
   });
 
   test('shows who is in a refused chat that the list leaves out, so Retry can send', async ({ page, request }) => {
@@ -16702,6 +16969,29 @@ test.describe('a chat whose people change', () => {
     await bubble.locator('.msg-retry-send').click();
     expect((await sent).ok()).toBe(true);
     await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+
+  test('names the newest group when the chat changes again while the page looks it up', async ({ page, request }) => {
+    const [first, second] = ['First', 'Second'].map(name => `${name} group ${Date.now()}`);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill('Just for Rachel');
+    await setPeople(request, first, rachel, emily);
+    let release;
+    const changedAgain = new Promise(resolve => { release = resolve; });
+    const lookedUp = new Promise(resolve => {
+      page.route(url => /^\/api\/conversations\/[^/]+$/.test(url.pathname), async route => {
+        const response = await route.fetch();
+        resolve();
+        await changedAgain;
+        await route.fulfill({ response });
+      });
+    });
+    await page.locator('#send-btn').click();
+    await lookedUp;
+    await setPeople(request, second, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(second, { exact: true })).toBeVisible();
+    release();
+    await expect(page.locator('#chat-header-name')).toHaveText(second);
   });
 
   test('does not send a queued private message to a chat that became a group before the phone came back', async ({ page, request }) => {
@@ -16737,6 +17027,47 @@ test.describe('a chat whose people change', () => {
     expect((await refused).status()).toBe(409);
     await expect(bubble).toContainText(notSent);
     expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  test('refuses a forward to a chat that became a group, and waits for its new name', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const targets = page.locator('#forward-list .forward-target');
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+    // Photos that earlier tests left in this thread can load after the hover and move it
+    // away from the pointer, so hover again until the button takes the click.
+    await expect(async () => {
+      await message.hover();
+      await message.locator('.action-forward').click({ timeout: 1000 });
+    }).toPass();
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+
+    // The dialog still names the chat as it was when it opened.
+    const lists = [];
+    let hold = true;
+    await page.route(url => url.pathname === '/api/conversations', async route => {
+      if (hold) await new Promise(resolve => { lists.push(resolve); });
+      await route.continue();
+    });
+    const refused = nextSend(page);
+    await targets.filter({ hasText: 'Rachel Green' }).click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    await expect.poll(() => lists.length).toBeGreaterThan(0);
+    // The list may come back in another order, so nothing can be picked until it does.
+    await page.evaluate(() => new Promise(resolve => { setTimeout(resolve, 200); }));
+    expect(await targets.first().isDisabled()).toBe(true);
+    hold = false;
+    lists.forEach(release => release());
+    await expect(page.locator('#forward-status')).toHaveText(notSent);
+
+    const sent = nextSend(page);
+    await targets.filter({ hasText: group }).click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toBe('group');
+    expect(accepted.ok()).toBe(true);
   });
 
   test('still sends to an open group when another person joins it', async ({ page, request }) => {

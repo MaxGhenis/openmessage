@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -20,6 +22,7 @@ import (
 type conversationStateHarness struct {
 	handler   http.Handler
 	legacy    *db.Store
+	v2        *sqlite.Store
 	reads     *v2read.Source
 	events    <-chan StreamEvent
 	customTab string
@@ -75,7 +78,7 @@ func newConversationStateHarness(t *testing.T) *conversationStateHarness {
 		handler: APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{
 			Reads: reads, V2Primary: true, V2: &V2Options{V2Store: v2Store}, Events: broker,
 		}),
-		legacy: legacy, reads: reads, events: events, customTab: tab.TabID,
+		legacy: legacy, v2: v2Store, reads: reads, events: events, customTab: tab.TabID,
 	}
 }
 
@@ -218,5 +221,111 @@ func TestMoveBringsChatsBackFromTheArchive(t *testing.T) {
 		if got := h.listed(t); !reflect.DeepEqual(got, step.want) {
 			t.Fatalf("after %s %s: listed = %+v, want %+v", step.path, step.body, got, step.want)
 		}
+	}
+}
+
+// seedUnread gives chat a two unread messages in v2 and a legacy count of 3.
+// Chat b has no messages. It returns the time of chat a's newest message.
+func (h *conversationStateHarness) seedUnread(t *testing.T) int64 {
+	t.Helper()
+	nowMS := time.Now().UnixMilli()
+	if err := h.v2.UpsertDevice(sqlite.Device{
+		DeviceID: "device-1", AccountID: "gm-1", Kind: sqlite.DeviceKindLocalInstallation,
+		State: sqlite.DeviceStateActive, IsCurrent: true, CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, atMS := range map[string]int64{"a-1": nowMS + 1_000, "a-2": nowMS + 2_000} {
+		if err := messages.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
+			MessageID: id, RemoteMessageID: id, ConversationID: "v2-a", AccountID: "gm-1", Body: "hello",
+			Direction: sqlite.MessageDirectionIncoming, State: sqlite.MessageStateActive, OccurredAtMS: atMS,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.legacy.UpsertConversation(&db.Conversation{ConversationID: "remote-a", Name: "a", UnreadCount: 3}); err != nil {
+		t.Fatal(err)
+	}
+	return nowMS + 2_000
+}
+
+func (h *conversationStateHarness) unread(t *testing.T) map[string]int {
+	t.Helper()
+	conversations, err := h.reads.ListConversations(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, conversation := range conversations {
+		counts[conversation.ConversationID] = conversation.UnreadCount
+	}
+	return counts
+}
+
+func TestMarkReadOnV2Primary(t *testing.T) {
+	unread := map[string]int{"v2-a": 2, "v2-b": 0}
+	for name, test := range map[string]struct {
+		id     string
+		status int
+		answer map[string]any
+		want   map[string]int
+	}{
+		"v2 ID":           {"v2-a", http.StatusOK, map[string]any{"status": "ok"}, map[string]int{"v2-a": 0, "v2-b": 0}},
+		"older remote ID": {"remote-a", http.StatusOK, map[string]any{"status": "ok"}, map[string]int{"v2-a": 0, "v2-b": 0}},
+		"empty chat":      {"v2-b", http.StatusOK, map[string]any{"status": "ok"}, unread},
+		"unknown ID":      {"gone", http.StatusNotFound, map[string]any{"error": "conversation not found"}, unread},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newConversationStateHarness(t)
+			newestMS := h.seedUnread(t)
+			legacyBefore := h.legacyRows(t)
+			if got := h.unread(t); !reflect.DeepEqual(got, unread) {
+				t.Fatalf("unread before = %v, want %v", got, unread)
+			}
+
+			code, answer := postJSONTo(t, h.handler, "/api/mark-read", `{"conversation_id":"`+test.id+`"}`)
+
+			if code != test.status || !reflect.DeepEqual(answer, test.answer) {
+				t.Fatalf("answer = %d %v, want %d %v", code, answer, test.status, test.answer)
+			}
+			if got := h.unread(t); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("unread after = %v, want %v", got, test.want)
+			}
+			cursor, err := h.v2.GetReadCursor("device-1", "v2-a")
+			if test.want["v2-a"] == 0 {
+				if err != nil || cursor.LastReadMessageID != nil || cursor.LastReadAtMS != newestMS {
+					t.Fatalf("cursor = %+v, %v; want no message at %d", cursor, err, newestMS)
+				}
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				t.Fatalf("cursor = %+v, %v; want none", cursor, err)
+			}
+			if cursor, err := h.v2.GetReadCursor("device-1", "v2-b"); !errors.Is(err, sqlite.ErrNotFound) {
+				t.Fatalf("empty chat's cursor = %+v, %v; want none", cursor, err)
+			}
+			if got := h.legacyRows(t); !reflect.DeepEqual(got, legacyBefore) {
+				t.Fatalf("legacy rows changed from %+v to %+v", legacyBefore, got)
+			}
+			outbox, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if due, queued, err := outbox.EarliestDue(context.Background()); err != nil || queued {
+				t.Fatalf("outbox has a send due %v (%v), want none", due, err)
+			}
+			select {
+			case event := <-h.events:
+				if event.Type != EventTypeConversations || test.status != http.StatusOK {
+					t.Fatalf("event = %+v after status %d", event, test.status)
+				}
+			case <-time.After(100 * time.Millisecond):
+				if test.status == http.StatusOK {
+					t.Fatal("no conversations event was published")
+				}
+			}
+		})
 	}
 }

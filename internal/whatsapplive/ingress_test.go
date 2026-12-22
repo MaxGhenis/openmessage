@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,25 +260,33 @@ func TestReceiptIngressCaptureUsesWireNamesAndPayloadHash(t *testing.T) {
 	chat := watypes.NewJID("15551234567", watypes.DefaultUserServer)
 	sender := watypes.NewJID("15557654321", watypes.DefaultUserServer)
 	timestamp := time.UnixMilli(1775003000000)
-	for _, receiptType := range []watypes.ReceiptType{
-		watypes.ReceiptTypeDelivered,
-		watypes.ReceiptTypeReadSelf,
+	for _, receipt := range []struct {
+		receiptType watypes.ReceiptType
+		fromMe      bool
+	}{
+		{watypes.ReceiptTypeDelivered, false},
+		{watypes.ReceiptTypeReadSelf, false},
+		{watypes.ReceiptTypeRead, false},
+		{watypes.ReceiptTypeRead, true},
 	} {
 		bridge.handleReceipt(&waevents.Receipt{
-			MessageSource: watypes.MessageSource{Chat: chat, Sender: sender},
+			MessageSource: watypes.MessageSource{Chat: chat, Sender: sender, IsFromMe: receipt.fromMe},
 			MessageIDs:    []watypes.MessageID{"one", "two"},
 			Timestamp:     timestamp,
-			Type:          receiptType,
+			Type:          receipt.receiptType,
 		})
 	}
-	if len(frames) != 2 {
-		t.Fatalf("captured receipt frames = %d, want 2", len(frames))
+	if len(frames) != 4 {
+		t.Fatalf("captured receipt frames = %d, want 4", len(frames))
 	}
-	for index, receiptType := range []string{"delivered", "read_self"} {
+	for index, receiptType := range []string{"delivered", "read_self", "read", "read"} {
 		want := fmt.Sprintf(
 			`{"kind":"receipt","chat_jid":"15551234567@s.whatsapp.net","sender_jid":"15557654321@s.whatsapp.net","receipt_type":%q,"message_ids":["one","two"],"timestamp_ms":1775003000000}`,
 			receiptType,
 		)
+		if index == 3 {
+			want = strings.TrimSuffix(want, "}") + `,"is_from_me":true}`
+		}
 		if got := string(frames[index].Payload); got != want {
 			t.Fatalf("receipt %d payload:\n got: %s\nwant: %s", index, got, want)
 		}

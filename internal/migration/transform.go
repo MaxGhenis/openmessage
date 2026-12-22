@@ -948,21 +948,21 @@ func writeScheduled(
 	return nil
 }
 
+// writeReadCursors marks each conversation as read up to just before its oldest
+// unread message, or up to its newest message when none is unread. The cursors
+// name no message, since a message that a cursor names can't be repaired into
+// another conversation. An empty conversation gets none: with no cursor, reading
+// starts when this store was created.
 func writeReadCursors(
 	target *sqlite.Store,
 	dataset legacyDataset,
 	state *transformState,
 	report *Report,
 ) error {
-	type messagePosition struct {
-		ID string
-		At int64
-	}
-	byConversation := map[string][]messagePosition{}
+	timesByConversation := map[string][]int64{}
 	for _, expected := range state.expectedHistory {
-		byConversation[expected.Legacy.ConversationID] = append(
-			byConversation[expected.Legacy.ConversationID],
-			messagePosition{ID: expected.V2ID, At: expected.Legacy.TimestampMS},
+		timesByConversation[expected.Legacy.ConversationID] = append(
+			timesByConversation[expected.Legacy.ConversationID], expected.Legacy.TimestampMS,
 		)
 	}
 	ids := make([]string, 0, len(state.conversations))
@@ -972,39 +972,30 @@ func writeReadCursors(
 	sort.Strings(ids)
 	for _, legacyID := range ids {
 		conversation := state.conversations[legacyID]
-		positions := byConversation[legacyID]
-		sort.Slice(positions, func(i, j int) bool {
-			if positions[i].At != positions[j].At {
-				return positions[i].At < positions[j].At
-			}
-			return positions[i].ID < positions[j].ID
-		})
+		times := timesByConversation[legacyID]
+		sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
 		unread := conversation.Legacy.UnreadCount
 		if unread < 0 {
 			unread = 0
 			report.Warnings = append(report.Warnings,
 				fmt.Sprintf("conversation %s had a negative unread_count; treated as zero", legacyID))
 		}
-		var lastReadID *string
-		lastReadAt := int64(0)
-		index := int64(len(positions)) - unread - 1
-		if index >= 0 && index < int64(len(positions)) {
-			value := positions[index].ID
-			lastReadID = &value
-			lastReadAt = positions[index].At
+		if len(times) == 0 {
+			continue
+		}
+		newest := times[len(times)-1]
+		lastReadAt := newest
+		if unread > 0 {
+			lastReadAt = maxInt64(0, times[maxInt64(0, int64(len(times))-unread)]-1)
 		}
 		deviceID := v2keys.DeriveID(
 			"device", conversation.Account.AccountID,
 			conversation.Account.AccountID+"\x1flocal",
 		)
-		updatedAt := state.baseTimestampMS
-		if len(positions) > 0 {
-			updatedAt = maxInt64(updatedAt, positions[len(positions)-1].At)
-		}
 		if err := target.UpsertReadCursor(sqlite.ReadCursor{
 			AccountID: conversation.Account.AccountID, DeviceID: deviceID,
-			ConversationID: conversation.V2ID, LastReadMessageID: lastReadID,
-			LastReadAtMS: lastReadAt, UpdatedAtMS: updatedAt,
+			ConversationID: conversation.V2ID,
+			LastReadAtMS:   lastReadAt, UpdatedAtMS: maxInt64(state.baseTimestampMS, newest),
 		}); err != nil {
 			return fmt.Errorf("upsert read cursor for conversation %q: %w", legacyID, err)
 		}

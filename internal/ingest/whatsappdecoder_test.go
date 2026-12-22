@@ -365,12 +365,14 @@ func TestWhatsAppDecoderReceiptFrameTable(t *testing.T) {
 	tests := []struct {
 		name        string
 		receiptType string
+		fromMe      bool
 		wantStatus  string
 		wantSelf    bool
 	}{
 		{name: "read self", receiptType: "read_self", wantStatus: "read", wantSelf: true},
 		{name: "sender linked device", receiptType: "sender", wantStatus: "delivered", wantSelf: true},
 		{name: "read by other", receiptType: "read", wantStatus: "read", wantSelf: false},
+		{name: "read on another own device", receiptType: "read", fromMe: true, wantStatus: "read", wantSelf: true},
 		{name: "server error", receiptType: "server_error", wantStatus: "failed", wantSelf: false},
 	}
 	for _, test := range tests {
@@ -382,6 +384,7 @@ func TestWhatsAppDecoderReceiptFrameTable(t *testing.T) {
 				SenderJID:   waSenderJID,
 				TimestampMS: waTimestampMS,
 				ReceiptType: test.receiptType,
+				IsFromMe:    test.fromMe,
 				MessageIDs:  []string{" first-message ", "second-message"},
 			}
 			events, err := NewWhatsAppDecoder().Decode(

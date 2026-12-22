@@ -229,6 +229,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		return fmt.Errorf("init app: %w", err)
 	}
 	defer a.Close()
+	a.KeepLeftGroups = v2Primary
 
 	interactiveTerminal := term.IsTerminal(int(os.Stdin.Fd()))
 	port := os.Getenv("OPENMESSAGES_PORT")

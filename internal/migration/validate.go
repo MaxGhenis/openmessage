@@ -28,6 +28,8 @@ const (
 	migration0012Checksum = "2036294984a86c2a23ff623678de7b8d6b151874bb8f424344ae6fabd67ad485"
 	migration0013Checksum = "42ea31dad26fce1270a77b2ec1e493f3ad8004c7c0599479bd52b41a5349257a"
 	migration0014Checksum = "b62a1350768e394853097918b2a741ffef196a512795f729560ea94513f87838"
+	migration0015Checksum = "5e9506a90fecb7eb30c251ae82dc46e510c59f0bf0d72442329352ece9725cac"
+	migration0016Checksum = "4ce579ca3b7c0b1f02dd36bf30167a8c5143d4eec649864910e1470f599db9d8"
 )
 
 func checkpointAndSyncSQLite(ctx context.Context, path string) error {
@@ -166,11 +168,13 @@ func validateTarget(
 	countsMatched := countsMatch(dataset, state, report, actualHistory, actualScheduled, actualHistoryByPlatform)
 	report.Validation.CountsMatched = countsMatched
 	report.Validation.Passed = quick == "ok" &&
-		report.Target.SchemaVersion == 14 && len(report.Target.MigrationChecksums) == 14 &&
+		report.Target.SchemaVersion == 16 && len(report.Target.MigrationChecksums) == 16 &&
 		report.Target.MigrationChecksums[10] == migration0011Checksum &&
 		report.Target.MigrationChecksums[11] == migration0012Checksum &&
 		report.Target.MigrationChecksums[12] == migration0013Checksum &&
 		report.Target.MigrationChecksums[13] == migration0014Checksum &&
+		report.Target.MigrationChecksums[14] == migration0015Checksum &&
+		report.Target.MigrationChecksums[15] == migration0016Checksum &&
 		len(fkViolations) == 0 && orphanTotal(orphans) == 0 &&
 		countsMatched && report.Validation.SampledHashesMatched &&
 		report.Validation.BlobReferencesValid && report.Validation.SourceUnchanged &&
@@ -210,7 +214,8 @@ func fillTableReconciliations(
 	add("scheduled_messages", int64(len(dataset.scheduled)), report.Target.Counts["outbox"], int64(len(dataset.scheduled)), "mapped_or_counted_skip")
 	add("outbox", dataset.scheduleByStatus["pending"], report.Target.Counts["outbox"], report.Target.Counts["outbox"], "pending_only")
 	add("outbox_attachments", state.expectedPendingMedia, report.Target.Counts["outbox_attachments"], report.Target.Counts["outbox_attachments"], "scheduled_media_blob")
-	add("read_cursors", int64(len(dataset.conversations)), report.Target.Counts["read_cursors"], report.Target.Counts["read_cursors"], "lossy_approximation")
+	// An empty conversation needs no cursor.
+	add("read_cursors", state.expectedCursors, report.Target.Counts["read_cursors"], report.Target.Counts["read_cursors"], "lossy_approximation")
 
 	for _, dropped := range []struct {
 		name  string

@@ -377,7 +377,7 @@ func (d *WhatsAppDecoder) decodeReceipt(
 		d.account(accountID).unsupportedReceipts.Add(1)
 		return nil, nil
 	}
-	actor := whatsAppIdentity(envelope.SenderJID, "", self)
+	actor := whatsAppIdentity(envelope.SenderJID, "", self || envelope.IsFromMe)
 	return []bridge.Event{{
 		Kind: bridge.EventReceipt,
 		Receipt: &bridge.ReceiptEvent{

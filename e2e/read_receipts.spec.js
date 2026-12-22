@@ -458,8 +458,17 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
     }));
   }
 
+  // The page marks a chat read only if its list shows it as unread when you open it.
+  const lisaRow = page.locator('#conversation-list .convo-item')
+    .filter({ has: page.getByText('Lisa Rodriguez', { exact: true }) }).first();
+  await expect(lisaRow.locator('.convo-unread')).toBeVisible();
   await openConversation(page, 'Lisa Rodriguez');
   await expect(page.locator('#messages-area')).toContainText(`Scroll stability line 15 (${baseTS})`);
+  // Marking the chat read is a write of its own. Let it land before the versions are read.
+  await expect.poll(async () => {
+    const conversations = await (await request.get('/api/conversations?limit=200')).json();
+    return conversations.find(conversation => conversation.Name === 'Lisa Rodriguez').UnreadCount;
+  }).toBe(0);
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
   await page.locator('#messages-area').evaluate((el) => {
@@ -488,6 +497,37 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
 
   const scrollAfter = await page.locator('#messages-area').evaluate(el => el.scrollTop);
   expect(Math.abs(scrollAfter - (scrollBefore - 2))).toBeLessThanOrEqual(2);
+});
+
+test('a refresh that changes nothing asks again for a receipt that was not sent', async ({ page, request }) => {
+  let asked = 0;
+  await page.route('**/api/read-receipts', route => {
+    asked += 1;
+    return route.fulfill({ json: { status: 'ok', sent: 0, done_ids: [] } });
+  });
+  const body = `Receipt not sent ${Date.now()}`;
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv5',
+    body,
+    sender_name: 'Lisa Rodriguez',
+    sender_number: '+12025550109',
+  });
+  await openConversation(page, 'Lisa Rodriguez');
+  await expect(page.locator('#messages-area')).toContainText(body);
+  await setLocalReadReceipts(page, true);
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  // Let the checks that opening the chat started finish.
+  await page.waitForTimeout(500);
+
+  const before = asked;
+  await postSyntheticMessage(request, {
+    conversation_id: 'conv2',
+    body: 'A message in another chat',
+    sender_name: 'Marcus Johnson',
+    sender_number: '+12125550106',
+    timestamp_ms: 1738956601000,
+  });
+  await expect.poll(() => asked).toBeGreaterThan(before);
 });
 
 test('never sends receipts from a newly re-paired client for old-client messages', async ({ page, request }) => {

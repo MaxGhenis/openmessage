@@ -86,6 +86,62 @@ func TestSignalEditTimesNameTheirMessage(t *testing.T) {
 	}
 }
 
+func TestSignalQuotedMessageID(t *testing.T) {
+	const me, taylor, taylorACI, chat = "+15551230000", "+15551234567", "11111111-2222-3333-4444-555555555555", "signal:+15551234567"
+	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, m := range []*Message{
+		{MessageID: "signal:0a", ConversationID: chat, SenderNumber: taylor},
+		{MessageID: "signal:0b", ConversationID: chat, SenderNumber: taylorACI},
+		{MessageID: "signal:1000", ConversationID: chat, SenderNumber: me, IsFromMe: true},
+		{MessageID: "signal:2000", ConversationID: chat, IsFromMe: true},
+		{MessageID: "signal:3000", ConversationID: "signal-group:g", SenderNumber: me, IsFromMe: true},
+		{MessageID: "signal:4000", ConversationID: chat, SenderNumber: "+15559990000", IsFromMe: true},
+		{MessageID: "signal:5000", ConversationID: "signal-group:g", IsFromMe: true},
+		{MessageID: "signal:missing-edit:0c", ConversationID: chat, SenderNumber: taylor},
+	} {
+		m.SourcePlatform = "signal"
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, at := range map[string]int64{"signal:0a": 61_000, "signal:missing-edit:0c": 71_000} {
+		if err := store.AddSignalEditTime(id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		ids     []string
+		authors []string
+		at      int64
+		want    string
+	}{
+		{"mine", []string{"signal:1000"}, []string{me}, 1_000, "signal:1000"},
+		{"mine, stored without its sender", []string{"signal:2000"}, []string{me}, 2_000, "signal:2000"},
+		{"mine, in another chat", []string{"signal:3000"}, []string{me}, 3_000, ""},
+		{"mine, in another chat and stored without its sender", []string{"signal:5000"}, []string{me}, 5_000, ""},
+		{"mine, from an account I used before", []string{"signal:4000"}, []string{me}, 4_000, ""},
+		{"Taylor's, by the second ID it can have", []string{"signal:gone", "signal:0a"}, []string{taylor}, 1_000, "signal:0a"},
+		{"Taylor's, stored under their account ID", []string{"signal:0b"}, []string{taylor, taylorACI}, 1_000, "signal:0b"},
+		{"Taylor's, when only mine is stored", []string{"signal:2000"}, []string{taylor}, 2_000, ""},
+		{"Taylor's, by the time of its edit", nil, []string{taylor}, 61_000, "signal:0a"},
+		{"mine, when Taylor edited then", nil, []string{me}, 61_000, ""},
+		{"Taylor's edit, whose message hasn't arrived", nil, []string{taylor}, 71_000, ""},
+	} {
+		got, err := store.SignalQuotedMessageID(chat, tc.ids, tc.authors, tc.authors[0] == me, tc.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // A database from before edit times were kept gains the column, and its
 // messages start with none.
 func TestSignalEditTimesColumnIsAddedToAnOldDatabase(t *testing.T) {

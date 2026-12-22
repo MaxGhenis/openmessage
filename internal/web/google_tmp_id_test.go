@@ -78,6 +78,9 @@ func newMockGoogleWebClientWithHook(
 	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
 		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
 			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/upload") {
+					return mockGoogleUpload(req)
+				}
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
 					return nil, err
@@ -533,14 +536,15 @@ func TestGoogleSendProvisionalOutOfOrderReturnsStableKeyAndPromotesOnExact(t *te
 		t.Fatalf("/api/send status = %d (%s), want 200", rec.Code, rec.Body.String())
 	}
 	var respPayload struct {
-		Status  string `json:"status"`
-		Success bool   `json:"success"`
+		MessageID string `json:"message_id"`
+		Status    string `json:"status"`
+		Success   bool   `json:"success"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &respPayload); err != nil {
 		t.Fatal(err)
 	}
-	if !respPayload.Success || respPayload.Status != "SUCCESS" {
-		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS", respPayload)
+	if !respPayload.Success || respPayload.Status != "SUCCESS" || respPayload.MessageID != "tmp_mx_r2web1" {
+		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS message_id=tmp_mx_r2web1", respPayload)
 	}
 	sendKey, err := store.GetOutgoingSendKey("tmp_mx_r2web1")
 	if err != nil || sendKey == nil || sendKey.MessageID != "tmp_mx_r2web1" {
@@ -574,6 +578,28 @@ func TestGoogleSendProvisionalOutOfOrderReturnsStableKeyAndPromotesOnExact(t *te
 	// Displaced tentative placeholder must have been restored or canonical kept cleanly without duplicate tmp_mx_r2web1.
 	if m, _ := store.GetMessageByID("tmp_mx_r2web1"); m != nil {
 		t.Fatalf("superseded placeholder tmp_mx_r2web1 should not linger in DB: %+v", m)
+	}
+
+	// /api/conversations/.../messages must report the originating idempotency_key even after Google replaced the tmp_ ID.
+	msgsReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7007/api/conversations/"+convID+"/messages", nil)
+	msgsRec := httptest.NewRecorder()
+	handler.ServeHTTP(msgsRec, msgsReq)
+	if msgsRec.Code != http.StatusOK {
+		t.Fatalf("GET messages status = %d (%s), want 200", msgsRec.Code, msgsRec.Body.String())
+	}
+	var fetched []db.Message
+	if err := json.Unmarshal(msgsRec.Body.Bytes(), &fetched); err != nil {
+		t.Fatal(err)
+	}
+	var gotKey string
+	for _, msg := range fetched {
+		if msg.MessageID == "canon-r2-true-web" {
+			gotKey = msg.IdempotencyKey
+			break
+		}
+	}
+	if gotKey != "tmp_mx_r2web1" {
+		t.Fatalf("canon-r2-true-web idempotency_key = %q, want tmp_mx_r2web1 (fetched=%+v)", gotKey, fetched)
 	}
 }
 
@@ -640,5 +666,61 @@ func TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500(t *testing.T) {
 	}
 	if reqs := snapshotReqs(); len(reqs) != 0 {
 		t.Fatalf("captured %d Google requests on pre-dispatch failure, want 0", len(reqs))
+	}
+}
+
+func TestGoogleSendExactOutOfOrderReturnsResolvedCanonicalID(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "web-r2-exact.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-r2-web-exact"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Web Exact", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const canonID = "canon-r2-web-exact-1"
+	var sentOnce sync.Once
+	gmCli, _ := newMockGoogleWebClientWithHook(t, convID, func(req *gmproto.SendMessageRequest) gmproto.SendMessageResponse_Status {
+		sentOnce.Do(func() {
+			// Exact canonical echo arrives mid-SendMessage before RecordOutgoingMessageForWireTmpID.
+			if _, serr := store.StoreGoogleMessageAndReconcile(&db.Message{
+				MessageID: canonID, ConversationID: convID, Body: "exact id please",
+				IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: time.Now().UnixMilli() + 50, SourcePlatform: "sms",
+			}, req.GetTmpID(), true); serr != nil {
+				t.Errorf("StoreGoogleMessageAndReconcile(exact): %v", serr)
+			}
+		})
+		return gmproto.SendMessageResponse_SUCCESS
+	})
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	body := `{"conversation_id":"conv-r2-web-exact","message":"exact id please","idempotency_key":"tmp_mx_r2web_exact"}`
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/send status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var respPayload struct {
+		MessageID string `json:"message_id"`
+		Status    string `json:"status"`
+		Success   bool   `json:"success"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &respPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !respPayload.Success || respPayload.Status != "SUCCESS" || respPayload.MessageID != canonID {
+		t.Fatalf("/api/send payload = %+v, want success=true status=SUCCESS message_id=%q", respPayload, canonID)
+	}
+	sendKey, err := store.GetOutgoingSendKey("tmp_mx_r2web_exact")
+	if err != nil || sendKey == nil || sendKey.MessageID != canonID {
+		t.Fatalf("outgoing_send_keys after exact match = (%+v, %v), want MessageID=%q", sendKey, err, canonID)
 	}
 }
