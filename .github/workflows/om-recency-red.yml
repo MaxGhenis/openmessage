@@ -1,0 +1,26 @@
+name: Sending leaves a chat where it was on main (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  red:
+    name: Fails on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The new tests fail on main for the reason under test
+        run: |
+          go vet ./internal/messaging ./internal/storage/sqlite
+          rc=0; go test ./internal/messaging ./internal/storage/sqlite -run 'TestASentMessageMovesItsChatToTheTop|TestUpsertConversationKeepsATimeRaisedSinceTheRowWasRead' -count=1 -v > out.txt 2>&1 || rc=$?
+          grep -E '^ *(---|ok|FAIL|PASS)|_test.go:[0-9]+:' out.txt
+          if [ $rc = 0 ]; then echo 'PROOF FAILED: main already moves the chat'; exit 1; fi
+          if grep -qE 'build failed|panic:' out.txt; then echo 'PROOF BROKEN'; exit 1; fi
+          test "$(grep -c '^--- FAIL' out.txt)" = 2 || { echo 'PROOF FAILED: one of the two passes on main'; exit 1; }
+          echo 'PROOF OK: main leaves the chat where it was'
