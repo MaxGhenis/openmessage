@@ -97,6 +97,13 @@ func (s *Source) mapConversation(
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
 	}
+	archived, err := s.archived(conversation)
+	if err != nil {
+		return nil, fmt.Errorf("map conversation %q: %w", conversation.ConversationID, err)
+	}
+	if archived {
+		mapped.Tab = db.TabArchive
+	}
 	if mapped.SourcePlatform == "sms" {
 		// IdentityKey can strip the domain from a plus-prefixed email.
 		for _, info := range infos {
@@ -107,6 +114,18 @@ func (s *Source) mapConversation(
 		}
 	}
 	return mapped, nil
+}
+
+// archived reports whether a conversation is in Archive. An incoming message
+// later than its archive time brings it back, unless its mode is muted or
+// mentions-only: v2 stores no mentions, so there the archive time decides.
+func (s *Source) archived(conversation sqlite.Conversation) (bool, error) {
+	at := conversation.ArchivedAtMS
+	if at == nil || conversation.LastMessageAtMS <= *at || conversation.NotificationMode != sqlite.NotificationModeAll {
+		return at != nil, nil
+	}
+	newer, err := s.messages.HasIncomingAfter(context.Background(), conversation.ConversationID, *at)
+	return !newer, err
 }
 
 type participantInfo struct {
@@ -249,12 +268,17 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)
+		status, sentAtMS, repairedRemoteID, idempotencyKey, err := s.sendInfoForMessage(message)
 		if err != nil {
 			return nil, err
 		}
 		dto.Status = status
 		dto.SentAtMS = sentAtMS
+		// A Google row looks the same whether the phone's echo was matched by
+		// our ID or by its content, so Google messages get no key.
+		if dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal" {
+			dto.IdempotencyKey = idempotencyKey
+		}
 		if repairedRemoteID != "" {
 			dto.SourceID = repairedRemoteID
 		}
@@ -372,9 +396,17 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // rejected/canceled read "failed". Migrated outgoing rows without an outbox
 // row preserve their carried legacy send status; incoming or non-migrated rows
 // with no outbox row carry no status.
-func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
+//
+// The last string is the client's idempotency key, given only when the send
+// went out and the message is certainly its own: confirmed with the remote ID
+// the message has, or store_failed (accepted, but not yet recorded on the
+// message). The outbox row is read after the message. That can't give a wrong
+// key: from these states a row only goes from store_failed to confirmed, or
+// gets the ID the phone gave the message, and stays the same send with the same
+// key. A message read before its confirmation gets the key next time.
+func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
@@ -382,7 +414,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		message.MessageID,
 	)
 	if err != nil {
-		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return "", 0, "", "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
 		if message.LegacySendStatus != nil {
@@ -390,32 +422,38 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 			if raw != "" {
 				switch {
 				case bridge.IsFailedSendStatus(raw):
-					return db.OutgoingSendStatusFailed, 0, "", nil
+					return db.OutgoingSendStatusFailed, 0, "", "", nil
 				case bridge.IsSendingSendStatus(raw):
-					return db.OutgoingSendStatusSending, 0, "", nil
+					return db.OutgoingSendStatusSending, 0, "", "", nil
 				default:
-					return raw, 0, "", nil
+					return raw, 0, "", "", nil
 				}
 			}
 		}
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, 0, "", nil
+		return db.OutgoingSendStatusSending, 0, "", "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
 		if delivery.ConfirmedAtMS > message.OccurredAtMS {
 			sentAtMS = delivery.ConfirmedAtMS
 		}
+		idempotencyKey := delivery.IdempotencyKey
+		if strings.HasPrefix(idempotencyKey, "internal/") ||
+			strings.HasPrefix(idempotencyKey, "sched:") || // a migrated scheduled send's own ID
+			(delivery.State == sqlite.OutboxConfirmed && delivery.ResultRemoteID != message.RemoteMessageID) {
+			idempotencyKey = ""
+		}
 		repairedRemoteID := ""
 		if delivery.State == sqlite.OutboxStoreFailed {
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
-		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
+		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, idempotencyKey, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, 0, "", nil
+		return db.OutgoingSendStatusFailed, 0, "", "", nil
 	default:
-		return "", 0, "", nil
+		return "", 0, "", "", nil
 	}
 }

@@ -103,6 +103,13 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 			wantExact: true,
 		},
 		{
+			name:    "incoming message after an archive time",
+			query:   incomingAfterQuery,
+			args:    []any{conv, int64(10)},
+			want:    []string{"SEARCH messages USING INDEX messages_conversation_time_idx (conversation_id=? AND occurred_at_ms>?)"},
+			notScan: []string{"messages"},
+		},
+		{
 			name:    "search by sender seeks the sender index per identity",
 			query:   senderSQL,
 			args:    senderArgs,

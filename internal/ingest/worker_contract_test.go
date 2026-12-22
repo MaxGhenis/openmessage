@@ -263,9 +263,8 @@ func TestWorkerConversationSnapshotAndIdentityNaturalKeysPreserveLocalRows(t *te
 		remoteConversationID,
 		"Local title",
 	)
-	conversation.NotificationMode = sqlite.NotificationModeMuted
-	if err := harness.store.UpsertConversation(conversation); err != nil {
-		t.Fatalf("UpsertConversation(local preferences): %v", err)
+	if err := harness.store.SetConversationNotificationMode(conversationID, sqlite.NotificationModeMuted); err != nil {
+		t.Fatalf("SetConversationNotificationMode(): %v", err)
 	}
 	if err := harness.store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     identityID,

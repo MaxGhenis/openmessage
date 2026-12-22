@@ -260,6 +260,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if reads == nil {
 		reads = store
 	}
+	var state conversationState = store
+	if opts.V2Primary {
+		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
+	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
 	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
 	diagnosticsStartedAt := time.Now()
@@ -1099,8 +1103,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			// Can be our temporary ID, which the phone's own replaces: an echo
+			// that doesn't name our send is only probably its copy.
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	}
 
@@ -1208,11 +1215,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
-				httpError(w, "set notification mode: "+err.Error(), 400)
+			if err := state.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
+				conversationStateError(w, "set notification mode", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1237,15 +1244,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "favorite is required", 400)
 				return
 			}
-			if err := store.SetConversationFavorite(convID, *req.Favorite); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					httpError(w, "conversation not found", 404)
-					return
-				}
-				httpError(w, "set favorite: "+err.Error(), 500)
+			if err := state.SetConversationFavorite(convID, *req.Favorite); err != nil {
+				conversationStateError(w, "set favorite", err, 500)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					httpError(w, "conversation not found", 404)
@@ -1270,11 +1273,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationTab(convID, req.Tab); err != nil {
-				httpError(w, "set tab: "+err.Error(), 400)
+			if err := state.SetConversationTab(convID, req.Tab); err != nil {
+				conversationStateError(w, "set tab", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1406,8 +1409,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ids is required", 400)
 			return
 		}
-		if err := store.SetConversationsTab(req.IDs, req.Tab); err != nil {
-			httpError(w, "move conversations: "+err.Error(), 400)
+		if err := state.SetConversationsTab(req.IDs, req.Tab); err != nil {
+			conversationStateError(w, "move conversations", err, 400)
 			return
 		}
 		publishConversations()
@@ -2225,8 +2228,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(req.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 
@@ -3329,8 +3333,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishDrafts(draft.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 
@@ -3751,7 +3756,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		convo, err := store.GetConversation(req.ConversationID)
+		convo, err := reads.GetConversation(req.ConversationID)
+		if opts.V2Primary && errors.Is(err, sql.ErrNoRows) {
+			httpError(w, "conversation not found", 404)
+			return
+		}
 		if err != nil {
 			httpError(w, "get conversation: "+err.Error(), 500)
 			return
@@ -3768,17 +3777,40 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation is not a WhatsApp group", 400)
 			return
 		}
-		if err := opts.LeaveWhatsAppGroup(req.ConversationID); err != nil {
+		groupID := convo.ConversationID
+		if opts.V2Primary {
+			row, err := opts.V2.V2Store.GetConversation(convo.ConversationID)
+			if err != nil {
+				httpError(w, "get conversation: "+err.Error(), 500)
+				return
+			}
+			groupID = row.RemoteConversationID
+			if !strings.HasPrefix(groupID, "whatsapp:") || !strings.HasSuffix(groupID, "@g.us") {
+				httpError(w, "OpenMessage doesn't have this group's WhatsApp ID, so it can't leave it. Leave the group in WhatsApp instead.", http.StatusConflict)
+				return
+			}
+		}
+		if err := opts.LeaveWhatsAppGroup(groupID); err != nil {
 			httpError(w, err.Error(), 502)
 			return
 		}
-		publishMessages(req.ConversationID)
-		publishDrafts(req.ConversationID)
-		publishConversations()
-		writeJSON(w, map[string]any{
+		answer := map[string]any{
 			"success":         true,
-			"conversation_id": req.ConversationID,
-		})
+			"conversation_id": convo.ConversationID,
+		}
+		if opts.V2Primary {
+			// v2 keeps the chat, in Archive. The person has left by now, so a
+			// failure still answers success: they would try to leave again.
+			err := state.SetConversationTab(convo.ConversationID, db.TabArchive)
+			answer["archived"] = err == nil
+			if err != nil {
+				logger.Warn().Err(err).Str("conv_id", convo.ConversationID).Msg("Left WhatsApp group, but failed to archive its chat")
+			}
+		}
+		publishMessages(convo.ConversationID)
+		publishDrafts(convo.ConversationID)
+		publishConversations()
+		writeJSON(w, answer)
 	})
 
 	mux.HandleFunc("/api/unpair", func(w http.ResponseWriter, r *http.Request) {
