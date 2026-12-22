@@ -1,0 +1,41 @@
+name: The upload check tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Upload proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go test ./internal/bridgeadapters/google ./internal/messaging ./internal/v2wire -count=1
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          file=internal/bridgeadapters/google/send.go
+          broken() {
+            name=$1; script=$2; run=$3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test ./internal/bridgeadapters/google -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'every chat is checked again, as on main' 's/recheckAfterUpload := .*/recheckAfterUpload := req.Conversation.ExactPeers/' 'TestSendMediaChecksAnyChatAgainAfterUpload/private_chat'
+          broken 'a chat with nobody stored is not looked up twice' 's/recheckAfterUpload := .*/recheckAfterUpload := true/' 'TestSendMediaChecksAnyChatAgainAfterUpload/nobody_stored'
+          broken 'the upload leaves time for the lookup too' 's/tail \*= 2/tail *= 1/' 'TestSendMediaLeavesTimeForEachCallAfterTheUpload/lookup_and_send'
+          exit $bad
