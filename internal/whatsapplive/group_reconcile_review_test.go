@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,6 +241,19 @@ func TestLiveGroupBridgeEmitsV2ConversationIngressFrames(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	prevRevByChat := make(map[string]string)
+	for i, env := range envelopes {
+		if prev, ok := prevRevByChat[env.ChatJID]; ok && env.RemoteRevision <= prev {
+			t.Fatalf("RemoteRevision for %s did not advance monotonically: [%d]=%q <= %q", env.ChatJID, i, env.RemoteRevision, prev)
+		}
+		prevRevByChat[env.ChatJID] = env.RemoteRevision
+	}
+	// A refresh from step 1 can still be running after the reset, and then
+	// reports the same group again.
+	envelopes = slices.CompactFunc(envelopes, func(a, b whatsappConversationIngressEnvelope) bool {
+		a.RemoteRevision, b.RemoteRevision = "", ""
+		return reflect.DeepEqual(a, b)
+	})
 	if len(envelopes) != 5 {
 		t.Fatalf("expected 5 v2 conversation frames, got %d (%+v)", len(envelopes), envelopes)
 	}
@@ -253,13 +268,6 @@ func TestLiveGroupBridgeEmitsV2ConversationIngressFrames(t *testing.T) {
 	}
 	if envelopes[4].ChatJID != reconcileGroup.String() || envelopes[4].Title != "Reconciled Crew" || envelopes[4].TitleProvenance != "explicit" {
 		t.Fatalf("reconcile frame = %+v, want %s / Reconciled Crew / explicit", envelopes[4], reconcileGroup.String())
-	}
-	prevRevByChat := make(map[string]string)
-	for i, env := range envelopes {
-		if prev, ok := prevRevByChat[env.ChatJID]; ok && env.RemoteRevision <= prev {
-			t.Fatalf("RemoteRevision for %s did not advance monotonically: [%d]=%q <= %q", env.ChatJID, i, env.RemoteRevision, prev)
-		}
-		prevRevByChat[env.ChatJID] = env.RemoteRevision
 	}
 }
 
