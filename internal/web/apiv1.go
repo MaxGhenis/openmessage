@@ -196,7 +196,7 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 // sendDraft queues a stored AI draft as submitText queues the compose box. It
 // goes to the conversation stored with the draft, and the draft's ID is its
 // key, so pressing Send twice sends once. Accepted, it returns the conversation.
-func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body string) (string, bool) {
+func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body, recipients string) (string, bool) {
 	if !a.canSubmit() {
 		a.logger.Error().Msg("V2 draft send dependencies are not configured")
 		httpError(w, "Sending is starting up — try again.", http.StatusServiceUnavailable)
@@ -215,6 +215,8 @@ func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body 
 		ConversationID: draft.ConversationID,
 		Body:           body,
 		IdempotencyKey: draft.DraftID,
+
+		ExpectedRecipients: recipients,
 	})
 	if err != nil {
 		a.writeDraftError(w, err)
@@ -239,6 +241,8 @@ func (a *v1API) writeDraftError(w http.ResponseWriter, err error) {
 	code, _ := v1ErrorResponse(err)
 	message := "Couldn't send this draft. Try again."
 	switch {
+	case errors.Is(err, v2wire.ErrRecipientsChanged):
+		message = v2wire.ErrRecipientsChanged.Error() // The page has its own sentence for this one.
 	case errors.Is(err, messaging.ErrIdempotencyConflict):
 		message = "This draft's first send had different text. Check the chat before sending it again."
 	case errors.Is(err, sqlite.ErrDisplacedConversation):

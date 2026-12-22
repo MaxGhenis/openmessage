@@ -354,3 +354,18 @@ func TestV2PrimaryDraftForDisplacedThreadSaysItCannotSend(t *testing.T) {
 	harness.assertQueued(t)
 	harness.assertDraft(t, true)
 }
+
+// A draft answers whoever the page's header named, so it can't follow a private
+// chat that became a group (#380).
+func TestV2PrimaryDraftIsRefusedOnceThePeopleChanged(t *testing.T) {
+	harness := newV2DraftHarness(t)
+
+	assertDraftError(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","expected_recipients":"group"}`),
+		http.StatusConflict, "recipients_changed")
+	harness.assertQueued(t)
+	harness.assertDraft(t, true)
+
+	assertA3Status(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","expected_recipients":"direct"}`), http.StatusOK)
+	harness.assertQueued(t, "hello")
+	harness.assertDraft(t, false)
+}

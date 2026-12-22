@@ -16507,6 +16507,34 @@ test.describe('a chat whose people change', () => {
     expect(await storedBodies(page)).not.toContain(outbound);
   });
 
+  test('refuses an AI draft once the chat is a group, and the next Send goes there', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const answer = () => page.waitForResponse('**/api/drafts/send');
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+
+    const refused = answer();
+    await send.click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(page.locator('#thread-feedback')).toContainText(notSent);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+    expect(await storedBodies(page)).not.toContain(edited);
+
+    const sent = answer();
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+
   test('still sends to an open group when another person joins it', async ({ page, request }) => {
     const group = `Growing group ${Date.now()}`;
     const outbound = `Hello all ${Date.now()}`;

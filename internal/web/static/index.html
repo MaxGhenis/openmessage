@@ -16312,8 +16312,9 @@ html[data-theme="light"] .theme-icon-moon {
     if (!msgText) return;
     btn.disabled = true;
     clearThreadFeedback();
+    const sendConvoId = activeConvoId;
     try {
-      await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
+      await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText, expected_recipients: activeRecipients});
       draftEdits.delete(String(draftId));
       // The view of a search result isn't fetched again, so drop the draft here.
       loadedDrafts = loadedDrafts.filter(draft => String(draft.DraftID || '') !== String(draftId));
@@ -16323,6 +16324,7 @@ html[data-theme="light"] .theme-icon-moon {
     } catch (e) {
       btn.disabled = false;
       showThreadFeedback(e.message || 'Failed to send draft', 'send');
+      reloadChangedRecipients(e, sendConvoId);
       console.error('Failed to send draft:', e);
     }
   }

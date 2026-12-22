@@ -3157,8 +3157,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		var req struct {
-			DraftID string `json:"draft_id"`
-			Body    string `json:"body"`
+			DraftID    string `json:"draft_id"`
+			Body       string `json:"body"`
+			Recipients string `json:"expected_recipients"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -3169,7 +3170,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		if opts.V2Primary {
-			if convID, ok := v1.sendDraft(w, r, req.DraftID, req.Body); ok {
+			if convID, ok := v1.sendDraft(w, r, req.DraftID, req.Body, req.Recipients); ok {
 				publishMessages(convID)
 				publishDrafts(convID)
 				publishConversations()
