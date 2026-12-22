@@ -61,6 +61,13 @@ func (r refusedSend) message() Message {
 	return message
 }
 
+func (r refusedSend) chatTime() int64 {
+	r.t.Helper()
+	conversation, err := r.store.GetConversation("conversation-a")
+	mustRepositoryRead(r.t, "GetConversation", err)
+	return conversation.LastMessageAtMS
+}
+
 func TestRetryRejectedQueuesTheSameSendOnce(t *testing.T) {
 	r := newRefusedSend(t, "whatsmeow", nil)
 	if block, err := r.outbox.RetryBlocked(r.ctx, r.item.OutboxID); err != nil || block != "" {
@@ -78,6 +85,9 @@ func TestRetryRejectedQueuesTheSameSendOnce(t *testing.T) {
 	if got := r.message().OccurredAtMS; got != outboxTestTimeMS+60_000 {
 		t.Fatalf("message time = %d, want the time of the retry", got)
 	}
+	if got := r.chatTime(); got != outboxTestTimeMS+60_000 {
+		t.Fatalf("chat time = %d, want the time of the retry", got)
+	}
 
 	r.clock.Set(outboxTestTimeMS + 120_000)
 	err := r.outbox.RetryRejected(r.ctx, r.item.OutboxID, retryTestClass, retryTestCode)
@@ -89,6 +99,9 @@ func TestRetryRejectedQueuesTheSameSendOnce(t *testing.T) {
 	}
 	if got := r.message().OccurredAtMS; got != outboxTestTimeMS+60_000 {
 		t.Fatalf("second retry moved the message to %d", got)
+	}
+	if got := r.chatTime(); got != outboxTestTimeMS+60_000 {
+		t.Fatalf("second retry moved the chat to %d", got)
 	}
 	lease := mustLeaseOne(t, r.outbox, LeaseRequest{
 		Owner: "dispatcher", Now: r.clock.Now(), Duration: time.Minute, Limit: 8,
