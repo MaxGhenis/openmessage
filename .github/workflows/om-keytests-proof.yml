@@ -1,0 +1,37 @@
+name: Send key tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Send key proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Each new test fails without the rule it guards
+        run: |
+          bad=0; git fetch -q --depth 1 origin 3fa6ec899c12b161598cc98e17e8ca73081673c9
+          V=internal/v2read/map.go; Q=internal/db/outgoing_send_keys.go
+          VT=internal/v2read/send_key_test.go; QT=internal/db/delivery_evidence_test.go
+          go vet ./internal/db ./internal/v2read && go test ./internal/db ./internal/v2read || exit 1
+          echo 'PROOF OK: both packages pass'
+          v() { go test ./internal/v2read -run 'TestMessageNeverCarriesAnotherSendsKeyProperty/whatsmeow' -count=1 > /tmp/o.txt 2>&1; }
+          q() { go test ./internal/db -run 'TestDeliveryEvidenceCase5' -count=1 > /tmp/o.txt 2>&1; }
+          # fails <name> <function> <text>
+          fails() { if $2; then echo "PROOF FAILED: $1"; bad=1; elif grep -q "$3" /tmp/o.txt; then echo "PROOF OK: $1"; else echo "PROOF BROKEN: $1"; head -20 /tmp/o.txt | cut -c1-300; bad=1; fi; }
+          cp $V /tmp/v; cp $Q /tmp/q; cp $VT /tmp/vt; cp $QT /tmp/qt
+          sed -i 's/(delivery.State == sqlite.OutboxConfirmed && delivery.ResultRemoteID != message.RemoteMessageID)/false/' $V; cmp -s $V /tmp/v && { echo 'PROOF BROKEN: no edit'; bad=1; }
+          fails 'WhatsApp needs the ID check' v 'torn read'
+          git show 3fa6ec899c12b161598cc98e17e8ca73081673c9:$VT > $VT; if v; then echo 'PROOF OK: the old test missed it'; else echo 'PROOF FAILED: the old test caught it'; bad=1; fi
+          cp /tmp/v $V; cp /tmp/vt $VT
+          sed -i 's/^\t\t\tAND a.match_kind = ?$/\t\t\tAND (a.match_kind = ? OR 1)/' $Q; cmp -s $Q /tmp/q && { echo 'PROOF BROKEN: no edit'; bad=1; }
+          fails 'a guessed match has no key' q 'of a delivered send leaked'
+          git show 3fa6ec899c12b161598cc98e17e8ca73081673c9:$QT > $QT; if q; then echo 'PROOF OK: the old test missed it'; else echo 'PROOF FAILED: the old test caught it'; bad=1; fi
+          exit $bad
