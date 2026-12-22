@@ -1,0 +1,38 @@
+name: The saved copy test holds (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Saved copy proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: A refresh fails only the old test, and the rule is still tested
+        run: |
+          bad=0; T=e2e/saved-message-copy.spec.js; X=internal/web/static/index.html
+          run() { npx playwright test $T --retries=0 --reporter=line --repeat-each=$1 --grep 'an older page carrying' > /tmp/out.txt 2>&1; r=$?; grep -E '^ +[0-9]+ (passed|failed)' /tmp/out.txt; return $r; }
+          if run 40; then echo 'PROOF OK: the new test holds'; else grep -m5 -A8 'Error:' /tmp/out.txt; bad=1; fi
+          cp $T /tmp/new.js; cp $X /tmp/page.html
+          refresh() { sed -i "/an older page carrying/,/^});/s/^  await expect(area(page).locator('.msg\[data-msg-id=\"700\"\]')).toHaveCount(0);\$/  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh()); await page.waitForTimeout(1500);\n&/" $T; grep -c 'waitForTimeout(1500)' $T; }
+          refresh; if run 3; then echo 'PROOF OK: a refresh leaves the new test alone'; else bad=1; fi
+          cp /tmp/new.js $T; sed -i '/^      latestMsgs.shift();$/d' $T; if cmp -s $T /tmp/new.js; then echo 'PROOF BROKEN: no edit'; bad=1; fi
+          refresh; if run 3; then echo 'PROOF FAILED: a refresh passes the old test'; bad=1; elif grep -q 'Received: 1' /tmp/out.txt; then echo 'PROOF OK: a refresh fails the old test'; else tail -30 /tmp/out.txt; bad=1; fi
+          cp /tmp/new.js $T; sed -i 's/^        byId.delete(number);$/        void number;/' $X; if cmp -s $X /tmp/page.html; then echo 'PROOF BROKEN: no edit'; bad=1; fi
+          if run 1; then echo 'PROOF FAILED: the test passes without the rule'; bad=1; elif grep -q 'Received: 1' /tmp/out.txt; then echo 'PROOF OK: the rule is tested'; else tail -30 /tmp/out.txt; bad=1; fi
+          cp /tmp/page.html $X; exit $bad
