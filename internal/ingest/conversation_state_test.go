@@ -38,6 +38,7 @@ func TestIngestKeepsWhatThePersonSetOnAConversation(t *testing.T) {
 		mode     sqlite.NotificationMode
 		favorite bool
 		archived int64
+		tab      string
 	}
 	read := func(t *testing.T, store *sqlite.Store) state {
 		t.Helper()
@@ -45,7 +46,7 @@ func TestIngestKeepsWhatThePersonSetOnAConversation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := state{mode: conversation.NotificationMode, favorite: conversation.IsFavorite}
+		got := state{mode: conversation.NotificationMode, favorite: conversation.IsFavorite, tab: conversation.TabID}
 		if conversation.ArchivedAtMS != nil {
 			got.archived = *conversation.ArchivedAtMS
 		}
@@ -53,9 +54,10 @@ func TestIngestKeepsWhatThePersonSetOnAConversation(t *testing.T) {
 	}
 	// Every write the worker makes to an existing conversation row is an insert
 	// that falls back to an update, so this trigger runs in the gap after the
-	// worker's read, as a click on the page could.
+	// worker's read, as a click on the page could. No click both archives a chat
+	// and files it under a tab; here one row stands for both.
 	const setInTheGap = `CREATE TRIGGER set_in_the_gap BEFORE INSERT ON conversations BEGIN
-		UPDATE conversations SET notification_mode = 'mentions', is_favorite = 0, archived_at_ms = 42;
+		UPDATE conversations SET notification_mode = 'mentions', is_favorite = 0, archived_at_ms = 42, tab_id = 'tab-work';
 	END`
 
 	for payload := range events {
@@ -70,7 +72,7 @@ func TestIngestKeepsWhatThePersonSetOnAConversation(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				harness := newWorkerPathHarness(t, bridge.PlatformWhatsApp, events)
 				workerPathSeedConversation(t, harness.store, conversationID, remoteID, "Title")
-				want := state{mode: sqlite.NotificationModeMentions, archived: 42}
+				want := state{mode: sqlite.NotificationModeMentions, archived: 42, tab: "tab-work"}
 				if inTheGap {
 					raw, err := sql.Open("sqlite", harness.store.Path())
 					if err != nil {

@@ -438,7 +438,6 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	dataset.dropped.Drafts = dataset.tableCounts["drafts"]
 	dataset.dropped.ContactMetaCRM = dataset.tableCounts["contact_meta"]
 	dataset.dropped.OutgoingSendKeys = dataset.tableCounts["outgoing_send_keys"]
-	dataset.dropped.Tabs = dataset.tableCounts["tabs"]
 	return nil
 }
 

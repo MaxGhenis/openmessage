@@ -31,6 +31,7 @@ const (
 	migration0015Checksum = "5e9506a90fecb7eb30c251ae82dc46e510c59f0bf0d72442329352ece9725cac"
 	migration0016Checksum = "4ce579ca3b7c0b1f02dd36bf30167a8c5143d4eec649864910e1470f599db9d8"
 	migration0017Checksum = "6877e972460ec6dea817aaf732f12dcde72f2ff4fd149a9f836ca50060238737"
+	migration0018Checksum = "836a8727e5af6b2c3846fd2268d96961572b5d0d50771fa2f69e661d166b556f"
 )
 
 func checkpointAndSyncSQLite(ctx context.Context, path string) error {
@@ -169,7 +170,7 @@ func validateTarget(
 	countsMatched := countsMatch(dataset, state, report, actualHistory, actualScheduled, actualHistoryByPlatform)
 	report.Validation.CountsMatched = countsMatched
 	report.Validation.Passed = quick == "ok" &&
-		report.Target.SchemaVersion == 17 && len(report.Target.MigrationChecksums) == 17 &&
+		report.Target.SchemaVersion == 18 && len(report.Target.MigrationChecksums) == 18 &&
 		report.Target.MigrationChecksums[10] == migration0011Checksum &&
 		report.Target.MigrationChecksums[11] == migration0012Checksum &&
 		report.Target.MigrationChecksums[12] == migration0013Checksum &&
@@ -177,6 +178,7 @@ func validateTarget(
 		report.Target.MigrationChecksums[14] == migration0015Checksum &&
 		report.Target.MigrationChecksums[15] == migration0016Checksum &&
 		report.Target.MigrationChecksums[16] == migration0017Checksum &&
+		report.Target.MigrationChecksums[17] == migration0018Checksum &&
 		len(fkViolations) == 0 && orphanTotal(orphans) == 0 &&
 		countsMatched && report.Validation.SampledHashesMatched &&
 		report.Validation.BlobReferencesValid && report.Validation.SourceUnchanged &&
@@ -228,7 +230,6 @@ func fillTableReconciliations(
 		{"drafts", dataset.dropped.Drafts},
 		{"contact_meta", dataset.dropped.ContactMetaCRM},
 		{"outgoing_send_keys", dataset.dropped.OutgoingSendKeys},
-		{"tabs", dataset.dropped.Tabs},
 		{"malformed_messages", dataset.dropped.MalformedMessages},
 		{"orphaned_messages", dataset.dropped.OrphanedMessages},
 		{"platform_mismatch_messages", dataset.dropped.PlatformMismatchMessages},
@@ -240,6 +241,7 @@ func fillTableReconciliations(
 	} {
 		add(dropped.name, dropped.count, 0, dropped.count, "dropped_with_count")
 	}
+	add("tabs", report.LegacyTabs, 0, report.LegacyTabs, "kept_in_legacy_store")
 	add("reactions", report.Reactions.RowsPlannable, report.Target.Counts["reactions"],
 		report.Reactions.RowsSeeded,
 		"row_grained; see reaction collapse/surplus/dedup/drop counters")

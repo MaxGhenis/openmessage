@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -179,14 +180,12 @@ func TestConversationStateRoutesWriteTheStoreThePageReads(t *testing.T) {
 
 func TestConversationStateRoutesRefuseWithoutChangingAnything(t *testing.T) {
 	h := newConversationStateHarness(t)
-	const customTabError = "Custom tabs aren't available with this message store yet. You can still use Archive."
 	for _, request := range []struct {
 		name, path, body string
 		status           int
 		message          string
 	}{
-		{"custom tab", "v2-a/tab", `{"tab":"` + h.customTab + `"}`, http.StatusConflict, customTabError},
-		{"custom tab in bulk", "move", `{"ids":["v2-a","remote-b"],"tab":"` + h.customTab + `"}`, http.StatusConflict, customTabError},
+		{"custom tab in bulk with one unknown chat", "move", `{"ids":["v2-a","gone","v2-b"],"tab":"` + h.customTab + `"}`, http.StatusNotFound, "conversation not found"},
 		{"unknown tab", "v2-a/tab", `{"tab":"missing"}`, http.StatusBadRequest, `set tab: unknown conversation tab "missing"`},
 		{"unknown tab in bulk", "move", `{"ids":["v2-a"],"tab":"missing"}`, http.StatusBadRequest, `move conversations: unknown conversation tab "missing"`},
 		{"unknown mode", "v2-a/notification-mode", `{"notification_mode":"loud"}`, http.StatusBadRequest, `set notification mode: invalid notification mode "loud"`},
@@ -221,6 +220,89 @@ func TestMoveBringsChatsBackFromTheArchive(t *testing.T) {
 		if got := h.listed(t); !reflect.DeepEqual(got, step.want) {
 			t.Fatalf("after %s %s: listed = %+v, want %+v", step.path, step.body, got, step.want)
 		}
+	}
+}
+
+// deleteCustomTab returns the status of deleting the tab and how many are left.
+func (h *conversationStateHarness) deleteCustomTab(t *testing.T) (int, int) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	h.handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1/api/tabs/"+h.customTab, nil))
+	tabs, err := h.legacy.ListTabs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recorder.Code, len(tabs)
+}
+
+func TestCustomTabsOnV2Primary(t *testing.T) {
+	h := newConversationStateHarness(t)
+	legacyBefore := h.legacyRows(t)
+	inbox, archive, work := chatState{Mode: "all"}, chatState{Mode: "all", Tab: "archive"}, chatState{Mode: "all", Tab: h.customTab}
+	for _, step := range []struct {
+		path, body string
+		a, b       chatState
+	}{
+		{"remote-a/tab", `{"tab":"` + h.customTab + `"}`, work, inbox},
+		{"move", `{"ids":["v2-a","remote-b"],"tab":"archive"}`, archive, archive},
+		{"move", `{"ids":["remote-a","v2-b"],"tab":"` + h.customTab + `"}`, work, work},
+		{"v2-a/tab", `{"tab":""}`, inbox, work},
+		{"v2-a/tab", `{"tab":"` + h.customTab + `"}`, work, work},
+	} {
+		if code, body := postJSONTo(t, h.handler, "/api/conversations/"+step.path, step.body); code != http.StatusOK {
+			t.Fatalf("POST %s %s = %d %v, want 200", step.path, step.body, code, body)
+		}
+		if got, want := h.listed(t), (map[string]chatState{"v2-a": step.a, "v2-b": step.b}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after %s %s: listed = %+v, want %+v", step.path, step.body, got, want)
+		}
+	}
+
+	if code, left := h.deleteCustomTab(t); code != http.StatusOK || left != 0 {
+		t.Fatalf("delete = %d with %d tabs left, want 200 and none", code, left)
+	}
+	if got := h.listed(t); !reflect.DeepEqual(got, untouchedChats) {
+		t.Fatalf("after deleting the tab: listed = %+v, want %+v", got, untouchedChats)
+	}
+	if got := h.legacyRows(t); !reflect.DeepEqual(got, legacyBefore) {
+		t.Fatalf("legacy rows changed from %+v to %+v", legacyBefore, got)
+	}
+}
+
+// With the tab gone first, its chats would be left in a tab that doesn't exist.
+func TestDeletingATabKeepsItWhenV2CannotEmptyIt(t *testing.T) {
+	h := newConversationStateHarness(t)
+	if err := h.v2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, left := h.deleteCustomTab(t); code != http.StatusBadRequest || left != 1 {
+		t.Fatalf("delete = %d with %d tabs left, want 400 and the tab", code, left)
+	}
+}
+
+// The chats are in Recent by then, so the page must list them again.
+func TestADeletionThatFailsAfterEmptyingTheTabIsAnnounced(t *testing.T) {
+	h := newConversationStateHarness(t)
+	if err := h.v2.SetConversationsTab([]string{"v2-a"}, h.customTab); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	h.handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1/api/tabs/"+h.customTab, nil))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("delete = %d, want 400", recorder.Code)
+	}
+	if got := h.listed(t); !reflect.DeepEqual(got, untouchedChats) {
+		t.Fatalf("listed = %+v, want %+v", got, untouchedChats)
+	}
+	select {
+	case event := <-h.events:
+		if event.Type != EventTypeConversations {
+			t.Fatalf("event = %+v, want conversations", event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event tells the page that the chats moved")
 	}
 }
 

@@ -1209,8 +1209,8 @@ func TestMessagesInboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		t,
 		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
 	)
-	if len(embeddedMigrations) != 17 {
-		t.Fatalf("embedded migrations = %d, want 17", len(embeddedMigrations))
+	if len(embeddedMigrations) != 18 {
+		t.Fatalf("embedded migrations = %d, want 18", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 4)

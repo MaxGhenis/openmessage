@@ -200,6 +200,7 @@ func Transform(ctx context.Context, options Options) (report Report, returnErr e
 		return report, err
 	}
 	report.Dropped = dataset.dropped
+	report.LegacyTabs = dataset.tableCounts["tabs"]
 	report.Reactions.MessagesWithReactions = dataset.reactionsBearingMessages
 	report.SignalLocalRows = dataset.signalLocalRows
 	report.ReadState = ReadStateReport{
@@ -684,7 +685,9 @@ func writeConversations(target *sqlite.Store, state *transformState) error {
 			notification = sqlite.NotificationModeAll
 		}
 		var archivedAt *int64
-		if strings.EqualFold(strings.TrimSpace(plan.Legacy.Tab), "archive") {
+		tabID := strings.TrimSpace(plan.Legacy.Tab)
+		if strings.EqualFold(tabID, "archive") {
+			tabID = ""
 			value := lastMessageAt
 			if value == 0 {
 				value = createdAt
@@ -695,7 +698,7 @@ func writeConversations(target *sqlite.Store, state *transformState) error {
 			ConversationID: plan.V2ID, AccountID: plan.Account.AccountID,
 			RemoteConversationID: v2keys.NormalizeRemoteConversationID(plan.Account.Platform, plan.Legacy.ID),
 			Kind:                 kind, Title: plan.Legacy.Name, NotificationMode: notification,
-			IsFavorite: plan.Legacy.IsFavorite, ArchivedAtMS: archivedAt,
+			IsFavorite: plan.Legacy.IsFavorite, ArchivedAtMS: archivedAt, TabID: tabID,
 			LastMessageAtMS: lastMessageAt, MetadataJSON: "{}",
 			CreatedAtMS: createdAt, UpdatedAtMS: maxInt64(createdAt, lastMessageAt),
 		}); err != nil {
@@ -1274,8 +1277,8 @@ func appendRequiredWarnings(report *Report) {
 	if count := report.Dropped.OutgoingSendKeys; count > 0 {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("%d legacy outgoing_send_keys tombstones were counted and dropped", count))
 	}
-	if count := report.Dropped.Tabs; count > 0 {
-		report.Warnings = append(report.Warnings, fmt.Sprintf("%d custom tabs were counted and dropped", count))
+	if count := report.LegacyTabs; count > 0 {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%d custom tabs stay in the legacy store, which the app still lists them from; chats filed under them stay filed", count))
 	}
 	if count := report.Dropped.MalformedMessages; count > 0 {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("%d malformed legacy messages (no message_id) were counted and dropped", count))

@@ -32,9 +32,10 @@ type listedChat struct {
 }
 
 // On v2-primary the list must show, for every chat, the last favorite and mode
-// given to that chat. A message brings an archived chat back to Recent if the
-// chat then notifies for every message, and a mode change moves no chat.
-// Messages go in while the page writes, as they do in the daemon.
+// given to that chat, and the tab it was last moved to. A message brings an
+// archived chat back to Recent if the chat then notifies for every message, and
+// otherwise moves none. A mode change moves no chat. Messages go in while the
+// page writes, as they do in the daemon.
 func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 	const chats, steps = 4, 100
 	for seed := int64(1); seed <= 3; seed++ {
@@ -69,7 +70,6 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 			peer := func(chat int) string { return fmt.Sprintf("+1555070010%d", chat) }
 			var v2ID [chats]string
 			var want [chats]listedChat
-			var archived [chats]bool
 			var received [chats]int
 			sentAt := time.Now().Add(-time.Hour).UnixMilli()
 			send := func(chat int, id string) {
@@ -80,8 +80,8 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 				message.SenderParticipant.ID.Number = peer(chat)
 				appendFrame(ingest.GoogleMessageRecord(googleAccountID, 1, &libgm.WrappedMessage{Message: message}, time.Now()))
 				received[chat]++
-				if want[chat].Mode == db.NotificationModeAll {
-					archived[chat] = false
+				if want[chat].Mode == db.NotificationModeAll && want[chat].Tab == db.TabArchive {
+					want[chat].Tab = db.TabInbox
 				}
 			}
 			// The worker files a message first and then moves the chat's time.
@@ -110,6 +110,11 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 				send(chat, "first-"+remoteID(chat))
 				waitSent(chat)
 			}
+			work, err := h.legacy.CreateTab("Work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tabs := []string{db.TabInbox, db.TabArchive, work.TabID}
 			legacyBefore, err := h.legacy.ListConversations(chats)
 			if err != nil {
 				t.Fatal(err)
@@ -130,11 +135,7 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 				}
 				wantListed := map[string]listedChat{}
 				for chat := range chats {
-					state := want[chat]
-					if archived[chat] {
-						state.Tab = db.TabArchive
-					}
-					wantListed[v2ID[chat]] = state
+					wantListed[v2ID[chat]] = want[chat]
 				}
 				if !reflect.DeepEqual(listed, wantListed) {
 					t.Fatalf("listed = %+v\nwant %+v\nafter %s", listed, wantListed, strings.Join(trail, "\n"))
@@ -177,14 +178,14 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 				case 0:
 					setFavoriteOrMode(chat)
 				case 1, 2:
-					tab := []string{db.TabInbox, db.TabArchive}[r.Intn(2)]
-					archived[chat] = tab == db.TabArchive
+					tab := tabs[r.Intn(len(tabs))]
+					want[chat].Tab = tab
 					post(someID(chat)+"/tab", fmt.Sprintf(`{"tab":%q}`, tab))
 				case 3:
-					tab := []string{db.TabInbox, db.TabArchive}[r.Intn(2)]
+					tab := tabs[r.Intn(len(tabs))]
 					var ids []string
 					for _, moved := range r.Perm(chats)[:1+r.Intn(chats)] {
-						archived[moved] = tab == db.TabArchive
+						want[moved].Tab = tab
 						ids = append(ids, someID(moved))
 					}
 					body, err := json.Marshal(map[string]any{"ids": ids, "tab": tab})
@@ -197,7 +198,7 @@ func TestV2PrimaryListShowsTheLastStateGivenToEachChat(t *testing.T) {
 					trail = append(trail, id+" in "+remoteID(chat))
 					// Whether an archived chat comes back depends on which is
 					// first, its message or a mode change, so there one waits.
-					inArchive := archived[chat]
+					inArchive := want[chat].Tab == db.TabArchive
 					send(chat, id)
 					if inArchive {
 						waitSent(chat)

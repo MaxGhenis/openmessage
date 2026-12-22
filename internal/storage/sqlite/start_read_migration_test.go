@@ -53,7 +53,12 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 		{"old-cursor", "account-a"}, {"later-cursor", "account-a"}, {"no-cursor", "account-a"},
 		{"empty", "account-a"}, {"empty-cursor", "account-a"}, {"second-account", "account-b"}, {"no-device", "account-c"},
 	} {
-		seedMessageConversation(t, old, chat.id, chat.account)
+		_, err := database.Exec(`
+			INSERT INTO conversations (
+				conversation_id, account_id, remote_conversation_id, kind, created_at_ms, updated_at_ms
+			) VALUES (?, ?, ?, 'direct', 1, 1)
+		`, chat.id, chat.account, "remote-"+chat.id)
+		mustRepositoryWrite(t, "insert conversation", err)
 		if strings.HasPrefix(chat.id, "empty") {
 			continue
 		}

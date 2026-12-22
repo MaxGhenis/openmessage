@@ -96,6 +96,7 @@ func (s *Source) mapConversation(
 		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
+		Tab:              conversation.TabID,
 	}
 	archived, err := s.archived(conversation)
 	if err != nil {

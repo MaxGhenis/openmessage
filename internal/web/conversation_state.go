@@ -17,13 +17,12 @@ type conversationState interface {
 	SetConversationFavorite(id string, favorite bool) error
 	SetConversationTab(id, tab string) error
 	SetConversationsTab(ids []string, tab string) error
+	DeleteTab(tabID string) error
 	MarkConversationRead(id string) error
 }
 
-var errCustomTabInV2 = errors.New("Custom tabs aren't available with this message store yet. You can still use Archive.")
-
-// v2ConversationState writes only the v2 store. The list of custom tabs still
-// lives in the legacy store, which it reads to tell a custom tab from a wrong ID.
+// v2ConversationState writes a chat's state only to the v2 store. The list of
+// custom tabs still lives in the legacy store.
 type v2ConversationState struct {
 	v2    *V2Options
 	reads readsource.ReadSource
@@ -59,14 +58,23 @@ func (s v2ConversationState) SetConversationsTab(ids []string, tab string) error
 	if err != nil {
 		return err
 	}
-	if tab != db.TabInbox && tab != db.TabArchive {
-		return errCustomTabInV2
-	}
 	ids, err = s.resolve(ids...)
 	if err != nil {
 		return err
 	}
-	return s.v2.V2Store.SetConversationsArchived(ids, tab == db.TabArchive)
+	if tab == db.TabArchive {
+		return s.v2.V2Store.SetConversationsArchived(ids, true)
+	}
+	return s.v2.V2Store.SetConversationsTab(ids, tab)
+}
+
+// DeleteTab empties the tab before it removes it, so a failure in between
+// leaves an empty tab and no chat in a tab that is gone.
+func (s v2ConversationState) DeleteTab(tabID string) error {
+	if err := s.v2.V2Store.ClearConversationsTab(tabID); err != nil {
+		return err
+	}
+	return s.tabs.DeleteTab(tabID)
 }
 
 func (s v2ConversationState) MarkConversationRead(id string) error {
@@ -92,14 +100,11 @@ func (s v2ConversationState) resolve(ids ...string) ([]string, error) {
 }
 
 // conversationStateError answers a change that was not stored: 404 for an
-// unknown conversation, 409 for a custom tab in v2, else the route's status.
+// unknown conversation, else the route's status.
 func conversationStateError(w http.ResponseWriter, action string, err error, status int) {
-	switch {
-	case errors.Is(err, sql.ErrNoRows), errors.Is(err, sqlite.ErrNotFound):
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
 		httpError(w, "conversation not found", http.StatusNotFound)
-	case errors.Is(err, errCustomTabInV2):
-		httpError(w, err.Error(), http.StatusConflict)
-	default:
-		httpError(w, action+": "+err.Error(), status)
+		return
 	}
+	httpError(w, action+": "+err.Error(), status)
 }
