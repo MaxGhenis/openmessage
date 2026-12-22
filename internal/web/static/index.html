@@ -1489,6 +1489,13 @@ html, body {
   text-decoration: underline;
 }
 
+.msg-retry-send:disabled { opacity: 0.5; }
+
+.msg-send-error {
+  font-family: var(--font-sans);
+  font-size: 11px;
+}
+
 /* ─── Media (images, videos, audio) ─── */
 .msg-media {
   margin: 4px 0;
@@ -12242,18 +12249,23 @@ html[data-theme="light"] .theme-icon-moon {
     return `${r.status} ${r.statusText}`;
   }
 
-  async function postJSON(url, body) {
+  async function postJSON(url, body, { timeoutMs = 0 } = {}) {
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const r = await fetch(API + url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller?.signal,
       });
       if (!r.ok) throw new Error(await responseError(r));
       const text = await r.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
+    } finally {
+      clearTimeout(timeoutID);
     }
   }
 
@@ -14772,6 +14784,8 @@ html[data-theme="light"] .theme-icon-moon {
     const patchable = {
       timestampMS: Number(message && message.TimestampMS || 0),
       status: (message && message.Status) || '',
+      sendError: (message && message.send_error) || '',
+      retryOutboxID: (message && message.retry_outbox_id) || '',
       v2Sent: state.v2Primary === true && String(message && message.Status || '').toUpperCase() === 'SENT',
       senderName: (message && message.SenderName) || '',
       senderNumber: (message && message.SenderNumber) || '',
@@ -14906,7 +14920,8 @@ html[data-theme="light"] .theme-icon-moon {
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
     const beforeEditHTML = message.replaced_by ? '<span class="msg-edited">Before the edit</span>' : '';
     const notSentHTML = message._pendingSendItem?.last_error === RECIPIENTS_CHANGED_MESSAGE ? `<div>${RECIPIENTS_CHANGED_MESSAGE}</div>` : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${notSentHTML}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    const sendErrorHTML = message.send_error ? `<div class="msg-send-error">${escapeHtml(message.send_error)}${message.retry_outbox_id ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}</div>` : '';
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${notSentHTML}${sendErrorHTML}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -14924,11 +14939,44 @@ html[data-theme="light"] .theme-icon-moon {
       if (!currentMsg) return;
       // The second click of a double-click on Retry isn't an answer to the warning.
       if (e.detail > 1 && currentMsg._pendingSendItem?.interrupted_at) return;
+      if (currentMsg.retry_outbox_id && !currentMsg._pendingSend) {
+        retryRefusedSend(currentMsg, button);
+        return;
+      }
       retryQueuedSend(currentMsg.MessageID).catch(err => {
         console.error('Failed to retry queued send:', err);
         showThreadFeedback(err.message || 'Failed to retry message.', 'send');
       });
     });
+  }
+
+  // The server queues the refused send itself again, so pressing twice, here or
+  // in another window, still sends it once. A failed request can still have
+  // reached it, so only the reloaded thread says whether this worked.
+  async function retryRefusedSend(message, button) {
+    button.disabled = true;
+    clearThreadFeedback(); // an earlier Retry may have failed
+    const convoId = activeConvoId;
+    let failed = false;
+    try {
+      await postJSON(`/api/v1/outbox/${encodeURIComponent(message.retry_outbox_id)}/retry`, {}, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+    } catch (err) {
+      console.error('Failed to retry send:', err);
+      failed = true;
+    }
+    if (activeConvoId !== convoId) return;
+    if (threadSearchMode === 'centered') {
+      await clearThreadSearch(); // the message is now at the end of the thread
+    } else {
+      await loadMessages(convoId, { poll: true, forceBottom: !failed });
+    }
+    // Refused again within the same minute, it looks the same and keeps this button.
+    button.disabled = false;
+    if (!failed || activeConvoId !== convoId) return;
+    const current = loadedMessages.find(m => messageIDString(m) === messageIDString(message));
+    if (!current || isFailedMessageStatus(current.Status)) {
+      showThreadFeedback("Couldn't retry this message.", 'send');
+    }
   }
 
   function createRetryActionButton(msgEl) {

@@ -185,6 +185,48 @@ func TestV1OutboxA3ContractMatrix(t *testing.T) {
 		}
 	})
 
+	t.Run("retry takes a refused send once, and never one for other people", func(t *testing.T) {
+		refusal := func(class bridge.FailureClass) a3SendStep {
+			return a3SendStep{err: bridge.OpError{
+				Class: class, Operation: "send_text", Dispatch: bridge.DispatchNotCalled, Cause: errors.New("refused"),
+			}}
+		}
+		h := newA3Harness(t, true, refusal(bridge.FailureReauthRequired), refusal(bridge.FailureRecipientMismatch))
+		h.registry.accountID = "signal-primary"
+		h.registry.platform = bridge.PlatformSignal
+		const conversationID = "signal:+15550000001"
+		if err := h.legacy.UpsertConversation(&db.Conversation{
+			ConversationID: conversationID, Name: "Signal Friend",
+			Participants:  `[{"name":"Signal Friend","number":"+15550000001"}]`,
+			LastMessageTS: time.Now().UnixMilli(), SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dispatch := func() {
+			t.Helper()
+			if processed, err := h.service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+			}
+		}
+		response := h.postTextToConversation(t, conversationID, "a3-refused-key", "refused first")
+		assertA3Status(t, response, http.StatusOK)
+		retryPath := "/api/v1/outbox/" + decodeA3JSON[v1SubmissionResponse](t, response.body).OutboxID + "/retry"
+		dispatch()
+
+		retried := h.request(t, http.MethodPost, retryPath, "", nil)
+		assertA3Status(t, retried, http.StatusOK)
+		if delivery := decodeA3JSON[v1DeliveryResponse](t, retried.body); delivery.State != messaging.OutboxQueued {
+			t.Fatalf("retry of a refused send = %+v, want queued", delivery)
+		}
+		assertA3Status(t, h.request(t, http.MethodPost, retryPath, "", nil), http.StatusConflict)
+		dispatch()
+		assertA3Status(t, h.request(t, http.MethodPost, retryPath, "", nil), http.StatusConflict)
+		requests := h.sender.snapshotRequests()
+		if len(requests) != 2 || requests[0].RequestID != requests[1].RequestID {
+			t.Fatalf("transport requests = %+v, want two with one request ID", requests)
+		}
+	})
+
 	t.Run("uncertain replay never redispatches and send-again is linked", func(t *testing.T) {
 		h := newA3Harness(t, true,
 			a3SendStep{err: bridge.OpError{
