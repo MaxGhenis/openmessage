@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 )
 
@@ -155,8 +154,7 @@ type RepairParticipant struct {
 //	move         move message MessageID to TargetConversationID with its
 //	             reactions and the reaction and read-receipt intents that
 //	             target it; refused while a read cursor or an unfinished send
-//	             names it. A read message stays read, unless that would also
-//	             read an unread one in TargetConversationID
+//	             names it
 //	delete       merge message MessageID into SurvivorMessageID, a copy with
 //	             the same direction, sender, occurrence time and body (see
 //	             mergeDuplicateMessage), then delete it; refused while an
@@ -374,10 +372,6 @@ func applyRepairMove(ctx context.Context, tx *sql.Tx, accountID string, step Rep
 	if err := refuseOpenSend(ctx, tx, step.MessageID, step.TargetConversationID); err != nil {
 		return err
 	}
-	unreadBefore, _, err := unreadThrough(ctx, tx, step.MessageID)
-	if err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE reactions SET conversation_id = ?, updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ?
@@ -387,57 +381,11 @@ func applyRepairMove(ctx context.Context, tx *sql.Tx, accountID string, step Rep
 	if err := retargetMessageIntents(ctx, tx, step.MessageID, step.TargetConversationID, nowMS); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE messages SET conversation_id = ?, updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ? AND account_id = ?
-	`, step.TargetConversationID, nowMS, step.MessageID, accountID); err != nil {
-		return err
-	}
-	if slices.Contains(unreadBefore, step.MessageID) {
-		return nil
-	}
-	unreadAfter, through, err := unreadThrough(ctx, tx, step.MessageID)
-	if err != nil || !slices.Equal(unreadAfter, []string{step.MessageID}) {
-		return err
-	}
-	through.UpdatedAtMS = nowMS
-	return advanceReadCursor(ctx, tx, through)
-}
-
-// unreadThrough lists the unread messages in a message's conversation that are
-// no newer than that message, by the rules of unreadCountsQuery. When there are
-// any, the cursor it returns reads the conversation up to that message's time.
-func unreadThrough(ctx context.Context, tx *sql.Tx, messageID string) ([]string, ReadCursor, error) {
-	var through ReadCursor
-	rows, err := tx.QueryContext(ctx, `
-		SELECT m.message_id, c.account_id, d.device_id, c.conversation_id, target.occurred_at_ms
-		FROM messages AS target
-		JOIN conversations AS c ON c.conversation_id = target.conversation_id
-		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
-		LEFT JOIN read_cursors AS r
-		  ON r.device_id = d.device_id AND r.conversation_id = c.conversation_id
-		JOIN messages AS m
-		  ON m.conversation_id = c.conversation_id AND m.occurred_at_ms <= target.occurred_at_ms
-		WHERE target.message_id = ? AND m.direction = 'incoming' AND m.state <> 'deleted'
-		  AND (m.occurred_at_ms, m.message_id) > `+readPoint+`
-		  AND NOT EXISTS (
-			SELECT 1 FROM messages AS sent
-			WHERE sent.conversation_id = c.conversation_id AND sent.direction = 'outgoing'
-			  AND (sent.occurred_at_ms, sent.message_id) > (m.occurred_at_ms, m.message_id)
-		  )
-	`, messageID)
-	if err != nil {
-		return nil, through, fmt.Errorf("list unread messages up to %q: %w", messageID, err)
-	}
-	unread, err := collectRows(rows, func(row rowScanner) (string, error) {
-		var id string
-		err := row.Scan(&id, &through.AccountID, &through.DeviceID, &through.ConversationID, &through.LastReadAtMS)
-		return id, err
-	})
-	if err != nil {
-		return nil, through, fmt.Errorf("list unread messages up to %q: %w", messageID, err)
-	}
-	return unread, through, nil
+	`, step.TargetConversationID, nowMS, step.MessageID, accountID)
+	return err
 }
 
 // applyRepairDelete merges a duplicate into its survivor and deletes it. A

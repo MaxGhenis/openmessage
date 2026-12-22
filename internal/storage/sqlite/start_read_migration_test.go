@@ -4,14 +4,16 @@ import (
 	"database/sql"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
-const startReadChecksum = "ea4f71f6aac1fe062d179ddf0f1cd38a633d4a0a05fba3cbd783cbd6a48f0f0d"
+const startReadChecksum = "5e9506a90fecb7eb30c251ae82dc46e510c59f0bf0d72442329352ece9725cac"
 
 // TestStartReadMigrationMovesEachChatToItsNewestMessage runs migration 0015 on
-// a version 14 store. The stored messages of each chat are at 1000 and 2000 ms.
-// Account b's device was created after them, at 3000.
+// a version 14 store. The stored messages of each chat are at 1000 and 2000 ms,
+// and two chats have none. Account a's device was created at 500, before them, and
+// account b's at 3000, after them.
 func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 	position := slices.IndexFunc(embeddedMigrations, func(m migration) bool { return m.name == "start_read" })
 	if position < 0 {
@@ -49,10 +51,10 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 	}
 	for _, chat := range []struct{ id, account string }{
 		{"old-cursor", "account-a"}, {"later-cursor", "account-a"}, {"no-cursor", "account-a"},
-		{"empty", "account-a"}, {"second-account", "account-b"}, {"no-device", "account-c"},
+		{"empty", "account-a"}, {"empty-cursor", "account-a"}, {"second-account", "account-b"}, {"no-device", "account-c"},
 	} {
 		seedMessageConversation(t, old, chat.id, chat.account)
-		if chat.id == "empty" {
+		if strings.HasPrefix(chat.id, "empty") {
 			continue
 		}
 		for id, atMS := range map[string]int64{chat.id + "-1": 1000, chat.id + "-2": 2000} {
@@ -69,6 +71,7 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 		{DeviceID: "z-current", ConversationID: "old-cursor", LastReadMessageID: stringPointer("old-cursor-1"), LastReadAtMS: 1000},
 		{DeviceID: "a-spare", ConversationID: "old-cursor"},
 		{DeviceID: "z-current", ConversationID: "later-cursor", LastReadAtMS: 9000},
+		{DeviceID: "z-current", ConversationID: "empty-cursor"},
 	} {
 		cursor.AccountID, cursor.UpdatedAtMS = "account-a", 1
 		mustRepositoryWrite(t, "UpsertReadCursor", old.UpsertReadCursor(cursor))
@@ -85,6 +88,8 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 	want := []string{
 		"a-spare old-cursor none 0",
 		"b-1 second-account none 3000",
+		"z-current empty none 500",
+		"z-current empty-cursor none 500",
 		"z-current later-cursor none 9000",
 		"z-current no-cursor none 2000",
 		"z-current old-cursor none 2000",

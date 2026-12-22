@@ -4,7 +4,8 @@
 -- GetLocalInstallationDevice picks) to the time of the chat's newest stored
 -- message, or to where counting would start without a cursor if that is later
 -- (readPoint in read_cursors.go), so that older history arriving late doesn't
--- count. Keep a later cursor. The cursor names no message, since
+-- count. An empty chat starts there too: the copy from legacy could leave it a
+-- cursor at 0. Keep a later cursor. The cursor names no message, since
 -- "openmessage repair google-idspace" can't move a message that a cursor names.
 -- A new store has no chats yet, so a copy from legacy that follows keeps its own
 -- cursors.
@@ -13,7 +14,7 @@ INSERT INTO read_cursors (
     last_read_message_id, last_read_at_ms, updated_at_ms
 )
 SELECT c.account_id, d.device_id, c.conversation_id, NULL,
-       MAX(m.occurred_at_ms, d.created_at_ms, (SELECT created_at_ms FROM store_metadata)),
+       MAX(COALESCE(m.occurred_at_ms, 0), d.created_at_ms, (SELECT created_at_ms FROM store_metadata)),
        CAST(strftime('%s', 'now') AS INTEGER) * 1000
 FROM conversations AS c
 JOIN devices AS d ON d.device_id = (
@@ -22,7 +23,7 @@ JOIN devices AS d ON d.device_id = (
     ORDER BY is_current DESC, device_id
     LIMIT 1
 )
-JOIN messages AS m ON m.message_id = (
+LEFT JOIN messages AS m ON m.message_id = (
     SELECT message_id FROM messages
     WHERE conversation_id = c.conversation_id
     ORDER BY occurred_at_ms DESC, message_id DESC

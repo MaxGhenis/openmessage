@@ -215,11 +215,7 @@ func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
 // past the device's readPoint, so with no cursor stored, a read from before the
 // device was created leaves the messages between the two out of the count.
 func (s *Store) AdvanceReadCursor(ctx context.Context, cursor ReadCursor) error {
-	return advanceReadCursor(ctx, s.db, cursor)
-}
-
-func advanceReadCursor(ctx context.Context, execer readCursorExecer, cursor ReadCursor) error {
-	_, err := execer.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO read_cursors (
 			account_id, device_id, conversation_id,
 			last_read_message_id, last_read_at_ms, updated_at_ms

@@ -391,57 +391,6 @@ func TestApplyRepairPlanMoveRefusesMessageACursorNames(t *testing.T) {
 	assertForeignKeyCheckClean(t, store.db)
 }
 
-// Conversation-a is read to 5000. Conversation-b is read to 1000, so whatever
-// arrives there later counts, unless it was read in conversation-a and nothing
-// else in conversation-b would be marked read with it.
-func TestApplyRepairPlanMoveKeepsAReadMessageRead(t *testing.T) {
-	type message struct {
-		conversation, direction string
-		atMS                    int64
-	}
-	for name, test := range map[string]struct {
-		messages map[string]message // "m" and "n" are moved to conversation-b, in turn
-		want     int                // unread in conversation-b
-	}{
-		"read":                          {map[string]message{"m": {"a", "incoming", 3000}}, 0},
-		"unread":                        {map[string]message{"m": {"a", "incoming", 6000}}, 1},
-		"answered":                      {map[string]message{"m": {"a", "incoming", 6000}, "x": {"a", "outgoing", 7000}}, 0},
-		"two read":                      {map[string]message{"m": {"a", "incoming", 3000}, "n": {"a", "incoming", 4000}}, 0},
-		"two read, newest first":        {map[string]message{"m": {"a", "incoming", 4000}, "n": {"a", "incoming", 3000}}, 0},
-		"read, before an unread one":    {map[string]message{"m": {"a", "incoming", 3000}, "x": {"b", "incoming", 4000}}, 1},
-		"read, after an unread one":     {map[string]message{"m": {"a", "incoming", 3000}, "x": {"b", "incoming", 2000}}, 2},
-		"read, at an unread one's time": {map[string]message{"m": {"a", "incoming", 3000}, "x": {"b", "incoming", 3000}}, 2},
-	} {
-		t.Run(name, func(t *testing.T) {
-			store, _ := openRepairMergeStore(t)
-			for conversation, readMS := range map[string]int64{"conversation-a": 5000, "conversation-b": 1000} {
-				mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
-					AccountID: "account-a", DeviceID: echoMergeDeviceID, ConversationID: conversation, LastReadAtMS: readMS, UpdatedAtMS: 1,
-				}))
-			}
-			for id, message := range test.messages {
-				mustExec(t, store.db, `
-					INSERT INTO messages (
-						message_id, conversation_id, account_id, remote_message_id,
-						direction, occurred_at_ms, created_at_ms, updated_at_ms
-					) VALUES (?, ?, 'account-a', ?, ?, ?, 1, 1)
-				`, id, "conversation-"+message.conversation, id, message.direction, message.atMS)
-			}
-			for _, id := range []string{"m", "n"} {
-				mustRepositoryWrite(t, "ApplyRepairPlan(move)", applyRepairPlan(t, store, RepairStep{
-					Op: "move", MessageID: id, ConversationID: "conversation-a", TargetConversationID: "conversation-b",
-				}))
-			}
-			counts, err := store.UnreadCounts([]string{"conversation-b"})
-			mustRepositoryRead(t, "UnreadCounts", err)
-			if counts["conversation-b"] != test.want {
-				t.Fatalf("unread in conversation-b = %d, want %d", counts["conversation-b"], test.want)
-			}
-			assertForeignKeyCheckClean(t, store.db)
-		})
-	}
-}
-
 // A send that hasn't finished reads its local message inside its own
 // conversation at dispatch, so a repair must neither delete that row nor move
 // it elsewhere. Once the send is confirmed, rejected or canceled the row is
