@@ -1,0 +1,72 @@
+name: The custom tab tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Tabs proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/bridgeadapters/... ./internal/ingest ./internal/messaging ./internal/migration ./internal/storage/... ./internal/tools ./internal/v2read ./internal/v2wire ./internal/web ./cmd/...
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'stays there until the tab is deleted|a chat whose tab is gone|brings an archived chat back' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          t() { go test "$1" -run "$2" -count=1; }
+          R=internal/storage/sqlite/repositories.go; X=internal/web/conversation_state.go; I=internal/web/static/index.html
+          broken 'archiving takes a chat out of its tab' $R "s/\"tab_id = '', archived_at_ms = COALESCE/\"archived_at_ms = COALESCE/" t ./internal/storage/sqlite TestConversationStateSettersChangeOnlyTheChatsNamed
+          broken 'filing takes a chat out of Archive' $R 's/"tab_id = ?, archived_at_ms = NULL"/"tab_id = ?"/' t ./internal/storage/sqlite TestConversationStateSettersChangeOnlyTheChatsNamed
+          broken 'deleting a tab leaves the other tabs alone' $R "s/ WHERE tab_id = ?\"/ WHERE tab_id <> '' OR tab_id = ?\"/" t ./internal/storage/sqlite TestConversationStateSettersChangeOnlyTheChatsNamed
+          upsert='/^const upsertConversationSQL/,/^func /s/title = excluded.title,/&\n\t\t\ttab_id = excluded.tab_id,/'
+          broken 'an update keeps the tab' $R "$upsert" t ./internal/storage/sqlite TestUpsertsPreserveIDsAndCreationTimes
+          broken 'incoming messages keep the tab' $R "$upsert" t ./internal/ingest TestIngestKeepsWhatThePersonSetOnAConversation
+          broken 'the list shows the tab' internal/v2read/map.go '/Tab: *conversation.TabID,/d' t ./internal/web TestCustomTabsOnV2Primary
+          broken 'deleting a tab empties it' $X 's/if err := s.v2.V2Store.ClearConversationsTab(tabID); err != nil {/if err := error(nil); err != nil {/' t ./internal/web TestCustomTabsOnV2Primary
+          broken 'it empties the tab first' $X 's/if err := s.v2.V2Store.ClearConversationsTab(tabID)/if err := s.tabs.DeleteTab(tabID)/; s/return s.tabs.DeleteTab(tabID)/return s.v2.V2Store.ClearConversationsTab(tabID)/' t ./internal/web TestDeletingATabKeepsItWhenV2CannotEmptyIt
+          broken 'a deletion that fails halfway is announced' internal/web/api.go '/Even one that fails can have moved/{n;d}' t ./internal/web TestADeletionThatFailsAfterEmptyingTheTabIsAnnounced
+          broken 'migrate carries the tab' internal/migration/transform.go 's/, TabID: tabID,/,/' t ./internal/migration TestTransformLegacyFixtureToMergedV2
+          broken 'migrate keeps an archived chat out of tabs' internal/migration/transform.go '/^\t\t\ttabID = ""$/d' t ./internal/migration TestTransformLegacyFixtureToMergedV2
+          broken 'the page files the chat' internal/v2read/map.go '/Tab: *conversation.TabID,/d' web e2e/ui.spec.js 'stays there until the tab is deleted'
+          gone='a chat whose tab is gone is in Recent'
+          broken 'a chat whose tab is gone is in Recent' $I 's/^    return tab === TAB_ARCHIVE || tabById(tab).*/    return tab;/' web e2e/ui.spec.js "$gone"
+          broken 'not before the tabs are known' $I "s/ || !customTabsLoaded ? tab : ''/ ? tab : ''/" web e2e/ui.spec.js "$gone"
+          broken 'the list is drawn again once they are' $I 's/^    if (allConversations.length) redrawConversationList();$/    if (false) redrawConversationList();/' web e2e/ui.spec.js "$gone"
+          exit $bad
