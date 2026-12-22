@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -182,6 +183,138 @@ func reusedGoogleMessages() (Message, Message) {
 		Body: "new text", SourcePlatform: "sms",
 	}
 	return old, incoming
+}
+
+// The Signal Desktop import and the Google catch-up store messages again that the
+// app already has. That must not write to the disk unless something changed.
+func TestUpsertMessageWritesOnlyChanges(t *testing.T) {
+	stored := Message{
+		MessageID: "signal:1", ConversationID: "c", SenderName: "Taylor", SenderNumber: "+1", Body: "hello",
+		TimestampMS: 1000, Status: "received", MediaID: "m", MimeType: "image/png", DecryptionKey: "k",
+		Reactions: "[]", ReplyToID: "signal:0", SourcePlatform: "signal", SourceID: "1", ThumbnailMediaID: "t",
+	}
+	edited := stored
+	edited.Edited = true
+	for _, tc := range []struct {
+		name   string
+		before Message
+		change func(*Message)
+		hidden bool // the row says that another message replaced it
+		writes bool
+	}{
+		{"the same message", stored, func(*Message) {}, false, false},
+		{"only a status, the same one", stored, func(m *Message) {
+			*m = Message{MessageID: m.MessageID, ConversationID: "c", Status: "received", SourcePlatform: "signal"}
+		}, false, false},
+		{"the text from before an edit", edited, func(m *Message) { m.Body, m.Edited = "before", false }, false, false},
+		{"a message that was replaced", stored, func(*Message) {}, true, true},
+		{"conversation", stored, func(m *Message) { m.ConversationID = "c2" }, false, true},
+		{"sender name", stored, func(m *Message) { m.SenderName = "T" }, false, true},
+		{"sender number", stored, func(m *Message) { m.SenderNumber = "+2" }, false, true},
+		{"text", stored, func(m *Message) { m.Body = "bye" }, false, true},
+		{"time", stored, func(m *Message) { m.TimestampMS = 2000 }, false, true},
+		{"status", stored, func(m *Message) { m.Status = "read" }, false, true},
+		{"mine", stored, func(m *Message) { m.IsFromMe = true }, false, true},
+		{"mention", stored, func(m *Message) { m.MentionsMe = true }, false, true},
+		{"media", stored, func(m *Message) { m.MediaID = "m2" }, false, true},
+		{"media type", stored, func(m *Message) { m.MimeType = "image/jpeg" }, false, true},
+		{"media key", stored, func(m *Message) { m.DecryptionKey = "k2" }, false, true},
+		{"reactions", stored, func(m *Message) { m.Reactions = `[{"emoji":"x","count":1}]` }, false, true},
+		{"reply", stored, func(m *Message) { m.ReplyToID = "signal:2" }, false, true},
+		{"platform", stored, func(m *Message) { m.SourcePlatform = "whatsapp" }, false, true},
+		{"source ID", stored, func(m *Message) { m.SourceID = "2" }, false, true},
+		{"edited", stored, func(m *Message) { m.Edited = true }, false, true},
+		{"thumbnail", stored, func(m *Message) { m.ThumbnailMediaID = "t2" }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			if err := store.UpsertMessage(&tc.before); err != nil {
+				t.Fatal(err)
+			}
+			if tc.hidden {
+				if _, err := store.db.Exec(`UPDATE messages SET replaced_by = 'signal:9'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.db.Exec(`
+				CREATE TABLE writes (message_id TEXT);
+				CREATE TRIGGER count_writes AFTER UPDATE ON messages BEGIN INSERT INTO writes VALUES (NEW.message_id); END`); err != nil {
+				t.Fatal(err)
+			}
+			again := tc.before
+			tc.change(&again)
+			want := tc.before
+			if tc.writes {
+				want = again
+			}
+			if err := store.UpsertMessage(&again); err != nil {
+				t.Fatal(err)
+			}
+			var writes int
+			if err := store.db.QueryRow(`SELECT COUNT(*) FROM writes`).Scan(&writes); err != nil {
+				t.Fatal(err)
+			}
+			if (writes > 0) != tc.writes {
+				t.Errorf("%d writes, want any: %v", writes, tc.writes)
+			}
+			got, err := store.GetMessageByID("signal:1")
+			if err != nil || got == nil {
+				t.Fatalf("stored = %+v, %v", got, err)
+			}
+			// GetMessageByID leaves the thumbnail out.
+			if err := store.db.QueryRow(`SELECT thumbnail_media_id FROM messages`).Scan(&got.ThumbnailMediaID); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(*got, want) {
+				t.Errorf("stored = %+v\nwant %+v", *got, want)
+			}
+		})
+	}
+}
+
+// SQLite's log takes every page that a change writes, so it shows what reaches
+// the disk, the search index included.
+func TestStoringAMessageAgainWritesNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	logSize := func() int64 {
+		t.Helper()
+		info, err := os.Stat(path + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	for _, m := range []Message{
+		{MessageID: "signal:1", ConversationID: "c", SenderNumber: "+1", Body: "hello", TimestampMS: 1000, Status: "received", SourcePlatform: "signal"},
+		{MessageID: "123", ConversationID: "7", SenderNumber: "+1", Body: "hello", TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(&m); err != nil {
+			t.Fatal(err)
+		}
+		if logSize() == 0 {
+			t.Fatal("the first copy wrote nothing to the log")
+		}
+		var busy, pages, copied int
+		if err := store.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &pages, &copied); err != nil || busy != 0 || logSize() != 0 {
+			t.Fatalf("empty the log: %v, busy %d, %d bytes left", err, busy, logSize())
+		}
+		archived := m
+		if err := store.UpsertArchivedMessage(&archived); err != nil {
+			t.Fatal(err)
+		}
+		live := m
+		if err := store.UpsertMessage(&live); err != nil {
+			t.Fatal(err)
+		}
+		if size := logSize(); size != 0 {
+			t.Errorf("%s: storing the message again wrote %d bytes", m.MessageID, size)
+		}
+	}
 }
 
 func TestGoogleReusedMessageIDSavesOldText(t *testing.T) {

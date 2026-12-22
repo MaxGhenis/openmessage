@@ -280,6 +280,33 @@ func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(
 	return nil
 }
 
+// What upsertMessageTx sets on a message it already has: each column and, in the
+// same order, its value.
+const upsertedMessageColumns = `
+	replaced_by, conversation_id, sender_name, sender_number, body, timestamp_ms,
+	status, is_from_me, mentions_me, media_id, mime_type, decryption_key,
+	reactions, reply_to_id, source_platform, source_id, edited, thumbnail_media_id`
+
+const upsertedMessageValues = `
+	'',
+	excluded.conversation_id,
+	CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+	CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
+	CASE WHEN excluded.body != '' AND (messages.edited = 0 OR excluded.edited != 0) THEN excluded.body ELSE messages.body END,
+	CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
+	excluded.status,
+	excluded.is_from_me,
+	excluded.mentions_me,
+	CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
+	CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
+	CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
+	CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
+	CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
+	excluded.source_platform,
+	CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
+	CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
+	CASE WHEN excluded.thumbnail_media_id != '' THEN excluded.thumbnail_media_id ELSE messages.thumbnail_media_id END`
+
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	if strings.TrimSpace(m.SourcePlatform) == "" {
 		m.SourcePlatform = "sms"
@@ -293,28 +320,13 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// one is empty (an edit carries a non-empty body and still updates).
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
+	// A row that would stay the same isn't written: the Signal Desktop import and
+	// the Google catch-up store every message again each time they run.
 	_, err := tx.Exec(`
 		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited, thumbnail_media_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(message_id) DO UPDATE SET
-			replaced_by='',
-			conversation_id=excluded.conversation_id,
-			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-			sender_number=CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
-			body=CASE WHEN excluded.body != '' AND (messages.edited = 0 OR excluded.edited != 0) THEN excluded.body ELSE messages.body END,
-			timestamp_ms=CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
-			status=excluded.status,
-			is_from_me=excluded.is_from_me,
-			mentions_me=excluded.mentions_me,
-			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
-			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
-			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
-			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
-			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
-			source_platform=excluded.source_platform,
-			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
-			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
-			thumbnail_media_id=CASE WHEN excluded.thumbnail_media_id != '' THEN excluded.thumbnail_media_id ELSE messages.thumbnail_media_id END
+		ON CONFLICT(message_id) DO UPDATE SET (`+upsertedMessageColumns+`) = (`+upsertedMessageValues+`)
+		WHERE (`+upsertedMessageColumns+`) IS NOT (`+upsertedMessageValues+`)
 	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.ThumbnailMediaID)
 	return err
 }
