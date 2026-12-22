@@ -1493,11 +1493,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			publishConversations()
 			writeJSON(w, map[string]any{"tab_id": tabID, "name": strings.TrimSpace(req.Name)})
 		case http.MethodDelete:
-			if err := state.DeleteTab(tabID); err != nil {
+			err := state.DeleteTab(tabID)
+			// Even one that fails can have moved the tab's chats to Recent.
+			publishConversations()
+			if err != nil {
 				httpError(w, "delete tab: "+err.Error(), 400)
 				return
 			}
-			publishConversations()
 			writeJSON(w, map[string]any{"deleted": tabID})
 		default:
 			httpError(w, "method not allowed", 405)

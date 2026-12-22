@@ -279,6 +279,33 @@ func TestDeletingATabKeepsItWhenV2CannotEmptyIt(t *testing.T) {
 	}
 }
 
+// The chats are in Recent by then, so the page must list them again.
+func TestADeletionThatFailsAfterEmptyingTheTabIsAnnounced(t *testing.T) {
+	h := newConversationStateHarness(t)
+	if err := h.v2.SetConversationsTab([]string{"v2-a"}, h.customTab); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	h.handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1/api/tabs/"+h.customTab, nil))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("delete = %d, want 400", recorder.Code)
+	}
+	if got := h.listed(t); !reflect.DeepEqual(got, untouchedChats) {
+		t.Fatalf("listed = %+v, want %+v", got, untouchedChats)
+	}
+	select {
+	case event := <-h.events:
+		if event.Type != EventTypeConversations {
+			t.Fatalf("event = %+v, want conversations", event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event tells the page that the chats moved")
+	}
+}
+
 // seedUnread gives chat a two unread messages in v2 and a legacy count of 3.
 // Chat b has no messages. It returns the time of chat a's newest message.
 func (h *conversationStateHarness) seedUnread(t *testing.T) int64 {
