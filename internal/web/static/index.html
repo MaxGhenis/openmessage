@@ -11334,9 +11334,14 @@ html[data-theme="light"] .theme-icon-moon {
     try {
       const latest = await fetchLatestConversationMessage(conversationID);
       if (!latest || latest.IsFromMe) return;
+      // On v2-primary the event has the chat's legacy ID. The message has the
+      // ID that the list and the open chat go by.
+      const chatID = latest.ConversationID || conversationID;
+      if (chatID !== conversationID && notificationShouldSuppress(chatID)) return;
       const messageID = String(latest.MessageID || '');
       if (!rememberKnownMessage(messageID)) return;
-      const convo = conversationByID(conversationID);
+      if (chatID !== conversationID && !conversationByID(chatID)) await loadConversations();
+      const convo = conversationByID(chatID);
       const notificationMode = notificationModeOf(convo);
       if (notificationMode === NOTIFICATION_MODE_MUTED) return;
       if (notificationMode === NOTIFICATION_MODE_MENTIONS && !messageMentionsIdentity(latest)) return;
@@ -11348,13 +11353,13 @@ html[data-theme="light"] .theme-icon-moon {
       });
       notification.onclick = () => {
         window.focus();
-        const knownConvo = conversationByID(conversationID);
+        const knownConvo = conversationByID(chatID);
         if (knownConvo) {
           revealAndSelectConversation(knownConvo);
           return;
         }
         loadConversations().then(() => {
-          const refreshedConvo = conversationByID(conversationID);
+          const refreshedConvo = conversationByID(chatID);
           if (refreshedConvo) {
             revealAndSelectConversation(refreshedConvo);
           }
