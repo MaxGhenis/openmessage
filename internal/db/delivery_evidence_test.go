@@ -966,8 +966,7 @@ func TestDeliveryEvidenceCase6PreUpgradeFailClosedAndQueryPlan(t *testing.T) {
 	assertUsesIndex(
 		attachGoogleIdempotencyKeysQuery("?"),
 		"idx_outgoing_tmp_aliases_echoed",
-		"canon-batch-001", tmpMatchExact,
-		OutgoingSendDeliveryDelivered, OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
+		"canon-batch-001", tmpMatchExact, OutgoingSendDeliveryDelivered,
 	)
 	assertUsesIndex(
 		attachOtherIdempotencyKeysQuery("?"),
