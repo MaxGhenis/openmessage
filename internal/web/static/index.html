@@ -14450,20 +14450,26 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function mergeMessages(existing, incoming, incomingIsFresher = true) {
+    // After a phone change, a new message can take an old one's number, and the server keeps
+    // the old text under a saved ID. A numbered row whose saved copy is only in the other list
+    // is an old read of it. When its own list has both, the server sent both, so both stay.
+    const textKey = (id, m) => JSON.stringify([id, m.ConversationID, m.TimestampMS, m.Body]);
+    const savedTexts = list => new Set(list
+      .filter(m => messageIDString(m).startsWith('saved:'))
+      .map(m => textKey(messageIDString(m).split(':')[1], m)));
+    const existingSaved = savedTexts(existing);
+    const incomingSaved = savedTexts(incoming);
+    const isOldRead = (m, own, other) => {
+      if (!other.size) return false;
+      const key = textKey(messageIDString(m), m);
+      return other.has(key) && !own.has(key);
+    };
     const byId = new Map();
-    existing.forEach(m => byId.set(messageIDString(m), m));
-    // A phone change can leave the old text cached under the reused number.
-    // Evict only that cached row before adding the server's current page.
-    for (const m of incoming) {
-      const id = messageIDString(m);
-      if (!id.startsWith('saved:')) continue;
-      const number = id.split(':')[1];
-      const old = byId.get(number);
-      if (old && old.ConversationID === m.ConversationID && old.TimestampMS === m.TimestampMS && old.Body === m.Body) {
-        byId.delete(number);
-      }
-    }
+    existing.forEach(m => {
+      if (!isOldRead(m, existingSaved, incomingSaved)) byId.set(messageIDString(m), m);
+    });
     incoming.forEach(m => {
+      if (isOldRead(m, incomingSaved, existingSaved)) return;
       const id = messageIDString(m);
       const cached = byId.get(id);
       if (!cached || incomingIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
@@ -17936,7 +17942,7 @@ html[data-theme="light"] .theme-icon-moon {
       $chatPane.scrollTop = $chatPane.scrollHeight;
     }
     refreshOpenComposePopoverBounds();
-    setTimeout(() => $scheduleCustomInput.focus(), 50);
+    $scheduleCustomInput.focus();
   }
   function restoreComposeFocus(targetBtn) {
     if (targetBtn && !targetBtn.disabled) {

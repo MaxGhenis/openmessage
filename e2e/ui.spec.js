@@ -5597,9 +5597,11 @@ test('rerenders when an older visible message changes outside the former tail wi
 test('ignores stale avatar fetches when reusing an avatar node', async ({ page }) => {
   await page.evaluate(() => {
     window.__avatarHydrationTest = { pending: [] };
-    window.__openMessageTestHooks.installAvatarFetchOverride((...args) => new Promise((resolve) => {
-      window.__avatarHydrationTest.pending.push({ args, resolve });
-    }));
+    // The page loads the avatars of its own chats at any time. No chat has these two names.
+    window.__openMessageTestHooks.installAvatarFetchOverride((...args) => {
+      if (!['First Avatar', 'Second Avatar'].includes(args[0])) return Promise.resolve(null);
+      return new Promise(resolve => window.__avatarHydrationTest.pending.push({ args, resolve }));
+    });
 
     const host = document.createElement('div');
     host.id = 'e2e-avatar-host';
@@ -5607,13 +5609,13 @@ test('ignores stale avatar fetches when reusing an avatar node', async ({ page }
     document.body.appendChild(host);
 
     window.__openMessageTestHooks.renderAvatarElement(host, {
-      name: 'Sarah Chen',
+      name: 'First Avatar',
       numbers: ['+14155550105'],
       text: 'S',
       background: '#111827',
     });
     window.__openMessageTestHooks.renderAvatarElement(host, {
-      name: 'Marcus Johnson',
+      name: 'Second Avatar',
       numbers: ['+12125550106'],
       text: 'M',
       background: '#1f2937',
@@ -5625,16 +5627,16 @@ test('ignores stale avatar fetches when reusing an avatar node', async ({ page }
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[0].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
   });
-  await expect
-    .poll(async () => page.evaluate(() => document.querySelector('#e2e-avatar-host img')?.alt || ''))
-    .not.toBe('Sarah Chen photo');
+  // Time enough to paint it, had the page taken the late answer.
+  await page.waitForTimeout(200);
+  await expect(page.locator('#e2e-avatar-host img')).toHaveCount(0);
 
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[1].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
   });
   await expect
     .poll(async () => page.evaluate(() => document.querySelector('#e2e-avatar-host img')?.alt || ''))
-    .toBe('Marcus Johnson photo');
+    .toBe('Second Avatar photo');
 });
 
 test('hydrates the full emoji grid only when requested', async ({ page }) => {
@@ -10156,7 +10158,7 @@ test('resets header avatar backoff when switching contacts and applies valid pol
       return;
     }
     if (pollMode === 'slow-valid') {
-      pollMode = 'fail-next';
+      pollMode = 'fail';
       markSlowStarted();
       await slowGate;
       await route.fulfill({
@@ -10178,12 +10180,8 @@ test('resets header avatar backoff when switching contacts and applies valid pol
       });
       return;
     }
-    if (pollMode === 'fail-next') {
-      pollMode = 'pass-through';
-      await route.fulfill({ status: 500, body: 'transient poll error' });
-      return;
-    }
-    await route.continue();
+    // Every newer poll fails: a good one would rightly replace what the older poll brings.
+    await route.fulfill({ status: 500, body: 'transient poll error' });
   });
 
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -14423,7 +14421,11 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await page.keyboard.press('Enter');
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect(page.locator('#context-menu')).toBeVisible();
-  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  // The date field takes the focus with the click. Later, it would take what you type next.
+  expect(await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).evaluate(el => {
+    el.click();
+    return document.activeElement.id;
+  })).toBe('schedule-custom-input');
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
@@ -15774,7 +15776,7 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
     tailFetchCount += 1;
     if (tailFetchCount === 1) {
       const resp = await route.fetch();
-      await route.fulfill({ response: resp });
+      // Store the newer message before the page gets this older answer, so the reload finds it.
       await request.post('/_e2e/messages', {
         data: {
           conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
@@ -15785,6 +15787,7 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
           status: 'sent',
         },
       });
+      await route.fulfill({ response: resp });
       return;
     }
     await route.continue();
