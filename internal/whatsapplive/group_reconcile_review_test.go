@@ -228,7 +228,11 @@ func TestLiveGroupBridgeEmitsV2ConversationIngressFrames(t *testing.T) {
 	})
 
 	// 4. Reconnect reconciliation (GetJoinedGroups) also emits a v2 conversation frame.
+	// Like a real reconnect, first cancel a refresh that step 1 left running.
+	bridge.mu.Lock()
+	bridge.stopGroupSyncLocked()
 	bridge.resetGroupEnrichStateLocked(bridge.clientGeneration)
+	bridge.mu.Unlock()
 	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
 		return []*watypes.GroupInfo{{
 			JID:       reconcileGroup,

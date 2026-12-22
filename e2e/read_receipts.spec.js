@@ -66,6 +66,12 @@ test.beforeEach(async ({ page, request }) => {
   await request.delete('/_e2e/read-receipts');
 });
 
+// Every test file shares one server, so leave the setting off for the next.
+test.afterEach(async ({ request }) => {
+  const res = await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
+  expect(res.ok()).toBe(true);
+});
+
 test('defaults off, sends WhatsApp and Signal text/caption receipts with exact IDs, and skips Google SMS and history sync', async ({ page, request }) => {
   const captured = await captureReadReceiptRequests(page);
   const now = Date.now();
