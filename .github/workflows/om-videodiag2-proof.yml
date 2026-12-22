@@ -1,0 +1,116 @@
+name: Why the queued video test needs a retry (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  diag:
+    name: ${{ matrix.side }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [main, change]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'main' && 'main' || github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: Run the test with a contact photo or without one, then in the whole suite
+        run: |
+          cat > /tmp/make.py <<'PY'
+          s = open('e2e/ui.spec.js').read()
+          i = s.index("test('hydrates a queued pending video preview after page reload'")
+          j = s.index("\ntest('", i + 10)
+          t = s[i:j]
+          def r(a, b):
+              global t
+              assert a in t, a
+              t = t.replace(a, b, 1)
+          r("  let leavingPage = false;\n", """  let leavingPage = false;
+            const t0 = Date.now();
+            const diag = (...a) => console.log('DIAG', String(Date.now() - t0).padStart(5), ...a);
+            const blobs = {};
+            page.on('request', req => { if (req.url().startsWith('blob:')) diag('asked', req.resourceType(), req.url().slice(-6)); });
+            page.on('requestfinished', req => { if (req.url().startsWith('blob:')) diag('loaded', req.resourceType(), req.url().slice(-6)); });
+            page.on('requestfailed', req => { if (req.url().startsWith('blob:')) diag('FAILED', req.resourceType(), req.url().slice(-6), 'made as', blobs[req.url().slice(-6)], req.failure()?.errorText, 'leavingPage', leavingPage); });
+            page.on('console', msg => {
+              const text = msg.text();
+              if (!text.startsWith('PAGE')) return;
+              const made = text.match(/^PAGE made (.*) (.{6})$/);
+              if (made) blobs[made[2]] = made[1];
+              diag(text);
+            });
+            await page.addInitScript(() => {
+              const make = URL.createObjectURL.bind(URL);
+              URL.createObjectURL = blob => { const url = make(blob); console.log('PAGE made', blob.type || 'untyped', url.slice(-6)); return url; };
+              const where = el => el.closest('#conversation-list') ? 'list' : el.closest('#favorites-rail') ? 'favorites' : el.closest('#chat-header-avatar') ? 'header' : el.closest('#messages-area') ? 'thread' : 'other';
+              new MutationObserver(records => {
+                for (const record of records) {
+                  for (const [nodes, what] of [[record.addedNodes, 'added'], [record.removedNodes, 'removed']]) {
+                    for (const node of nodes) {
+                      if (node.nodeType !== 1) continue;
+                      for (const el of [...(node.matches('video,img') ? [node] : []), ...node.querySelectorAll('video,img')]) {
+                        const src = el.getAttribute('src') || '';
+                        if (src.startsWith('blob:')) console.log('PAGE', el.tagName, what, where(record.target), src.slice(-6), el.tagName === 'IMG' ? 'complete ' + el.complete : '');
+                      }
+                    }
+                  }
+                }
+              }).observe(document, { childList: true, subtree: true });
+              document.addEventListener('click', event => console.log('PAGE click', event.target.tagName), true);
+            });
+            if (process.env.PUSH) {
+              for (const id of ['conv2', 'conv3', 'conv4', 'conv5', 'conv6', 'conv7', 'conv8']) {
+                await page.request.post('/_e2e/messages', { data: { conversation_id: id, body: 'Above Sarah', sender_name: 'Someone', sender_number: '+14085550100', timestamp_ms: Date.now() + 5000 } });
+              }
+            }
+          """)
+          r("  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);\n  await openConversation(page, 'Sarah Chen');\n",
+            """  diag('reloaded');
+            await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+            diag('row', await page.locator('#conversation-list .convo-name').allTextContents().then(names => names.indexOf('Sarah Chen')));
+            await openConversation(page, 'Sarah Chen');
+            diag('open');
+          """)
+          r("  needsRepair = false;\n", "  diag('recover');\n  needsRepair = false;\n")
+          r("  expect(blobFailures).toEqual([]);\n", """  diag('photos at the end', JSON.stringify(await page.evaluate(() => [...document.querySelectorAll('.has-photo img')].map(el => [el.getAttribute('src').slice(-6), el.complete, el.naturalWidth]))));
+            expect(blobFailures).toEqual([]);
+          """)
+          open('e2e/ui.spec.js', 'w').write(s[:i] + t + s[j:])
+          PY
+          python3 /tmp/make.py
+          node --check e2e/ui.spec.js
+          show() { grep -aE 'DIAG|Error:' "$1" | sed 's/^.*DIAG/DIAG/' | cut -c1-200 | head -"$2" || true; }
+          for push in '' 1; do for photo in '' 1; do
+            pass=0; fail=0; shown=''
+            only='hydrates a queued pending video'
+            [ -n "$photo" ] && only='hydrates cached Google contact photos|hydrates a queued pending video'
+            for i in 1 2 3 4 5; do
+              rc=0
+              PUSH=$push npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep "$only" > out.txt 2>&1 || rc=$?
+              if [ $rc = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
+              if [ $i = 1 ] || { [ $rc != 0 ] && [ -z "$shown" ]; }; then
+                [ $rc != 0 ] && shown=1
+                echo "--- ${{ matrix.side }} lower=${push:-0} photo=${photo:-0} try $i rc=$rc"; show out.txt 90
+              fi
+            done
+            echo "RESULT ${{ matrix.side }} lower=${push:-0} photo=${photo:-0}: passed $pass, failed $fail"
+          done; done
+          rc=0
+          npx playwright test --retries=0 --reporter=line > whole.txt 2>&1 || rc=$?
+          echo "--- ${{ matrix.side }} whole suite rc=$rc"; show whole.txt 120
+          grep -aE '^ +[0-9]+ (passed|failed|flaky|skipped)' whole.txt || true
