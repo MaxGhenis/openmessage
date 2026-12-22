@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -552,6 +553,58 @@ func TestListConversationsByRecencyAllAccountsMergesOrdersAndLimits(t *testing.T
 	mustRepositoryRead(t, "ListConversationsByRecencyAllAccounts zero limit", err)
 	if len(empty) != 0 {
 		t.Fatalf("zero-limit cross-account conversations = %+v, want empty", empty)
+	}
+}
+
+// A favorite stays on the list however old it is, archived or not, and appears
+// once. Any other conversation past the limit stays off.
+func TestListConversationsByRecencyAllAccountsKeepsOldFavorites(t *testing.T) {
+	store := openRepositoryTestStore(t)
+	account := repositoryTestAccount("account-a")
+	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(account))
+	archivedAtMS := repositoryTestTimeMS
+	for _, item := range []struct {
+		id           string
+		recency      int64
+		isFavorite   bool
+		archivedAtMS *int64
+	}{
+		{"old-archived", 100, false, &archivedAtMS},
+		{"old-archived-favorite", 200, true, &archivedAtMS},
+		{"old-favorite", 300, true, nil},
+		{"old", 400, false, nil},
+		{"new", 500, false, nil},
+		{"new-favorite", 600, true, nil},
+	} {
+		mustRepositoryWrite(t, "UpsertConversation", store.UpsertConversation(Conversation{
+			ConversationID:       item.id,
+			AccountID:            account.AccountID,
+			RemoteConversationID: "remote-" + item.id,
+			Kind:                 ConversationKindDirect,
+			NotificationMode:     NotificationModeAll,
+			IsFavorite:           item.isFavorite,
+			ArchivedAtMS:         item.archivedAtMS,
+			LastMessageAtMS:      item.recency,
+			MetadataJSON:         `{}`,
+			CreatedAtMS:          repositoryTestTimeMS,
+			UpdatedAtMS:          repositoryTestTimeMS,
+		}))
+	}
+
+	for _, tc := range []struct {
+		limit int
+		want  []string
+	}{
+		{-1, nil},
+		{0, nil},
+		{2, []string{"new-favorite", "new", "old-favorite", "old-archived-favorite"}},
+		{6, []string{"new-favorite", "new", "old", "old-favorite", "old-archived-favorite", "old-archived"}},
+	} {
+		got, err := store.ListConversationsByRecencyAllAccounts(tc.limit)
+		mustRepositoryRead(t, "ListConversationsByRecencyAllAccounts", err)
+		if ids := conversationIDs(got); !slices.Equal(ids, tc.want) {
+			t.Errorf("limit %d returned %v, want %v", tc.limit, ids, tc.want)
+		}
 	}
 }
 

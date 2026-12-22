@@ -489,6 +489,7 @@ func (s *MessageService) SendReaction(
 		OutboxID:           outboxID,
 		AccountID:          cmd.AccountID,
 		ConversationID:     cmd.ConversationID,
+		ExpectedTarget:     cmd.ExpectedTarget,
 		Kind:               sqlite.OutboxKindReaction,
 		IdempotencyKey:     cmd.IdempotencyKey,
 		PayloadHash:        payloadHash,
@@ -875,7 +876,7 @@ func (s *MessageService) SendAgain(
 	}
 	if item.State == sqlite.OutboxRejected &&
 		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
-		expectedTarget == nil &&
+		!expectedTarget.NamesPeople() &&
 		(stringValue(item.ErrorCode) == "google_roster_changed" || stringValue(item.ErrorCode) == "google_missing_peer_roster") {
 		return Submission{}, fmt.Errorf(
 			"%w: cannot send again outbox item %q rejected for %s without fresh recipient verification",

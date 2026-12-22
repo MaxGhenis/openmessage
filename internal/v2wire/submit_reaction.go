@@ -92,11 +92,17 @@ func SubmitReactionV2(
 		)
 	}
 
-	if err := checkExpectedRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey); err != nil {
-		return messaging.Submission{}, err
+	// A caller without a recipients value reacts as before, with no target.
+	var expectedTarget *sqlite.ExpectedTarget
+	if input.ExpectedRecipients != "" {
+		expectedTarget, err = expectRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey)
+		if err != nil {
+			return messaging.Submission{}, err
+		}
 	}
-	return deps.Service.SendReaction(ctx, messaging.SendReactionCommand{
+	submission, err := deps.Service.SendReaction(ctx, messaging.SendReactionCommand{
 		CommonCommand: messaging.CommonCommand{
+			ExpectedTarget: expectedTarget,
 			AccountID:      target.AccountID,
 			ConversationID: conversation.ConversationID,
 			IdempotencyKey: input.IdempotencyKey,
@@ -105,6 +111,7 @@ func SubmitReactionV2(
 		Emoji:           input.Emoji,
 		Action:          action,
 	})
+	return submission, recipientsError(err, input.ExpectedRecipients)
 }
 
 // namesConversation reports whether a caller-supplied conversation key names

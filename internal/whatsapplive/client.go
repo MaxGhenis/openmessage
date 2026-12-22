@@ -419,6 +419,9 @@ type whatsappReceiptIngressEnvelope struct {
 	ReceiptType string   `json:"receipt_type"`
 	MessageIDs  []string `json:"message_ids"`
 	TimestampMS int64    `json:"timestamp_ms"`
+	// IsFromMe marks a receipt from another device of this account. With read
+	// receipts on, its type is a plain "read", the same as a contact's.
+	IsFromMe bool `json:"is_from_me,omitempty"`
 }
 
 type whatsappHistorySyncIngressEnvelope struct {
@@ -565,6 +568,7 @@ type Bridge struct {
 	undecryptableBackfillSeen    map[string]struct{}
 	undecryptableBackfillDBMu    sync.Mutex
 	recentlyLeftGroups           map[string]time.Time
+	KeepLeftGroups               bool // leaving a group deletes nothing from store
 	convWriteMu                  sync.Mutex
 	groupReconcileMu             sync.Mutex
 	groupSyncTasksMu             sync.Mutex
@@ -2394,7 +2398,8 @@ func (b *Bridge) LeaveGroup(conversationID string) error {
 		return err
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
-	if chatJID.Server != watypes.GroupServer {
+	// ParseJID reads some malformed IDs as another group's.
+	if chatJID.Server != watypes.GroupServer || waConversationID(chatJID) != conversationID {
 		return errors.New("conversation is not a WhatsApp group")
 	}
 
@@ -2881,6 +2886,7 @@ func (b *Bridge) captureReceiptIngress(evt *waevents.Receipt) {
 		ReceiptType: ingressReceiptType(evt.Type),
 		MessageIDs:  messageIDs,
 		TimestampMS: evt.Timestamp.UnixMilli(),
+		IsFromMe:    evt.IsFromMe,
 	})
 	if err != nil {
 		b.logIngressCaptureError("receipt", err)
@@ -4099,7 +4105,7 @@ func (b *Bridge) getConversationLocked(conversationID string) (*db.Conversation,
 }
 
 func (b *Bridge) deleteConversationLocked(conversationID string) error {
-	if b == nil || b.store == nil {
+	if b == nil || b.store == nil || b.KeepLeftGroups {
 		return nil
 	}
 	b.convWriteMu.Lock()

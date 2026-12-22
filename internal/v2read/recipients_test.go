@@ -90,7 +90,25 @@ func TestGoogleRecipientsNameTheOtherActivePeople(t *testing.T) {
 			seen[got] = true
 		}
 	}
+	// Both are stored under the digits alone.
+	one, two := person("+15550000001"), person("+15550000001")
+	one.raw, two.raw = "+15550000001@one.example", "+15550000001@two.example"
+	if value(one) == value(two) || value(one) == value(alice) {
+		t.Error("an email address that starts with a number has the value of someone else")
+	}
 	if got := value(self, left, unnamed); got != "direct" {
 		t.Errorf("a chat with nobody to name has value %q, want direct", got)
+	}
+}
+
+// The header shows this name, and Retry goes to the person the value names.
+func TestAPrivateChatIsNamedAfterThePersonItReaches(t *testing.T) {
+	left := participantInfo{dto: participantDTO{Name: "Alice", Number: "+15550000001"}}
+	bob := participantInfo{dto: participantDTO{Name: "Bob", Number: "+15550000002"}, isActive: true}
+	if got := directPeerName([]participantInfo{left, bob}); got != "Bob" {
+		t.Errorf("a chat that Alice left is named %q, want Bob", got)
+	}
+	if got := directPeerName([]participantInfo{left}); got != "Alice" {
+		t.Errorf("a chat with nobody else is named %q, want Alice", got)
 	}
 }

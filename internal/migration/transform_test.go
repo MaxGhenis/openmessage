@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 14 || len(report.Target.MigrationChecksums) != 14 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 14 with 14 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 16 || len(report.Target.MigrationChecksums) != 16 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 16 with 16 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -998,17 +998,14 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 	smsDeviceID := v2keys.DeriveID(
 		"device", "google-primary", "google-primary\x1flocal",
 	)
-	smsLastReadMessageID := v2keys.DeriveID(
-		"message", "google-primary", "sms-conversation\x1fgoogle-server-1",
-	)
 	var lastRead sql.NullString
 	var lastReadAt int64
 	mustNoError(t, database.QueryRow(`
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, smsDeviceID, smsConversationID).Scan(&lastRead, &lastReadAt))
-	if !lastRead.Valid || lastRead.String != smsLastReadMessageID || lastReadAt != fixtureBaseMS+1_000 {
-		t.Errorf("SMS lossy read cursor = %+v at %d, want %s at %d", lastRead, lastReadAt, smsLastReadMessageID, fixtureBaseMS+1_000)
+	if lastRead.Valid || lastReadAt != fixtureBaseMS+1_999 {
+		t.Errorf("SMS lossy read cursor = %+v at %d, want NULL at %d", lastRead, lastReadAt, fixtureBaseMS+1_999)
 	}
 
 	aciConversation := "signal:" + fixtureSignalACI
@@ -1018,8 +1015,8 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, signalDeviceID, aciConversationID).Scan(&lastRead, &lastReadAt))
-	if lastRead.Valid || lastReadAt != 0 {
-		t.Errorf("fully unread one-message Signal cursor = %+v at %d, want NULL at 0", lastRead, lastReadAt)
+	if lastRead.Valid || lastReadAt != fixtureBaseMS+6_999 {
+		t.Errorf("fully unread one-message Signal cursor = %+v at %d, want NULL at %d", lastRead, lastReadAt, fixtureBaseMS+6_999)
 	}
 }
 

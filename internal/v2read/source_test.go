@@ -333,6 +333,39 @@ func TestSourceCrossAccountRecencyPaginationAndLIKEFilters(t *testing.T) {
 	assertMessageIDs(t, searchResults, "message-new", "message-tie-b")
 }
 
+func TestSourceListConversationsKeepsOldFavorite(t *testing.T) {
+	store, _, source := openSourceTestStore(t)
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	for _, item := range []struct {
+		id         string
+		recency    int64
+		isFavorite bool
+	}{
+		{"conversation-new", 300, false},
+		{"conversation-old", 200, false},
+		{"conversation-favorite", 100, true},
+	} {
+		seedSourceConversation(t, store, sqlite.Conversation{
+			ConversationID:       item.id,
+			AccountID:            "google-account",
+			RemoteConversationID: "remote-" + item.id,
+			Kind:                 sqlite.ConversationKindDirect,
+			NotificationMode:     sqlite.NotificationModeAll,
+			IsFavorite:           item.isFavorite,
+			LastMessageAtMS:      item.recency,
+		})
+	}
+
+	conversations, err := source.ListConversations(1)
+	if err != nil {
+		t.Fatalf("ListConversations(): %v", err)
+	}
+	assertConversationIDs(t, conversations, "conversation-new", "conversation-favorite")
+	if conversations[0].IsFavorite || !conversations[1].IsFavorite {
+		t.Fatalf("favorites = %v, %v; want false, true", conversations[0].IsFavorite, conversations[1].IsFavorite)
+	}
+}
+
 func TestSourceStatsCountsLatestAndPreviewsPageAllMessages(t *testing.T) {
 	store, messages, source := openSourceTestStore(t)
 	seedSourceAccount(t, store, "google-account", "google_messages")

@@ -69,6 +69,9 @@ func TestCheckSendTargetCases(t *testing.T) {
 		{"direct thread is a group on the phone", stRef("direct", stAda), stSnapshot("group", stPeer(stAda), stPeer(stBea)), true},
 		{"group is a direct thread on the phone", stRef("group", stAda, stBea), stSnapshot("direct", stPeer(stAda)), true},
 		{"no stored peers", stRef("direct"), stSnapshot("direct", stPeer(stBea)), false},
+		{"no stored peers, a group on the phone", stRef("direct"), stSnapshot("group", stPeer(stAda), stPeer(stBea)), true},
+		{"group without stored peers, a direct thread on the phone", stRef("group"), stSnapshot("direct", stPeer(stAda)), true},
+		{"group without stored peers", stRef("group"), stSnapshot("group", stPeer(stAda), stPeer(stBea)), false},
 		{"no stored kind", stRef("", stAda), stSnapshot("direct", stPeer(stBea)), false},
 		{"phone names only this account", stRef("direct", stAda), stSnapshot("direct", stMe(stSelf), stPeer(stSelf)), false},
 		{"phone names no one", stRef("direct", stAda), stSnapshot("direct"), false},
@@ -238,10 +241,10 @@ func stOracle(c stCase) SendTargetCheck {
 		StoredPeers: len(stored), RemotePeers: len(remote), Shared: shared,
 	}
 	switch {
-	case c.refKind == "" || len(stored) == 0:
+	case c.refKind == "":
 	case c.refKind != c.snapshotKind:
 		check.Contradicts = true
-	case len(remote) == 0:
+	case len(stored) == 0 || len(remote) == 0:
 	case c.refKind == "direct":
 		check.Contradicts = shared != len(remote) || shared != len(stored)
 	default:
@@ -322,7 +325,8 @@ func TestCheckSendTargetPropertiesHold(t *testing.T) {
 	}
 }
 
-// The send-time check and the history stale-binding check must agree: they
+// The send-time check and the history stale-binding check must agree, except
+// that only a send compares the kinds of a thread without stored peers. They
 // apply one rule to the same stored thread and the same phone snapshot, but
 // resolve identities differently. History looks each snapshot entry up in
 // the store; the send check compares the natural keys the dispatcher passes
@@ -429,7 +433,7 @@ func TestCheckSendTargetAgreesWithHistoryStaleBindingCheck(t *testing.T) {
 		if send.Contradicts {
 			contradicted++
 		}
-		if send.Contradicts != history {
+		if want := history || len(peers) == 0 && c.refKind != c.snapshotKind; send.Contradicts != want {
 			t.Logf("seed %d: send check %+v, history check %v (case %+v)", seed, send, history, c)
 			return false
 		}
@@ -571,10 +575,14 @@ func TestCheckSendTargetGeneratorReachesEveryBranch(t *testing.T) {
 		check := stOracle(c)
 		var branch string
 		switch {
-		case c.refKind == "" || check.StoredPeers == 0:
-			branch = "no stored roster"
+		case c.refKind == "":
+			branch = "no stored kind"
+		case c.refKind != c.snapshotKind && check.StoredPeers == 0:
+			branch = "kind differs, no stored roster"
 		case c.refKind != c.snapshotKind:
 			branch = "kind differs"
+		case check.StoredPeers == 0:
+			branch = "no stored roster"
 		case check.RemotePeers == 0:
 			branch = "phone names no peer"
 		case check.Contradicts:
@@ -584,7 +592,7 @@ func TestCheckSendTargetGeneratorReachesEveryBranch(t *testing.T) {
 		}
 		branches[branch]++
 	}
-	want := []string{"no stored roster", "kind differs", "phone names no peer",
+	want := []string{"no stored kind", "no stored roster", "kind differs", "kind differs, no stored roster", "phone names no peer",
 		"direct contradicts", "direct consistent", "group contradicts", "group consistent"}
 	var missing []string
 	for _, branch := range want {

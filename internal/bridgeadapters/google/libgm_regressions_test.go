@@ -990,10 +990,12 @@ func TestSendMediaPreservesUploadBudgetBeyondLookupTimeout(t *testing.T) {
 		if !hasDeadline {
 			t.Fatal("UploadMedia context had no deadline under production dispatcher")
 		}
-		wantReserve := 5*time.Minute - client.WholeCallTimeout
+		// Two phone calls follow the upload: the chat is looked up again, then the file is sent.
+		reserve := 2 * client.WholeCallTimeout
+		wantReserve := 5*time.Minute - reserve
 		if gotUploadRemaining < wantReserve-10*time.Second || gotUploadRemaining > wantReserve+5*time.Second {
 			t.Fatalf("upload deadline remaining = %v, want ~%v (5m dispatcher bound minus %v reserve)",
-				gotUploadRemaining, wantReserve, client.WholeCallTimeout)
+				gotUploadRemaining, wantReserve, reserve)
 		}
 		delivery, err := service.Get(context.Background(), sub.OutboxID)
 		if err != nil {

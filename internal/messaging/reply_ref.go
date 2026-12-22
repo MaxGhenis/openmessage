@@ -120,11 +120,13 @@ func (s *MessageService) replyRefForLease(
 			// carries only its provisional transport request ID: defer while
 			// the parent is unsent or within provisionalTargetWindow after it
 			// went out, and reject with a clear diagnostic once that window
-			// expires without reconciliation.
+			// expires without reconciliation. A chat with one ID in both stores
+			// sends such a reply as it is.
 			if item.AccountID == "google-primary" &&
 				parentRow.State != sqlite.OutboxCanceled &&
 				parentRow.State != sqlite.OutboxRejected {
-				if expected, eerr := item.ExpectedTarget(); eerr == nil && expected != nil {
+				if expected, eerr := item.ExpectedTarget(); eerr == nil && expected.NamesPeople() &&
+					item.ConversationID != expected.RemoteConversationID {
 					if parentRow.State == sqlite.OutboxQueued ||
 						parentRow.State == sqlite.OutboxDispatching ||
 						parentRow.State == sqlite.OutboxNotDispatched {

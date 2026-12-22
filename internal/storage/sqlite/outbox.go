@@ -65,6 +65,13 @@ type ExpectedTarget struct {
 	ExactPeers           bool             `json:"exact_peers,omitempty"`
 }
 
+// NamesPeople reports whether the target says who the intent is for. One for a
+// private chat whose person wasn't known holds only its kind, so it must not
+// pass for a check of the people.
+func (t *ExpectedTarget) NamesPeople() bool {
+	return t != nil && len(t.PeerIdentityIDs) > 0
+}
+
 func filterPeerIDMapExcluding(peers map[string]struct{}, exclude []string) map[string]struct{} {
 	if len(exclude) == 0 || len(peers) == 0 {
 		return peers
@@ -2276,12 +2283,11 @@ func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
 		if err != nil {
 			return fmt.Errorf("mark outbox item %q not dispatched: read self identities: %w", outboxID, err)
 		}
-		if expectedTarget != nil {
-			if !currentRemoteID.Valid ||
-				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs) {
-				invalidated = true
-			}
-		} else {
+		if expectedTarget != nil && (!currentRemoteID.Valid ||
+			!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs)) {
+			invalidated = true
+		}
+		if !expectedTarget.NamesPeople() && len(expectedPeerIDs) > 0 {
 			filteredExpectedPeerIDs := filterExpectedPeerIDs(expectedPeerIDs, learnedSelfIDs)
 			if len(filteredExpectedPeerIDs) == 0 {
 				invalidated = true
@@ -3689,7 +3695,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, '')
+	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3703,13 +3709,14 @@ type LocalMessageDelivery struct {
 	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
+	IdempotencyKey string
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
 // confirmation timestamp (falling back to updated_at_ms on legacy rows), last
-// update timestamp, and transport result remote ID (populated on confirmed and
-// store-failed sends) of the most recent outbox row for an optimistic outgoing
-// message.
+// update timestamp, transport result remote ID (populated on confirmed and
+// store-failed sends), and idempotency key of the most recent outbox row for an
+// optimistic outgoing message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3717,7 +3724,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
+	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}

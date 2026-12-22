@@ -615,9 +615,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		SignalQRCode: func() (any, error) {
 			return map[string]any{"png_data_url": "data:image/png;base64,ZmFrZQ=="}, nil
 		},
-		LeaveWhatsAppGroup: func(conversationID string) error {
-			return store.DeleteConversation(conversationID)
-		},
+		LeaveWhatsAppGroup: func(string) error { return nil },
 		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 			messageID := fmt.Sprintf("whatsapp:e2e-media-%d", nextID.Add(1))
 			now := time.Now().UnixMilli()
@@ -1138,7 +1136,8 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 // withPrimaryFixtureProjection preserves fixture-only legacy metadata at the
 // v2-primary read boundary. Production remains authoritative for message and
 // conversation state; this adapter only restores metadata absent from the clean schema.
-// A chat's favorite, notification mode and tab always come from the v2 reads.
+// A chat's unread count, favorite, notification mode and tab always come from
+// the v2 reads.
 func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || (r.URL.Path != "/api/conversations" && r.URL.Path != "/api/search") {
@@ -1165,6 +1164,7 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2
 					row := fixtureConversationMap(conversation)
 					if stored, err := reads.GetConversation(v2ConversationIDForLegacy(legacy, conversation.ConversationID)); err == nil {
 						row["is_favorite"], row["notification_mode"], row["tab"] = stored.IsFavorite, stored.NotificationMode, stored.Tab
+						row["UnreadCount"] = stored.UnreadCount
 					}
 					rows = append(rows, row)
 				}
@@ -1196,7 +1196,7 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"ConversationID": conversation.ConversationID,
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
-		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
+		"source_platform": conversation.SourcePlatform,
 		"DisplayProtocol": conversation.DisplayProtocol,
 	}
 }
@@ -1499,6 +1499,17 @@ func seedFixture(store *db.Store) error {
 			SourceID:       "seed-group-1",
 		},
 	}); err != nil {
+		return err
+	}
+	// Leaving a group takes its WhatsApp ID, and no other group here has one.
+	const potteryGroup = "whatsapp:120363019999999999@g.us"
+	if err := seedSyntheticConversation(store, &db.Conversation{
+		ConversationID: potteryGroup, Name: "Pottery Class", IsGroup: true, SourcePlatform: "whatsapp",
+		Participants: `[{"name":"Noah Patel","number":"+13105550113"}]`, LastMessageTS: 1738700000000,
+	}, []*db.Message{{
+		MessageID: "wa-pottery", ConversationID: potteryGroup, SenderName: "Noah Patel", SenderNumber: "+13105550113",
+		Body: "The kiln is free on Thursday", TimestampMS: 1738700000000, Status: "delivered", SourcePlatform: "whatsapp",
+	}}); err != nil {
 		return err
 	}
 	if err := store.UpsertConversation(&db.Conversation{
