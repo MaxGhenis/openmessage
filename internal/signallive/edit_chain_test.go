@@ -3,8 +3,10 @@ package signallive
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,15 +32,19 @@ type chainStep struct {
 	at       int64 // milliseconds after the first message
 	target   int64 // what an edit or a reaction points at, in the same unit
 	body     string
-	kind     string // "", "edit" or "react"
+	kind     string // "", "edit", "react" or "outbox", my message as it's stored when sent from OpenMessage
 	mine     bool   // my message, or for a reaction, to my message
 	noAuthor bool   // a reaction that doesn't say whose message it is
 	remove   bool   // a reaction taken back
+	mention  bool   // mentions me
 	quote    map[string]any
 }
 
 func (s chainStep) line() string {
 	data := map[string]any{"timestamp": chainStart + s.at, "message": s.body, "quote": s.quote}
+	if s.mention {
+		data["mentions"] = []map[string]any{{"number": chainMe}}
+	}
 	if s.kind == "react" {
 		reaction := map[string]any{"emoji": s.body, "targetAuthor": chainTaylor, "targetSentTimestamp": chainStart + s.target}
 		if s.mine {
@@ -71,11 +77,17 @@ func (s chainStep) line() string {
 	return string(line)
 }
 
-// receive handles one line. A line that can't be applied waits in the recovery
-// queue, and the bridge retries it.
 func (s chainStep) receive(b *Bridge) {
+	if s.kind == "outbox" {
+		sentMS := chainStart + s.at
+		_ = b.store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:%d", sentMS), ConversationID: "signal:" + chainTaylor,
+			Body: s.body, TimestampMS: sentMS + 4000, IsFromMe: true, Status: "sent",
+			SourcePlatform: "signal", SourceID: fmt.Sprint(sentMS),
+		})
+		return
+	}
 	_ = b.handleReceiveOutput(chainMe, []byte(s.line()+"\n"))
-	b.replayReceiveRecoveryQueue(chainMe)
 }
 
 func openChainBridge(t *testing.T, dir string) *Bridge {
@@ -171,7 +183,7 @@ func TestSignalEditsReachTheMessageTheyName(t *testing.T) {
 			{"a reaction to a message sent at the time of an edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m, "X"), react(2*m, m)}, []string{"B (edited)", "X 👍1"}},
 			{"an edit that arrives after a later one", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(4*m, 2*m, "E")}, []string{"E (edited)"}},
 			{"an edit that arrives after a later one, alone", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C")}, []string{"D (edited)"}},
-			{"a late edit of a message that isn't stored", []chainStep{say(10*s, "A"), edit(m, 10*s, "B"), edit(2*m, m, "C"), edit(20*s, 0, "Y")}, []string{"C (edited)"}},
+			{"a late edit of a message that isn't stored", []chainStep{say(10*s, "A"), edit(m, 10*s, "B"), edit(2*m, m, "C"), edit(20*s, 0, "Y")}, []string{"Y (edited)", "C (edited)"}},
 			{"an edit that arrives after a later one, twice", []chainStep{say(0, "A"), edit(m, 0, "B"), edit(3*m, 0, "D"), edit(2*m, m, "C"), edit(2*m, m, "C")}, []string{"D (edited)"}},
 			{"a reaction taken back after its edit", []chainStep{say(0, "A"), edit(m, 0, "B"), say(m+5*s, "X"), react(2*m, m), unreact(3*m, m, "👍")}, []string{"B (edited)", "X"}},
 			// The reason reactions don't use edit times: one that arrives before
@@ -213,36 +225,53 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 	t.Cleanup(func() { now = original })
 	now = func() time.Time { return time.UnixMilli(chainStart + 5*m) }
 	for _, tc := range []struct {
-		name  string
-		after []chainStep
-		want  []string
+		name          string
+		before, after []chainStep
+		want          []string
 	}{
-		{"on its own", nil, []string{"B (edited)"}},
-		{"then one on the phone", []chainStep{{at: 2 * m, target: m, body: "C", kind: "edit", mine: true}}, []string{"C (edited)"}},
+		{"on its own", nil, nil, []string{"B (edited)"}},
+		{"after one on the phone that names it", []chainStep{{at: 2 * m, target: m, body: "C", kind: "edit", mine: true}}, nil, []string{"C (edited)"}},
+		{"then one on the phone", nil, []chainStep{{at: 2 * m, target: m, body: "C", kind: "edit", mine: true}}, []string{"C (edited)"}},
 		// As on main, a reaction that names the edit's time finds no message.
-		{"then a reaction to it", []chainStep{{at: 2 * m, target: m, body: "👍", kind: "react", mine: true}}, []string{"B (edited)"}},
+		{"then a reaction to it", nil, []chainStep{{at: 2 * m, target: m, body: "👍", kind: "react", mine: true}}, []string{"B (edited)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			b := openChainBridge(t, dir)
 			b.account, b.connected = chainMe, true
 			chainStep{body: "A", mine: true}.receive(b)
-			installDaemonCallForTest(b, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+			for _, step := range tc.before {
+				step.receive(b)
+			}
+			var calls []string
+			call := func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				calls = append(calls, fmt.Sprint(method, " ", params["editTimestamp"]))
 				return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[{"recipientAddress":{"number":%q},"type":"SUCCESS"}]}`, chainStart+m, chainTaylor)), nil
-			})
+			}
+			installDaemonCallForTest(b, call)
 			edited, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if edited.Body != "B" || !edited.Edited {
-				t.Errorf("the edit returned %q, edited %v", edited.Body, edited.Edited)
+			returned := "B"
+			if len(tc.before) > 0 {
+				returned = "C" // the later edit, which was waiting for this one
+			}
+			if edited.Body != returned || !edited.Edited {
+				t.Errorf("the edit returned %q, edited %v; want %q", edited.Body, edited.Edited, returned)
 			}
 			if err := b.store.Close(); err != nil {
 				t.Fatal(err)
 			}
 			b = openChainBridge(t, dir)
-			for _, step := range tc.after {
+			b.account, b.connected = chainMe, true
+			installDaemonCallForTest(b, call)
+			for _, step := range append(tc.after, tc.after...) {
 				step.receive(b)
+			}
+			b.replayReceiveRecoveryQueue(chainMe)
+			if want := []string{fmt.Sprint("send ", chainStart)}; !slices.Equal(calls, want) {
+				t.Errorf("calls to signal-cli = %q, want one edit of the message: %q", calls, want)
 			}
 			if got := chainThread(t, b); !slices.Equal(got, tc.want) {
 				t.Errorf("thread = %q, want %q", got, tc.want)
@@ -292,40 +321,198 @@ func TestSignalEditTimesKeepToTheirAuthor(t *testing.T) {
 	}
 }
 
-// A message that an edit only guesses at, because the one it names isn't
-// stored, doesn't take the edit's time. Otherwise a later edit or reaction that
-// names that time would go to it too.
-func TestSignalGuessedEditKeepsNoTime(t *testing.T) {
+// An edit that names a message that isn't stored leaves the author's nearest
+// message alone, and goes to the one it names when that arrives.
+func TestSignalEditLeavesANearbyMessageAlone(t *testing.T) {
 	const s = int64(1000)
 	for _, mine := range []bool{false, true} {
 		for _, first := range []struct {
 			name  string
 			steps []chainStep
+			want  string
 		}{
-			{"a message", []chainStep{{body: "X", mine: mine}}},
-			// An edit of a message that isn't stored leaves an edited stand-in.
-			{"an edited stand-in", []chainStep{{at: 5 * s, body: "X", kind: "edit", mine: mine}}},
-			{"an edited message", []chainStep{{body: "X", mine: mine}, {at: 5 * s, body: "X2", kind: "edit", mine: mine}}},
+			{"a message", []chainStep{{body: "X", mine: mine}}, "X"},
+			{"an edit whose message isn't stored", []chainStep{{at: 5 * s, body: "X", kind: "edit", mine: mine}}, "X (edited)"},
+			{"an edited message", []chainStep{{body: "X", mine: mine}, {at: 5 * s, body: "X2", kind: "edit", mine: mine}}, "X2 (edited)"},
 		} {
-			t.Run(fmt.Sprintf("mine %v, guess at %s", mine, first.name), func(t *testing.T) {
+			t.Run(fmt.Sprintf("mine %v, near %s", mine, first.name), func(t *testing.T) {
 				got := runEditChain(t, append(slices.Clone(first.steps),
 					chainStep{at: 20 * s, target: 10 * s, body: "B", kind: "edit", mine: mine},
 					chainStep{at: 10 * s, body: "A", mine: mine},
 					chainStep{at: 30 * s, target: 20 * s, body: "C", kind: "edit", mine: mine},
 				))
-				if !slices.Contains(got, "C (edited)") || slices.Contains(got, "A") {
-					t.Errorf("thread = %q, want C on A", got)
-				}
-				if want := "B (edited)"; !slices.Contains(got, want) {
-					t.Errorf("thread = %q, want the guess %q kept", got, want)
+				if want := []string{first.want, "C (edited)"}; !slices.Equal(got, want) {
+					t.Errorf("thread = %q, want %q", got, want)
 				}
 			})
 		}
 	}
 }
 
-// Signal has the edit once it answers, so the edit succeeds even if its time
-// then can't be stored.
+// chainRows is what the thread stores, with the times of the edits in steps.
+func chainRows(t *testing.T, b *Bridge, steps []chainStep) []string {
+	t.Helper()
+	messages, err := b.store.GetMessagesByConversation("signal:"+chainTaylor, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []string
+	for _, m := range messages {
+		rows = append(rows, fmt.Sprintf("%s from %q at %d: %q, edited %v, mentions me %v",
+			m.MessageID, m.SenderNumber, m.TimestampMS, m.Body, m.Edited, m.MentionsMe))
+	}
+	for _, step := range steps {
+		if step.kind != "edit" {
+			continue
+		}
+		edited, err := b.store.SignalMessagesEditedAt("signal:"+chainTaylor, chainStart+step.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range edited {
+			rows = append(rows, fmt.Sprintf("edited at %d: %s", step.at, m.MessageID))
+		}
+	}
+	slices.Sort(rows)
+	return slices.Compact(rows)
+}
+
+func chainOrders(steps []chainStep) [][]chainStep {
+	if len(steps) == 0 {
+		return [][]chainStep{nil}
+	}
+	var orders [][]chainStep
+	for i, step := range steps {
+		for _, rest := range chainOrders(slices.Delete(slices.Clone(steps), i, i+1)) {
+			orders = append(orders, append([]chainStep{step}, rest...))
+		}
+	}
+	return orders
+}
+
+// Signal can deliver messages and their edits in any order, and more than once.
+// The thread ends the same, and nothing waits in the recovery queue for it.
+func TestSignalEditsEndTheSameInAnyOrder(t *testing.T) {
+	const s = int64(1000)
+	for _, mine := range []bool{false, true} {
+		say := func(at int64, body string) chainStep { return chainStep{at: at, body: body, mine: mine} }
+		edit := func(at, target int64, body string) chainStep {
+			return chainStep{at: at, target: target, body: body, kind: "edit", mine: mine}
+		}
+		sets := []struct {
+			name  string
+			steps []chainStep
+			want  []string
+		}{
+			{"each edit names the last", []chainStep{say(0, "A"), edit(5*s, 0, "B"), edit(8*s, 5*s, "C"), edit(9*s, 8*s, "D")}, []string{"D (edited)"}},
+			{"both edits name the message", []chainStep{say(0, "A"), edit(5*s, 0, "B"), edit(8*s, 0, "C")}, []string{"C (edited)"}},
+			{"two messages seconds apart", []chainStep{say(2*s, "A"), edit(20*s, 2*s, "B"), say(0, "X"), edit(5*s, 0, "Y")}, []string{"Y (edited)", "B (edited)"}},
+			{"a message that never comes", []chainStep{say(2*s, "A"), edit(5*s, 0, "Y"), edit(8*s, 5*s, "Z")}, []string{"Z (edited)", "A"}},
+			{"both of us at the same time", []chainStep{say(0, "A"), {body: "X", mine: !mine}, edit(5*s, 0, "B"), {at: 5 * s, body: "Y", kind: "edit", mine: !mine}}, []string{"B (edited)", "Y (edited)"}},
+			{"a mention taken out", []chainStep{{body: "A", mine: mine, mention: true}, edit(5*s, 0, "B")}, []string{"B (edited)"}},
+			{"a mention put in", []chainStep{say(0, "A"), {at: 5 * s, body: "B", kind: "edit", mine: mine, mention: true}}, []string{"B (edited)"}},
+		}
+		if mine {
+			sent := chainStep{body: "A", kind: "outbox"}
+			sets = append(sets, []struct {
+				name  string
+				steps []chainStep
+				want  []string
+			}{
+				{"sent from OpenMessage", []chainStep{sent, say(0, "A"), edit(20*s, 0, "B"), edit(30*s, 20*s, "C")}, []string{"C (edited)"}},
+				{"sent from OpenMessage, near another", []chainStep{sent, say(2*s, "X"), edit(20*s, 0, "B"), edit(30*s, 20*s, "C")}, []string{"X", "C (edited)"}},
+			}...)
+		}
+		for _, tc := range sets {
+			t.Run(fmt.Sprintf("mine %v, %s", mine, tc.name), func(t *testing.T) {
+				b := openChainBridge(t, t.TempDir())
+				orders := chainOrders(tc.steps)
+				if len(tc.steps) <= 3 {
+					for _, repeated := range tc.steps {
+						orders = append(orders, chainOrders(append(slices.Clone(tc.steps), repeated))...)
+					}
+				}
+				var want []string
+				for i, order := range orders {
+					for _, step := range order {
+						step.receive(b)
+					}
+					if i == 0 { // the order they were sent in
+						if got := chainThread(t, b); !slices.Equal(got, tc.want) {
+							t.Fatalf("thread = %q, want %q", got, tc.want)
+						}
+						want = chainRows(t, b, tc.steps)
+					}
+					if got := chainRows(t, b, tc.steps); !slices.Equal(got, want) {
+						t.Fatalf("after %+v:\n%s\nwant\n%s", order, strings.Join(got, "\n"), strings.Join(want, "\n"))
+					}
+					for _, step := range order {
+						step.receive(b)
+					}
+					if got := chainRows(t, b, tc.steps); !slices.Equal(got, want) {
+						t.Fatalf("after %+v twice:\n%s\nwant\n%s", order, strings.Join(got, "\n"), strings.Join(want, "\n"))
+					}
+					messages, err := b.store.GetMessagesByConversation("signal:"+chainTaylor, 20)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, m := range messages {
+						if err := b.store.DeleteMessageByID(m.MessageID); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if _, err := os.Stat(b.receiveRecoveryPath()); !os.IsNotExist(err) {
+					t.Errorf("the recovery queue exists: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A group message can name no sender, and neither does its edit.
+func TestSignalGroupEditWithoutASender(t *testing.T) {
+	message := `{"account":"+15551230000","envelope":{"timestamp":1700000000000,"dataMessage":{"timestamp":1700000000000,"message":"A","groupInfo":{"groupId":"g","groupName":"Crew"}}}}`
+	edit := `{"account":"+15551230000","envelope":{"timestamp":1700000005000,"editMessage":{"targetSentTimestamp":1700000000000,"dataMessage":{"timestamp":1700000005000,"message":"B","groupInfo":{"groupId":"g","groupName":"Crew"}}}}}`
+	for _, lines := range [][]string{{message, edit}, {edit, message}} {
+		b := openChainBridge(t, t.TempDir())
+		for _, line := range lines {
+			if err := b.handleReceiveOutput(chainMe, []byte(line+"\n")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		messages, err := b.store.GetMessagesByConversation("signal-group:g", 20)
+		if err != nil || len(messages) != 1 || messages[0].Body != "B" || !messages[0].Edited {
+			t.Errorf("after %s: %+v, %v; want one edited message", lines, messages, err)
+		}
+	}
+}
+
+// Older versions stored a send at the time signal-cli returned, so Signal's copy
+// finds it by its text. An edit of it can't, whichever comes first.
+func TestSignalEditOfASendFoundByItsText(t *testing.T) {
+	const s = int64(1000)
+	sent := chainStep{body: "yes", mine: true}
+	edit := chainStep{at: 20 * s, body: "no", kind: "edit", mine: true}
+	for _, steps := range [][]chainStep{{sent, edit}, {edit, sent}} {
+		b := openChainBridge(t, t.TempDir())
+		if err := b.store.UpsertMessage(&db.Message{
+			MessageID: "signal:local:old", ConversationID: "signal:" + chainTaylor, SenderNumber: chainMe,
+			Body: "yes", TimestampMS: chainStart + 5*s, IsFromMe: true, Status: "sent", SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range steps {
+			step.receive(b)
+		}
+		if got, want := chainThread(t, b), []string{"no (edited)", "yes"}; !slices.Equal(got, want) {
+			t.Errorf("after %+v: thread = %q, want %q", steps, got, want)
+		}
+	}
+}
+
+// Signal has the edit once it answers, so the edit succeeds, and the page is
+// told, even if its time then can't be stored.
 func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 	const m = int64(60_000)
 	original := now
@@ -335,14 +522,35 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 	b := openChainBridge(t, dir)
 	b.account, b.connected = chainMe, true
 	chainStep{body: "A", mine: true}.receive(b)
+	calls := 0
 	installDaemonCallForTest(b, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		calls++
 		return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[{"recipientAddress":{"number":%q},"type":"SUCCESS"}]}`, chainStart+m, chainTaylor)), nil
 	})
-	b.callbacks.OnMessagesChange = func(string) { b.store.Close() }
-	if _, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B"); err != nil {
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER no_times BEFORE UPDATE OF signal_edit_times ON messages BEGIN SELECT RAISE(ABORT, 'no times'); END`); err != nil {
+		t.Fatal(err)
+	}
+	told := 0
+	b.callbacks.OnMessagesChange = func(string) { told++ }
+	edited, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B")
+	if err != nil {
 		t.Fatalf("EditMessage() = %v, want success", err)
 	}
-	if got, want := chainThread(t, openChainBridge(t, dir)), []string{"B (edited)"}; !slices.Equal(got, want) {
+	if edited.Body != "B" || !edited.Edited {
+		t.Errorf("the edit returned %q, edited %v; want B, edited", edited.Body, edited.Edited)
+	}
+	if calls != 1 || told != 1 {
+		t.Errorf("signal-cli was called %d times and the page told %d times, want once each", calls, told)
+	}
+	if timed, err := b.store.SignalMessagesEditedAt("signal:"+chainTaylor, chainStart+m); err != nil || len(timed) != 0 {
+		t.Errorf("messages with the edit's time = %+v, %v; want none", timed, err)
+	}
+	if got, want := chainThread(t, b), []string{"B (edited)"}; !slices.Equal(got, want) {
 		t.Errorf("thread = %q, want %q", got, want)
 	}
 }
