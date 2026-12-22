@@ -828,6 +828,12 @@ func TestWhichFramesAskForAFullSizeImage(t *testing.T) {
 		{"comes from the backlog", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
 			frame.IsOld = true
 		}, false},
+		{"is a video", func(_ *libgm.WrappedMessage, media *gmproto.MediaContent) {
+			media.MimeType = "video/mp4"
+		}, false},
+		{"has no message ID", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
+			frame.MessageID = ""
+		}, false},
 		{"has no action message ID", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
 			frame.MessageInfo[0].ActionMessageID = nil
 		}, false},
@@ -837,13 +843,16 @@ func TestWhichFramesAskForAFullSizeImage(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r, _ := newAskingRun(io.Discard)
-			frame := thumbnailFrame(now)
-			test.change(frame, frame.MessageInfo[0].GetMediaContent())
-			r.askForFullImage(frame, now)
-			if _, asked := r.fullImageAsked.Load("picture-1"); asked != test.want {
-				t.Fatalf("asked = %v, want %v", asked, test.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				r, phone := newAskingRun(io.Discard)
+				frame := thumbnailFrame(now)
+				test.change(frame, frame.MessageInfo[0].GetMediaContent())
+				r.askForFullImage(frame, now)
+				synctest.Wait()
+				if asked := len(phone.asked) == 1; asked != test.want {
+					t.Fatalf("asked = %v, want %v", asked, test.want)
+				}
+			})
 		})
 	}
 }
@@ -908,6 +917,40 @@ func TestLogShowsWhetherThePhoneNamesTheFullSizeImage(t *testing.T) {
 		want := `{"level":"info","failed":true,"outgoing":false,"message":"Asked the phone for a full-size image"}
 {"level":"info","after":1500,"message":"The phone named a full-size image it was asked for"}
 `
+		if got := logs.String(); got != want {
+			t.Fatalf("log = %s\nwant %s", got, want)
+		}
+	})
+}
+
+// The original can come before the request ends, and a silent phone doesn't keep
+// the request open for good. Another picture of the message is no answer.
+func TestFullSizeImageCanComeBeforeTheRequestEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		r, phone := newAskingRun(&logs)
+		phone.hold = make(chan struct{})
+		now := time.Now()
+		original, other := thumbnailFrame(now), thumbnailFrame(now)
+		original.MessageInfo[0].GetMediaContent().MediaID = "original-1"
+		other.MessageInfo[0].GetMediaContent().MediaID = "original-2"
+		other.MessageInfo[0].ActionMessageID = proto.String("part-2")
+
+		r.askForFullImage(thumbnailFrame(now), now)
+		r.askForFullImage(other, now.Add(time.Second))
+		synctest.Wait()
+		if logs.Len() != 0 {
+			t.Fatalf("log before the picture's own original = %s", logs.String())
+		}
+		r.askForFullImage(original, now.Add(1500*time.Millisecond))
+		want := `{"level":"info","after":1500,"message":"The phone named a full-size image it was asked for"}` + "\n"
+		if got := logs.String(); got != want {
+			t.Fatalf("log = %s\nwant %s", got, want)
+		}
+
+		time.Sleep(r.adapter.lookupTimeout() + time.Second)
+		synctest.Wait()
+		want += `{"level":"info","failed":true,"outgoing":false,"message":"Asked the phone for a full-size image"}` + "\n"
 		if got := logs.String(); got != want {
 			t.Fatalf("log = %s\nwant %s", got, want)
 		}

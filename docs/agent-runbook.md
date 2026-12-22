@@ -1874,10 +1874,13 @@ connection. Two Info lines tell what came of it:
 - `Asked the phone for a full-size image` is logged when the request ends, up
   to 45 s later, so it can follow the other line. Alone, it means no answer
   yet. `failed=true` proves nothing: libgm also fails an accepted request.
-- `The phone named a full-size image it was asked for` is the answer, `after`
-  ms later. A reconnect in between loses it.
+- `The phone named a full-size image it was asked for` means that an update of
+  the message named the original, `after` ms later. The phone might have sent
+  that update anyway. A reconnect in between loses it.
 
-No line means the picture came with its original, or from the backlog.
+No line at all proves nothing either way: the picture may have come with its
+original, from the backlog, more than 24 hours late or without the ID that a
+request needs. Test with one new picture at a time, and wait a minute.
 
 To reproduce a quarantine offline, copy `v2/store.sqlite3` with its `-wal` and
 `-shm` files, take the account's frames from the window before the alert, and

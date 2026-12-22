@@ -47,6 +47,9 @@ type fullImageAsker interface {
 // may send all its old messages again.
 const fullImageMaxAge = 24 * time.Hour
 
+// fullImageKey is one picture of a message, which can hold several.
+type fullImageKey struct{ messageID, actionMessageID string }
+
 type clientFactory func() (*client.Client, transportClient, error)
 
 // Adapter owns Google connection generations while leaving the legacy
@@ -437,9 +440,9 @@ type run struct {
 	lastActivityDetail string
 	phoneNotResponding bool
 
-	// fullImageAsked maps a message ID to when this connection asked the phone
-	// for its full-size image, or to the zero time once the phone named it.
-	fullImageAsked sync.Map
+	// fullImageAsked maps a picture to when this connection asked the phone for
+	// its full-size image, or to the zero time once the phone named it.
+	fullImageAsked sync.Map // fullImageKey to time.Time
 }
 
 func (r *run) Ready() <-chan struct{} { return r.ready }
@@ -700,31 +703,34 @@ func (r *run) handleEvent(evt any) {
 	}
 }
 
-// askForFullImage asks the phone, once per message, for the original of an
-// image whose message names only a thumbnail, and logs whether an update of the
-// message then names it. Nothing else depends on the answer. A message from the
-// backlog raised no notification, so an answer about it would raise a late one.
+// askForFullImage asks the phone, once per picture, for the original of an image
+// whose message names only a thumbnail, and logs whether an update of the message
+// then names it. Nothing else depends on the answer. A message from the backlog
+// raised no notification, so an answer about it would raise a late one.
 func (r *run) askForFullImage(event *libgm.WrappedMessage, at time.Time) {
 	media := client.ExtractMediaInfo(event.Message)
-	if media == nil || media.MediaID == "" || event.IsOld {
+	if media == nil || media.MediaID == "" || !strings.HasPrefix(media.MimeType, "image/") || event.IsOld {
+		return
+	}
+	picture := fullImageKey{event.GetMessageID(), media.ActionMessageID}
+	if picture.messageID == "" || picture.actionMessageID == "" {
 		return
 	}
 	logger := r.adapter.host.Logger
-	messageID := event.GetMessageID()
 	if !media.ThumbnailOnly {
-		if asked, ok := r.fullImageAsked.Load(messageID); ok && !asked.(time.Time).IsZero() {
-			r.fullImageAsked.Store(messageID, time.Time{})
+		asked, ok := r.fullImageAsked.Load(picture)
+		if ok && !asked.(time.Time).IsZero() && r.fullImageAsked.CompareAndSwap(picture, asked, time.Time{}) {
 			logger.Info().Dur("after", at.Sub(asked.(time.Time))).Msg("The phone named a full-size image it was asked for")
 		}
 		return
 	}
 	asker, ok := r.transport.(fullImageAsker)
-	if !ok || media.ActionMessageID == "" || at.Sub(time.UnixMicro(event.GetTimestamp())) > fullImageMaxAge {
+	if !ok || at.Sub(time.UnixMicro(event.GetTimestamp())) > fullImageMaxAge {
 		return
 	}
 	// Any later update of the message, the answer included, can again name
 	// only the thumbnail.
-	if _, asked := r.fullImageAsked.LoadOrStore(messageID, at); asked {
+	if _, asked := r.fullImageAsked.LoadOrStore(picture, at); asked {
 		return
 	}
 	outgoing := client.MessageIsFromMe(event.Message)
@@ -733,7 +739,7 @@ func (r *run) askForFullImage(event *libgm.WrappedMessage, at time.Time) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), r.adapter.lookupTimeout())
 		defer cancel()
-		_, err := asker.GetFullSizeImage(ctx, messageID, media.ActionMessageID)
+		_, err := asker.GetFullSizeImage(ctx, picture.messageID, picture.actionMessageID)
 		// libgm also fails a request the phone accepted without sending data
 		// back. The error can hold a response ID or free text from Google, so
 		// only its presence is logged.
