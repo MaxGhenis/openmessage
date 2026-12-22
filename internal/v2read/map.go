@@ -325,9 +325,11 @@ func (s *Source) mapMessage(
 		dto.SentAtMS = send.sentAtMS
 		dto.SendError = send.failure
 		dto.RetryOutboxID = send.retryOutboxID
-		// A Google row looks the same whether the phone's echo was matched by
-		// our ID or by its content, so Google messages get no key.
-		if dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal" {
+		// On WhatsApp and Signal, the send response carries the permanent remote ID directly.
+		// On Google (sms), only expose idempotency_key when reconciliation matched by exact ID
+		// (send response or TmpID echo), not content/time fallback or legacy unknown rows.
+		if dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal" ||
+			(dto.SourcePlatform == "sms" && send.exactReconciled) {
 			dto.IdempotencyKey = send.idempotencyKey
 		}
 		if send.repairedRemoteID != "" {
@@ -443,6 +445,7 @@ type sendInfo struct {
 	sentAtMS         int64
 	repairedRemoteID string
 	idempotencyKey   string
+	exactReconciled  bool
 	failure          string // why it was not sent, in words
 	retryOutboxID    string // the send to retry, when that is safe and could work
 }
@@ -516,6 +519,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message, bridgeKey string) (s
 			sentAtMS:         sentAtMS,
 			repairedRemoteID: repairedRemoteID,
 			idempotencyKey:   idempotencyKey,
+			exactReconciled:  delivery.ReconciliationSource == string(sqlite.ReconciliationSourceExact),
 		}, nil
 	case sqlite.OutboxCanceled:
 		return sendInfo{status: db.OutgoingSendStatusFailed, failure: "Canceled before it was sent."}, nil
