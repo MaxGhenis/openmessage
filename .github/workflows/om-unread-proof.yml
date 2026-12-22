@@ -1,0 +1,83 @@
+name: The unread tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Unread proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./internal/storage/sqlite ./internal/ingest && go test ./internal/storage/... ./internal/ingest ./internal/messaging ./internal/migration ./internal/v2read ./internal/v2wire ./internal/web ./internal/whatsapplive ./cmd/...
+      - name: The tests pass five times, each on a fresh server
+        run: |
+          for i in 1 2 3 4 5; do
+            npx playwright test e2e/ui.spec.js e2e/read_receipts.spec.js --retries=0 --reporter=line --grep 'counts as unread until that chat is opened|unread counts on a conversation row|does not bump data_version' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          broken 'the list shows the count' internal/v2read/conversations.go '/dto.UnreadCount = /d; s/unread, err := s.store/_, err = s.store/' \
+            web e2e/ui.spec.js 'counts as unread until that chat is opened'
+          broken 'opening a chat writes the newer store' internal/web/api.go 's/state.MarkConversationRead(req/store.MarkConversationRead(req/' \
+            web e2e/ui.spec.js 'counts as unread until that chat is opened'
+          count() { go test ./internal/ingest -run 'TestUnreadCountsMatchAPlainCount' -count=1; }
+          store() { go test ./internal/storage/sqlite -run "$1" -count=1; }
+          W=internal/ingest/worker.go; C=internal/storage/sqlite/read_cursors.go
+
+          broken 'a receipt reads to its message, not to its own time' $W 's/readAtMS, lastReadMessageID = newest.OccurredAtMS, &newest.MessageID/lastReadMessageID = \&newest.MessageID/' count
+          broken 'a receipt that names no stored message reads nothing' $W 's/} else if len(event.RemoteMessageIDs) > 0 {/} else if false {/' count
+          broken 'a receipt reads to the newest message, not the last named' $W 's/if newest == nil || message.OccurredAtMS > newest.OccurredAtMS ||/if true ||/' count
+          broken 'the later ID wins among named messages at one time' $W 's/ message.MessageID > newest.MessageID)/ message.MessageID < newest.MessageID)/' count
+          broken 'a first read from before the device adds nothing' $C 's/AND \((:read_at_ms .*readPoint+`\)$/AND (r.device_id IS NULL OR \1)/' count
+          broken 'a read never goes back' $C 's/AND (:read_at_ms .*readPoint+`$/AND true/' count
+          broken 'opening a chat never goes back' $C 's/AND (:read_at_ms .*readPoint+`$/AND true/' store 'TestMarkConversationReadCoversItsWholeMillisecond'
+          broken 'a send that has not left answers nothing' $C "s/MAX(o.state NOT IN ('queued', 'not_dispatched', 'canceled', 'rejected'))/1/" store 'TestAnUnsentMessageLeavesTheChatUnread'
+          broken 'only incoming messages count' $C "s/ AND direction = 'incoming' AND state/ AND state/" store 'TestAnUnsentMessageLeavesTheChatUnread'
+          broken 'stored cursors follow the order of the count' $C 's/WHERE (excluded.last_read_at_ms + .*/WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms/; /> (read_cursors.last_read_at_ms + /d' store 'TestReadCursorUpsertIsMonotone'
+          M=internal/storage/sqlite/migrations/0015_start_read.sql; T=internal/storage/sqlite/start_read_migration_test.go
+          sed -i 's/got != startReadChecksum/got == ""/' $T; store 'TestStartRead' || { echo 'PROOF BROKEN: the migration test fails on its own'; bad=1; }
+          broken 'the start is not before the device was linked' $M 's/MAX(COALESCE(m.occurred_at_ms, 0), d.created_at_ms, (SELECT created_at_ms FROM store_metadata))/COALESCE(m.occurred_at_ms, 0)/' store 'TestStartRead'
+          broken 'an empty chat starts with the store too' $M 's/^LEFT JOIN messages AS m/JOIN messages AS m/' store 'TestStartRead'
+          git checkout -- $T
+          copied() { go test ./internal/migration -run 'TestCopyFromLegacyKeepsItsUnreadCounts' -count=1; }
+          X=internal/migration/transform.go
+          broken 'the copy gives an empty chat no cursor' $X 's/^\t\tif len(times) == 0 {$/\t\tif len(times) == 0 { times = []int64{0} }\n\t\tif false {/' copied
+          broken 'the copy reads to just before the oldest unread message' $X 's/lastReadAt = maxInt64(0, times.*/lastReadAt = 0/' copied
+          broken 'capture keeps whose receipt it is' internal/whatsapplive/client.go '/IsFromMe:    evt.IsFromMe,$/d' go test ./internal/whatsapplive -run 'TestReceiptIngressCaptureUsesWireNamesAndPayloadHash' -count=1
+          broken 'a read on your own phone is yours' internal/ingest/whatsappdecoder.go 's/self || envelope.IsFromMe/self/' go test ./internal/ingest -run 'TestWhatsAppDecoderReceiptFrameTable' -count=1
+          git diff --stat
+          exit $bad
