@@ -4,6 +4,7 @@ test.use({ viewport: { width: 1280, height: 800 } });
 
 const LIST = 'openmessage.pendingSends.v1';
 const SEND_TEXT = /\/api\/(send|v1\/outbox\/messages)$/;
+const SEND_FILE = /\/api\/(send-media|v1\/outbox\/media)$/;
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAIAAADUVFKvAAAAEElEQVR42mOQCVmAjBgI8AF3Aw/xEHXJlwAAAABJRU5ErkJggg==', 'base64');
 const unique = text => `${text} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 // Bytes after the end of a PNG are ignored, so each photo can differ.
@@ -704,6 +705,7 @@ test('a photo that could not be saved goes at once, and a saved one waits for an
   test.setTimeout(60_000);
   const text = unique('tried again');
   const [unsaved, savedPhoto] = [newPhoto(), newPhoto()];
+  const order = [];
   let busy = true;
   await page.addInitScript(() => {
     const open = IDBFactory.prototype.open;
@@ -711,9 +713,12 @@ test('a photo that could not be saved goes at once, and a saved one waits for an
     window.__repair = () => { IDBFactory.prototype.open = open; };
   });
   // Each 504 is tried again on a timer.
-  await page.route(SEND_TEXT, route => (busy
-    ? route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } })
-    : route.continue()));
+  await page.route(SEND_TEXT, route => {
+    if (busy) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    order.push('text');
+    return route.continue();
+  });
+  page.on('request', request => { if (SEND_FILE.test(request.url())) order.push('photo'); });
   const threadID = await openThread(page);
   const attach = buffer => page.locator('#file-input').setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer });
 
@@ -729,10 +734,40 @@ test('a photo that could not be saved goes at once, and a saved one waits for an
   await page.locator('#send-btn').click();
   await expect.poll(() => storedFiles(page)).toEqual([savedPhoto.toString('base64')]);
   await page.waitForTimeout(500);
-  expect(await hasAttachment(page, threadID, savedPhoto)).toBe(false);
+  expect(order).toEqual(['photo']);
 
   busy = false;
   await expect.poll(() => hasAttachment(page, threadID, savedPhoto), { timeout: 20_000 }).toBe(true);
   expect(await delivered(page, threadID, [text])).toEqual([1]);
+  expect(order).toEqual(['photo', 'text', 'photo']);
   await expect.poll(() => savedTexts(page)).toEqual([]);
+});
+
+test('two photos sent together both go at once when only the second could not be saved', async ({ page }) => {
+  const text = unique('tried again');
+  const [first, second] = [newPhoto(), newPhoto()];
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    window.__saves = [];
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (!(value instanceof File)) return put.call(this, value, key);
+      window.__saves.push(value.name);
+      if (value.name === 'second.png') throw new DOMException('full', 'QuotaExceededError');
+      return put.call(this, value, key);
+    };
+  });
+  await page.route(SEND_TEXT, route => route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } }));
+  const threadID = await openThread(page);
+  await queueText(page, text);
+  await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'first.png', mimeType: 'image/png', buffer: first },
+    { name: 'second.png', mimeType: 'image/png', buffer: second },
+  ]);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
+  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+  expect(await page.evaluate(() => window.__saves)).toEqual(['first.png', 'second.png']);
+  await expect.poll(() => savedTexts(page)).toEqual([text]);
 });

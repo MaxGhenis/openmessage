@@ -13043,11 +13043,13 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // A message that is tried again on a timer keeps its place: later ones in its
-  // chat wait until it is sent or fails, about two minutes of waiting at most.
-  // Nothing waits for one that needs a reconnect, which may never come. An
-  // attachment that couldn't be saved doesn't wait, since a reload would lose it.
+  // chat wait until it is sent or fails, after about two minutes of waiting at
+  // most. They don't wait for one that needs a reconnect, which may never come.
+  // A send with a file that couldn't be saved doesn't wait at all, since a reload
+  // would lose the file, and its parts go in order.
   function queuedSendWaitsForEarlierRetry(item) {
-    if (unsavedPendingSendFiles.has(item.id)) return false;
+    const parts = item.batch_id ? pendingSendQueue.filter(part => part.batch_id === item.batch_id) : [item];
+    if (parts.some(part => unsavedPendingSendFiles.has(part.id))) return false;
     const earlier = pendingSendQueue.slice(0, pendingSendQueue.indexOf(item));
     return earlier.some(candidate => candidate.conversation_id === item.conversation_id
       && candidate.status === 'pending'
@@ -13320,13 +13322,14 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     }
+    // Read these first: one that comes due while this looks is then found below.
+    const retryTimes = pendingSendQueue
+      .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
+      .map(item => item.next_attempt_at);
     if (pendingSendQueue.some(queuedSendCanFlush)) {
       scheduleQueuedSendFlush(0);
-    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
-      const nextAttempt = Math.min(...pendingSendQueue
-        .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
-        .map(item => item.next_attempt_at));
-      scheduleQueuedSendFlush(Math.max(500, nextAttempt - Date.now()));
+    } else if (retryTimes.length) {
+      scheduleQueuedSendFlush(Math.max(500, Math.min(...retryTimes) - Date.now()));
     }
   }
 

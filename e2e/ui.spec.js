@@ -6222,13 +6222,16 @@ test('a text that waits for a reconnect holds no later one back', async ({ page 
 
 test('a later text goes once the earlier one has failed for good', async ({ page }) => {
   const { asked, accepted } = await serveOutbox(page, body => body === 'Last try' && busy);
+  const elsewhere = await conversationIDNamed(page, 'Marcus Johnson');
   await openDavidWithQueue(page,
     // The page closed during its second try, so it's failed after a reload.
     { id: 'tmp_interrupted', body: 'Interrupted', status: 'sending', attempts: 1, next_attempt_at: Date.now() + 60_000 },
-    { id: 'tmp_last_try', body: 'Last try', status: 'pending', attempts: 6, next_attempt_at: Date.now() + 4000 },
-    { id: 'tmp_after_it', body: 'After it', status: 'pending' });
-  await expect.poll(() => accepted, { timeout: 15_000 }).toEqual(['After it']);
-  expect(asked).toEqual(['Last try', 'After it']);
+    { id: 'tmp_last_try', body: 'Last try', status: 'pending', attempts: 6, next_attempt_at: Date.now() + 10_000 },
+    { id: 'tmp_after_it', body: 'After it', status: 'pending' },
+    // This one goes while the last try is still ahead, so the queue has passed "After it" by then.
+    { id: 'tmp_elsewhere', body: 'Elsewhere', status: 'pending', conversation_id: elsewhere });
+  await expect.poll(() => accepted, { timeout: 20_000 }).toEqual(['Elsewhere', 'After it']);
+  expect(asked).toEqual(['Elsewhere', 'Last try', 'After it']);
   await expect(messageBubble(page, 'tmp_last_try').locator('.msg-retry-send')).toBeVisible();
 });
 
