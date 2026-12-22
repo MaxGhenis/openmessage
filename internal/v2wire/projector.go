@@ -178,7 +178,11 @@ func (p *Projector) legacyConversationGuardForRow(
 			case googleRosterMismatch:
 				return "", nil, false, nil
 			default:
-				return "", nil, false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
+				if row.ConversationID != expected.RemoteConversationID {
+					return "", nil, false, fmt.Errorf("conversation %q: %w", row.ConversationID, errProjectionTargetUnverifiable)
+				}
+				// The older store may never have an address for the person. A chat
+				// with the same ID in both stores is then found by that ID.
 			}
 		}
 	}

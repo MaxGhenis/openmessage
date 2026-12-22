@@ -12033,6 +12033,7 @@ html[data-theme="light"] .theme-icon-moon {
       }
     } catch (err) {
       // Name who is in the picked chat now, and move the chats before the next press.
+      // If the list doesn't load, the server refuses the old one again.
       if (err.message === RECIPIENTS_CHANGED_MESSAGE) {
         await loadConversations();
         renderForwardTargets();

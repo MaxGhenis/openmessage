@@ -647,30 +647,49 @@ func TestProjectorSkipsASubmissionToAPersonNotKnownYet(t *testing.T) {
 // store, a message you sent is copied to the chat only if it is with the same
 // person.
 func TestProjectorCopiesASubmissionToTheSamePerson(t *testing.T) {
-	const alice, bob = "+15550001111", "+15550002222"
-	for person, want := range map[string]bool{alice: true, bob: false} {
-		t.Run(person, func(t *testing.T) {
-			f := newGoogleChatFixture(t)
-			f.sameIDs = true
-			f.save(googleChat{id: "chat", people: []string{alice}})
-			if _, err := f.submit("text", "chat", "key", f.recipients("chat")); err != nil {
-				t.Fatal(err)
-			}
-			rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10})
-			if err != nil || len(rows) != 1 {
-				t.Fatalf("ListPending() = %+v, %v; want one row", rows, err)
-			}
-			legacy := openLegacyTestStore(t)
-			if err := legacy.UpsertConversation(&db.Conversation{
-				ConversationID: "chat", SourcePlatform: "sms", Participants: fmt.Sprintf(`[{"name":"Person","number":%q}]`, person),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			projector := &Projector{Legacy: legacy, V2Store: f.store}
-			if id, ok, err := projector.legacyConversationIDForRow(rows[0]); ok != want || ok && id != "chat" || err != nil {
-				t.Errorf("legacyConversationIDForRow() = %q, %t, %v; want a copy %t", id, ok, err, want)
-			}
-		})
+	for _, tc := range []struct {
+		name           string
+		people         string
+		group          bool
+		sameIDs, other bool // whether the copy is made, by whether the chat has one ID
+		waits          bool // whether a chat with two IDs is tried again
+	}{
+		{name: "the same person", people: `[{"name":"Alice","number":"+15550001111"}]`, sameIDs: true, other: true},
+		{name: "someone else", people: `[{"name":"Bob","number":"+15550002222"}]`},
+		{name: "someone else and a person without an address", people: `[{"name":"Alice","number":"","id":"42"},{"name":"Bob","number":"+15550002222"}]`},
+		{name: "a group", people: `[{"name":"Alice","number":"","id":"42"}]`, group: true},
+		{name: "a person without an address", people: `[{"name":"Alice","number":"","id":"42"}]`, sameIDs: true, waits: true},
+		{name: "nobody", people: `[]`, sameIDs: true, waits: true},
+	} {
+		for _, sameIDs := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, same IDs %t", tc.name, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				f.save(googleChat{id: "chat", people: []string{"+15550001111"}})
+				if _, err := f.submit("text", "chat", "key", f.recipients("chat")); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10})
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("ListPending() = %+v, %v; want one row", rows, err)
+				}
+				legacy := openLegacyTestStore(t)
+				if err := legacy.UpsertConversation(&db.Conversation{
+					ConversationID: f.remoteID("chat"), SourcePlatform: "sms", IsGroup: tc.group, Participants: tc.people,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				want, waits := tc.sameIDs, false
+				if !sameIDs {
+					want, waits = tc.other, tc.waits
+				}
+				projector := &Projector{Legacy: legacy, V2Store: f.store}
+				id, ok, err := projector.legacyConversationIDForRow(rows[0])
+				if ok != want || ok && id != f.remoteID("chat") || errors.Is(err, errProjectionTargetUnverifiable) != waits || err != nil && !waits {
+					t.Errorf("legacyConversationIDForRow() = %q, %t, %v; want a copy %t, another try %t", id, ok, err, want, waits)
+				}
+			})
+		}
 	}
 }
 
