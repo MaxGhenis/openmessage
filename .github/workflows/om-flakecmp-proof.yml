@@ -1,0 +1,55 @@
+name: Flaky tests with and without this change (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  suite:
+    name: ${{ matrix.side }} ${{ matrix.run }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [main, change]
+        run: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'main' && 'main' || github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite, with the last steps of each failure
+        run: |
+          echo "SIDE ${{ matrix.side }} at $(git log -1 --format=%h)"
+          rc=0
+          npx playwright test --reporter=line --trace=retain-on-failure > out.txt 2>&1 || rc=$?
+          grep -E '^ +[0-9]+ (flaky|passed|failed|skipped)' out.txt || true
+          awk '/^ +[0-9]+ (flaky|failed)/{p=1} / +[0-9]+ (skipped|passed)/{p=0} p' out.txt | sed 's/^/FLAKE /'
+          grep -E '^ +Error:|^ +> +[0-9]+ \|' out.txt | cut -c1-220 | sed 's/^/WHY /' || true
+          for z in test-results/*/trace.zip; do
+            [ -f "$z" ] || continue
+            echo "LAST STEPS $(dirname "$z")"
+            unzip -p "$z" test.trace | node -e '
+              const lines = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return {}; } });
+              const ended = new Set(lines.filter(l => l.type === "after").map(l => l.callId));
+              const steps = lines.filter(l => l.type === "before");
+              for (const s of steps.slice(-14)) console.log("  STEP " + (ended.has(s.callId) ? "done " : "OPEN ") + (s.title || s.apiName || s.method || "") + " " + JSON.stringify(s.params || {}).slice(0, 160) + " line " + ((s.stack || [])[0] || {}).line);
+            ' || true
+            unzip -l "$z" | grep -oE '[^ ]+\.network$' | head -1 | xargs -I{} unzip -p "$z" {} | node -e '
+              const lines = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return {}; } });
+              for (const l of lines.slice(-14)) { const s = l.snapshot || {}; if (s.request) console.log("  NET " + s.startedDateTime + " " + s.request.method + " " + s.request.url.slice(0, 130) + " " + (s.response || {}).status + " " + ((s.response || {})._failureText || "")); }
+            ' || true
+          done
+          exit $rc
