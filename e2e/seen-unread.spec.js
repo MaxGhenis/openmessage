@@ -369,6 +369,29 @@ test('search results that you close stay closed when another search is on its wa
   expect(searches).toEqual(['Closed', 'Closed h', 'Closed hi']);
 });
 
+test('emptying the search box brings back the latest messages, also when you click outside at once', async ({ page, request }) => {
+  const body = `Old hit ${Date.now()}`;
+  await receive(request, lisa, { body });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  await page.locator('#thread-search-input').fill(body);
+  const results = page.locator('#thread-search-results');
+  await results.locator('.thread-search-result').first().click();
+  await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
+  const { id } = await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  await expect(message(page, id)).toHaveCount(0);
+  await page.locator('#thread-search-input').fill('Old');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').evaluate(input => {
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#messages-area').click();
+  });
+  await expect(results).toBeHidden();
+  await expect(message(page, id)).toBeInViewport();
+});
+
 test('a message below the view is marked read when a search result shows it', async ({ page, request }) => {
   await receive(request, lisa, { body: tall });
   await openChat(page, lisa);
