@@ -173,7 +173,7 @@ var afterReadingPeers func()
 // refuses it unless they are who the caller's db.Conversation.Recipients value
 // names. Both come from one read of the chat's people, so the ones enqueue and
 // dispatch check again are the ones the caller was shown. A private chat with
-// nobody to name yet can only be held to staying private.
+// nobody to name yet can only be held to staying private in this store.
 func expectRecipients(
 	ctx context.Context,
 	deps NativeDeps,

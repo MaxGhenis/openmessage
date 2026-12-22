@@ -1283,7 +1283,7 @@ func (s *Store) ReplaceConversationParticipants(
 			for _, row := range pending {
 				if row.expectedTargetRaw.Valid && strings.TrimSpace(row.expectedTargetRaw.String) != "" {
 					raw := row.expectedTargetRaw.String
-					if target, parseErr := ParseExpectedTarget(&raw); parseErr == nil && target != nil {
+					if target, parseErr := ParseExpectedTarget(&raw); parseErr == nil && target.NamesPeople() {
 						filteredPeers, filterErr := activePeerIdentityIDsForExpectedTargetTx(
 							ctx,
 							tx,

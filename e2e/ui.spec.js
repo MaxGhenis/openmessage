@@ -16823,6 +16823,43 @@ test.describe('a chat whose people change', () => {
     expect(await storedBodies(page)).not.toContain(outbound);
   });
 
+  test('refuses a forward to a chat that became a group, and waits for its new name', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const targets = page.locator('#forward-list .forward-target');
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+    await message.hover();
+    await message.locator('.action-forward').click();
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+
+    // The dialog still names the chat as it was when it opened.
+    const lists = [];
+    let hold = true;
+    await page.route(url => url.pathname === '/api/conversations', async route => {
+      if (hold) await new Promise(resolve => { lists.push(resolve); });
+      await route.continue();
+    });
+    const refused = nextSend(page);
+    await targets.filter({ hasText: 'Rachel Green' }).click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    await expect.poll(() => lists.length).toBeGreaterThan(0);
+    // The list may come back in another order, so nothing can be picked until it does.
+    await page.evaluate(() => new Promise(resolve => { setTimeout(resolve, 200); }));
+    expect(await targets.first().isDisabled()).toBe(true);
+    hold = false;
+    lists.forEach(release => release());
+    await expect(page.locator('#forward-status')).toHaveText(notSent);
+
+    const sent = nextSend(page);
+    await targets.filter({ hasText: group }).click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toBe('group');
+    expect(accepted.ok()).toBe(true);
+  });
+
   test('still sends to an open group when another person joins it', async ({ page, request }) => {
     const group = `Growing group ${Date.now()}`;
     const outbound = `Hello all ${Date.now()}`;

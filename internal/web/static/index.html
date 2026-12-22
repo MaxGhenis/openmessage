@@ -11911,8 +11911,6 @@ html[data-theme="light"] .theme-icon-moon {
           console.error('Forward failed:', err);
           setForwardStatus(userFacingErrorMessage(err, 'send') || 'Forward failed.', true);
           setForwardBusy(false);
-          // Name who is in the picked chat now, so the next press goes to them.
-          if (err.message === RECIPIENTS_CHANGED_MESSAGE) loadConversations().then(renderForwardTargets);
         });
       });
       $forwardList.appendChild(btn);
@@ -12033,6 +12031,13 @@ html[data-theme="light"] .theme-icon-moon {
       } catch (refreshErr) {
         console.error('Failed to refresh after forwarding:', refreshErr);
       }
+    } catch (err) {
+      // Name who is in the picked chat now, and move the chats before the next press.
+      if (err.message === RECIPIENTS_CHANGED_MESSAGE) {
+        await loadConversations();
+        renderForwardTargets();
+      }
+      throw err;
     } finally {
       setForwardBusy(false);
     }

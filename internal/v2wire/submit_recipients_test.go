@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
@@ -153,6 +154,16 @@ func (f *googleChatFixture) submit(kind, chatID, key, expected string) (messagin
 			MessageID: "message-" + chatID, Emoji: "👍", IdempotencyKey: key, ExpectedRecipients: expected,
 		})
 	}
+}
+
+// row is the outbox row a submission stored.
+func (f *googleChatFixture) row(submission messaging.Submission) sqlite.OutboxItem {
+	f.t.Helper()
+	item, err := f.outbox.FindByID(context.Background(), submission.OutboxID)
+	if err != nil {
+		f.t.Fatalf("FindByID(%q): %v", submission.OutboxID, err)
+	}
+	return item
 }
 
 // stored counts the chat's pending outbox rows and messages, and every stored file.
@@ -431,8 +442,12 @@ func TestSubmitV2TakesTheValueShownWhoeverIsInTheChat(t *testing.T) {
 					return
 				}
 				// Whoever it was for, it isn't for Bob.
-				if _, err := f.submit("text", "chat", "waits", value); err != nil {
+				waits, err := f.submit("text", "chat", "waits", value)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if target, err := f.row(waits).ExpectedTarget(); err != nil || !target.NamesPeople() {
+					t.Errorf("the message is held to %+v, %v; want the person it was for", target, err)
 				}
 				f.save(googleChat{id: "chat", people: []string{bob}})
 				if rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10}); err != nil || slices.ContainsFunc(rows, func(row sqlite.PendingRow) bool {
@@ -502,8 +517,116 @@ func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
 	}
 }
 
-// The projector gives up on such a row, as it does on one without a target. An
-// error would make it try again without end.
+// A message to a private chat whose person isn't known is for whoever the chat
+// turns out to be with. If they are replaced while it waits, it is for nobody.
+func TestAWaitingSubmissionV2IsRefusedOnceThePersonItFoundIsReplaced(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for name, after := range map[string][]string{"someone else": {bob}, "nobody": nil} {
+		for i, kind := range slices.Concat(submissionKinds, submissionKinds) {
+			sameIDs := i >= len(submissionKinds)
+			t.Run(fmt.Sprintf("%s/%s, same IDs %t", name, kind, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				f.save(googleChat{id: "chat"})
+				f.receive("chat", "message-chat")
+				submission, err := f.submit(kind, "chat", "key", f.recipients("chat"))
+				if err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				f.save(googleChat{id: "chat", people: []string{alice}})
+				if state := f.row(submission).State; state != sqlite.OutboxQueued {
+					t.Fatalf("once the person is known the row is %s, want it queued", state)
+				}
+				f.save(googleChat{id: "chat", people: after})
+				if state := f.row(submission).State; state != sqlite.OutboxRejected {
+					t.Errorf("once they are replaced the row is %s, want it rejected", state)
+				}
+				if _, err := f.deps.Service.SendAgain(context.Background(), submission.OutboxID, "again"); !errors.Is(err, messaging.ErrInvalidState) {
+					t.Errorf("SendAgain() = %v, want ErrInvalidState", err)
+				}
+			})
+		}
+	}
+}
+
+// The chat can also change while the app asks the phone about it. If the phone
+// doesn't answer, the message is tried again only for the same person.
+func TestASubmissionV2IsTriedAgainOnlyForThePersonItFound(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for person, want := range map[string]sqlite.OutboxState{alice: sqlite.OutboxNotDispatched, bob: sqlite.OutboxRejected} {
+		for _, sameIDs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, same IDs %t", person, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				f.save(googleChat{id: "chat"})
+				submission, err := f.submit("text", "chat", "key", f.recipients("chat"))
+				if err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				f.save(googleChat{id: "chat", people: []string{alice}})
+				if err := f.lastChecks(1)[0]; err != nil {
+					t.Fatalf("the last check before the send: %v", err)
+				}
+				f.save(googleChat{id: "chat", people: []string{person}})
+				if err := f.outbox.MarkCalledNotDispatchedForPeers(context.Background(), submission.OutboxID, *f.row(submission).LeaseToken,
+					"transient", "no_answer", "the phone didn't answer", time.Now().Add(time.Minute),
+					sqlite.ConversationKindDirect, []string{"identity-" + alice}); err != nil {
+					t.Fatalf("MarkCalledNotDispatchedForPeers(): %v", err)
+				}
+				if state := f.row(submission).State; state != want {
+					t.Errorf("the row is %s, want %s", state, want)
+				}
+			})
+		}
+	}
+}
+
+// A reply can answer your own message before Google gives that one its
+// permanent ID. A chat with one ID in both stores sends the reply as it is, and
+// any other waits.
+func TestAReplyV2WaitsForThePermanentIDUnlessTheChatHasOneID(t *testing.T) {
+	for sameIDs, want := range map[bool]int{true: 2, false: 1} {
+		t.Run(fmt.Sprintf("same IDs %t", sameIDs), func(t *testing.T) {
+			ctx := context.Background()
+			f := newGoogleChatFixture(t)
+			f.sameIDs = sameIDs
+			adapter := scripted.New(googleAccountID, bridge.PlatformGoogle)
+			f.deps.Registry = scriptedDispatchRegistry{adapter: adapter, caps: bridge.CapabilitySet{TextSend: true}}
+			f.deps.Service = newSubmitTestService(t, f.store, f.deps.Registry, nil)
+			f.save(googleChat{id: "chat", people: []string{"+15550001111"}})
+			shown := f.recipients("chat")
+
+			parent, err := f.submit("text", "chat", "parent", shown)
+			if err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			requestID := f.row(parent).TransportRequestID
+			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: requestID, AcceptedAt: time.Now(), EchoExpected: true})
+			if _, err := f.deps.Service.DispatchDue(ctx, 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			if _, err := SubmitTextV2(ctx, f.deps, TextInput{
+				ConversationID: "chat", Body: "reply", ReplyToID: parent.LocalMessageID, IdempotencyKey: "reply", ExpectedRecipients: shown,
+			}); err != nil {
+				t.Fatalf("submit the reply: %v", err)
+			}
+			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "remote-reply", AcceptedAt: time.Now()})
+			if _, err := f.deps.Service.DispatchDue(ctx, 10); err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+			sent := adapter.TextRequests()
+			if len(sent) != want {
+				t.Fatalf("%d messages went out, want %d", len(sent), want)
+			}
+			if want == 2 && (sent[1].ReplyTo == nil || sent[1].ReplyTo.RemoteID != requestID) {
+				t.Errorf("the reply answers %+v, want %q", sent[1].ReplyTo, requestID)
+			}
+		})
+	}
+}
+
+// The projector gives up on a message to a person not known yet, as it does on
+// one without a target. An error would make it try again without end.
 func TestProjectorSkipsASubmissionToAPersonNotKnownYet(t *testing.T) {
 	f := newGoogleChatFixture(t)
 	f.save(googleChat{id: "chat"})
