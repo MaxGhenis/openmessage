@@ -1,0 +1,54 @@
+name: The duplicate-warning tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Warning proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go vet ./internal/db ./internal/web && go test ./... -count=1
+      - name: The send tests pass with the race detector
+        run: go test -race ./internal/db ./internal/web -run 'SendKey|FailedSend|InterruptedSend|Repeat|PreDispatch' -count=1
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          broken() {
+            name=$1; file=$2; script=$3; pkg=$4; run=$5
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test "$pkg" -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|no tests to run' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'A repeat that sent nothing is put back, not deleted' internal/db/outgoing_send_keys.go 's/if takenOverAtMS == 0 {/if takenOverAtMS != -1 {/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'A new claim that sent nothing is deleted' internal/db/outgoing_send_keys.go 's/if takenOverAtMS == 0 {/if takenOverAtMS == -1 {/' ./internal/db TestOutgoingSendKeyClaimCompleteRelease
+          broken 'The send put back is failed, not sending' internal/db/outgoing_send_keys.go 's/OutgoingSendStatusFailed, takenOverAtMS, key, value)/OutgoingSendStatusSending, takenOverAtMS, key, value)/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The put-back clears message_id' internal/db/outgoing_send_keys.go '/^func (s \*Store) releaseOutgoingSendKey(/,/^}/s/message_id = '"'"''"'"',/message_id = message_id,/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The put-back clears wire_id' internal/db/outgoing_send_keys.go '/^func (s \*Store) releaseOutgoingSendKey(/,/^}/s/wire_id = '"'"''"'"',/wire_id = wire_id,/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The put-back clears delivery_status' internal/db/outgoing_send_keys.go '/^func (s \*Store) releaseOutgoingSendKey(/,/^}/s/delivery_status = '"'"''"'"',/delivery_status = delivery_status,/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The put-back clears evidence_ts_ms' internal/db/outgoing_send_keys.go '/^func (s \*Store) releaseOutgoingSendKey(/,/^}/s/evidence_ts_ms = 0,/evidence_ts_ms = evidence_ts_ms,/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The put-back restores the first send'"'"'s time' internal/db/outgoing_send_keys.go '/^func (s \*Store) releaseOutgoingSendKey(/,/^}/s/updated_at = ?/updated_at = MAX(?, updated_at)/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'A delivered repeat is not put back' internal/db/outgoing_send_keys.go '/^func (s \*Store) ReleaseOutgoingSendKey(/,/^}/s/delivery_status != ?/1 != ?/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'The unbound release leaves a bound repeat alone' internal/db/outgoing_send_keys.go 's/status = ? AND wire_id = '"'"''"'"' AND delivery_status = '"'"''"'"'/status = ?/' ./internal/db TestReleasedRepeatGivesTheKeyBackToTheFirstSend
+          broken 'A takeover remembers the time it took over' internal/web/api.go 's/takenOverAt = sendAgain/takenOverAt = 0/' ./internal/web TestFailedSendIsRetriedOnlyIfNothingWentOut
+          broken 'Only a takeover remembers a time, not a new claim with send_again' internal/web/api.go 's/takenOverAt := int64(0)/takenOverAt := sendAgain/' ./internal/web TestFailedSendIsRetriedOnlyIfNothingWentOut
+          broken 'The release passes the time taken over' internal/web/api.go 's/ReleaseOutgoingSendKey(key, takenOverAt(key))/ReleaseOutgoingSendKey(key, 0)/' ./internal/web TestFailedSendIsRetriedOnlyIfNothingWentOut
+          broken 'The unbound release passes the time taken over' internal/web/api.go 's/ReleaseUnboundOutgoingSendKey(key, takenOverAt(key))/ReleaseUnboundOutgoingSendKey(key, 0)/' ./internal/web TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500
+          broken 'A new claim, stored as 0, still counts as claimed by this process' internal/web/api.go 's/_, claimedHere := claimedSends\[key\]/claimedHere := claimedSends[key] != 0/' ./internal/web TestInterruptedSendIsResentOnlyWhenAsked
+          exit $bad
