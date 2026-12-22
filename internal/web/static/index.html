@@ -14104,6 +14104,7 @@ html[data-theme="light"] .theme-icon-moon {
   $scrollToLatestBtn.addEventListener('click', event => {
     if (!activeConvoId || !loadedMessages.length) return;
     renderLoadedMessages({ stickToBottom: true });
+    scheduleThreadBottomScroll(true);
     loadMessages(activeConvoId, { poll: true, forceBottom: true });
     // The button hides now. After a key press, the focus goes on to the message box.
     if (event.detail === 0) $composeInput.focus();
@@ -15306,10 +15307,10 @@ html[data-theme="light"] .theme-icon-moon {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
+      // Nothing changed, so leave the thread where it is. A caller that asks for the bottom scrolls there itself.
       syncFullscreenPhotoNav();
-      if (stickToBottom) {
-        scheduleThreadBottomScroll(true);
-      }
+      if (stickToBottom && isThreadNearBottom()) threadShouldFollowBottom = true;
+      scheduleVisibleReadReceiptCheck(60);
       return;
     }
     lastThreadSignature = sig;
@@ -16016,10 +16017,7 @@ html[data-theme="light"] .theme-icon-moon {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
-      const shouldStickToBottom = (!older && pendingInitialThreadLoad)
-        || (!older && pendingForceBottom)
-        || (!older && !poll)
-        || (!older && wasNearBottom);
+      const bottomRequested = !older && (pendingInitialThreadLoad || pendingForceBottom || !poll);
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -16045,9 +16043,10 @@ html[data-theme="light"] .theme-icon-moon {
         older,
         previousScrollTop,
         previousScrollHeight,
-        stickToBottom: shouldStickToBottom,
+        stickToBottom: bottomRequested || wasNearBottom,
         preserveAnchor: previousAnchor,
       });
+      if (bottomRequested) scheduleThreadBottomScroll(true);
       scheduleThreadDateDividerRefresh();
     } catch (err) {
       console.error('Failed to load messages:', err);
@@ -16759,10 +16758,13 @@ html[data-theme="light"] .theme-icon-moon {
       // Hide overflow while measuring at height:auto so collapsing to rows="1"
       // cannot trigger a temporary scrollbar and cause a premature line wrap.
       $composeInput.style.overflowY = 'hidden';
+      // The collapsed box gives the thread more room, which can move it. WebKit doesn't move it back.
+      const threadTop = $messagesArea.scrollTop;
       $composeInput.style.height = 'auto';
       const contentHeight = $composeInput.scrollHeight + borderY;
       $composeInput.style.height = Math.min(contentHeight, maxInputHeight) + 'px';
       $composeInput.style.overflowY = contentHeight > maxInputHeight ? 'auto' : 'hidden';
+      if ($messagesArea.scrollTop !== threadTop) $messagesArea.scrollTop = threadTop;
     }
     const hasText = !!$composeInput.value.trim();
     if (editingMsg) {
