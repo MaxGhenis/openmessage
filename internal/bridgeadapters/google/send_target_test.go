@@ -267,6 +267,51 @@ func TestSendMediaChecksAnyChatAgainAfterUpload(t *testing.T) {
 	}
 }
 
+// The lookup after the upload must not use up the send's time, or a slow phone
+// would leave the file uncertain instead of sent.
+func TestSendMediaLeavesTimeForEachCallAfterTheUpload(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		ref  bridge.ConversationRef
+		want time.Duration
+	}{
+		{"lookup and send", storedThreadRef("direct", targetVic), 8 * time.Minute},
+		{"send only", bridge.ConversationRef{RemoteID: "remote-conversation"}, 9 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var left time.Duration
+			fake := &slowUploadMediaClient{
+				conversation: phoneThread(false, targetVic),
+				uploadFn: func(ctx context.Context, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+					if deadline, ok := ctx.Deadline(); ok {
+						left = time.Until(deadline)
+					}
+					return &gmproto.MediaContent{MediaID: "uploaded"}, nil
+				},
+			}
+			a := newMediaSendTestAdapter(t, &fakeMediaSendClient{})
+			installMediaSendClient(t, a.host.GetClient(), fake)
+			a.lookupTimeoutOverride = time.Minute
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			if _, err := a.SendMedia(ctx, bridge.MediaRequest{
+				AccountID:    "google-primary",
+				Conversation: test.ref,
+				Reader:       bytes.NewBufferString("data"),
+				Size:         4,
+				Filename:     "photo.png",
+				MIME:         "image/png",
+				RequestID:    "request-id",
+			}); err != nil {
+				t.Fatalf("SendMedia() error = %v", err)
+			}
+			if left > test.want || left < test.want-30*time.Second {
+				t.Fatalf("the upload had %v, want about %v of the 10 minutes", left, test.want)
+			}
+		})
+	}
+}
+
 func TestSendReactionRefusesAThreadThatNowNamesOtherPeople(t *testing.T) {
 	fake := &fakeReactionSendClient{
 		conversationResult: phoneThread(true, targetLee),

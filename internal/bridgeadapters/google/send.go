@@ -781,8 +781,9 @@ func (a *Adapter) SendMedia(
 	// Unlike SendText/SendReaction, SendMedia has a 5-minute upload budget in
 	// the dispatcher, so we bound each phone RPC (GetConversation, SendMessage,
 	// optional caption) individually to WholeCallTimeout (45 s) while letting
-	// UploadMedia use the full upload budget (reserving WholeCallTimeout at
-	// the tail of ctx's deadline when enough headroom exists).
+	// UploadMedia use the full upload budget (reserving WholeCallTimeout for
+	// each call up to SendMessage at the tail of ctx's deadline, when enough
+	// headroom exists).
 	lookupCtx, cancelLookup := context.WithTimeout(ctx, a.lookupTimeout())
 	conversation, err := a.getConversationBounded(lookupCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	cancelLookup()
@@ -821,7 +822,12 @@ func (a *Adapter) SendMedia(
 	uploadCtx := ctx
 	var cancelUpload context.CancelFunc
 	if deadline, ok := bridge.TransportDeadline(ctx); ok {
-		reserve := deadline.Add(-a.lookupTimeout())
+		// Leave time for each phone call that follows the upload.
+		tail := a.lookupTimeout()
+		if recheckAfterUpload {
+			tail *= 2
+		}
+		reserve := deadline.Add(-tail)
 		if time.Until(reserve) <= 0 {
 			return bridge.SendResult{}, preDispatchMediaError(
 				"google_media_upload_budget_exhausted",
