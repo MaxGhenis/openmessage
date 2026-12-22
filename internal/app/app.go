@@ -155,6 +155,7 @@ type App struct {
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
+	KeepLeftGroups         bool // set when v2 serves: a rollback goes back to the chats in Store
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
