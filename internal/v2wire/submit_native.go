@@ -203,7 +203,7 @@ func expectRecipients(
 	if err := checkExpectedRecipients(ctx, deps, conversation.AccountID, current, expected, idempotencyKey); err != nil {
 		return nil, err
 	}
-	if conversation.AccountID != googleAccountID || conversation.ConversationID == conversation.RemoteConversationID {
+	if conversation.AccountID != googleAccountID {
 		return nil, nil
 	}
 	target, _, err := googleExpectedTargetForPeers(deps.V2, conversation, peers, nil)

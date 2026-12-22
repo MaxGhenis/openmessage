@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -39,6 +40,15 @@ type googleChatFixture struct {
 	outbox   *sqlite.OutboxRepository
 	blobRoot string
 	deps     NativeDeps
+	// sameIDs gives chats their remote ID as their local ID too, as some have.
+	sameIDs bool
+}
+
+func (f *googleChatFixture) remoteID(chatID string) string {
+	if f.sameIDs {
+		return chatID
+	}
+	return "remote-" + chatID
 }
 
 func newGoogleChatFixture(t *testing.T) *googleChatFixture {
@@ -75,7 +85,7 @@ func (f *googleChatFixture) save(chat googleChat) {
 		kind = sqlite.ConversationKindGroup
 	}
 	if err := f.store.UpsertConversation(sqlite.Conversation{
-		ConversationID: chat.id, AccountID: googleAccountID, RemoteConversationID: "remote-" + chat.id,
+		ConversationID: chat.id, AccountID: googleAccountID, RemoteConversationID: f.remoteID(chat.id),
 		Kind: kind, Title: chat.title, NotificationMode: sqlite.NotificationModeAll,
 		MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
 	}); err != nil {
@@ -280,22 +290,25 @@ func TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead(t *testing.T) {
 		"known person to someone else":     {[]string{alice}, googleChat{people: []string{bob}}},
 		"person not known yet, to a group": {nil, group},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newGoogleChatFixture(t)
-			chat := googleChat{id: "chat", people: tc.people}
-			tc.after.id = chat.id
-			f.save(chat)
-			_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
-				ConversationID: chat.id, Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: f.recipients(chat.id),
-				Content: &changingFile{Reader: strings.NewReader("file"), change: func() { f.save(tc.after) }},
+		for _, sameIDs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, same IDs %t", name, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				chat := googleChat{id: "chat", people: tc.people}
+				tc.after.id = chat.id
+				f.save(chat)
+				_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
+					ConversationID: chat.id, Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: f.recipients(chat.id),
+					Content: &changingFile{Reader: strings.NewReader("file"), change: func() { f.save(tc.after) }},
+				})
+				if !errors.Is(err, ErrRecipientsChanged) {
+					t.Fatalf("submit = %v, want ErrRecipientsChanged", err)
+				}
+				if stored := f.stored(chat.id); stored[0] != 0 || stored[1] != 0 {
+					t.Fatalf("a refused file left %d rows and %d messages", stored[0], stored[1])
+				}
 			})
-			if !errors.Is(err, ErrRecipientsChanged) {
-				t.Fatalf("submit = %v, want ErrRecipientsChanged", err)
-			}
-			if stored := f.stored(chat.id); stored[0] != 0 || stored[1] != 0 {
-				t.Fatalf("a refused file left %d rows and %d messages", stored[0], stored[1])
-			}
-		})
+		}
 	}
 }
 
@@ -308,23 +321,64 @@ func TestSubmitV2HoldsAMessageToThePeopleItChecked(t *testing.T) {
 		"nobody known, then Alice": {nil, []string{alice}},
 		"Alice, then someone else": {[]string{alice}, []string{bob}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newGoogleChatFixture(t)
-			f.save(googleChat{id: "chat", people: []string{alice}})
-			shown := f.recipients("chat")
-			f.save(googleChat{id: "chat", people: tc.read})
-			afterReadingPeers = func() { f.save(googleChat{id: "chat", people: tc.after}) }
-			t.Cleanup(func() { afterReadingPeers = nil })
-			_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
-				ConversationID: "chat", Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: shown,
-				Content: &changingFile{Reader: strings.NewReader("file"), change: func() {
-					f.save(googleChat{id: "chat", people: []string{bob}})
-				}},
+		for _, sameIDs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, same IDs %t", name, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				f.save(googleChat{id: "chat", people: []string{alice}})
+				shown := f.recipients("chat")
+				f.save(googleChat{id: "chat", people: tc.read})
+				afterReadingPeers = func() { f.save(googleChat{id: "chat", people: tc.after}) }
+				t.Cleanup(func() { afterReadingPeers = nil })
+				_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
+					ConversationID: "chat", Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: shown,
+					Content: &changingFile{Reader: strings.NewReader("file"), change: func() {
+						f.save(googleChat{id: "chat", people: []string{bob}})
+					}},
+				})
+				if stored := f.stored("chat"); !errors.Is(err, ErrRecipientsChanged) || stored[0] != 0 {
+					t.Fatalf("a message for Alice = %v with %d rows stored in a chat with Bob, want ErrRecipientsChanged and none", err, stored[0])
+				}
 			})
-			if stored := f.stored("chat"); !errors.Is(err, ErrRecipientsChanged) || stored[0] != 0 {
-				t.Fatalf("a message for Alice = %v with %d rows stored in a chat with Bob, want ErrRecipientsChanged and none", err, stored[0])
-			}
-		})
+		}
+	}
+}
+
+// changingRegistry changes the chat after a submission reads it as private and
+// before it reads who is in it.
+type changingRegistry struct {
+	bridge.Registry
+	change func()
+}
+
+func (r changingRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	r.change()
+	return r.Registry.Capabilities(accountID)
+}
+
+// The phone can call a chat a group before it names the new person, so for a
+// moment the group holds only the person the private chat was with.
+func TestSubmitV2RefusesAChatThatBecomesAGroupWhileItIsRead(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for _, sameIDs := range []bool{false, true} {
+		for _, kind := range submissionKinds {
+			t.Run(fmt.Sprintf("%s, same IDs %t", kind, sameIDs), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
+				f.save(googleChat{id: "chat", people: []string{alice}})
+				f.receive("chat", "message-chat")
+				shown := f.recipients("chat")
+				f.deps.Registry = changingRegistry{f.deps.Registry, func() {
+					f.save(googleChat{id: "chat", group: true, people: []string{alice}})
+				}}
+				afterReadingPeers = func() { f.save(googleChat{id: "chat", group: true, people: []string{alice, bob}}) }
+				t.Cleanup(func() { afterReadingPeers = nil })
+				_, err := f.submit(kind, "chat", "key", shown)
+				if stored := f.stored("chat"); !errors.Is(err, ErrRecipientsChanged) || stored[0] != 0 {
+					t.Fatalf("a private message = %v with %d rows stored in a group, want ErrRecipientsChanged and none", err, stored[0])
+				}
+			})
+		}
 	}
 }
 
@@ -342,9 +396,11 @@ func TestSubmitV2TakesTheValueShownWhoeverIsInTheChat(t *testing.T) {
 		"your number, not marked as your own":   {"phone", self, self, true},
 		"your number written another way, left": {"phone", self, "(555) 000-9999", false},
 	} {
-		for _, others := range [][]string{nil, {alice}} {
-			t.Run(fmt.Sprintf("%s and %d others", name, len(others)), func(t *testing.T) {
+		for i, others := range [][]string{nil, {alice}, nil, {alice}} {
+			sameIDs := i >= 2
+			t.Run(fmt.Sprintf("%s and %d others, same IDs %t", name, len(others), sameIDs), func(t *testing.T) {
 				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
 				f.save(googleChat{id: "chat", people: others})
 				f.receive("chat", "message-chat")
 				if err := f.store.UpsertIdentity(sqlite.Identity{
@@ -401,7 +457,7 @@ func (f *googleChatFixture) lastChecks(want int) []error {
 	var results []error
 	for _, lease := range leases {
 		results = append(results, f.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-			OutboxID: lease.OutboxID, LeaseToken: *lease.LeaseToken, StartedAt: time.Now(), ExpectedRemoteConversationID: "remote-chat",
+			OutboxID: lease.OutboxID, LeaseToken: *lease.LeaseToken, StartedAt: time.Now(), ExpectedRemoteConversationID: f.remoteID("chat"),
 		}))
 	}
 	return results
@@ -422,9 +478,11 @@ func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
 		{"chat with an unknown person becomes a group", googleChat{}, googleChat{group: true, people: []string{alice, bob}}, false},
 		{"group gains a person", googleChat{group: true, people: []string{alice}}, googleChat{group: true, people: []string{alice, bob}}, true},
 	} {
-		for _, kind := range submissionKinds {
-			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+		for i, kind := range slices.Concat(submissionKinds, submissionKinds) {
+			sameIDs := i >= len(submissionKinds)
+			t.Run(fmt.Sprintf("%s/%s, same IDs %t", tc.name, kind, sameIDs), func(t *testing.T) {
 				f := newGoogleChatFixture(t)
+				f.sameIDs = sameIDs
 				tc.before.id, tc.after.id = "chat", "chat"
 				f.save(tc.before)
 				f.receive("chat", "message-chat")
@@ -462,6 +520,37 @@ func TestProjectorSkipsASubmissionToAPersonNotKnownYet(t *testing.T) {
 	}
 }
 
+// A chat copied from the older store has one ID in both. If you go back to that
+// store, a message you sent is copied to the chat only if it is with the same
+// person.
+func TestProjectorCopiesASubmissionToTheSamePerson(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for person, want := range map[string]bool{alice: true, bob: false} {
+		t.Run(person, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			f.sameIDs = true
+			f.save(googleChat{id: "chat", people: []string{alice}})
+			if _, err := f.submit("text", "chat", "key", f.recipients("chat")); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("ListPending() = %+v, %v; want one row", rows, err)
+			}
+			legacy := openLegacyTestStore(t)
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: "chat", SourcePlatform: "sms", Participants: fmt.Sprintf(`[{"name":"Person","number":%q}]`, person),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			projector := &Projector{Legacy: legacy, V2Store: f.store}
+			if id, ok, err := projector.legacyConversationIDForRow(rows[0]); ok != want || ok && id != "chat" || err != nil {
+				t.Errorf("legacyConversationIDForRow() = %q, %t, %v; want a copy %t", id, ok, err, want)
+			}
+		})
+	}
+}
+
 // However a chat changes after a client read it, a submission with the value
 // it read is accepted exactly when the chat is still the same kind and, if it
 // is private, still with the same person. A refused one stores nothing.
@@ -478,6 +567,7 @@ func TestSubmitV2AcceptsAnEarlierValueOnlyForTheSamePeople(t *testing.T) {
 		if chat.group {
 			chat.people = people[:2+r.Intn(2)]
 		}
+		f.sameIDs = r.Intn(2) == 0
 		f.save(chat)
 		f.receive(chat.id, "message-"+chat.id)
 		shown, value := chat, f.recipients(chat.id)
