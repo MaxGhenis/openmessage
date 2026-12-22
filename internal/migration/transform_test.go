@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 15 || len(report.Target.MigrationChecksums) != 15 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 15 with 15 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 16 || len(report.Target.MigrationChecksums) != 16 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 16 with 16 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,

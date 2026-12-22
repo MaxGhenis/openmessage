@@ -9,7 +9,8 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
-// ListConversations returns v2 conversations in cross-account recency order.
+// ListConversations returns the newest limit v2 conversations and every older
+// favorite, in cross-account recency order.
 func (s *Source) ListConversations(limit int) ([]*db.Conversation, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
