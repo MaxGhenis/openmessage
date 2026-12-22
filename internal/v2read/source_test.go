@@ -73,6 +73,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 		Direction:        sqlite.MessageDirectionIncoming,
 		Body:             "body\x00kept byte-for-byte",
 		ReplyToRemoteID:  &replyRemoteID,
+		MentionsMe:       true,
 		State:            sqlite.MessageStateEdited,
 		OccurredAtMS:     200,
 	}
@@ -167,6 +168,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 	gotOutgoing := gotMessages[0]
 	if gotOutgoing.MessageID != outgoing.MessageID ||
 		!gotOutgoing.IsFromMe ||
+		gotOutgoing.MentionsMe ||
 		gotOutgoing.SenderName != "" ||
 		gotOutgoing.SenderNumber != "" ||
 		gotOutgoing.SourcePlatform != "sms" ||
@@ -179,6 +181,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 		gotIncoming.Body != incoming.Body ||
 		gotIncoming.TimestampMS != incoming.OccurredAtMS ||
 		gotIncoming.IsFromMe ||
+		!gotIncoming.MentionsMe ||
 		gotIncoming.SenderName != identity.DisplayName ||
 		gotIncoming.SenderNumber != identity.CanonicalValue ||
 		gotIncoming.SourcePlatform != "sms" ||

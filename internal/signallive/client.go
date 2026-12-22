@@ -4290,6 +4290,11 @@ func signalMentionsMe(mentions []signalMention, account string) bool {
 	return false
 }
 
+// MentionsMe reports whether message mentions account.
+func MentionsMe(message *DataMessage, account string) bool {
+	return signalMentionsMe(message.Mentions, account)
+}
+
 func signalReactionActorID(env *signalEnvelope) string {
 	if env == nil {
 		return ""

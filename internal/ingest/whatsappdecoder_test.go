@@ -225,6 +225,24 @@ func TestWhatsAppDecoderMessageFrameTable(t *testing.T) {
 	}
 }
 
+func TestWhatsAppDecoderKeepsTheFrameMention(t *testing.T) {
+	record, _ := waMessageRecord(t, waBaseMessageEnvelope(), &waE2E.Message{Conversation: proto.String("look here")})
+	plain := string(record.Payload)
+	for payload, want := range map[string]bool{
+		plain: false,
+		strings.TrimSuffix(plain, "}") + `,"mentions_me":true}`: true,
+	} {
+		record.Payload = []byte(payload)
+		events, err := NewWhatsAppDecoder().Decode(context.Background(), record)
+		if err != nil || len(events) != 1 || events[0].Message == nil {
+			t.Fatalf("Decode(%s) = %+v, %v; want one message", payload, events, err)
+		}
+		if got := events[0].Message.MentionsMe; got != want {
+			t.Errorf("Decode(%s) mentions me = %v, want %v", payload, got, want)
+		}
+	}
+}
+
 func TestFormatWhatsAppMentionedBodyIsPureAndDeterministic(t *testing.T) {
 	t.Parallel()
 

@@ -119,7 +119,7 @@ func (s *Source) mapConversation(
 
 // archived reports whether a conversation is in Archive. An incoming message
 // later than its archive time brings it back, unless its mode is muted or
-// mentions-only: v2 stores no mentions, so there the archive time decides.
+// mentions-only: there the archive time decides, even for a mention.
 func (s *Source) archived(conversation sqlite.Conversation) (bool, error) {
 	at := conversation.ArchivedAtMS
 	if at == nil || conversation.LastMessageAtMS <= *at || conversation.NotificationMode != sqlite.NotificationModeAll {
@@ -289,6 +289,7 @@ func (s *Source) mapMessage(
 		Body:           message.Body,
 		TimestampMS:    message.OccurredAtMS,
 		IsFromMe:       message.Direction == sqlite.MessageDirectionOutgoing,
+		MentionsMe:     message.MentionsMe,
 		SourcePlatform: platformForBridgeKey(account.BridgeKey),
 		SourceID:       message.RemoteMessageID,
 		Edited:         message.State == sqlite.MessageStateEdited,

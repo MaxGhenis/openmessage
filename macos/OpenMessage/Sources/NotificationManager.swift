@@ -26,8 +26,8 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             case notificationMode = "notification_mode"
         }
 
-        /// A chat set to mentions only still notifies for every message: the v2
-        /// store doesn't record mentions, so filtering would hide them all.
+        /// A chat set to mentions only still notifies for every message: this
+        /// app doesn't read which messages mention you.
         var isMuted: Bool { notificationMode == "muted" }
     }
 

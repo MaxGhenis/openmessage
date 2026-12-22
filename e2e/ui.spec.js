@@ -15,10 +15,6 @@ const primaryRegressionSpecs = new Set([
   'starts a new WhatsApp chat with a number from the platform picker',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
-  // The mode is stored and shown. But the page decides "mentions only" from the
-  // message's mentions_me flag, and v2 keeps none: its messages table has no
-  // such column and ingest drops the flag.
-  'supports mentions-only notifications from the conversation context menu',
 ]);
 
 async function openConversation(page, name) {
@@ -6267,13 +6263,15 @@ test('lets you mute a thread from the header notification menu', async ({ page, 
 
 test('supports mentions-only notifications from the conversation context menu', async ({ page, request }) => {
   const mutedInbound = `Checking in ${Date.now()}`;
-  const mentionInbound = `Checking in ${Date.now()}`;
+  const mentionInbound = `A mention ${Date.now()}`;
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
 
   await resetChats(request, 'conv2');
   await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
+  // The page opens the newest chat, and the chat you are looking at never notifies.
+  await openConversation(page, 'Weekend Plans');
 
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Notify on mentions only', { exact: true }).click();
@@ -6290,7 +6288,8 @@ test('supports mentions-only notifications from the conversation context menu', 
     },
   });
 
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(0);
+  await expect(marcusRow).toContainText(mutedInbound);
+  expect(await page.evaluate(() => window.__openMessageNotifications)).toEqual([]);
 
   await request.post('/_e2e/messages', {
     data: {
@@ -6302,8 +6301,7 @@ test('supports mentions-only notifications from the conversation context menu', 
     },
   });
 
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(1);
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications[0]?.body || '')).toBe(mentionInbound);
+  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([mentionInbound]);
 });
 
 test('supports message right-click actions', async ({ page }) => {

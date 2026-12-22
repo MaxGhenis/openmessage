@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 16 || len(report.Target.MigrationChecksums) != 16 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 16 with 16 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 17 || len(report.Target.MigrationChecksums) != 17 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 17 with 17 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -706,6 +706,7 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 		occurredAt         int64
 		replyTo            string
 		senderIdentityID   string
+		mentionsMe         bool
 	}
 	wants := []expectedMessage{
 		{
@@ -713,6 +714,7 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 			remoteID: "google-server-1", body: "google incoming media", direction: "incoming",
 			occurredAt:       fixtureBaseMS + 1_000,
 			senderIdentityID: v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550100001"),
+			mentionsMe:       true,
 		},
 		{
 			legacyConversation: "sms-conversation", accountID: "google-primary",
@@ -750,16 +752,20 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 		var gotConversationID, gotAccountID, remoteID, body, direction, state string
 		var replyTo, sender sql.NullString
 		var occurredAt, createdAt, updatedAt int64
+		var mentionsMe bool
 		err := database.QueryRow(`
 			SELECT conversation_id, account_id, remote_message_id, sender_identity_id,
 			       direction, body, reply_to_remote_id, state, occurred_at_ms,
-			       created_at_ms, updated_at_ms
+			       created_at_ms, updated_at_ms, mentions_me
 			FROM messages WHERE message_id = ?
 		`, messageID).Scan(
 			&gotConversationID, &gotAccountID, &remoteID, &sender, &direction, &body,
-			&replyTo, &state, &occurredAt, &createdAt, &updatedAt,
+			&replyTo, &state, &occurredAt, &createdAt, &updatedAt, &mentionsMe,
 		)
 		mustNoError(t, err)
+		if mentionsMe != want.mentionsMe {
+			t.Errorf("message %s mentions_me = %v, want %v", messageID, mentionsMe, want.mentionsMe)
+		}
 		if gotConversationID != conversationID || gotAccountID != want.accountID ||
 			remoteID != want.remoteID || body != want.body || direction != want.direction ||
 			state != "active" || occurredAt != want.occurredAt || createdAt != want.occurredAt ||
