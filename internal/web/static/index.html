@@ -13231,11 +13231,13 @@ html[data-theme="light"] .theme-icon-moon {
   async function reloadChangedRecipients(err, conversationID) {
     if (err.message !== RECIPIENTS_CHANGED_MESSAGE) return;
     await loadConversations();
+    const listGeneration = conversationsCommittedGeneration;
     // The list has only the newest chats. An older one, opened from search, isn't in it.
     const convo = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationID)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS })
       .catch(() => activeConversation);
     if (activeConvoId !== conversationID) return;
-    applyConversationPatch(conversationID, convo); // selectConversation prefers the listed chat
+    // selectConversation prefers the listed chat. If the list was read again meanwhile, it is the newer one.
+    if (conversationsCommittedGeneration === listGeneration) applyConversationPatch(conversationID, convo);
     const reloaded = selectConversation(convo);
     showThreadFeedback(RECIPIENTS_CHANGED_MESSAGE, 'send');
     await reloaded;

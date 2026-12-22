@@ -16598,6 +16598,29 @@ test.describe('a chat whose people change', () => {
     await expect.poll(() => storedBodies(page)).toContain(outbound);
   });
 
+  test('names the newest group when the chat changes again while the page looks it up', async ({ page, request }) => {
+    const [first, second] = ['First', 'Second'].map(name => `${name} group ${Date.now()}`);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill('Just for Rachel');
+    await setPeople(request, first, rachel, emily);
+    let release;
+    const changedAgain = new Promise(resolve => { release = resolve; });
+    const lookedUp = new Promise(resolve => {
+      page.route(url => /^\/api\/conversations\/[^/]+$/.test(url.pathname), async route => {
+        const response = await route.fetch();
+        resolve();
+        await changedAgain;
+        await route.fulfill({ response });
+      });
+    });
+    await page.locator('#send-btn').click();
+    await lookedUp;
+    await setPeople(request, second, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(second, { exact: true })).toBeVisible();
+    release();
+    await expect(page.locator('#chat-header-name')).toHaveText(second);
+  });
+
   test('does not send a queued private message to a chat that became a group before the phone came back', async ({ page, request }) => {
     const group = `Now a group ${Date.now()}`;
     const outbound = `Queued for Rachel ${Date.now()}`;
