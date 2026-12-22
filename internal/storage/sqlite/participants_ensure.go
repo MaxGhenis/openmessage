@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -95,6 +96,26 @@ func (s *Store) EnsureConversationParticipant(
 		)
 	}
 	return inserted > 0, nil
+}
+
+// AddConversationMembers makes each identity an active member of the
+// conversation, leaving existing links untouched. It is one statement, so a call
+// that is interrupted adds nobody rather than some of them.
+func (s *Store) AddConversationMembers(conversationID string, identityIDs []string) error {
+	list, err := json.Marshal(identityIDs)
+	if err != nil {
+		return fmt.Errorf("add members to conversation %q: %w", conversationID, err)
+	}
+	if _, err := s.db.ExecContext(context.Background(), `
+		INSERT INTO conversation_participants (account_id, conversation_id, identity_id)
+		SELECT c.account_id, c.conversation_id, member.value
+		FROM conversations c, json_each(?) member
+		WHERE c.conversation_id = ?
+		ON CONFLICT (conversation_id, identity_id) DO NOTHING
+	`, string(list), conversationID); err != nil {
+		return fmt.Errorf("add members to conversation %q: %w", conversationID, mapConstraintError(err))
+	}
+	return nil
 }
 
 // EnsureConversationParticipantReconciling atomically ensures participant is

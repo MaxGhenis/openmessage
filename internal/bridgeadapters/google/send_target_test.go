@@ -585,6 +585,9 @@ func TestDispatchFromTheOlderStoreChecksItsPeople(t *testing.T) {
 		{"someone else", me + "," + vic, phoneThread(false, targetLee), false},
 		{"the same group", me + "," + vic + "," + lee, phoneThread(true, targetVic, targetLee), true},
 		{"yourself", me, phoneThread(false), true},
+		// The phone can list your own number again without saying it's yours.
+		{"yourself, listed twice", me, phoneThread(false, targetSelf), true},
+		{"the same person and yourself, listed twice", me + "," + vic, phoneThread(false, targetVic, targetSelf), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newReactionDispatchFixture(t)

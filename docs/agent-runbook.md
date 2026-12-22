@@ -446,8 +446,9 @@ om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
   visibility projector maps confirmed sends back into the legacy thread. When
   no v2 conversation owns a Google thread, the mirror creates one under the
   legacy ID and, while it has nobody, copies the people in the legacy
-  `participants` who have a usable address, so the send check below can compare
-  them with the phone. Unsafe
+  `participants` who have a usable address, all or none, so the send check below
+  can compare them with the phone. It also stores the numbers marked as yours
+  there as the account's own. Unsafe
   or ambiguous cases still fail with `ErrConversationIdentityConflict` (HTTP
   409 on `/api/v1/outbox`; logged on `/api/mark-read`) and leave existing rows
   untouched: another account or post-migration platform change, a displaced or

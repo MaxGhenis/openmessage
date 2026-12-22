@@ -2,6 +2,7 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -810,5 +811,80 @@ func TestSubmitV2AcceptsAnEarlierValueOnlyForTheSamePeople(t *testing.T) {
 		if outcomes[outcome] < 20 {
 			t.Errorf("%q came up %d times, want at least 20: %v", outcome, outcomes[outcome], outcomes)
 		}
+	}
+}
+
+// A copy of a chat's people that stops partway leaves nobody, so the next one
+// copies them all. Your own number becomes yours, even if it was stored before.
+func TestMirrorCopiesAllOfAChatsPeopleOrNone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2.sqlite3")
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	legacy, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	save := func(chatID, people string) {
+		t.Helper()
+		if err := legacy.UpsertConversation(&db.Conversation{
+			ConversationID: chatID, Name: "Group", IsGroup: true, Participants: people, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+	}
+	people := func() []string {
+		t.Helper()
+		peers, err := store.ListConversationPeerIdentities(googleAccountID, "group")
+		if err != nil {
+			t.Fatalf("ListConversationPeerIdentities(): %v", err)
+		}
+		var numbers []string
+		for _, peer := range peers {
+			numbers = append(numbers, peer.CanonicalValue)
+		}
+		slices.Sort(numbers)
+		return numbers
+	}
+	save("earlier", `[{"number":"+15550100000"}]`)
+	save("group", `[]`)
+	for _, chatID := range []string{"earlier", "group"} {
+		if _, _, err := MirrorConversation(legacy, store, chatID); err != nil {
+			t.Fatalf("MirrorConversation(%q): %v", chatID, err)
+		}
+	}
+	save("group", `[{"number":"+15550100000","is_me":true},{"number":"+15550100001"},{"number":"+15550100002"}]`)
+
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if _, err := other.Exec(`CREATE TRIGGER stop_partway BEFORE INSERT ON conversation_participants
+		WHEN EXISTS (SELECT 1 FROM conversation_participants WHERE conversation_id = NEW.conversation_id)
+		BEGIN SELECT RAISE(ABORT, 'stopped partway'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, store, "group"); err == nil || !strings.Contains(err.Error(), "stopped partway") {
+		t.Fatalf("MirrorConversation() = %v, want it to stop partway", err)
+	}
+	if got := people(); len(got) != 0 {
+		t.Fatalf("people after the copy that stopped = %q, want nobody", got)
+	}
+	if _, err := other.Exec(`DROP TRIGGER stop_partway`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, store, "group"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	if got, want := people(), []string{"+15550100001", "+15550100002"}; !slices.Equal(got, want) {
+		t.Fatalf("people = %q, want %q", got, want)
+	}
+	self, err := store.ListSelfIdentities(googleAccountID)
+	if err != nil || len(self) != 1 || self[0].CanonicalValue != "+15550100000" {
+		t.Fatalf("ListSelfIdentities() = %+v, %v, want only +15550100000", self, err)
 	}
 }

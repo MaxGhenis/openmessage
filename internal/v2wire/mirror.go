@@ -388,17 +388,37 @@ func mirrorConversationWithSnapshot(
 
 // mirrorGooglePeople stores a legacy chat's people on a mirrored chat that has
 // nobody, because a send is refused when only the phone knows who a chat is
-// with (ingest.CheckSendTarget).
+// with (ingest.CheckSendTarget). It stores the account's own numbers too: the
+// phone can list one without saying that it's yours.
 func mirrorGooglePeople(v2 *sqlite.Store, conversationID string, legacyConv *db.Conversation, nowMS int64) error {
+	selfKeys := mergeLegacySelfKeys(nil, legacyConv)
+	if _, err := ensureGoogleIdentities(v2, selfKeys, true, nowMS); err != nil {
+		return err
+	}
 	peers, err := v2.ListConversationPeerIdentities(googleAccountID, conversationID)
 	if err != nil || len(peers) > 0 {
 		return err
 	}
-	keys, _ := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, mergeLegacySelfKeys(nil, legacyConv))
+	keys, _ := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, selfKeys)
+	identityIDs, err := ensureGoogleIdentities(v2, keys, false, nowMS)
+	if err != nil {
+		return err
+	}
+	return v2.AddConversationMembers(conversationID, identityIDs)
+}
+
+// ensureGoogleIdentities returns the ID of each key's identity, storing the
+// ones that are missing. With self, it marks them as the account's own.
+func ensureGoogleIdentities(v2 *sqlite.Store, keys map[string]struct{}, self bool, nowMS int64) ([]string, error) {
+	identityIDs := make([]string, 0, len(keys))
 	for key := range keys {
 		kind, canonical, _ := strings.Cut(key, "\x1f")
 		identity, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind(kind), canonical)
-		if errors.Is(err, sqlite.ErrNotFound) {
+		missing := errors.Is(err, sqlite.ErrNotFound)
+		if err != nil && !missing {
+			return nil, err
+		}
+		if missing {
 			identity = sqlite.Identity{
 				IdentityID:     v2keys.DeriveID("identity", googleAccountID, key),
 				AccountID:      googleAccountID,
@@ -407,23 +427,18 @@ func mirrorGooglePeople(v2 *sqlite.Store, conversationID string, legacyConv *db.
 				RawValue:       canonical,
 				MetadataJSON:   "{}",
 				CreatedAtMS:    nowMS,
-				UpdatedAtMS:    nowMS,
 			}
-			err = v2.UpsertIdentity(identity)
 		}
-		if err != nil {
-			return err
+		if missing || self && !identity.IsSelf {
+			identity.IsSelf = self
+			identity.UpdatedAtMS = nowMS
+			if err := v2.UpsertIdentity(identity); err != nil {
+				return nil, err
+			}
 		}
-		if _, err := v2.EnsureConversationParticipant(sqlite.ConversationParticipant{
-			ConversationID: conversationID,
-			IdentityID:     identity.IdentityID,
-			Role:           sqlite.ParticipantRoleMember,
-			IsActive:       true,
-		}); err != nil {
-			return err
-		}
+		identityIDs = append(identityIDs, identity.IdentityID)
 	}
-	return nil
+	return identityIDs, nil
 }
 
 // resolveLegacyConversationID maps a v2 conversation back to the legacy thread
