@@ -541,11 +541,6 @@ func signalSendNeverLeft(err error) bool {
 	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
 }
 
-func isPlainCancelErr(err error) bool {
-	var opErr bridge.OpError
-	return errors.Is(err, context.Canceled) && !errors.As(err, &opErr) && !signallive.IsCommandError(err)
-}
-
 func nothingWentOut(err error) bool {
 	if err == nil {
 		return false

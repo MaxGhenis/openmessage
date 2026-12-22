@@ -45,14 +45,17 @@ func TestEventSubscriberCollapsePreservesLatestStatusAndGlobalRefreshes(t *testi
 
 	sub.collapseLocked(StreamEvent{Type: EventTypeMessages, ConversationID: "c9"})
 
-	if len(sub.order) != 4 {
-		t.Fatalf("collapsed order length = %d, want 4", len(sub.order))
+	if len(sub.order) != 5 {
+		t.Fatalf("collapsed order length = %d, want 5", len(sub.order))
 	}
 	if sub.order[0] != EventTypeStatus {
 		t.Fatalf("first collapsed event key = %q, want %q", sub.order[0], EventTypeStatus)
 	}
 	if evt, ok := sub.pending[EventTypeStatus]; !ok || evt.Connected == nil || *evt.Connected {
 		t.Fatalf("collapsed status event = %+v, want connected=false", evt)
+	}
+	if evt, ok := sub.pending[EventTypeSettings]; !ok || evt.Type != EventTypeSettings {
+		t.Fatalf("collapsed settings event missing: %+v", evt)
 	}
 	if evt, ok := sub.pending[EventTypeConversations]; !ok || evt.Type != EventTypeConversations {
 		t.Fatalf("collapsed conversations event missing: %+v", evt)
@@ -105,6 +108,7 @@ func TestEventBrokerOverflowFallsBackToGlobalRefresh(t *testing.T) {
 		sawGlobalConversations bool
 		sawGlobalMessages      bool
 		sawGlobalDrafts        bool
+		sawSettings            bool
 	)
 	for _, evt := range events {
 		if evt.Type == EventTypeConversations {
@@ -116,9 +120,12 @@ func TestEventBrokerOverflowFallsBackToGlobalRefresh(t *testing.T) {
 		if evt.Type == EventTypeDrafts && evt.ConversationID == "" {
 			sawGlobalDrafts = true
 		}
+		if evt.Type == EventTypeSettings {
+			sawSettings = true
+		}
 	}
 
-	if !sawGlobalConversations || !sawGlobalMessages || !sawGlobalDrafts {
-		t.Fatalf("overflow events = %+v, want global conversations/messages/drafts refreshes", events)
+	if !sawGlobalConversations || !sawGlobalMessages || !sawGlobalDrafts || !sawSettings {
+		t.Fatalf("overflow events = %+v, want global conversations/messages/drafts/settings refreshes", events)
 	}
 }

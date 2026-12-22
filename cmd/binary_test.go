@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -210,6 +211,79 @@ func TestBuiltBinaryDemoServesSeededDataWithoutTouchingConfiguredDataDir(t *test
 	}
 	if len(entries) != 0 {
 		t.Fatalf("configured data dir should stay untouched in demo mode, found %d entries", len(entries))
+	}
+}
+
+func TestBuiltBinaryServesWithDamagedReadReceiptSettings(t *testing.T) {
+	binary, dataDir := buildTestBinary(t)
+	damaged := strings.Repeat("this is not a database\n", 100)
+	if err := os.WriteFile(filepath.Join(dataDir, "read_receipts.sqlite3"), []byte(damaged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port := reserveTCPPort(t)
+
+	cmd := exec.Command(binary, "serve", "--web", "--no-transports")
+	cmd.Env = append(
+		os.Environ(),
+		"OPENMESSAGES_DATA_DIR="+dataDir,
+		"OPENMESSAGES_HOST=127.0.0.1",
+		"OPENMESSAGES_PORT="+port,
+		"OPENMESSAGES_V2_PRIMARY=0",
+		"OPENMESSAGES_V2_SEND=0",
+		"OPENMESSAGES_V2_INGEST=0",
+		"OPENMESSAGES_DEMO=0",
+		"OPENMESSAGES_APP_SANDBOX=1",
+		"OPENMESSAGES_MACOS_NOTIFICATIONS=0",
+		"OPENMESSAGES_LOG_LEVEL=info",
+		"OPENMESSAGE_TELEMETRY=0",
+	)
+	out := &lockedBuffer{}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer stopProcess(t, cmd)
+
+	baseURL := "http://127.0.0.1:" + port
+	if err := waitForHTTP(baseURL+"/healthz", 5*time.Second); err != nil {
+		t.Fatalf("server did not start with a damaged settings file: %v\n%s", err, out.String())
+	}
+	waitForBootstrapURL(t, out, 5*time.Second) // Printed after the store is opened.
+	if !strings.Contains(out.String(), "Can't open the read receipt setting") {
+		t.Fatalf("damaged settings file was not logged:\n%s", out.String())
+	}
+
+	token, err := os.ReadFile(filepath.Join(dataDir, "control.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, body string) string {
+		req, err := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		answer, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s = %d %s (%v), want 200", path, resp.StatusCode, answer, err)
+		}
+		return string(answer)
+	}
+
+	// Without a store at all, the server would go on to send this one.
+	receipt := post("/api/read-receipts", `{"conversation_id":"c","messages":[{"message_id":"m","source_id":"m","timestamp_ms":1}]}`)
+	if !strings.Contains(receipt, `"disabled":true`) {
+		t.Fatalf("receipt request = %s, want disabled", receipt)
+	}
+	// The switch still works, for as long as this server runs.
+	if saved := post("/api/settings", `{"read_receipts":{"global_default":true}}`); !strings.Contains(saved, `"global_default":true`) {
+		t.Fatalf("turning receipts on = %s, want on", saved)
 	}
 }
 

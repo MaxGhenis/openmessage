@@ -83,7 +83,9 @@ func normalizeStoredNotificationMode(mode string) string {
 	return normalized
 }
 
-func parseNotificationMode(mode string) (string, error) {
+// ParseNotificationMode returns the stored form of a notification mode, or an
+// error when there is no such mode.
+func ParseNotificationMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case NotificationModeAll:
 		return NotificationModeAll, nil
@@ -370,7 +372,7 @@ func (s *Store) MarkConversationRead(id string) error {
 }
 
 func (s *Store) SetConversationNotificationMode(id, mode string) error {
-	normalized, err := parseNotificationMode(mode)
+	normalized, err := ParseNotificationMode(mode)
 	if err != nil {
 		return err
 	}
@@ -426,7 +428,7 @@ const (
 // SetConversationTab moves a single conversation into the given tab.
 // An empty tab returns it to Recent (inbox).
 func (s *Store) SetConversationTab(id, tab string) error {
-	tab, err := s.validateConversationTab(tab)
+	tab, err := s.ValidateConversationTab(tab)
 	if err != nil {
 		return err
 	}
@@ -449,7 +451,7 @@ func (s *Store) SetConversationsTab(ids []string, tab string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	tab, err := s.validateConversationTab(tab)
+	tab, err := s.ValidateConversationTab(tab)
 	if err != nil {
 		return err
 	}
@@ -472,7 +474,8 @@ func (s *Store) SetConversationsTab(ids []string, tab string) error {
 	return tx.Commit()
 }
 
-func (s *Store) validateConversationTab(tab string) (string, error) {
+// ValidateConversationTab trims a tab ID and refuses one that names no tab.
+func (s *Store) ValidateConversationTab(tab string) (string, error) {
 	tab = strings.TrimSpace(tab)
 	switch tab {
 	case TabInbox, TabArchive:

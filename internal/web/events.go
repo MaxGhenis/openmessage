@@ -23,9 +23,8 @@ type StreamEvent struct {
 	Connected      *bool  `json:"connected,omitempty"`
 	SenderName     string `json:"sender_name,omitempty"`
 	SenderNumber   string `json:"sender_number,omitempty"`
-	Timestamp      int64                        `json:"timestamp,omitempty"`
-	Typing         *bool                        `json:"typing,omitempty"`
-	ReadReceipts   *ReadReceiptSettingsSnapshot `json:"read_receipts,omitempty"`
+	Timestamp      int64  `json:"timestamp,omitempty"`
+	Typing         *bool  `json:"typing,omitempty"`
 }
 
 type eventSubscriber struct {
@@ -33,11 +32,9 @@ type eventSubscriber struct {
 	notify chan struct{}
 	done   chan struct{}
 
-	mu             sync.Mutex
-	order          []string
-	pending        map[string]StreamEvent
-	settingsInstID string
-	maxSettingsRev uint64
+	mu      sync.Mutex
+	order   []string
+	pending map[string]StreamEvent
 }
 
 func newEventSubscriber() *eventSubscriber {
@@ -72,39 +69,14 @@ func (s *eventSubscriber) run() {
 	}
 }
 
-func mergePendingStreamEvent(existing, incoming StreamEvent) StreamEvent {
-	if existing.Type == EventTypeSettings && incoming.Type == EventTypeSettings &&
-		existing.ReadReceipts != nil && incoming.ReadReceipts != nil &&
-		existing.ReadReceipts.InstanceID == incoming.ReadReceipts.InstanceID &&
-		incoming.ReadReceipts.Revision < existing.ReadReceipts.Revision {
-		return existing
-	}
-	return incoming
-}
-
 func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	key := streamEventKey(evt)
 
 	s.mu.Lock()
-	if evt.Type == EventTypeSettings && evt.ReadReceipts != nil {
-		inst := evt.ReadReceipts.InstanceID
-		rev := evt.ReadReceipts.Revision
-		if inst != "" && inst != s.settingsInstID {
-			s.settingsInstID = inst
-			s.maxSettingsRev = rev
-		} else if rev > 0 && rev < s.maxSettingsRev {
-			s.mu.Unlock()
-			return
-		} else if rev > s.maxSettingsRev {
-			s.maxSettingsRev = rev
-		}
-	}
-	if prev, exists := s.pending[key]; !exists {
+	if _, exists := s.pending[key]; !exists {
 		s.order = append(s.order, key)
-		s.pending[key] = evt
-	} else {
-		s.pending[key] = mergePendingStreamEvent(prev, evt)
 	}
+	s.pending[key] = evt
 	if len(s.order) > subscriberMaxPending {
 		s.collapseLocked(evt)
 	}
@@ -136,15 +108,6 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		statusEvt = incoming
 		hasStatus = true
 	}
-	settingsEvt, hasSettings := s.pending[EventTypeSettings]
-	if incoming.Type == EventTypeSettings {
-		if hasSettings {
-			settingsEvt = mergePendingStreamEvent(settingsEvt, incoming)
-		} else {
-			settingsEvt = incoming
-			hasSettings = true
-		}
-	}
 
 	s.order = s.order[:0]
 	s.pending = make(map[string]StreamEvent)
@@ -152,14 +115,11 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		s.pending[EventTypeStatus] = statusEvt
 		s.order = append(s.order, EventTypeStatus)
 	}
-	if hasSettings {
-		s.pending[EventTypeSettings] = settingsEvt
-		s.order = append(s.order, EventTypeSettings)
-	}
+	s.pending[EventTypeSettings] = StreamEvent{Type: EventTypeSettings}
 	s.pending[EventTypeConversations] = StreamEvent{Type: EventTypeConversations}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeDrafts})] = StreamEvent{Type: EventTypeDrafts}
-	s.order = append(s.order, EventTypeConversations, streamEventKey(StreamEvent{Type: EventTypeMessages}), streamEventKey(StreamEvent{Type: EventTypeDrafts}))
+	s.order = append(s.order, EventTypeSettings, EventTypeConversations, streamEventKey(StreamEvent{Type: EventTypeMessages}), streamEventKey(StreamEvent{Type: EventTypeDrafts}))
 }
 
 func (s *eventSubscriber) close() {
@@ -273,14 +233,11 @@ func (b *EventBroker) PublishStatus(connected bool) {
 	})
 }
 
-func (b *EventBroker) PublishSettings(snap ReadReceiptSettingsSnapshot) {
+func (b *EventBroker) PublishSettings() {
 	if b == nil {
 		return
 	}
-	b.Publish(StreamEvent{
-		Type:         EventTypeSettings,
-		ReadReceipts: &snap,
-	})
+	b.Publish(StreamEvent{Type: EventTypeSettings})
 }
 
 func (b *EventBroker) PublishTyping(conversationID, senderName, senderNumber string, typing bool) {

@@ -25,10 +25,10 @@ import (
 )
 
 type testGooglePhone struct {
-	list   []bridge.GoogleReadMessage
-	lists  int
-	marks  []string
-	onList func()
+	list           []bridge.GoogleReadMessage
+	lists          int
+	marks          []string
+	onList, onMark func()
 }
 
 func (p *testGooglePhone) ListReadMessagesWithClient(ctx context.Context, _ any, _ string) ([]bridge.GoogleReadMessage, error) {
@@ -43,14 +43,19 @@ func (p *testGooglePhone) ListReadMessagesWithClient(ctx context.Context, _ any,
 }
 
 func (p *testGooglePhone) MarkReadWithClient(ctx context.Context, _ any, _ string, target string) error {
+	if p.onMark != nil {
+		p.onMark()
+	}
 	if err := ctx.Err(); err != nil {
-		return err
+		// As the Google adapter reports a call that was cancelled before it went out.
+		return bridge.OpError{
+			Class: bridge.FailureTransient, Dispatch: bridge.DispatchNotCalled,
+			Operation: "mark_read", Fingerprint: "google_mark_read_context_done", Cause: err,
+		}
 	}
 	p.marks = append(p.marks, target)
 	return nil
 }
-
-func boolPtr(v bool) *bool { return &v }
 
 func TestReadReceiptSettingsStorePersistenceAndPermissions(t *testing.T) {
 	dataDir := t.TempDir()
@@ -62,25 +67,11 @@ func TestReadReceiptSettingsStorePersistenceAndPermissions(t *testing.T) {
 	if store.GlobalEnabled() {
 		t.Fatal("expected default GlobalEnabled() == false")
 	}
-	snap := store.Snapshot()
-	if snap.GlobalDefault || snap.Revision != 1 {
-		t.Fatalf("initial snapshot = %+v, want {GlobalDefault:false Revision:1}", snap)
-	}
-
-	// Optimistic concurrency mismatch returns ErrGlobalDefaultMismatch without mutating.
-	if _, err := store.SetGlobalDefault(true, boolPtr(true)); !errors.Is(err, ErrGlobalDefaultMismatch) {
-		t.Fatalf("expected mismatch error = %v, want ErrGlobalDefaultMismatch", err)
-	}
-	if store.GlobalEnabled() || store.Snapshot().Revision != 1 {
-		t.Fatalf("mismatch mutated store: %+v", store.Snapshot())
-	}
-
-	snap, err = store.SetGlobalDefault(true, boolPtr(false))
-	if err != nil {
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatalf("SetGlobalDefault(true): %v", err)
 	}
-	if !snap.GlobalDefault || snap.Revision != 2 || !store.GlobalEnabled() {
-		t.Fatalf("after enable: snap=%+v enabled=%v", snap, store.GlobalEnabled())
+	if !store.GlobalEnabled() {
+		t.Fatal("receipts are off after On was saved")
 	}
 
 	info, err := os.Stat(filepath.Join(dataDir, readReceiptSettingsFilename))
@@ -100,12 +91,12 @@ func TestReadReceiptSettingsStorePersistenceAndPermissions(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
-	if !reopened.GlobalEnabled() || !reopened.Snapshot().GlobalDefault {
-		t.Fatalf("reopened store lost persisted true state: %+v", reopened.Snapshot())
+	if !reopened.GlobalEnabled() {
+		t.Fatal("reopened store lost the saved On")
 	}
 }
 
-func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
+func TestReadReceiptSettingsStoreEphemeralAndFailedSaves(t *testing.T) {
 	// Empty dataDir uses in-memory SQLite without writing files in cwd.
 	wd, err := os.Getwd()
 	if err != nil {
@@ -120,7 +111,7 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 		t.Fatalf("ephemeral store wrote file in cwd: err=%v", err)
 	}
 
-	if _, err := store.SetGlobalDefault(true, nil); err != nil {
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	sendCtx, stopSend := store.ContextForSend(context.Background())
@@ -133,13 +124,11 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 	if _, err := store.db.Exec(`DROP TABLE read_receipt_global`); err != nil {
 		t.Fatalf("drop table: %v", err)
 	}
-	revBefore := store.Snapshot().Revision
-	snap, err := store.SetGlobalDefault(false, boolPtr(true))
-	if err == nil {
+	if err := store.SetGlobalDefault(context.Background(), false, nil); err == nil {
 		t.Fatal("expected SQLite persistence error on dropped table")
 	}
-	if store.GlobalEnabled() || snap.GlobalDefault || !snap.TemporaryPause || snap.Revision <= revBefore {
-		t.Fatalf("opt-out did not fail closed: snap=%+v enabled=%v revBefore=%d", snap, store.GlobalEnabled(), revBefore)
+	if store.GlobalEnabled() {
+		t.Fatal("opt-out did not fail closed")
 	}
 	if sendCtx.Err() == nil {
 		t.Fatal("expected active sendCtx to be canceled on fail-closed opt-out")
@@ -152,16 +141,20 @@ func TestReadReceiptSettingsStoreEphemeralAndFailClosedOptOut(t *testing.T) {
 		t.Fatal("expected ContextForSend while paused to return canceled context")
 	}
 
-	// Re-creating the table and writing succeeds, clearing pausedUntilPersist.
+	// On takes effect only once it is saved.
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err == nil || store.GlobalEnabled() {
+		t.Fatalf("unsaved On: enabled=%v err=%v, want off and an error", store.GlobalEnabled(), err)
+	}
+
+	// Once a change is saved again, it holds.
 	if _, err := store.db.Exec(`CREATE TABLE read_receipt_global (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)`); err != nil {
 		t.Fatalf("recreate table: %v", err)
 	}
-	snap, err = store.SetGlobalDefault(true, boolPtr(false))
-	if err != nil {
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatalf("recover write: %v", err)
 	}
-	if !snap.GlobalDefault || snap.TemporaryPause || !store.GlobalEnabled() {
-		t.Fatalf("expected recovery after successful write: snap=%+v enabled=%v", snap, store.GlobalEnabled())
+	if !store.GlobalEnabled() {
+		t.Fatal("receipts are off after On was saved again")
 	}
 }
 
@@ -173,7 +166,7 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 	}
 	defer func() { _ = store.Close() }()
 
-	if _, err := store.SetGlobalDefault(true, nil); err != nil {
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	sendCtx, stopSend := store.ContextForSend(context.Background())
@@ -195,19 +188,8 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 		t.Fatalf("acquire writer lock: %v", err)
 	}
 
-	initialSnap := store.Snapshot()
-	type result struct {
-		snap ReadReceiptSettingsSnapshot
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		snap, err := store.SetGlobalDefaultWithOptions(false, ReadReceiptMutationOptions{
-			ExpectedGlobalDefault: boolPtr(true),
-			MutationID:            "mut-pause-lock",
-		})
-		done <- result{snap: snap, err: err}
-	}()
+	done := make(chan error, 1)
+	go func() { done <- store.SetGlobalDefault(context.Background(), false, nil) }()
 
 	select {
 	case <-sendCtx.Done():
@@ -227,28 +209,151 @@ func TestReadReceiptSettingsStoreCancelsBeforeSQLiteLockRelease(t *testing.T) {
 	} else {
 		cancelBlocked()
 	}
-	snapWhileLocked := store.Snapshot()
-	if !snapWhileLocked.GlobalDefault || snapWhileLocked.TemporaryPause || snapWhileLocked.Revision != initialSnap.Revision || snapWhileLocked.LastMutationID != initialSnap.LastMutationID {
-		_ = tx.Rollback()
-		t.Fatalf("expected published snapshot to stay at committed pre-write state while waiting on lock, got %+v (initial %+v)", snapWhileLocked, initialSnap)
-	}
 
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("rollback locker tx: %v", err)
 	}
-	res := <-done
-	if res.err != nil {
-		t.Fatalf("SetGlobalDefault(false) after lock release: %v", res.err)
-	}
-	if res.snap.GlobalDefault || res.snap.TemporaryPause || res.snap.Revision != initialSnap.Revision+1 || res.snap.LastMutationID != "mut-pause-lock" {
-		t.Fatalf("unexpected snapshot after lock release: %+v", res.snap)
-	}
-	if afterSnap := store.Snapshot(); afterSnap != res.snap {
-		t.Fatalf("expected store.Snapshot() == %+v after commit, got %+v", res.snap, afterSnap)
+	if err := <-done; err != nil {
+		t.Fatalf("SetGlobalDefault(false) after lock release: %v", err)
 	}
 }
 
-func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
+func TestReadReceiptSettingsStoreRepeatedOnDoesNotHoldUpOff(t *testing.T) {
+	store, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.SetGlobalDefault(context.Background(), true, nil); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	// Hold the store's only connection, so every save waits.
+	conn, err := store.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	repeated := make(chan error, 1)
+	go func() { repeated <- store.SetGlobalDefault(context.Background(), true, nil) }()
+	select {
+	case err := <-repeated:
+		if err != nil || !store.GlobalEnabled() {
+			t.Fatalf("repeated On: enabled=%v err=%v", store.GlobalEnabled(), err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("repeated On waited for a save")
+	}
+
+	applied := make(chan bool, 1)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- store.SetGlobalDefault(context.Background(), false, func() { applied <- store.GlobalEnabled() })
+	}()
+	select {
+	case enabled := <-applied:
+		if enabled {
+			t.Fatal("Off was announced before it took effect")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Off waited for a save")
+	}
+	_ = conn.Close()
+	if err := <-saved; err != nil {
+		t.Fatalf("save Off: %v", err)
+	}
+}
+
+func TestSettingsAPIDropsAWaitingChangeWhoseRequestWasGivenUp(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	settings, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = settings.Close() }()
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{ReadReceiptSettings: settings})
+
+	// Hold the store's only connection, so an Off keeps its turn while it is saved.
+	conn, err := settings.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	hasTurn := make(chan struct{})
+	off := make(chan error, 1)
+	go func() {
+		off <- settings.SetGlobalDefault(context.Background(), false, func() { close(hasTurn) })
+	}()
+	<-hasTurn
+
+	// A page asks for On and gives up while the On waits for its turn.
+	ctx, giveUp := context.WithCancel(context.Background())
+	defer giveUp()
+	on := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/settings", strings.NewReader(`{"read_receipts":{"global_default":true}}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req.WithContext(ctx))
+		on <- rec.Code
+	}()
+	time.Sleep(100 * time.Millisecond) // Lets the On reach the wait.
+	giveUp()
+
+	_ = conn.Close()
+	if err := <-off; err != nil {
+		t.Fatalf("save Off: %v", err)
+	}
+	if code := <-on; code != http.StatusInternalServerError || settings.GlobalEnabled() {
+		t.Fatalf("given-up On after an Off: code %d, enabled %v; want 500 and off", code, settings.GlobalEnabled())
+	}
+}
+
+func TestGoogleOffStopsAMarkInProgress(t *testing.T) {
+	settings, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+	set := func(enabled bool) {
+		if err := settings.SetGlobalDefault(context.Background(), enabled, nil); err != nil {
+			t.Fatalf("SetGlobalDefault(%v): %v", enabled, err)
+		}
+	}
+	set(true)
+
+	g := NewGoogleReadReceipts()
+	phone := &testGooglePhone{list: googleMessages("0", "1", "2")}
+	g.Observe(phone, &gmproto.Conversation{ConversationID: "c", LatestMessageID: "1", LastMessageTimestamp: 2000})
+	var done []string
+	send := func() int {
+		claims := []readReceiptClaim{{MessageID: "v2-2", SourceID: "2", TimestampMS: 3}}
+		return g.sendWithSettings(context.Background(), phone, "c", claims, func(id string) { done = append(done, id) }, settings)
+	}
+
+	// Off lands once the phone call is under way, past the last check of the setting.
+	marking := 0
+	phone.onMark = func() {
+		marking++
+		set(false)
+	}
+	if sent := send(); marking != 1 || sent != 0 || len(phone.marks) != 0 || len(done) != 0 {
+		t.Fatalf("Off during a mark: %d calls, sent %d, marks %v, done %v; want 1 call and nothing marked", marking, sent, phone.marks, done)
+	}
+
+	// Nothing went out, so the message is marked once receipts are on again.
+	phone.onMark = nil
+	set(true)
+	if sent := send(); sent != 1 || len(phone.marks) != 1 || phone.marks[0] != "2" {
+		t.Fatalf("after On: sent %d, marks %v, want message 2", sent, phone.marks)
+	}
+}
+
+func TestSettingsAPISSEAndDispatchGate(t *testing.T) {
 	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
@@ -318,18 +423,11 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 	reader := bufio.NewReader(sseResp.Body)
 	_ = readSSEEvent(t, reader) // initial status
 
-	// /api/status and GET /api/settings report default false.
-	resp, err := http.Get(srv.URL + "/api/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var statusBody struct {
-		ReadReceipts ReadReceiptSettingsSnapshot `json:"read_receipts"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&statusBody)
-	_ = resp.Body.Close()
-	if statusBody.ReadReceipts.GlobalDefault || statusBody.ReadReceipts.Revision != 1 {
-		t.Fatalf("/api/status read_receipts = %+v, want {false, 1}", statusBody.ReadReceipts)
+	// GET /api/settings reports off by default.
+	get := httptest.NewRecorder()
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/settings", nil))
+	if body := strings.TrimSpace(get.Body.String()); body != `{"read_receipts":{"global_default":false}}` {
+		t.Fatalf("GET /api/settings = %d %s, want off", get.Code, body)
 	}
 
 	// Disabled by default: /api/read-receipts returns disabled=true and does not consume tracker entry.
@@ -354,31 +452,15 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 		t.Fatalf("disabled Google read receipts = code %d body %s marks=%v", rec.Code, rec.Body.String(), gPhone.marks)
 	}
 
-	// POST /api/settings with mismatched expected_global_default -> 409 Conflict.
+	// POST /api/settings answers with the setting and tells every page to ask again.
 	rec = postJSON(t, handler, "/api/settings", map[string]any{
-		"read_receipts": map[string]any{"global_default": true, "expected_global_default": true},
+		"read_receipts": map[string]any{"global_default": true},
 	})
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("conflict code = %d, want 409", rec.Code)
+	if body := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || body != `{"read_receipts":{"global_default":true}}` {
+		t.Fatalf("enable code = %d body = %s", rec.Code, body)
 	}
-
-	// POST /api/settings -> 200 OK and emits SSE settings event.
-	rec = postJSON(t, handler, "/api/settings", map[string]any{
-		"read_receipts": map[string]any{"global_default": true, "expected_global_default": false},
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("enable code = %d body = %s", rec.Code, rec.Body.String())
-	}
-	sseEvt := readSSEEvent(t, reader)
-	if sseEvt.Event != EventTypeSettings {
-		t.Fatalf("SSE event = %q, want %q", sseEvt.Event, EventTypeSettings)
-	}
-	var evt StreamEvent
-	if err := json.Unmarshal([]byte(sseEvt.Data), &evt); err != nil {
-		t.Fatal(err)
-	}
-	if evt.ReadReceipts == nil || !evt.ReadReceipts.GlobalDefault || evt.ReadReceipts.Revision != 2 {
-		t.Fatalf("SSE settings payload = %+v", evt.ReadReceipts)
+	if evt := readSSEEvent(t, reader); evt.Event != EventTypeSettings || evt.Data != `{"type":"settings"}` {
+		t.Fatalf("SSE event = %+v, want a settings hint without content", evt)
 	}
 
 	// Mid-flight revocation cancels dispatchCtx and restores unsent tracker entry.
@@ -399,7 +481,7 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 	}()
 	<-inDispatch
 	rec = postJSON(t, handler, "/api/settings", map[string]any{
-		"read_receipts": map[string]any{"global_default": false, "expected_global_default": true},
+		"read_receipts": map[string]any{"global_default": false},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("disable code = %d body = %s", rec.Code, rec.Body.String())
@@ -413,7 +495,7 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 	// Re-enable and verify restored entry m1 now dispatches.
 	blockNext = false
 	rec = postJSON(t, handler, "/api/settings", map[string]any{
-		"read_receipts": map[string]any{"global_default": true, "expected_global_default": false},
+		"read_receipts": map[string]any{"global_default": true},
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("re-enable code = %d", rec.Code)
@@ -428,7 +510,7 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 
 	// Google MarkRead succeeds when enabled, and revoking mid-ListReadMessages aborts before MarkRead.
 	gPhone.onList = func() {
-		_, _ = settings.SetGlobalDefault(false, nil)
+		_ = settings.SetGlobalDefault(context.Background(), false, nil)
 	}
 	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
 		"conversation_id": smsConv,
@@ -438,7 +520,7 @@ func TestSettingsAPIStatusSSEAndDispatchGate(t *testing.T) {
 		t.Fatalf("Google MarkRead ran after mid-flight opt-out: lists=%d marks=%v", gPhone.lists, gPhone.marks)
 	}
 	gPhone.onList = nil
-	_, _ = settings.SetGlobalDefault(true, nil)
+	_ = settings.SetGlobalDefault(context.Background(), true, nil)
 	rec = postJSON(t, handler, "/api/read-receipts", map[string]any{
 		"conversation_id": smsConv,
 		"messages":        []map[string]any{{"message_id": "v2-2", "source_id": "2", "timestamp_ms": 3}},
@@ -465,11 +547,7 @@ func TestReadReceiptSettingsStoreDistinctTrailingWhitespaceDirs(t *testing.T) {
 	}
 	defer func() { _ = storeB.Close() }()
 
-	if snapA, snapB := storeA.Snapshot(), storeB.Snapshot(); snapA.InstanceID == "" || snapB.InstanceID == "" || snapA.InstanceID == snapB.InstanceID {
-		t.Fatalf("expected distinct non-empty instance IDs: A=%+v B=%+v", snapA, snapB)
-	}
-
-	if _, err := storeA.SetGlobalDefault(true, nil); err != nil {
+	if err := storeA.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatalf("storeA.SetGlobalDefault(true): %v", err)
 	}
 	if storeB.GlobalEnabled() {
@@ -486,146 +564,51 @@ func TestReadReceiptSettingsStoreDistinctTrailingWhitespaceDirs(t *testing.T) {
 	}
 }
 
-func TestEventBrokerSettingsKeepsHighestRevision(t *testing.T) {
-	// Test coalescing and overflow collapse deterministically on an unstarted subscriber.
-	sub := &eventSubscriber{
-		out:     make(chan StreamEvent, subscriberChannelBuffer),
-		notify:  make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		pending: make(map[string]StreamEvent),
-	}
-
-	sub.enqueue(StreamEvent{
-		Type: EventTypeSettings,
-		ReadReceipts: &ReadReceiptSettingsSnapshot{
-			GlobalDefault: true,
-			Revision:      3,
-			InstanceID:    "inst-1",
-		},
-	})
-	sub.enqueue(StreamEvent{
-		Type: EventTypeSettings,
-		ReadReceipts: &ReadReceiptSettingsSnapshot{
-			GlobalDefault: false,
-			Revision:      2,
-			InstanceID:    "inst-1",
-		},
-	})
-
-	evt, ok := sub.next()
-	if !ok || evt.Type != EventTypeSettings || evt.ReadReceipts == nil || evt.ReadReceipts.Revision != 3 || !evt.ReadReceipts.GlobalDefault {
-		t.Fatalf("pending settings overwritten by older rev: ok=%v snap=%+v", ok, evt.ReadReceipts)
-	}
-
-	// Even after revision 3 was drained, publishing a stale revision 2 must be dropped.
-	sub.enqueue(StreamEvent{
-		Type: EventTypeSettings,
-		ReadReceipts: &ReadReceiptSettingsSnapshot{
-			GlobalDefault: false,
-			Revision:      2,
-			InstanceID:    "inst-1",
-		},
-	})
-	if staleEvt, ok := sub.next(); ok {
-		t.Fatalf("expected stale rev 2 to be dropped after rev 3 was drained, got %+v", staleEvt)
-	}
-
-	// Overflow collapse must also preserve the higher-revision settings event.
-	sub.enqueue(StreamEvent{
-		Type: EventTypeSettings,
-		ReadReceipts: &ReadReceiptSettingsSnapshot{
-			GlobalDefault: true,
-			Revision:      5,
-			InstanceID:    "inst-1",
-		},
-	})
-	sub.mu.Lock()
-	sub.collapseLocked(StreamEvent{
-		Type: EventTypeSettings,
-		ReadReceipts: &ReadReceiptSettingsSnapshot{
-			GlobalDefault: false,
-			Revision:      4,
-			InstanceID:    "inst-1",
-		},
-	})
-	collapsed := sub.pending[EventTypeSettings]
-	sub.mu.Unlock()
-	if collapsed.ReadReceipts == nil || collapsed.ReadReceipts.Revision != 5 || !collapsed.ReadReceipts.GlobalDefault {
-		t.Fatalf("collapseLocked overwrote rev 5 with rev 4: %+v", collapsed.ReadReceipts)
-	}
-
-	// Also verify end-to-end through EventBroker.PublishSettings.
-	broker := NewEventBroker()
-	subID, ch := broker.Subscribe()
-	defer broker.Unsubscribe(subID)
-
-	broker.PublishSettings(ReadReceiptSettingsSnapshot{GlobalDefault: true, Revision: 3, InstanceID: "inst-1"})
-	first := <-ch
-	if first.Type != EventTypeSettings || first.ReadReceipts == nil || first.ReadReceipts.Revision != 3 {
-		t.Fatalf("unexpected first broker event: %+v", first)
-	}
-	broker.PublishSettings(ReadReceiptSettingsSnapshot{GlobalDefault: false, Revision: 2, InstanceID: "inst-1"})
-	broker.PublishConversations()
-	second := <-ch
-	if second.Type != EventTypeConversations {
-		t.Fatalf("expected conversations after dropped stale rev 2, got %+v", second)
-	}
-}
-
-func TestReadReceiptSettingsStoreExpectedRevisionInstanceAndMutationID(t *testing.T) {
-	store, err := OpenReadReceiptSettingsStore(t.TempDir())
+func TestSettingsAPIFailedOffHoldsAndIsAnnounced(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.db"))
 	if err != nil {
-		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-
-	initSnap := store.Snapshot()
-	rev1 := initSnap.Revision
-	// Intervening Enable (rev 2) -> Pause (rev 3) returns global_default to false.
-	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
-		ExpectedGlobalDefault: boolPtr(false),
-		ExpectedRevision:      &rev1,
-		ExpectedInstanceID:    initSnap.InstanceID,
-		MutationID:            "tabB-1",
-	}); err != nil {
-		t.Fatalf("tabB enable: %v", err)
-	}
-	rev2 := rev1 + 1
-	snap3, err := store.SetGlobalDefaultWithOptions(false, ReadReceiptMutationOptions{
-		ExpectedGlobalDefault: boolPtr(true),
-		ExpectedRevision:      &rev2,
-		ExpectedInstanceID:    initSnap.InstanceID,
-		MutationID:            "tabB-2",
-	})
+	settings, err := OpenReadReceiptSettingsStore("")
 	if err != nil {
-		t.Fatalf("tabB pause: %v", err)
+		t.Fatal(err)
 	}
-	if snap3.LastMutationID != "tabB-2" {
-		t.Fatalf("LastMutationID = %q, want tabB-2", snap3.LastMutationID)
+	defer func() { _ = settings.Close() }()
+	if err := settings.SetGlobalDefault(context.Background(), true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := settings.db.Exec(`DROP TABLE read_receipt_global`); err != nil {
+		t.Fatal(err)
+	}
+	events := NewEventBroker()
+	subID, ch := events.Subscribe()
+	defer events.Unsubscribe(subID)
+	var logged bytes.Buffer
+	handler := APIHandlerWithOptions(store, nil, zerolog.New(&logged), nil, APIOptions{Events: events, ReadReceiptSettings: settings})
+
+	rec := postJSON(t, handler, "/api/settings", map[string]any{
+		"read_receipts": map[string]any{"global_default": false},
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("unsaved Off = code %d body %s, want 500", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logged.String(), "Failed to save the read receipt setting") {
+		t.Fatalf("unsaved Off was not logged: %q", logged.String())
+	}
+	select {
+	case evt := <-ch:
+		if evt.Type != EventTypeSettings {
+			t.Fatalf("event after unsaved Off = %+v, want settings", evt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("unsaved Off was not announced")
 	}
 
-	// Delayed Tab A Enable from rev1 must be rejected even though global_default is false again.
-	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
-		ExpectedGlobalDefault: boolPtr(false),
-		ExpectedRevision:      &rev1,
-		ExpectedInstanceID:    initSnap.InstanceID,
-		MutationID:            "tabA-stale",
-	}); !errors.Is(err, ErrGlobalDefaultMismatch) {
-		t.Fatalf("expected ErrGlobalDefaultMismatch for stale revision, got %v", err)
-	}
-	if store.GlobalEnabled() {
-		t.Fatal("stale revision Enable overwrote newer Pause")
-	}
-
-	// Wrong instance_id must also be rejected.
-	rev3 := snap3.Revision
-	if _, err := store.SetGlobalDefaultWithOptions(true, ReadReceiptMutationOptions{
-		ExpectedGlobalDefault: boolPtr(false),
-		ExpectedRevision:      &rev3,
-		ExpectedInstanceID:    "wrong-instance",
-		MutationID:            "tabA-wrong-inst",
-	}); !errors.Is(err, ErrGlobalDefaultMismatch) {
-		t.Fatalf("expected ErrGlobalDefaultMismatch for wrong instance, got %v", err)
+	get := httptest.NewRecorder()
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/settings", nil))
+	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"global_default":false`) {
+		t.Fatalf("GET after unsaved Off = code %d body %s, want off", get.Code, get.Body.String())
 	}
 }
 
@@ -641,7 +624,7 @@ func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = settings.Close() }()
-	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+	if err := settings.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -666,6 +649,9 @@ func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
 			if waCalls == 1 {
 				close(inDispatch)
 				<-releaseDispatch
+				if ctx.Err() == nil {
+					t.Error("turning receipts off did not cancel the send in progress")
+				}
 				// Simulate whatsmeow cancelling after socket write has started (no ErrSendNotDispatched).
 				return fmt.Errorf("mark WhatsApp messages read: %w", ctx.Err())
 			}
@@ -688,7 +674,7 @@ func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
 	}()
 
 	<-inDispatch
-	if _, err := settings.SetGlobalDefault(false, nil); err != nil {
+	if err := settings.SetGlobalDefault(context.Background(), false, nil); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseDispatch)
@@ -697,7 +683,7 @@ func TestWhatsAppPostDispatchCancelDoesNotRestoreTracker(t *testing.T) {
 	}
 
 	// Re-enabling and retrying must NOT re-send the already-dispatched receipt.
-	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+	if err := settings.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatal(err)
 	}
 	rec := postJSON(t, handler, "/api/read-receipts", map[string]any{
@@ -721,7 +707,7 @@ func TestPreDispatchCancelRestoresTracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = settings.Close() }()
-	if _, err := settings.SetGlobalDefault(true, nil); err != nil {
+	if err := settings.SetGlobalDefault(context.Background(), true, nil); err != nil {
 		t.Fatal(err)
 	}
 

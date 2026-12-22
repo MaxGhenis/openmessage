@@ -435,7 +435,7 @@ func newIncomingMessageApp(t *testing.T, path string, logger zerolog.Logger) *ap
 
 func recordIncomingDisplays(a *app.App) *atomic.Int32 {
 	var displays atomic.Int32
-	notifier := configureIncomingMessages(a, true, "", "Max Ghenis")
+	notifier := configureIncomingMessages(a, true, "", "Max Ghenis", false, nil)
 	notifier.SetCommandRunner(func(string, ...string) error {
 		displays.Add(1)
 		return nil
@@ -445,7 +445,7 @@ func recordIncomingDisplays(a *app.App) *atomic.Int32 {
 
 func TestServeIncomingMessageTabs(t *testing.T) {
 	a := newIncomingMessageApp(t, ":memory:", zerolog.Nop())
-	configureIncomingMessages(a, false, "", "Max Ghenis")
+	configureIncomingMessages(a, false, "", "Max Ghenis", false, nil)
 	custom, err := a.Store.CreateTab("Work")
 	if err != nil {
 		t.Fatal(err)
@@ -541,7 +541,7 @@ func TestServeIncomingMessageDisplays(t *testing.T) {
 
 func TestServeGoogleIncomingMessageRearchive(t *testing.T) {
 	a := newIncomingMessageApp(t, ":memory:", zerolog.Nop())
-	configureIncomingMessages(a, false, "", "Max Ghenis")
+	configureIncomingMessages(a, false, "", "Max Ghenis", false, nil)
 	mustUpsertConv(t, a.Store, &db.Conversation{ConversationID: v2StackHistoryThread})
 	handler := a.BeginGoogleGeneration(nil).Handler
 	now := time.Now().UnixMilli()

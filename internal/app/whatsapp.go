@@ -48,6 +48,7 @@ func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 		return nil, err
 	}
 
+	bridge.KeepLeftGroups = a.KeepLeftGroups
 	a.WhatsApp = bridge
 	return bridge, nil
 }

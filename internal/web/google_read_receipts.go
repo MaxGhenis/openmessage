@@ -182,7 +182,7 @@ func (g *GoogleReadReceipts) sendWithSettings(ctx context.Context, phone GoogleR
 	}
 	if isClientChangedOrUnsupportedErr(err) {
 		delete(g.convs, id)
-	} else if nothingWentOut(err) || (phoneCtx.Err() != nil && isPlainCancelErr(err)) {
+	} else if nothingWentOut(err) {
 		s.checked = false
 		return 0
 	}

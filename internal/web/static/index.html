@@ -81,6 +81,7 @@
   --accent-strong: #84a2ff;
   --accent-dim: rgba(92, 124, 255, 0.16);
   --accent-glow: rgba(92, 124, 255, 0.08);
+  --notif-active-bg: rgba(79, 108, 255, 0.28);
   --good-text: #8fddb1;
   --bad-text: #ff9b8c;
   --cream: #edf2fb;
@@ -2081,7 +2082,11 @@ html, body {
   background: none;
   border: none;
   font-size: 22px;
-  padding: 4px 5px;
+  /* Smaller only where seven don't fit: in a pane under 300px, or under 338px
+     beside a group avatar. 48px is 32px around the bar plus its own edges. */
+  width: min(36px, calc((100cqw - 48px - var(--avatar-space, 0px)) / 7));
+  aspect-ratio: 1;
+  padding: 0;
   cursor: pointer;
   border-radius: 50%;
   transition: background 0.15s, transform 0.15s;
@@ -2096,8 +2101,6 @@ html, body {
 .emoji-picker .emoji-plus {
   font-size: 18px;
   font-weight: 300;
-  width: 32px;
-  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2112,6 +2115,18 @@ html, body {
   transform: scale(1.1);
 }
 
+/* A narrow pane or a touch screen shows six emoji and "+". A wide pane with a
+   mouse shows all twelve. */
+.emoji-picker button[data-emoji]:nth-child(n + 7) { display: none; }
+
+@media not all and (hover: none) and (pointer: coarse) {
+  @container chat-pane (min-width: 581px) {
+    .emoji-picker button { width: auto; aspect-ratio: auto; padding: 4px 5px; }
+    .emoji-picker .emoji-plus { width: 32px; height: 32px; }
+    .emoji-picker button[data-emoji]:nth-child(n + 7) { display: block; }
+  }
+}
+
 /* Full emoji grid panel */
 .emoji-full-panel {
   position: absolute;
@@ -2123,7 +2138,7 @@ html, body {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-soft);
   z-index: 31;
-  width: min(320px, calc(100vw - 32px));
+  width: min(320px, calc(100cqw - 32px - var(--avatar-space, 0px)));
   max-height: 360px;
 }
 .emoji-full-panel.show { display: flex; }
@@ -3061,7 +3076,19 @@ body::after {
      to the list. */
   .sidebar { display: flex; }
   body.thread-open .sidebar { display: none; }
-  body:not(.thread-open) .chat-pane { display: none; }
+  /* With no thread open, only the chat pane's feedback shows, over the foot of
+     the list. Taps go through it. */
+  body:not(.thread-open) .chat-pane { display: contents; }
+  body:not(.thread-open) .chat-pane > :not(.thread-feedback) { display: none !important; }
+  body:not(.thread-open) .thread-feedback {
+    position: absolute;
+    inset: auto 12px 12px;
+    z-index: 2;
+    margin: 0;
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-soft);
+    pointer-events: none;
+  }
   .chat-header,
   .messages-area {
     padding-left: 18px;
@@ -3098,6 +3125,7 @@ body::after {
     --accent-strong: #1841c9;
     --accent-dim: rgba(49, 92, 255, 0.1);
     --accent-glow: rgba(49, 92, 255, 0.05);
+    --notif-active-bg: rgba(49, 92, 255, 0.18);
     --good-text: #17663f;
     --bad-text: #a83f30;
     --cream: #111827;
@@ -3192,6 +3220,7 @@ body::after {
   --accent-strong: #1841c9;
   --accent-dim: rgba(49, 92, 255, 0.1);
   --accent-glow: rgba(49, 92, 255, 0.05);
+  --notif-active-bg: rgba(49, 92, 255, 0.18);
   --good-text: #17663f;
   --bad-text: #a83f30;
   --cream: #111827;
@@ -3445,25 +3474,24 @@ body.sidebar-resizing {
   box-shadow: none;
 }
 
-.notif-btn:not(:disabled):hover {
+.notif-btn:hover {
   background: var(--accent-dim);
   color: var(--accent-strong);
   transform: none;
 }
 
-.notif-btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
 .notif-btn.active {
-  border-color: rgba(61, 110, 240, 0.26);
-  background: rgba(61, 110, 240, 0.14);
+  border: 1.5px solid var(--accent);
+  background: var(--notif-active-bg);
   color: var(--accent-strong);
 }
 
-.notif-btn.blocked {
-  color: #b96f55;
+.notif-btn .toggle-icon-slash {
+  display: none;
+}
+
+.notif-btn:not(.active):not(:disabled) .toggle-icon-slash {
+  display: block;
 }
 
 .theme-icon-moon {
@@ -5069,6 +5097,7 @@ html[data-theme="light"] .theme-icon-moon {
 .msg-row {
   max-width: min(760px, 100%);
   gap: 10px;
+  --avatar-space: 38px; /* the 28px avatar and the gap */
 }
 
 .msg {
@@ -5583,8 +5612,7 @@ html[data-theme="light"] .theme-icon-moon {
   background: rgba(220, 80, 60, 0.14);
 }
 
-.thread-feedback,
-.sidebar-feedback {
+.thread-feedback {
   display: none;
   margin: 12px 24px 0;
   padding: 10px 12px;
@@ -5596,66 +5624,14 @@ html[data-theme="light"] .theme-icon-moon {
   color: var(--bad-text);
 }
 
-.thread-feedback[data-tone="info"],
-.sidebar-feedback[data-tone="info"] {
+.thread-feedback[data-tone="info"] {
   background: var(--accent-glow);
   border-color: var(--border-accent);
   color: var(--text-primary);
 }
 
-  .thread-feedback.active,
-  .sidebar-feedback.active {
-    display: block;
-  }
-
-  .sidebar-feedback {
-    margin: 10px 16px 0;
-  }
-
-  @media (min-width: 769px) {
-    .sidebar-feedback {
-      display: none !important;
-    }
-  }
-
-.read-receipts-retry-bar {
-  display: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 10px 16px 0;
-  padding: 8px 12px;
-  border-radius: 12px;
-  background: rgba(220, 80, 60, 0.08);
-  border: 1px solid rgba(220, 80, 60, 0.16);
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--bad-text);
-}
-
-.read-receipts-retry-bar.active {
-  display: flex;
-}
-
-.read-receipts-retry-btn {
-  flex-shrink: 0;
-  padding: 4px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(220, 80, 60, 0.35);
-  background: var(--bg-elevated);
-  color: var(--bad-text);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.read-receipts-retry-btn:hover {
-  background: rgba(220, 80, 60, 0.14);
-}
-
-.read-receipts-retry-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+.thread-feedback.active {
+  display: block;
 }
 
 .draft-banner {
@@ -6562,8 +6538,7 @@ html[data-theme="light"] .theme-icon-moon {
 }
 
 .connection-banner-copy,
-.thread-feedback,
-.sidebar-feedback {
+.thread-feedback {
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -6578,8 +6553,7 @@ html[data-theme="light"] .theme-icon-moon {
 .attach-preview,
 .schedule-custom,
 .connection-banner,
-.thread-feedback,
-.sidebar-feedback {
+.thread-feedback {
   flex-shrink: 0;
 }
 
@@ -6870,11 +6844,11 @@ html[data-theme="light"] .theme-icon-moon {
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
-          <button class="new-msg-btn notif-btn" id="read-receipts-btn" type="button" disabled title="Loading read-receipt setting…" aria-label="Loading read-receipt setting" aria-pressed="false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+          <button class="new-msg-btn notif-btn" id="read-receipts-btn" type="button" title="Send read receipts (paused)" aria-label="Send read receipts (paused)" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/><line class="toggle-icon-slash" x1="3" y1="3" x2="21" y2="21" stroke-width="2.1"/></svg>
           </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/><line class="toggle-icon-slash" x1="3" y1="3" x2="21" y2="21" stroke-width="2.1"/></svg>
           </button>
           <button class="new-msg-btn notif-btn theme-toggle-btn" id="theme-toggle-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
             <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
@@ -6886,11 +6860,6 @@ html[data-theme="light"] .theme-icon-moon {
         </div>
         </div>
     </div>
-    <div class="read-receipts-retry-bar" id="read-receipts-retry-bar" role="status" aria-live="polite" hidden>
-      <span>Read receipts paused locally (save failed).</span>
-      <button class="read-receipts-retry-btn" id="read-receipts-retry-btn" type="button">Retry Pause</button>
-    </div>
-    <div class="sidebar-feedback" id="sidebar-feedback" role="status" aria-live="polite"></div>
     <div class="search-box">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       <input type="text" id="search-input" placeholder="Search all messages" autocomplete="off" aria-label="Search all messages">
@@ -7353,7 +7322,6 @@ html[data-theme="light"] .theme-icon-moon {
   const sendAgainKeys = new Map();
   let eventSource = null;
   let threadFeedbackTimer = null;
-  let threadFeedbackKind = '';
   let fallbackConversationsTimer = null;
   let fallbackStatusTimer = null;
   let fallbackThreadTimer = null;
@@ -7383,84 +7351,14 @@ html[data-theme="light"] .theme-icon-moon {
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
-  const LEGACY_READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
   const MAX_SENT_READ_RECEIPT_KEYS = 5000;
   const sentReadReceiptKeys = new Set();
   let readReceiptTimer = null;
   let activeReadReceiptController = null;
   let activeReadReceiptConvoId = '';
   let pendingReadReceiptRecheck = false;
-  let readReceiptSettingsLoaded = false;
-  let readReceiptGlobalDefault = false;
-  let readReceiptSettingsRevision = 0;
-  let readReceiptSettingsInstanceId = '';
-  const retiredReadReceiptInstanceIds = new Set();
-  let readReceiptSettingsAppliedSeq = 0;
-  let readReceiptNonStatusAppliedSeq = 0;
-  let readReceiptStreamOpenSeq = 0;
-  let readReceiptSyncedStreamSeq = -1;
-  let readReceiptStatusReqSeq = 0;
-  let readReceiptLastAppliedStatusReqGen = 0;
-  let readReceiptHydrationRetryTimer = null;
-  let readReceiptHydrationRetryAttempt = 0;
-  const readReceiptClientId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
-    ? crypto.randomUUID()
-    : `tab-${Math.random().toString(36).slice(2)}-${Date.now()}`;
-  let readReceiptMutationSeq = 0;
-  let readReceiptsPausedInTab = false;
-  let readReceiptsFailedPauseInTab = false;
-  let readReceiptFailedPauseSeq = 0;
-  let readReceiptConfirmedTempPauseSeq = 0;
-  let readReceiptDurableOffSeq = 0;
-  let readReceiptDurableOffRev = 0;
-  let readReceiptReversiblePause = null;
-  const readReceiptPreClickKnownRevByInst = new Map();
-  const readReceiptPostClickEnableRevByInst = new Map();
-  const unsettledPauseOps = new Map();
-  const inferredSupersededPauseByMutationId = new Map();
-  const confirmedEnableMutationIds = new Set();
-  let readReceiptLastTempPauseInst = '';
-  let readReceiptLastTempPauseRev = 0;
-  let readReceiptLastTempPauseMutationId = '';
-  let readReceiptLastTempPauseSeq = 0;
-  let readReceiptTemporaryPause = false;
-  let readReceiptPreservedTempPause = false;
-  let readReceiptPreservedTempPauseMutationId = '';
-  let readReceiptPreservedTempPauseSeq = 0;
-  let readReceiptPreservedTempPauseSawDurableOff = false;
-  let readReceiptPendingPauseMeta = null;
-  let readReceiptToggleInFlight = false;
-  let readReceiptInFlightConfirmedByServer = false;
-  const confirmedDurablePauseMutationIds = new Set();
-  const confirmedTemporaryPauseMutationIds = new Set();
-  const supersededConfirmedPauseMutationIds = new Set();
-  const confirmedPauseOriginRevByMutationId = new Map();
-  const inFlightReadReceiptStatusRequests = new Map();
-  let readReceiptDispatchDeferredByPreClick = false;
-  let readReceiptMutationCompletedSeq = 0;
-  let readReceiptToggleEpoch = 0;
-  let readReceiptUserIntentSeq = 0;
-  let readReceiptExplicitIntentSeq = 0;
-  let readReceiptLatestExplicitTarget = null;
-  let readReceiptOutstandingEnableSeq = 0;
-  let readReceiptOutstandingEnableMutationId = '';
-  let readReceiptOutstandingEnableInst = '';
-  let readReceiptPendingPauseSeq = 0;
-  let readReceiptReplacementBaseRev = null;
-  let readReceiptReplacementSawEnable = false;
-  let readReceiptPreClickKnownRev = 0;
-  let readReceiptPostClickEnableRev = 0;
-  let readReceiptReplacementPostClickEnableRev = 0;
-  let readReceiptInFlightTarget = null;
-  let readReceiptInFlightOriginInst = '';
-  let readReceiptInFlightOriginRev = 0;
-  let readReceiptInFlightAppliedSeq = 0;
-  let readReceiptInFlightUserIntentSeq = 0;
-  let readReceiptInFlightMutationId = '';
-  let readReceiptInFlightPredecessorMutationId = '';
-  let readReceiptInFlightPredecessorInst = '';
-  let readReceiptInFlightPredecessorRev = 0;
-  let queuedReadReceiptIntent = null;
+  let readReceiptsEnabled = false; // what the server last said, off until it answers
+  let readReceiptsRequestID = 0;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -7628,14 +7526,11 @@ html[data-theme="light"] .theme-icon-moon {
   const $connectionBannerCopy = document.getElementById('connection-banner-copy');
   const $connectionBannerAction = document.getElementById('connection-banner-action');
   const $threadFeedback = document.getElementById('thread-feedback');
-  const $sidebarFeedback = document.getElementById('sidebar-feedback');
   const $replyIndicator = document.getElementById('reply-indicator');
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
   const $readReceiptsBtn = document.getElementById('read-receipts-btn');
-  const $readReceiptsRetryBar = document.getElementById('read-receipts-retry-bar');
-  const $readReceiptsRetryBtn = document.getElementById('read-receipts-retry-btn');
   const $editIndicator = document.getElementById('edit-indicator');
   const $editPreviewText = document.getElementById('edit-preview-text');
   const $editClose = document.getElementById('edit-close');
@@ -7746,12 +7641,12 @@ html[data-theme="light"] .theme-icon-moon {
   // Full emoji dataset by category
   const EMOJI_CATEGORIES = [
     { name: 'Smileys', emojis: ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','😊','😇','🥰','😍','🤩','😘','😗','😚','😙','🥲','😋','😛','😜','🤪','😝','🤑','🤗','🤭','🤫','🤔','🫡','🤐','🤨','😐','😑','😶','🫥','😏','😒','🙄','😬','🤥','😌','😔','😪','🤤','😴','😷','🤒','🤕','🤢','🤮','🥵','🥶','🥴','😵','🤯','🤠','🥳','🥸','😎','🤓','🧐','😕','🫤','😟','🙁','😮','😯','😲','😳','🥺','🥹','😦','😧','😨','😰','😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','🥱','😤','😡','😠','🤬','😈','👿','💀','☠️','💩','🤡','👹','👺','👻','👽','👾','🤖'] },
-    { name: 'Gestures', emojis: ['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🙌','🫶','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🦿'] },
+    { name: 'Gestures', emojis: ['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🙌','🫶','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🦿','👀'] },
     { name: 'Hearts', emojis: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❤️‍🔥','❤️‍🩹','❣️','💕','💞','💓','💗','💖','💘','💝','💟'] },
     { name: 'Animals', emojis: ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐻‍❄️','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐒','🐔','🐧','🐦','🐤','🐣','🐥','🦆','🦅','🦉','🦇','🐺','🐗','🐴','🦄','🐝','🪱','🐛','🦋','🐌','🐞','🐜','🪰','🪲','🪳','🦟','🦗','🕷️','🦂','🐢','🐍','🦎','🦖','🦕','🐙','🦑','🦐','🦞','🦀','🐡','🐠','🐟','🐬','🐳','🐋','🦈','🪸','🐊','🐅','🐆','🦓','🦍','🦧','🐘','🦛','🦏','🐪','🐫','🦒','🦘','🦬','🐃','🐂','🐄','🐎','🐖','🐏','🐑','🦙','🐐','🦌','🐕','🐩','🦮','🐕‍🦺','🐈','🐈‍⬛','🪶','🐓','🦃','🦤','🦚','🦜','🦢','🦩','🕊️','🐇','🦝','🦨','🦡','🦫','🦦','🦥','🐁','🐀','🐿️','🦔'] },
     { name: 'Food', emojis: ['🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍈','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🥬','🥒','🌶️','🫑','🌽','🥕','🫒','🧄','🧅','🥔','🍠','🫘','🥐','🥖','🍞','🥨','🥯','🧀','🥚','🍳','🧈','🥞','🧇','🥓','🥩','🍗','🍖','🌭','🍔','🍟','🍕','🫓','🥪','🥙','🧆','🌮','🌯','🫔','🥗','🥘','🫕','🥫','🍝','🍜','🍲','🍛','🍣','🍱','🥟','🦪','🍤','🍙','🍚','🍘','🍥','🥠','🥮','🍢','🍡','🍧','🍨','🍦','🥧','🧁','🍰','🎂','🍮','🍭','🍬','🍫','🍿','🍩','🍪','🌰','🥜','🍯','🥛','🍼','🫖','☕','🍵','🧃','🥤','🧋','🍶','🍺','🍻','🥂','🍷','🥃','🍸','🍹','🧉','🍾','🧊','🥄','🍴','🍽️','🥣','🥡','🥢'] },
     { name: 'Activities', emojis: ['⚽','🏀','🏈','⚾','🥎','🎾','🏐','🏉','🥏','🎱','🪀','🏓','🏸','🏒','🏑','🥍','🏏','🪃','🥅','⛳','🪁','🏹','🎣','🤿','🥊','🥋','🎽','🛹','🛼','🛷','⛸️','🥌','🎿','⛷️','🏂','🪂','🏋️','🤼','🤸','⛹️','🤺','🤾','🏌️','🏇','🧘','🏄','🏊','🤽','🚣','🧗','🚵','🚴','🏆','🥇','🥈','🥉','🏅','🎖️','🏵️','🎗️','🎪','🎭','🎨','🎬','🎤','🎧','🎼','🎹','🥁','🪘','🎷','🎺','🪗','🎸','🪕','🎻','🎲','♟️','🎯','🎳','🎮','🕹️','🧩'] },
-    { name: 'Travel', emojis: ['🚗','🚕','🚙','🚌','🚎','🏎️','🚓','🚑','🚒','🚐','🛻','🚚','🚛','🚜','🏍️','🛵','🚲','🛴','🛺','🚃','🚋','🚞','🚝','🚅','🚆','🚇','🚊','🚉','✈️','🛫','🛬','🛩️','💺','🛰️','🚀','🛸','🚁','🛶','⛵','🚤','🛥️','🛳️','⛴️','🚢','🗼','🏰','🏯','🏟️','🎡','🎢','🎠','⛲','⛱️','🏖️','🏝️','🏜️','🌋','⛰️','🏔️','🗻','🏕️','🛖','🏠','🏡','🏘️','🏚️','🏗️','🏭','🏢','🏬','🏣','🏤','🏥','🏦','🏨','🏪','🏫','🏩','💒','🏛️','⛪','🕌','🕍','🛕','🕋','⛩️','🗾','🎑','🏞️','🌅','🌄','🌠','🎆','🎇','🌇','🌆','🏙️','🌃','🌌','🌉','🌁'] },
+    { name: 'Travel', emojis: ['🚗','🚕','🚙','🚌','🚎','🏎️','🚓','🚑','🚒','🚐','🛻','🚚','🚛','🚜','🏍️','🛵','🚲','🛴','🛺','🚃','🚋','🚞','🚝','🚅','🚆','🚇','🚊','🚉','✈️','🛫','🛬','🛩️','💺','🛰️','🚀','🛸','🚁','🛶','⛵','🚤','🛥️','🛳️','⛴️','🚢','🗼','🏰','🏯','🏟️','🎡','🎢','🎠','⛲','⛱️','🏖️','🏝️','🏜️','🌋','⛰️','🏔️','🗻','🏕️','🛖','🏠','🏡','🏘️','🏚️','🏗️','🏭','🏢','🏬','🏣','🏤','🏥','🏦','🏨','🏪','🏫','🏩','💒','🏛️','⛪','🕌','🕍','🛕','🕋','⛩️','🗾','🎑','🏞️','🌅','🌄','🌠','🎆','🎇','🌇','🌆','🏙️','🌃','🌌','🌉','🌁','🔥'] },
     { name: 'Objects', emojis: ['⌚','📱','💻','⌨️','🖥️','🖨️','🖱️','🖲️','💾','💿','📀','📷','📸','📹','🎥','📽️','🎞️','📞','☎️','📟','📠','📺','📻','🎙️','🎚️','🎛️','🧭','⏱️','⏲️','⏰','🕰️','⌛','⏳','📡','🔋','🪫','🔌','💡','🔦','🕯️','🧯','🛢️','💸','💵','💴','💶','💷','🪙','💰','💳','🪪','💎','⚖️','🪜','🧰','🪛','🔧','🔨','⚒️','🛠️','⛏️','🪚','🔩','⚙️','🪤','🧱','⛓️','🧲','🔫','💣','🧨','🪓','🔪','🗡️','⚔️','🛡️','🚬','⚰️','🪦','⚱️','🏺','🔮','📿','🧿','🪬','💈','⚗️','🔭','🔬','🕳️','🩹','🩺','🩻','🩼','💊','💉','🩸','🧬','🦠','🧫','🧪','🌡️','🧹','🪠','🧺','🧻','🚽','🚰','🚿','🛁','🛀','🧼','🪥','🪒','🧽','🪣','🧴','🛎️','🔑','🗝️','🚪','🪑','🛋️','🛏️','🛌','🧸','🪆','🖼️','🪞','🪟','🛍️','🛒','🎁','🎈','🎏','🎀','🪄','🪅','🎊','🎉','🎎','🎐','🧧','✉️','📩','📨','📧','💌','📥','📤','📦','🏷️','🪧','📪','📫','📬','📭','📮','📯','📜','📃','📄','📑','🧾','📊','📈','📉','🗒️','🗓️','📆','📅','🗑️','📇','🗃️','🗳️','🗄️','📋','📁','📂','🗂️','🗞️','📰','📓','📔','📒','📕','📗','📘','📙','📚','📖','🔖','🧷','🔗','📎','🖇️','📐','📏','🧮','📌','📍','✂️','🖊️','🖋️','✒️','🖌️','🖍️','📝','✏️','🔍','🔎','🔏','🔐','🔒','🔓'] },
     { name: 'Symbols', emojis: ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❣️','💕','💞','💓','💗','💖','💘','💝','💟','☮️','✝️','☪️','🕉️','☸️','✡️','🔯','🕎','☯️','☦️','🛐','⛎','♈','♉','♊','♋','♌','♍','♎','♏','♐','♑','♒','♓','🆔','⚛️','🉑','☢️','☣️','📴','📳','🈶','🈚','🈸','🈺','🈷️','✴️','🆚','💮','🉐','㊙️','㊗️','🈴','🈵','🈹','🈲','🅰️','🅱️','🆎','🆑','🅾️','🆘','❌','⭕','🛑','⛔','📛','🚫','💯','💢','♨️','🚷','🚯','🚳','🚱','🔞','📵','🚭','❗','❕','❓','❔','‼️','⁉️','🔅','🔆','〽️','⚠️','🚸','🔱','⚜️','🔰','♻️','✅','🈯','💹','❇️','✳️','❎','🌐','💠','Ⓜ️','🌀','💤','🏧','🚾','♿','🅿️','🛗','🈳','🈂️','🛂','🛃','🛄','🛅','🚹','🚺','🚼','⚧️','🚻','🚮','🎦','📶','🈁','🔣','ℹ️','🔤','🔡','🔠','🆖','🆗','🆙','🆒','🆕','🆓','0️⃣','1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣','🔟','🔢','#️⃣','*️⃣','⏏️','▶️','⏸️','⏯️','⏹️','⏺️','⏭️','⏮️','⏩','⏪','⏫','⏬','◀️','🔼','🔽','➡️','⬅️','⬆️','⬇️','↗️','↘️','↙️','↖️','↕️','↔️','↪️','↩️','⤴️','⤵️','🔀','🔁','🔂','🔄','🔃','🎵','🎶','➕','➖','➗','✖️','🟰','♾️','💲','💱','™️','©️','®️','👁️‍🗨️','🔚','🔙','🔛','🔝','🔜','〰️','➰','➿','✔️','☑️','🔘','🔴','🟠','🟡','🟢','🔵','🟣','⚫','⚪','🟤','🔺','🔻','🔸','🔹','🔶','🔷','🔳','🔲','▪️','▫️','◾','◽','◼️','◻️','🟥','🟧','🟨','🟩','🟦','🟪','⬛','⬜','🟫','🔈','🔇','🔉','🔊','🔔','🔕','📣','📢','💬','💭','🗯️','♠️','♣️','♥️','♦️','🃏','🎴','🀄'] },
     { name: 'Flags', emojis: ['🏁','🚩','🎌','🏴','🏳️','🏳️‍🌈','🏳️‍⚧️','🏴‍☠️','🇺🇸','🇬🇧','🇫🇷','🇩🇪','🇯🇵','🇰🇷','🇨🇳','🇮🇳','🇧🇷','🇨🇦','🇦🇺','🇲🇽','🇮🇹','🇪🇸','🇷🇺','🇿🇦','🇳🇬','🇦🇷','🇨🇴','🇵🇪','🇨🇱','🇻🇪','🇪🇨','🇧🇴','🇵🇾','🇺🇾','🇬🇾','🇸🇷','🇹🇷','🇸🇦','🇦🇪','🇮🇱','🇪🇬','🇰🇪','🇹🇿','🇪🇹','🇬🇭','🇨🇮','🇸🇳','🇲🇱','🇹🇭','🇻🇳','🇵🇭','🇮🇩','🇲🇾','🇸🇬','🇳🇿','🇫🇮','🇸🇪','🇳🇴','🇩🇰','🇳🇱','🇧🇪','🇨🇭','🇦🇹','🇵🇱','🇨🇿','🇭🇺','🇷🇴','🇬🇷','🇵🇹','🇮🇪','🇮🇸','🇭🇷','🇺🇦','🇬🇪','🇦🇲','🇦🇿','🇰🇿','🇺🇿','🇵🇰','🇧🇩','🇱🇰','🇳🇵','🇲🇲','🇰🇭','🇱🇦','🇲🇳','🇹🇼','🇭🇰','🇲🇴','🇯🇲','🇹🇹','🇧🇸','🇧🇧','🇭🇹','🇩🇴','🇨🇺','🇵🇷','🇵🇦','🇨🇷','🇬🇹','🇭🇳','🇸🇻','🇳🇮','🇧🇿','🇶🇦','🇰🇼','🇧🇭','🇴🇲','🇯🇴','🇱🇧','🇮🇶','🇮🇷','🇦🇫','🇱🇾','🇹🇳','🇩🇿','🇲🇦'] },
@@ -7760,12 +7655,12 @@ html[data-theme="light"] .theme-icon-moon {
   // Emoji search names (emoji → space-separated keywords)
   const EN = {
     '😀':'grinning happy','😃':'grinning big eyes happy','😄':'grinning squinting happy','😁':'beaming grin','😆':'squinting laughing','😅':'sweat grinning nervous','🤣':'rofl rolling floor laughing','😂':'joy crying laughing tears','🙂':'slightly smiling','😊':'smiling blush','😇':'angel innocent halo','🥰':'smiling hearts love','😍':'heart eyes love','🤩':'star struck excited','😘':'kiss blowing','😗':'kissing','😚':'kissing closed eyes','😙':'kissing smiling','🥲':'smiling tear sad happy','😋':'yummy delicious tongue','😛':'tongue out','😜':'winking tongue','🤪':'zany crazy wild','😝':'squinting tongue','🤑':'money face rich','🤗':'hugging hug','🤭':'hand over mouth giggle','🤫':'shushing quiet secret','🤔':'thinking hmm','🫡':'salute','🤐':'zipper mouth shut','🤨':'raised eyebrow skeptical','😐':'neutral face','😑':'expressionless','😶':'no mouth silent','🫥':'dotted line invisible','😏':'smirking smug','😒':'unamused','🙄':'eye roll','😬':'grimacing awkward','🤥':'lying pinocchio','😌':'relieved','😔':'pensive sad','😪':'sleepy tired','🤤':'drooling','😴':'sleeping zzz','😷':'mask sick','🤒':'thermometer sick fever','🤕':'bandage hurt injured','🤢':'nauseated green sick','🤮':'vomiting sick throw up','🥵':'hot sweating','🥶':'cold freezing','🥴':'woozy dizzy drunk','😵':'dizzy knocked out','🤯':'exploding head mind blown','🤠':'cowboy hat','🥳':'party celebration','🥸':'disguise glasses nose','😎':'sunglasses cool','🤓':'nerd glasses','🧐':'monocle','😕':'confused','🫤':'diagonal mouth','😟':'worried','🙁':'frowning sad','😮':'open mouth surprised','😯':'hushed','😲':'astonished shocked','😳':'flushed embarrassed','🥺':'pleading puppy eyes','🥹':'holding back tears','😦':'frowning open mouth','😧':'anguished','😨':'fearful scared','😰':'anxious sweat','😥':'sad relieved','😢':'crying tear','😭':'loudly crying sobbing','😱':'screaming fear','😖':'confounded','😣':'persevering','😞':'disappointed','😓':'downcast sweat','😩':'weary tired','😫':'tired exhausted','🥱':'yawning boring','😤':'huffing angry steam','😡':'pouting angry red','😠':'angry','🤬':'swearing cursing','😈':'smiling devil','👿':'angry devil','💀':'skull dead','☠️':'skull crossbones death','💩':'poop poo','🤡':'clown','👹':'ogre monster','👺':'goblin','👻':'ghost boo','👽':'alien','👾':'space invader game','🤖':'robot',
-    '👋':'wave waving hello hi bye','🤚':'raised back hand','🖐️':'hand fingers splayed','✋':'raised hand stop high five','🖖':'vulcan spock','🫱':'rightward hand','🫲':'leftward hand','🫳':'palm down','🫴':'palm up','👌':'ok okay perfect','🤌':'pinched fingers italian','🤏':'pinching small tiny','✌️':'peace victory','🤞':'crossed fingers luck','🫰':'hand with index and thumb crossed','🤟':'love you sign','🤘':'rock on metal','🤙':'call me shaka hang loose','👈':'pointing left','👉':'pointing right','👆':'pointing up','🖕':'middle finger','👇':'pointing down','☝️':'index pointing up','🫵':'pointing at viewer','👍':'thumbs up like yes good','👎':'thumbs down dislike no bad','✊':'raised fist','👊':'fist bump punch','🤛':'left fist bump','🤜':'right fist bump','👏':'clapping clap applause','🙌':'raising hands celebration','🫶':'heart hands love','👐':'open hands','🤲':'palms up','🤝':'handshake deal','🙏':'pray please thank you folded hands namaste','✍️':'writing','💅':'nail polish','🤳':'selfie','💪':'muscle strong bicep flex','🦾':'mechanical arm prosthetic','🦿':'mechanical leg prosthetic',
+    '👋':'wave waving hello hi bye','🤚':'raised back hand','🖐️':'hand fingers splayed','✋':'raised hand stop high five','🖖':'vulcan spock','🫱':'rightward hand','🫲':'leftward hand','🫳':'palm down','🫴':'palm up','👌':'ok okay perfect','🤌':'pinched fingers italian','🤏':'pinching small tiny','✌️':'peace victory','🤞':'crossed fingers luck','🫰':'hand with index and thumb crossed','🤟':'love you sign','🤘':'rock on metal','🤙':'call me shaka hang loose','👈':'pointing left','👉':'pointing right','👆':'pointing up','🖕':'middle finger','👇':'pointing down','☝️':'index pointing up','🫵':'pointing at viewer','👍':'thumbs up like yes good','👎':'thumbs down dislike no bad','✊':'raised fist','👊':'fist bump punch','🤛':'left fist bump','🤜':'right fist bump','👏':'clapping clap applause','🙌':'raising hands celebration','🫶':'heart hands love','👐':'open hands','🤲':'palms up','🤝':'handshake deal','🙏':'pray please thank you folded hands namaste','✍️':'writing','💅':'nail polish','🤳':'selfie','💪':'muscle strong bicep flex','🦾':'mechanical arm prosthetic','🦿':'mechanical leg prosthetic','👀':'eyes looking watching',
     '❤️':'red heart love','🧡':'orange heart','💛':'yellow heart','💚':'green heart','💙':'blue heart','💜':'purple heart','🖤':'black heart','🤍':'white heart','🤎':'brown heart','💔':'broken heart','❤️‍🔥':'heart fire burning','❤️‍🩹':'mending heart bandage','❣️':'heart exclamation','💕':'two hearts','💞':'revolving hearts','💓':'beating heart','💗':'growing heart','💖':'sparkling heart','💘':'heart arrow cupid','💝':'heart ribbon gift','💟':'heart decoration',
     '🐶':'dog puppy','🐱':'cat kitty','🐭':'mouse face','🐹':'hamster','🐰':'rabbit bunny','🦊':'fox','🐻':'bear','🐼':'panda','🐻‍❄️':'polar bear','🐨':'koala','🐯':'tiger face','🦁':'lion','🐮':'cow face','🐷':'pig face','🐸':'frog','🐵':'monkey face','🙈':'see no evil monkey','🙉':'hear no evil monkey','🙊':'speak no evil monkey','🐒':'monkey','🐔':'chicken','🐧':'penguin','🐦':'bird','🐤':'baby chick','🐣':'hatching chick','🐥':'front facing chick','🦆':'duck','🦅':'eagle','🦉':'owl','🦇':'bat','🐺':'wolf','🐗':'boar','🐴':'horse','🦄':'unicorn','🐝':'bee honeybee','🐛':'bug caterpillar','🦋':'butterfly','🐌':'snail','🐞':'ladybug','🐜':'ant','🐢':'turtle tortoise','🐍':'snake','🦎':'lizard','🦖':'trex dinosaur','🦕':'dinosaur sauropod','🐙':'octopus','🦑':'squid','🦐':'shrimp','🦞':'lobster','🦀':'crab','🐡':'blowfish','🐠':'tropical fish','🐟':'fish','🐬':'dolphin','🐳':'whale spouting','🐋':'whale','🦈':'shark','🐊':'crocodile','🐅':'tiger','🐆':'leopard','🦓':'zebra','🦍':'gorilla','🦧':'orangutan','🐘':'elephant','🦛':'hippo','🦏':'rhino','🐪':'camel','🐫':'two hump camel','🦒':'giraffe','🦘':'kangaroo','🐃':'water buffalo','🐂':'ox','🐄':'cow','🐎':'horse racing','🐖':'pig','🐏':'ram','🐑':'sheep','🦙':'llama','🐐':'goat','🦌':'deer','🐕':'dog','🐩':'poodle','🐈':'cat','🐈‍⬛':'black cat','🐓':'rooster','🦃':'turkey','🦚':'peacock','🦜':'parrot','🦢':'swan','🦩':'flamingo','🕊️':'dove peace','🐇':'rabbit','🦝':'raccoon','🦨':'skunk','🦡':'badger','🦫':'beaver','🦦':'otter','🦥':'sloth','🐁':'mouse','🐀':'rat','🐿️':'chipmunk squirrel','🦔':'hedgehog',
     '🍎':'red apple','🍐':'pear','🍊':'orange tangerine','🍋':'lemon','🍌':'banana','🍉':'watermelon','🍇':'grapes','🍓':'strawberry','🫐':'blueberries','🍈':'melon','🍒':'cherries','🍑':'peach','🥭':'mango','🍍':'pineapple','🥥':'coconut','🥝':'kiwi','🍅':'tomato','🍆':'eggplant aubergine','🥑':'avocado','🥦':'broccoli','🥬':'leafy green','🥒':'cucumber','🌶️':'hot pepper chili','🫑':'bell pepper','🌽':'corn','🥕':'carrot','🧄':'garlic','🧅':'onion','🥔':'potato','🍠':'sweet potato','🥐':'croissant','🥖':'baguette bread','🍞':'bread','🥨':'pretzel','🥯':'bagel','🧀':'cheese','🥚':'egg','🍳':'cooking fried egg','🥞':'pancakes','🧇':'waffle','🥓':'bacon','🥩':'steak meat','🍗':'poultry leg chicken','🍖':'meat bone','🌭':'hot dog','🍔':'hamburger burger','🍟':'french fries','🍕':'pizza','🥪':'sandwich','🥙':'pita falafel','🌮':'taco','🌯':'burrito','🥗':'salad','🥘':'stew','🍝':'spaghetti pasta','🍜':'noodles ramen','🍲':'pot food','🍛':'curry rice','🍣':'sushi','🍱':'bento box','🍤':'fried shrimp','🍙':'rice ball','🍚':'rice','🍘':'rice cracker','🍥':'fish cake','🍢':'oden','🍡':'dango','🍧':'shaved ice','🍨':'ice cream','🍦':'soft serve ice cream','🥧':'pie','🧁':'cupcake','🍰':'cake shortcake','🎂':'birthday cake','🍮':'custard pudding','🍭':'lollipop candy','🍬':'candy sweet','🍫':'chocolate bar','🍿':'popcorn','🍩':'donut doughnut','🍪':'cookie','🥜':'peanuts','🍯':'honey pot','🥛':'milk glass','🍼':'baby bottle','☕':'coffee hot','🍵':'tea','🧃':'juice box','🥤':'cup straw soda','🧋':'boba bubble tea','🍶':'sake','🍺':'beer mug','🍻':'clinking beers cheers','🥂':'champagne toast cheers','🍷':'wine glass','🥃':'whiskey tumbler','🍸':'cocktail martini','🍹':'tropical drink','🍾':'champagne bottle celebrate',
     '⚽':'soccer football','🏀':'basketball','🏈':'football american','⚾':'baseball','🎾':'tennis','🏐':'volleyball','🏉':'rugby','🎱':'pool billiards','🏓':'ping pong table tennis','🏸':'badminton','🏒':'ice hockey','🏑':'field hockey','🏏':'cricket','🥅':'goal net','⛳':'golf flag','🏹':'bow arrow archery','🎣':'fishing','🥊':'boxing glove','🥋':'martial arts','🛹':'skateboard','🛷':'sled','⛸️':'ice skate','🎿':'ski','🏂':'snowboard','🏄':'surfing surf','🏊':'swimming swim','🏆':'trophy winner champion','🥇':'gold medal first place','🥈':'silver medal second','🥉':'bronze medal third','🏅':'medal sports','🎪':'circus tent','🎭':'theater drama performing arts','🎨':'art painting palette','🎬':'movie film clapper','🎤':'microphone karaoke singing','🎧':'headphones music','🎼':'musical score','🎹':'piano keyboard','🥁':'drum','🎷':'saxophone','🎺':'trumpet','🎸':'guitar','🎻':'violin','🎲':'dice game','🎯':'target bullseye dart','🎳':'bowling','🎮':'video game controller','🕹️':'joystick arcade','🧩':'puzzle jigsaw',
-    '🚗':'car automobile','🚕':'taxi cab','🚙':'suv','🚌':'bus','🏎️':'race car','🚓':'police car','🚑':'ambulance','🚒':'fire engine truck','🚐':'minibus','🛻':'pickup truck','🚚':'delivery truck','🚛':'semi truck','🚜':'tractor','🏍️':'motorcycle','🛵':'motor scooter','🚲':'bicycle bike','🛴':'kick scooter','🚃':'train railway','🚅':'bullet train','🚇':'metro subway','✈️':'airplane plane','🛫':'takeoff departure','🛬':'landing arrival','🚀':'rocket','🛸':'ufo flying saucer','🚁':'helicopter','⛵':'sailboat','🚤':'speedboat','🛳️':'cruise ship','🚢':'ship','🗼':'tower','🏰':'castle','🏟️':'stadium','🎡':'ferris wheel','🎢':'roller coaster','🏖️':'beach umbrella','🏝️':'island','🌋':'volcano','⛰️':'mountain','🏔️':'snow mountain','🏠':'house home','🏡':'garden house','🏢':'office building','🏥':'hospital','🏫':'school','🏛️':'classical building','⛪':'church','🕌':'mosque','🕍':'synagogue','🌅':'sunrise','🌄':'sunrise mountains','🌠':'shooting star','🎆':'fireworks','🎇':'sparkler','🌇':'sunset city','🌃':'night stars','🌌':'milky way galaxy','🌉':'bridge night',
+    '🚗':'car automobile','🚕':'taxi cab','🚙':'suv','🚌':'bus','🏎️':'race car','🚓':'police car','🚑':'ambulance','🚒':'fire engine truck','🚐':'minibus','🛻':'pickup truck','🚚':'delivery truck','🚛':'semi truck','🚜':'tractor','🏍️':'motorcycle','🛵':'motor scooter','🚲':'bicycle bike','🛴':'kick scooter','🚃':'train railway','🚅':'bullet train','🚇':'metro subway','✈️':'airplane plane','🛫':'takeoff departure','🛬':'landing arrival','🚀':'rocket','🛸':'ufo flying saucer','🚁':'helicopter','⛵':'sailboat','🚤':'speedboat','🛳️':'cruise ship','🚢':'ship','🗼':'tower','🏰':'castle','🏟️':'stadium','🎡':'ferris wheel','🎢':'roller coaster','🏖️':'beach umbrella','🏝️':'island','🌋':'volcano','⛰️':'mountain','🏔️':'snow mountain','🏠':'house home','🏡':'garden house','🏢':'office building','🏥':'hospital','🏫':'school','🏛️':'classical building','⛪':'church','🕌':'mosque','🕍':'synagogue','🌅':'sunrise','🌄':'sunrise mountains','🌠':'shooting star','🎆':'fireworks','🎇':'sparkler','🌇':'sunset city','🌃':'night stars','🌌':'milky way galaxy','🌉':'bridge night','🔥':'fire flame hot lit',
     '⌚':'watch','📱':'phone mobile','💻':'laptop computer','⌨️':'keyboard','🖥️':'desktop computer monitor','🖨️':'printer','💾':'floppy disk save','📷':'camera','📸':'camera flash','📹':'video camera','🎥':'movie camera','📞':'telephone','📺':'television tv','📻':'radio','⏰':'alarm clock','⌛':'hourglass','📡':'satellite antenna','🔋':'battery','🔌':'plug electric','💡':'light bulb idea','🔦':'flashlight','🕯️':'candle','💸':'money wings flying','💵':'dollar bill','💴':'yen bill','💶':'euro bill','💷':'pound bill','💰':'money bag','💳':'credit card','💎':'gem diamond','🔧':'wrench','🔨':'hammer','🛠️':'hammer wrench tools','🔩':'nut bolt','⚙️':'gear settings','🔫':'water gun pistol','💣':'bomb','🔪':'knife','🗡️':'sword dagger','⚔️':'crossed swords','🛡️':'shield','🔮':'crystal ball','💈':'barber pole','🔭':'telescope','🔬':'microscope','💊':'pill medicine','💉':'syringe needle vaccine','🧬':'dna','🧹':'broom','🚽':'toilet','🚿':'shower','🛁':'bathtub bath','🧼':'soap','🔑':'key','🗝️':'old key','🚪':'door','🛋️':'couch sofa','🛏️':'bed','🧸':'teddy bear','🖼️':'picture frame','🛍️':'shopping bags','🛒':'shopping cart','🎁':'gift present wrapped','🎈':'balloon','🎀':'ribbon bow','🎊':'confetti ball','🎉':'party popper tada celebration','🎎':'dolls','✉️':'envelope mail email','📩':'envelope arrow incoming','📧':'email e-mail','💌':'love letter','📦':'package box','📪':'mailbox','📜':'scroll','📄':'document page','📊':'chart bar graph','📈':'chart up trending','📉':'chart down trending','📅':'calendar date','🗑️':'trash waste bin delete','📋':'clipboard','📁':'folder','📂':'open folder','📰':'newspaper','📓':'notebook','📕':'book red','📗':'book green','📘':'book blue','📚':'books stack','🔖':'bookmark','🔗':'link','📎':'paperclip','📌':'pushpin pin','📍':'pin location','✂️':'scissors cut','📝':'memo note writing','✏️':'pencil','🔍':'magnifying glass search','🔎':'magnifying glass search right','🔒':'lock locked','🔓':'unlock unlocked',
     '❤️':'red heart love','☮️':'peace','✝️':'cross christian','☪️':'star crescent islam','♈':'aries zodiac','♉':'taurus zodiac','♊':'gemini zodiac','♋':'cancer zodiac','♌':'leo zodiac','♍':'virgo zodiac','♎':'libra zodiac','♏':'scorpio zodiac','♐':'sagittarius zodiac','♑':'capricorn zodiac','♒':'aquarius zodiac','♓':'pisces zodiac','🆔':'id','☢️':'radioactive','☣️':'biohazard','🆚':'versus vs','💯':'hundred perfect score','💢':'anger','♨️':'hot springs','🚫':'prohibited no forbidden','❗':'exclamation','❓':'question','‼️':'double exclamation','⁉️':'exclamation question','⚠️':'warning','♻️':'recycling recycle','✅':'check mark yes done','❎':'cross mark no','❌':'cross mark no wrong','⭕':'circle','🔴':'red circle','🟠':'orange circle','🟡':'yellow circle','🟢':'green circle','🔵':'blue circle','🟣':'purple circle','⚫':'black circle','⚪':'white circle','🔺':'red triangle up','🔻':'red triangle down','▶️':'play','⏸️':'pause','⏹️':'stop','⏺️':'record','⏩':'fast forward','⏪':'rewind','➡️':'right arrow','⬅️':'left arrow','⬆️':'up arrow','⬇️':'down arrow','🔀':'shuffle','🔁':'repeat loop','🎵':'music note','🎶':'music notes','➕':'plus add','➖':'minus subtract','✖️':'multiply','➗':'divide','♾️':'infinity','💲':'dollar sign','™️':'trademark','©️':'copyright','®️':'registered','✔️':'check mark','🔘':'radio button','🔈':'speaker low','🔇':'mute','🔉':'speaker medium','🔊':'speaker loud','🔔':'bell notification','🔕':'bell slash mute','💬':'speech bubble chat','💭':'thought bubble','♠️':'spade','♣️':'club','♥️':'heart suit','♦️':'diamond suit','🃏':'joker','🎴':'flower playing card',
     '🏁':'checkered flag race','🚩':'red flag','🎌':'crossed flags','🏴':'black flag','🏳️':'white flag','🏳️‍🌈':'rainbow pride flag','🏳️‍⚧️':'transgender flag','🏴‍☠️':'pirate flag','🇺🇸':'usa america united states','🇬🇧':'uk britain england','🇫🇷':'france','🇩🇪':'germany','🇯🇵':'japan','🇰🇷':'korea south','🇨🇳':'china','🇮🇳':'india','🇧🇷':'brazil','🇨🇦':'canada','🇦🇺':'australia','🇲🇽':'mexico','🇮🇹':'italy','🇪🇸':'spain','🇷🇺':'russia','🇿🇦':'south africa','🇳🇬':'nigeria','🇦🇷':'argentina','🇨🇴':'colombia','🇵🇪':'peru','🇨🇱':'chile','🇻🇪':'venezuela','🇪🇨':'ecuador','🇹🇷':'turkey flag','🇸🇦':'saudi arabia','🇦🇪':'uae emirates','🇮🇱':'israel','🇪🇬':'egypt','🇰🇪':'kenya','🇹🇿':'tanzania','🇪🇹':'ethiopia','🇬🇭':'ghana','🇹🇭':'thailand','🇻🇳':'vietnam','🇵🇭':'philippines','🇮🇩':'indonesia','🇲🇾':'malaysia','🇸🇬':'singapore','🇳🇿':'new zealand','🇫🇮':'finland','🇸🇪':'sweden','🇳🇴':'norway','🇩🇰':'denmark','🇳🇱':'netherlands','🇧🇪':'belgium','🇨🇭':'switzerland','🇦🇹':'austria','🇵🇱':'poland','🇨🇿':'czech','🇭🇺':'hungary','🇷🇴':'romania','🇬🇷':'greece','🇵🇹':'portugal','🇮🇪':'ireland','🇮🇸':'iceland','🇺🇦':'ukraine','🇵🇰':'pakistan','🇧🇩':'bangladesh','🇱🇰':'sri lanka','🇳🇵':'nepal','🇹🇼':'taiwan','🇭🇰':'hong kong','🇯🇲':'jamaica','🇨🇺':'cuba','🇵🇷':'puerto rico','🇵🇦':'panama','🇨🇷':'costa rica','🇮🇶':'iraq','🇮🇷':'iran','🇦🇫':'afghanistan','🇲🇦':'morocco',
@@ -11169,796 +11064,15 @@ html[data-theme="light"] .theme-icon-moon {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
-  function needsReadReceiptSync() {
-    return !readReceiptSettingsLoaded || readReceiptSyncedStreamSeq < readReceiptStreamOpenSeq;
-  }
-
-  function clearReadReceiptHydrationRetry() {
-    if (readReceiptHydrationRetryTimer) {
-      clearTimeout(readReceiptHydrationRetryTimer);
-      readReceiptHydrationRetryTimer = null;
-    }
-    readReceiptHydrationRetryAttempt = 0;
-  }
-
-  function scheduleReadReceiptHydrationRetry() {
-    if (!needsReadReceiptSync() || readReceiptHydrationRetryTimer) return;
-    const delay = Math.min(1000 * Math.pow(2, readReceiptHydrationRetryAttempt), 15000);
-    readReceiptHydrationRetryAttempt += 1;
-    readReceiptHydrationRetryTimer = setTimeout(async () => {
-      readReceiptHydrationRetryTimer = null;
-      if (!needsReadReceiptSync()) {
-        clearReadReceiptHydrationRetry();
-        return;
-      }
-      const reqToken = beginStatusReadReceiptRequest();
-      try {
-        const s = await fetchJSON('/api/settings');
-        const snap = s && s.read_receipts;
-        if (snap) {
-          const snapIsNewerSameInstance = Boolean(
-            snap.instance_id
-            && readReceiptSettingsInstanceId
-            && snap.instance_id === readReceiptSettingsInstanceId
-            && Number(snap.revision || 0) > readReceiptSettingsRevision
-          );
-          const staleRetry = Boolean(
-            reqToken.streamOpenSeq !== readReceiptStreamOpenSeq
-            || (readReceiptSettingsLoaded
-              && !snapIsNewerSameInstance
-              && (reqToken.reqGen < readReceiptLastAppliedStatusReqGen
-                || readReceiptNonStatusAppliedSeq !== reqToken.nonStatusAppliedSeq))
-          );
-          if (!staleRetry) {
-            readReceiptLastAppliedStatusReqGen = reqToken.reqGen;
-            const allowLegacyRestart = Boolean(
-              !snap.instance_id
-              && reqToken.streamOpenSeq > 0
-              && readReceiptNonStatusAppliedSeq === reqToken.nonStatusAppliedSeq
-              && readReceiptStreamOpenSeq === reqToken.streamOpenSeq
-            );
-            if (applyReadReceiptSettings(snap, {
-              allowLegacyRestart,
-              fromStatus: true,
-              postClickStatus: reqToken.userIntentSeq >= readReceiptUserIntentSeq,
-              syncStreamSeq: reqToken.streamOpenSeq,
-            })) {
-              return;
-            }
-          } else if (reqToken.userIntentSeq < readReceiptUserIntentSeq) {
-            recordPreClickReadReceiptEvidence(snap);
-          }
-        }
-      } catch {} finally {
-        endStatusReadReceiptRequest(reqToken);
-      }
-      if (needsReadReceiptSync()) {
-        scheduleReadReceiptHydrationRetry();
-      }
-    }, delay);
-  }
-
-  function clearReadReceiptPendingPause() {
-    readReceiptPendingPauseSeq = 0;
-    readReceiptPendingPauseMeta = null;
-  }
-
-  function readReadReceiptsPreference() {
-    if (!readReceiptSettingsLoaded || readReceiptsPausedInTab || readReceiptsFailedPauseInTab || readReceiptPreservedTempPause) return false;
-    return readReceiptGlobalDefault === true;
-  }
-
-  function hasNewerPreClickInstance(inst) {
-    for (const [knownInst, knownRev] of readReceiptPreClickKnownRevByInst.entries()) {
-      if (
-        knownRev > 0
-        && knownInst
-        && knownInst !== inst
-        && !retiredReadReceiptInstanceIds.has(knownInst)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function isReversiblePauseInvalidatedByPreClick(revPause = readReceiptReversiblePause) {
-    if (!revPause || !(revPause.rev > 0)) return false;
-    const targetInst = revPause.inst || '';
-    const preKnown = readReceiptPreClickKnownRevByInst.get(targetInst) || 0;
-    if (revPause.rev <= preKnown) return true;
-    if (targetInst && retiredReadReceiptInstanceIds.has(targetInst)) {
-      const retiredAtSet = revPause.retiredAtSet;
-      for (const [knownInst, knownRev] of readReceiptPreClickKnownRevByInst.entries()) {
-        if (
-          knownRev > 0
-          && knownInst
-          && knownInst !== targetInst
-          && !(retiredAtSet && retiredAtSet.has(knownInst))
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  function reconcileReversibleReadReceiptPause() {
-    if (
-      readReceiptReversiblePause
-      && readReceiptReversiblePause.seq === readReceiptUserIntentSeq
-      && isReversiblePauseInvalidatedByPreClick(readReceiptReversiblePause)
-    ) {
-      readReceiptsFailedPauseInTab = true;
-      readReceiptFailedPauseSeq = readReceiptReversiblePause.seq;
-      readReceiptsPausedInTab = true;
-      readReceiptReversiblePause = null;
-      pauseReadReceiptsInTab();
-      syncReadReceiptsButton();
-      return true;
-    }
-    return false;
-  }
-
-  function recordReversibleReadReceiptPause({ seq, originInst = '', originRev = 0, mutationId = '', inst = '', kind = 'enable', rev = 0 }) {
-    if (!(seq > 0) || !(rev > 0)) return;
-    if (!hasRelevantInFlightPreClickStatus(seq)) return;
-    readReceiptReversiblePause = {
-      seq,
-      originInst,
-      originRev,
-      mutationId,
-      inst,
-      kind,
-      rev,
-      retiredAtSet: new Set(retiredReadReceiptInstanceIds),
-    };
-  }
-
-  function recordPreClickReadReceiptEvidence(snap) {
-    if (!snap || typeof snap.global_default !== 'boolean') return;
-    const rev = Number(snap.revision || 0);
-    const inst = typeof snap.instance_id === 'string' ? snap.instance_id : '';
-    const prevInstPreClick = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-    if (rev > prevInstPreClick) {
-      readReceiptPreClickKnownRevByInst.set(inst, rev);
-    }
-    const instPreClickKnownRev = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-    const recordedInstEnableRev = readReceiptPostClickEnableRevByInst.get(inst) || 0;
-    if (recordedInstEnableRev > 0 && recordedInstEnableRev <= instPreClickKnownRev) {
-      readReceiptPostClickEnableRevByInst.delete(inst);
-    }
-    for (const [mutId, info] of inferredSupersededPauseByMutationId.entries()) {
-      if (info.inst === inst && info.rev <= instPreClickKnownRev) {
-        inferredSupersededPauseByMutationId.delete(mutId);
-      }
-    }
-    const matchesCurrentInst = (!readReceiptSettingsInstanceId && !inst)
-      || (readReceiptSettingsInstanceId && inst === readReceiptSettingsInstanceId);
-    if (matchesCurrentInst && !retiredReadReceiptInstanceIds.has(inst)) {
-      if (rev > readReceiptPreClickKnownRev) {
-        readReceiptPreClickKnownRev = rev;
-      }
-      if (readReceiptPostClickEnableRev > 0 && readReceiptPostClickEnableRev <= readReceiptPreClickKnownRev) {
-        readReceiptPostClickEnableRev = 0;
-      }
-      if (readReceiptReplacementPostClickEnableRev > 0 && readReceiptReplacementPostClickEnableRev <= readReceiptPreClickKnownRev) {
-        readReceiptReplacementPostClickEnableRev = 0;
-        readReceiptReplacementSawEnable = false;
-      }
-      if (readReceiptDurableOffSeq > 0 && readReceiptDurableOffRev > 0 && readReceiptDurableOffRev <= readReceiptPreClickKnownRev) {
-        readReceiptDurableOffSeq = 0;
-        readReceiptDurableOffRev = 0;
-      }
-    }
-    reconcileReversibleReadReceiptPause();
-  }
-
-  function applyReadReceiptSettings(snapshot, { fromMutation = false, fromConflict = false, clearConflictPause = false, settlingInFlightOp = false, retireEnableOnPause = false, allowLegacyRestart = false, fromStatus = false, postClickStatus = false, preserveLocalPause = false, syncStreamSeq = null } = {}) {
-    if (!snapshot || typeof snapshot.global_default !== 'boolean') return false;
-    const rev = Number(snapshot.revision || 0);
-    const inst = typeof snapshot.instance_id === 'string' ? snapshot.instance_id : '';
-    const snapMutationId = typeof snapshot.last_mutation_id === 'string' ? snapshot.last_mutation_id : '';
-    if (inst && retiredReadReceiptInstanceIds.has(inst)) {
-      return false;
-    }
-
-    const prevLoaded = readReceiptSettingsLoaded;
-    const prevInst = readReceiptSettingsInstanceId;
-    const prevRev = readReceiptSettingsRevision;
-    const instanceChanged = Boolean(inst && prevInst && inst !== prevInst);
-
-    if (!instanceChanged && !allowLegacyRestart) {
-      if (prevLoaded && rev > 0 && prevRev > 0 && rev < prevRev) {
-        if (fromStatus && !postClickStatus) {
-          recordPreClickReadReceiptEvidence(snapshot);
-        }
-        return false;
-      }
-    }
-
-    const wasEnabled = readReadReceiptsPreference();
-    const wasPausedInTab = readReceiptsPausedInTab;
-    const wasFailedPauseInTab = readReceiptsFailedPauseInTab;
-    const activeOpTarget = readReceiptInFlightTarget;
-    const activeOpMutationId = readReceiptInFlightMutationId;
-    const activeOpOriginInst = readReceiptInFlightOriginInst;
-    const activeOpOriginRev = readReceiptInFlightOriginRev;
-    const activeOpUserIntentSeq = readReceiptInFlightUserIntentSeq;
-    if (instanceChanged) {
-      retiredReadReceiptInstanceIds.add(prevInst);
-    }
-    if (inst) {
-      readReceiptSettingsInstanceId = inst;
-    }
-    if (instanceChanged || allowLegacyRestart) {
-      if (fromStatus && !postClickStatus) {
-        const prevInstKnown = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-        if (rev > prevInstKnown) {
-          readReceiptPreClickKnownRevByInst.set(inst, rev);
-        }
-        readReceiptPreClickKnownRev = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-      } else {
-        readReceiptPreClickKnownRev = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-      }
-    } else if (fromStatus && !postClickStatus) {
-      recordPreClickReadReceiptEvidence(snapshot);
-    }
-    const instPreClickKnownRev = readReceiptPreClickKnownRevByInst.get(inst) || 0;
-
-    readReceiptSettingsLoaded = true;
-    if (syncStreamSeq !== null && syncStreamSeq === readReceiptStreamOpenSeq) {
-      readReceiptSyncedStreamSeq = Math.max(readReceiptSyncedStreamSeq, syncStreamSeq);
-      clearReadReceiptHydrationRetry();
-    } else if (!needsReadReceiptSync()) {
-      clearReadReceiptHydrationRetry();
-    }
-    const nextGlobalDefault = snapshot.global_default === true;
-    const isTemporaryPause = snapshot.temporary_pause === true;
-    const globalChanged = !prevLoaded || readReceiptGlobalDefault !== nextGlobalDefault;
-    readReceiptGlobalDefault = nextGlobalDefault;
-    if (instanceChanged || allowLegacyRestart || rev > prevRev || prevRev === 0) {
-      readReceiptSettingsRevision = rev;
-    }
-    const opSameInst = !activeOpOriginInst || !inst || inst === activeOpOriginInst;
-    const confirmedOwnOp = Boolean(
-      readReceiptToggleInFlight
-      && !fromMutation
-      && opSameInst
-      && activeOpMutationId
-      && snapMutationId
-      && snapMutationId === activeOpMutationId
-    );
-    const postClickDurableOffQualified = fromMutation
-      || fromConflict
-      || confirmedOwnOp
-      || (rev > instPreClickKnownRev && !hasNewerPreClickInstance(inst))
-      || (rev === 0 && instPreClickKnownRev === 0 && !hasNewerPreClickInstance(inst));
-    if (nextGlobalDefault === false && !isTemporaryPause) {
-      if (postClickDurableOffQualified && (!fromStatus || postClickStatus)) {
-        const durableOffSeq = fromMutation && activeOpUserIntentSeq > 0
-          ? activeOpUserIntentSeq
-          : readReceiptUserIntentSeq;
-        readReceiptDurableOffSeq = Math.max(readReceiptDurableOffSeq, durableOffSeq);
-        readReceiptDurableOffRev = (fromMutation || fromConflict || confirmedOwnOp) ? 0 : rev;
-      }
-    } else {
-      readReceiptDurableOffSeq = 0;
-      readReceiptDurableOffRev = 0;
-    }
-
-    if (queuedReadReceiptIntent !== null && !fromMutation && queuedReadReceiptIntent.target !== false) {
-      const q = queuedReadReceiptIntent;
-      const qSameInst = !q.originInst || !inst || inst === q.originInst;
-      const confirmedOrigin = Boolean(q.originMutationId && snapMutationId && snapMutationId === q.originMutationId);
-      const superseded = !qSameInst
-        || (fromConflict && !confirmedOrigin)
-        || (rev > q.originRev && !confirmedOrigin)
-        || rev > q.originRev + 1
-        || (rev > q.originRev && nextGlobalDefault !== activeOpTarget);
-      if (superseded) {
-        queuedReadReceiptIntent = null;
-      }
-    }
-
-    let dispatchQueuedAfterRelease = null;
-    if (readReceiptToggleInFlight && !fromMutation && !fromConflict && !settlingInFlightOp) {
-      const isInFlightPredecessorCommit = Boolean(
-        activeOpTarget === true
-        && nextGlobalDefault === false
-        && readReceiptInFlightPredecessorMutationId
-        && snapMutationId
-        && snapMutationId === readReceiptInFlightPredecessorMutationId
-        && (!readReceiptInFlightPredecessorInst || !inst || inst === readReceiptInFlightPredecessorInst)
-        && rev === readReceiptInFlightPredecessorRev + 1
-      );
-      const opStaleRev = (activeOpOriginRev > 0 && rev > activeOpOriginRev)
-        || (activeOpOriginRev === 0 && rev > 0);
-      const supersededOwnOp = !confirmedOwnOp && !isInFlightPredecessorCommit && (!opSameInst || opStaleRev);
-      if (confirmedOwnOp || supersededOwnOp) {
-        if (confirmedOwnOp) {
-          if (activeOpTarget === false) {
-            clearReadReceiptPendingPause();
-          }
-          if (!nextGlobalDefault && activeOpTarget === false && activeOpMutationId) {
-            const tempPauseSeq = activeOpUserIntentSeq || readReceiptUserIntentSeq;
-            confirmedPauseOriginRevByMutationId.set(activeOpMutationId, { inst, rev });
-            if (isTemporaryPause) {
-              confirmedTemporaryPauseMutationIds.add(activeOpMutationId);
-              readReceiptConfirmedTempPauseSeq = tempPauseSeq;
-              if (readReceiptsFailedPauseInTab && !readReceiptPreservedTempPause && readReceiptFailedPauseSeq < tempPauseSeq) {
-                readReceiptsFailedPauseInTab = false;
-                readReceiptFailedPauseSeq = 0;
-                readReceiptReversiblePause = null;
-              }
-            } else {
-              confirmedDurablePauseMutationIds.add(activeOpMutationId);
-            }
-          }
-        }
-        if (queuedReadReceiptIntent !== null || supersededOwnOp) {
-          readReceiptToggleEpoch += 1;
-          readReceiptToggleInFlight = false;
-          readReceiptInFlightConfirmedByServer = false;
-          readReceiptInFlightTarget = null;
-          readReceiptInFlightOriginInst = '';
-          readReceiptInFlightOriginRev = 0;
-          readReceiptInFlightAppliedSeq = 0;
-          readReceiptInFlightUserIntentSeq = 0;
-          readReceiptInFlightMutationId = '';
-          readReceiptInFlightPredecessorMutationId = '';
-          readReceiptInFlightPredecessorInst = '';
-          readReceiptInFlightPredecessorRev = 0;
-          if (queuedReadReceiptIntent !== null) {
-            dispatchQueuedAfterRelease = queuedReadReceiptIntent;
-            queuedReadReceiptIntent = null;
-          }
-        } else {
-          readReceiptInFlightConfirmedByServer = true;
-        }
-      }
-    }
-
-    if (instanceChanged || allowLegacyRestart) {
-      readReceiptReplacementBaseRev = rev;
-      readReceiptReplacementSawEnable = false;
-      readReceiptPostClickEnableRev = (!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause && rev > instPreClickKnownRev ? rev : 0;
-      readReceiptReplacementPostClickEnableRev = readReceiptPostClickEnableRev;
-      if ((!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause && rev > instPreClickKnownRev) {
-        readReceiptPostClickEnableRevByInst.set(inst, Math.max(readReceiptPostClickEnableRevByInst.get(inst) || 0, rev));
-      }
-    } else {
-      if (!fromStatus || postClickStatus) {
-        if (
-          readReceiptReplacementBaseRev !== null
-          && rev > readReceiptReplacementBaseRev
-          && rev > instPreClickKnownRev
-          && nextGlobalDefault === true
-          && !isTemporaryPause
-        ) {
-          readReceiptReplacementSawEnable = true;
-        }
-        if (nextGlobalDefault === true && !isTemporaryPause && rev > instPreClickKnownRev) {
-          readReceiptPostClickEnableRevByInst.set(inst, Math.max(readReceiptPostClickEnableRevByInst.get(inst) || 0, rev));
-          readReceiptPostClickEnableRev = Math.max(readReceiptPostClickEnableRev, rev);
-          if (readReceiptReplacementBaseRev !== null) {
-            readReceiptReplacementPostClickEnableRev = Math.max(readReceiptReplacementPostClickEnableRev, rev);
-          }
-        }
-      }
-    }
-
-    if (!fromMutation && nextGlobalDefault === false && (!fromStatus || postClickStatus || retireEnableOnPause)) {
-      if (isTemporaryPause || retireEnableOnPause || !(readReceiptToggleInFlight && readReceiptInFlightTarget === true)) {
-        const hasActiveOrQueuedEnable = (!retireEnableOnPause && readReceiptToggleInFlight && readReceiptInFlightTarget === true)
-          || (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === true)
-          || (dispatchQueuedAfterRelease !== null && dispatchQueuedAfterRelease.target === true);
-        if (!hasActiveOrQueuedEnable) {
-          readReceiptOutstandingEnableSeq = 0;
-          readReceiptOutstandingEnableMutationId = '';
-          readReceiptOutstandingEnableInst = '';
-        }
-      }
-    }
-
-    const hasQueuedPause = (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === false)
-      || (dispatchQueuedAfterRelease !== null && dispatchQueuedAfterRelease.target === false);
-    const hasPendingPauseBeforeSupersession = readReceiptPendingPauseSeq > 0
-      && readReceiptPendingPauseSeq === readReceiptUserIntentSeq;
-    const confirmedOutstandingEnable = Boolean(
-      !fromMutation
-      && readReceiptOutstandingEnableSeq > 0
-      && readReceiptOutstandingEnableMutationId
-      && snapMutationId
-      && snapMutationId === readReceiptOutstandingEnableMutationId
-      && (!readReceiptOutstandingEnableInst || !inst || inst === readReceiptOutstandingEnableInst)
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-      && !hasQueuedPause
-      && !hasPendingPauseBeforeSupersession
-      && readReceiptLatestExplicitTarget === true
-    );
-    const confirmedExplicitEnable = Boolean(
-      (
-        (confirmedOwnOp && activeOpTarget === true)
-        || confirmedOutstandingEnable
-      )
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-      && readReceiptOutstandingEnableSeq > 0
-      && !hasQueuedPause
-      && !hasPendingPauseBeforeSupersession
-      && readReceiptLatestExplicitTarget === true
-    );
-    if (confirmedExplicitEnable && (activeOpMutationId || snapMutationId)) {
-      confirmedEnableMutationIds.add(activeOpMutationId || snapMutationId);
-    }
-    const latestExplicitEnableSatisfied = (instanceChanged || allowLegacyRestart)
-      && readReceiptOutstandingEnableSeq > 0
-      && !hasQueuedPause
-      && !hasPendingPauseBeforeSupersession
-      && nextGlobalDefault === true
-      && !isTemporaryPause;
-    const tempPauseNeedsRestartPreservation = (instanceChanged || allowLegacyRestart)
-      && readReceiptTemporaryPause;
-    const preservedTempMutId = readReceiptLastTempPauseMutationId;
-    const preservedTempSeq = readReceiptLastTempPauseSeq;
-    const canRecoverConfirmedTempPause = Boolean(
-      tempPauseNeedsRestartPreservation
-      && preservedTempMutId
-      && (!readReceiptsFailedPauseInTab || readReceiptFailedPauseSeq <= preservedTempSeq)
-    );
-    const replacementEnableClearsTempPause = Boolean(
-      canRecoverConfirmedTempPause
-      && (!fromStatus || postClickStatus)
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-      && rev > 1
-      && rev > instPreClickKnownRev
-    );
-    if (isTemporaryPause) {
-      readReceiptPreservedTempPauseSawDurableOff = false;
-    } else if (
-      readReceiptPreservedTempPause
-      && nextGlobalDefault === false
-      && postClickDurableOffQualified
-      && (!fromStatus || postClickStatus)
-    ) {
-      readReceiptPreservedTempPauseSawDurableOff = true;
-    }
-    const replacementRetiredPreservedTempPause = Boolean(
-      readReceiptPreservedTempPause
-      && readReceiptPreservedTempPauseSawDurableOff
-      && (!fromStatus || postClickStatus)
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-      && rev > instPreClickKnownRev
-    );
-    const replacementRetiredConfirmedTempPause = Boolean(
-      readReceiptPreservedTempPause
-      && readReceiptPreservedTempPauseMutationId
-      && (!readReceiptsFailedPauseInTab || readReceiptFailedPauseSeq <= readReceiptPreservedTempPauseSeq)
-      && (!fromStatus || postClickStatus)
-      && nextGlobalDefault === true
-      && !isTemporaryPause
-      && rev > 1
-      && rev > instPreClickKnownRev
-    );
-    if (replacementRetiredPreservedTempPause || replacementRetiredConfirmedTempPause) {
-      if (readReceiptPreservedTempPauseMutationId) {
-        supersededConfirmedPauseMutationIds.add(readReceiptPreservedTempPauseMutationId);
-        inferredSupersededPauseByMutationId.set(readReceiptPreservedTempPauseMutationId, { inst, rev });
-      }
-      readReceiptPreservedTempPause = false;
-      readReceiptPreservedTempPauseMutationId = '';
-      readReceiptPreservedTempPauseSeq = 0;
-      readReceiptPreservedTempPauseSawDurableOff = false;
-      readReceiptLastTempPauseInst = '';
-      readReceiptLastTempPauseRev = 0;
-      readReceiptLastTempPauseMutationId = '';
-      readReceiptLastTempPauseSeq = 0;
-      if (replacementRetiredConfirmedTempPause || readReceiptFailedPauseSeq === 0) {
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-        readReceiptsPausedInTab = false;
-      }
-    }
-
-    if (isTemporaryPause) {
-      const matchesConfirmedLastTempPause = Boolean(
-        readReceiptLastTempPauseMutationId
-        && readReceiptLastTempPauseInst === inst
-        && readReceiptLastTempPauseRev === rev
-        && snapMutationId
-        && snapMutationId === readReceiptLastTempPauseMutationId
-      );
-      readReceiptLastTempPauseInst = inst;
-      readReceiptLastTempPauseRev = rev;
-      if (fromMutation || confirmedOwnOp) {
-        readReceiptLastTempPauseMutationId = activeOpMutationId || snapMutationId;
-        readReceiptLastTempPauseSeq = activeOpUserIntentSeq || readReceiptUserIntentSeq;
-      } else if (snapMutationId && confirmedTemporaryPauseMutationIds.has(snapMutationId)) {
-        readReceiptLastTempPauseMutationId = snapMutationId;
-        readReceiptLastTempPauseSeq = readReceiptLastTempPauseSeq || readReceiptUserIntentSeq;
-      } else if (!matchesConfirmedLastTempPause) {
-        readReceiptLastTempPauseMutationId = '';
-        readReceiptLastTempPauseSeq = 0;
-      }
-      if (readReceiptPreservedTempPause) {
-        readReceiptPreservedTempPauseMutationId = readReceiptLastTempPauseMutationId;
-        readReceiptPreservedTempPauseSeq = readReceiptLastTempPauseSeq;
-        readReceiptPreservedTempPauseSawDurableOff = false;
-      }
-    } else if (
-      fromMutation
-      || fromConflict
-      || confirmedExplicitEnable
-      || replacementEnableClearsTempPause
-      || (nextGlobalDefault === false && postClickDurableOffQualified && (!fromStatus || postClickStatus))
-      || (!readReceiptPreservedTempPause && !tempPauseNeedsRestartPreservation && nextGlobalDefault === true && (!fromStatus || postClickStatus) && (!instanceChanged ? rev > readReceiptLastTempPauseRev : rev > 1))
-    ) {
-      readReceiptLastTempPauseInst = '';
-      readReceiptLastTempPauseRev = 0;
-      readReceiptLastTempPauseMutationId = '';
-      readReceiptLastTempPauseSeq = 0;
-    }
-
-    if ((!fromStatus || postClickStatus) && nextGlobalDefault === true && !isTemporaryPause && rev > instPreClickKnownRev) {
-      for (const [mutId, info] of confirmedPauseOriginRevByMutationId.entries()) {
-        const infoSameInst = (!info.inst && !inst) || (info.inst && info.inst === inst);
-        if (infoSameInst) {
-          if (rev > info.rev) {
-            supersededConfirmedPauseMutationIds.add(mutId);
-            inferredSupersededPauseByMutationId.set(mutId, { inst, rev });
-          }
-        } else if (!readReceiptPreservedTempPause && (readReceiptReplacementSawEnable || replacementEnableClearsTempPause || (confirmedTemporaryPauseMutationIds.has(mutId) && rev > 1))) {
-          supersededConfirmedPauseMutationIds.add(mutId);
-          inferredSupersededPauseByMutationId.set(mutId, { inst, rev });
-        }
-      }
-      for (const [mutId, opInfo] of unsettledPauseOps.entries()) {
-        const opMatchesInst = (!opInfo.originInst && !inst) || (opInfo.originInst && opInfo.originInst === inst);
-        const supersededSameInst = opMatchesInst && rev > opInfo.originRev;
-        const supersededReplacement = !opMatchesInst && !readReceiptPreservedTempPause
-          && (readReceiptReplacementSawEnable || replacementEnableClearsTempPause || (confirmedTemporaryPauseMutationIds.has(mutId) && rev > 1));
-        if (supersededSameInst || supersededReplacement) {
-          inferredSupersededPauseByMutationId.set(mutId, { inst, rev });
-        }
-      }
-    }
-
-    const hasPendingPause = readReceiptPendingPauseSeq > 0
-      && readReceiptPendingPauseSeq === readReceiptUserIntentSeq;
-
-    if (hasQueuedPause || preserveLocalPause || hasPendingPause) {
-      readReceiptsPausedInTab = true;
-      if (preserveLocalPause) {
-        readReceiptsFailedPauseInTab = true;
-        readReceiptFailedPauseSeq = readReceiptUserIntentSeq;
-        readReceiptReversiblePause = null;
-      } else if (!latestExplicitEnableSatisfied && tempPauseNeedsRestartPreservation && !replacementEnableClearsTempPause) {
-        readReceiptsFailedPauseInTab = true;
-        if (!readReceiptPreservedTempPause) {
-          readReceiptPreservedTempPause = true;
-          readReceiptPreservedTempPauseMutationId = preservedTempMutId;
-          readReceiptPreservedTempPauseSeq = preservedTempSeq;
-          readReceiptPreservedTempPauseSawDurableOff = Boolean(
-            !isTemporaryPause
-            && nextGlobalDefault === false
-            && postClickDurableOffQualified
-            && (!fromStatus || postClickStatus)
-          );
-        }
-        readReceiptReversiblePause = null;
-      }
-    } else if (fromMutation || clearConflictPause || confirmedExplicitEnable) {
-      readReceiptsPausedInTab = false;
-      readReceiptsFailedPauseInTab = false;
-      readReceiptFailedPauseSeq = 0;
-      readReceiptConfirmedTempPauseSeq = 0;
-      readReceiptPreservedTempPause = false;
-      readReceiptPreservedTempPauseMutationId = '';
-      readReceiptPreservedTempPauseSeq = 0;
-      readReceiptPreservedTempPauseSawDurableOff = false;
-      readReceiptReversiblePause = null;
-    } else if (!nextGlobalDefault) {
-      if (!isTemporaryPause && postClickDurableOffQualified && (!fromStatus || postClickStatus || !readReceiptsFailedPauseInTab)) {
-        if (readReceiptsFailedPauseInTab && !confirmedOwnOp && readReceiptFailedPauseSeq > 0) {
-          recordReversibleReadReceiptPause({
-            seq: readReceiptFailedPauseSeq,
-            inst,
-            kind: 'durable_off',
-            rev,
-          });
-        } else if (!confirmedOwnOp && readReceiptReversiblePause && readReceiptReversiblePause.seq === readReceiptUserIntentSeq && hasRelevantInFlightPreClickStatus(readReceiptReversiblePause.seq)) {
-          readReceiptReversiblePause = {
-            ...readReceiptReversiblePause,
-            inst,
-            kind: 'durable_off',
-            rev,
-            retiredAtSet: new Set(retiredReadReceiptInstanceIds),
-          };
-        } else {
-          readReceiptReversiblePause = null;
-        }
-        readReceiptsPausedInTab = false;
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-        readReceiptConfirmedTempPauseSeq = 0;
-        readReceiptPreservedTempPause = false;
-        readReceiptPreservedTempPauseMutationId = '';
-        readReceiptPreservedTempPauseSeq = 0;
-        readReceiptPreservedTempPauseSawDurableOff = false;
-      }
-    } else if (latestExplicitEnableSatisfied) {
-      readReceiptsPausedInTab = false;
-      readReceiptsFailedPauseInTab = false;
-      readReceiptFailedPauseSeq = 0;
-      readReceiptConfirmedTempPauseSeq = 0;
-      readReceiptPreservedTempPause = false;
-      readReceiptPreservedTempPauseMutationId = '';
-      readReceiptPreservedTempPauseSeq = 0;
-      readReceiptPreservedTempPauseSawDurableOff = false;
-      readReceiptReversiblePause = null;
-    } else if (instanceChanged || allowLegacyRestart) {
-      if (replacementEnableClearsTempPause) {
-        if (preservedTempMutId) {
-          supersededConfirmedPauseMutationIds.add(preservedTempMutId);
-          inferredSupersededPauseByMutationId.set(preservedTempMutId, { inst, rev });
-        }
-        readReceiptsPausedInTab = false;
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-        readReceiptConfirmedTempPauseSeq = 0;
-        readReceiptPreservedTempPause = false;
-        readReceiptPreservedTempPauseMutationId = '';
-        readReceiptPreservedTempPauseSeq = 0;
-        readReceiptPreservedTempPauseSawDurableOff = false;
-        recordReversibleReadReceiptPause({
-          seq: readReceiptUserIntentSeq,
-          originInst: prevInst,
-          originRev: prevRev,
-          mutationId: preservedTempMutId,
-          inst,
-          kind: 'enable',
-          rev,
-        });
-      } else if (tempPauseNeedsRestartPreservation) {
-        readReceiptsPausedInTab = true;
-        readReceiptsFailedPauseInTab = true;
-        if (!readReceiptPreservedTempPause) {
-          readReceiptPreservedTempPause = true;
-          readReceiptPreservedTempPauseMutationId = preservedTempMutId;
-          readReceiptPreservedTempPauseSeq = preservedTempSeq;
-          readReceiptPreservedTempPauseSawDurableOff = false;
-        }
-      } else if (
-        readReceiptReversiblePause
-        && readReceiptReversiblePause.seq === readReceiptUserIntentSeq
-        && hasRelevantInFlightPreClickStatus(readReceiptReversiblePause.seq)
-      ) {
-        if (
-          (!fromStatus || postClickStatus)
-          && nextGlobalDefault === true
-          && !isTemporaryPause
-          && rev > 1
-          && rev > instPreClickKnownRev
-          && !hasNewerPreClickInstance(inst)
-        ) {
-          readReceiptReversiblePause = {
-            ...readReceiptReversiblePause,
-            inst,
-            kind: 'enable',
-            rev,
-            retiredAtSet: new Set(retiredReadReceiptInstanceIds),
-          };
-        } else {
-          reconcileReversibleReadReceiptPause();
-        }
-      }
-    } else if (rev > prevRev && prevLoaded && (confirmedOwnOp || (rev > instPreClickKnownRev && !hasNewerPreClickInstance(inst)))) {
-      if (!readReceiptPreservedTempPause && (!fromStatus || postClickStatus || !readReceiptsFailedPauseInTab)) {
-        if (readReceiptsFailedPauseInTab && !confirmedOwnOp && readReceiptFailedPauseSeq > 0) {
-          recordReversibleReadReceiptPause({
-            seq: readReceiptFailedPauseSeq,
-            inst,
-            kind: 'enable',
-            rev,
-          });
-        } else if (
-          !confirmedOwnOp
-          && readReceiptReversiblePause
-          && readReceiptReversiblePause.seq === readReceiptUserIntentSeq
-          && hasRelevantInFlightPreClickStatus(readReceiptReversiblePause.seq)
-        ) {
-          readReceiptReversiblePause = {
-            ...readReceiptReversiblePause,
-            inst,
-            kind: 'enable',
-            rev,
-            retiredAtSet: new Set(retiredReadReceiptInstanceIds),
-          };
-        } else if (confirmedOwnOp) {
-          readReceiptReversiblePause = null;
-        }
-        readReceiptsPausedInTab = false;
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-        readReceiptConfirmedTempPauseSeq = 0;
-      }
-    }
-    if (nextGlobalDefault === true && !isTemporaryPause && !readReceiptsPausedInTab && !readReceiptsFailedPauseInTab) {
-      if (fromMutation || latestExplicitEnableSatisfied || confirmedExplicitEnable || (!readReceiptToggleInFlight && !hasQueuedPause)) {
-        readReceiptOutstandingEnableSeq = 0;
-        readReceiptOutstandingEnableMutationId = '';
-        readReceiptOutstandingEnableInst = '';
-      }
-    }
-    readReceiptTemporaryPause = isTemporaryPause;
-
-    const clearedLocalPause = (wasPausedInTab && !readReceiptsPausedInTab)
-      || (wasFailedPauseInTab && !readReceiptsFailedPauseInTab);
-    if (instanceChanged || allowLegacyRestart || rev > prevRev || !prevLoaded || globalChanged || clearedLocalPause) {
-      readReceiptSettingsAppliedSeq += 1;
-      if (!fromStatus) {
-        readReceiptNonStatusAppliedSeq += 1;
-      }
-    }
-
-    syncReadReceiptsButton();
-    const nowEnabled = readReadReceiptsPreference();
-    if (!fromMutation && (wasEnabled !== nowEnabled || (wasFailedPauseInTab && !readReceiptsFailedPauseInTab))) {
-      clearReadReceiptFeedback();
-    }
-    if (!wasEnabled && nowEnabled) {
-      scheduleVisibleReadReceiptCheck(80);
-    } else if (!nowEnabled) {
-      pauseReadReceiptsInTab();
-    }
-    if (dispatchQueuedAfterRelease !== null) {
-      void toggleReadReceiptsWithTarget(dispatchQueuedAfterRelease.target, {
-        isQueuedDispatch: true,
-        queuedIntent: dispatchQueuedAfterRelease,
-      });
-    }
-    return true;
-  }
-
   function syncReadReceiptsButton() {
     if (!$readReceiptsBtn) return;
-    $readReceiptsBtn.disabled = !readReceiptSettingsLoaded;
-    if (!readReceiptSettingsLoaded) {
-      $readReceiptsBtn.classList.remove('active', 'blocked');
-      delete $readReceiptsBtn.dataset.pauseState;
-      $readReceiptsBtn.setAttribute('aria-pressed', 'false');
-      const loadingLabel = 'Loading read-receipt setting…';
-      $readReceiptsBtn.title = loadingLabel;
-      $readReceiptsBtn.setAttribute('aria-label', loadingLabel);
-      if ($readReceiptsRetryBar) {
-        $readReceiptsRetryBar.hidden = true;
-        $readReceiptsRetryBar.classList.remove('active');
-      }
-      return;
-    }
-    const enabled = readReadReceiptsPreference();
-    const failedOrTemporaryPause = !enabled && (readReceiptsFailedPauseInTab || readReceiptPreservedTempPause || readReceiptTemporaryPause);
-    $readReceiptsBtn.classList.toggle('active', enabled);
-    $readReceiptsBtn.classList.toggle('blocked', failedOrTemporaryPause);
-    $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
-    $readReceiptsBtn.dataset.pauseState = enabled
-      ? 'enabled'
-      : (failedOrTemporaryPause ? 'temporary' : 'global');
-    const label = enabled
+    $readReceiptsBtn.classList.toggle('active', readReceiptsEnabled);
+    $readReceiptsBtn.setAttribute('aria-pressed', readReceiptsEnabled ? 'true' : 'false');
+    const label = readReceiptsEnabled
       ? 'Send read receipts (enabled — click to pause)'
-      : (failedOrTemporaryPause
-        ? 'Send read receipts (paused in this tab; save failed — click to enable, or use Retry Pause)'
-        : 'Send read receipts (paused — click to enable)');
+      : 'Send read receipts (paused — click to enable)';
     $readReceiptsBtn.title = label;
     $readReceiptsBtn.setAttribute('aria-label', label);
-    if ($readReceiptsRetryBar) {
-      $readReceiptsRetryBar.hidden = !failedOrTemporaryPause;
-      $readReceiptsRetryBar.classList.toggle('active', failedOrTemporaryPause);
-    }
   }
 
   function rememberSentReadReceiptKey(key) {
@@ -11983,650 +11097,47 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
-  async function postReadReceiptSettings(body) {
-    const r = await fetch(API + '/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await r.text();
-    let parsed = null;
-    if (text) {
-      try { parsed = JSON.parse(text); } catch {}
+  // The server checks its setting before every send, so a page that is briefly
+  // out of date can't send a receipt the setting forbids.
+  function applyReadReceipts(enabled) {
+    readReceiptsEnabled = enabled;
+    syncReadReceiptsButton();
+    if (readReceiptsEnabled) {
+      scheduleVisibleReadReceiptCheck(80);
+    } else {
+      pauseReadReceiptsInTab();
     }
-    if (!r.ok) {
-      const err = new Error((parsed && (parsed.error || parsed.message)) || text || `${r.status} ${r.statusText}`);
-      err.status = r.status;
-      err.payload = parsed;
-      throw err;
-    }
-    return parsed;
   }
 
-  async function applyToggleReadReceiptIntent(nextEnabled, opEpoch, intent = null) {
-    const opInst = readReceiptSettingsInstanceId;
-    const opRev = readReceiptSettingsRevision;
-    const opAppliedSeq = readReceiptSettingsAppliedSeq;
-    const opUserIntentSeq = intent && intent.userIntentSeq ? intent.userIntentSeq : readReceiptUserIntentSeq;
-    const opExplicitIntentSeq = intent && intent.explicitIntentSeq ? intent.explicitIntentSeq : readReceiptExplicitIntentSeq;
-    const opStreamOpenSeq = readReceiptStreamOpenSeq;
-    const opMutationId = `${readReceiptClientId}:${++readReceiptMutationSeq}`;
-    const ownsActiveQueue = () => Boolean(
-      opEpoch === readReceiptToggleEpoch
-      && readReceiptInFlightMutationId === opMutationId
-      && (queuedReadReceiptIntent === null || queuedReadReceiptIntent.originMutationId === opMutationId)
-    );
-    const hasNewerUserIntent = () => (
-      (opUserIntentSeq !== readReceiptUserIntentSeq || opExplicitIntentSeq !== readReceiptExplicitIntentSeq)
-      && !(queuedReadReceiptIntent !== null && ownsActiveQueue())
-    );
-    readReceiptInFlightOriginInst = opInst;
-    readReceiptInFlightOriginRev = opRev;
-    readReceiptInFlightAppliedSeq = opAppliedSeq;
-    readReceiptInFlightUserIntentSeq = opUserIntentSeq;
-    readReceiptInFlightMutationId = opMutationId;
-    if (nextEnabled && intent && intent.originMutationId && !intent.retriedPredecessorConflict) {
-      readReceiptInFlightPredecessorMutationId = intent.originMutationId;
-      readReceiptInFlightPredecessorInst = intent.originInst || '';
-      readReceiptInFlightPredecessorRev = Number(intent.originRev || 0);
-    } else {
-      readReceiptInFlightPredecessorMutationId = '';
-      readReceiptInFlightPredecessorInst = '';
-      readReceiptInFlightPredecessorRev = 0;
-    }
-    if (nextEnabled && readReceiptOutstandingEnableSeq > 0 && opExplicitIntentSeq === readReceiptOutstandingEnableSeq) {
-      readReceiptOutstandingEnableMutationId = opMutationId;
-      readReceiptOutstandingEnableInst = opInst;
-    }
-    const expected = readReceiptSettingsLoaded ? readReceiptGlobalDefault : undefined;
-    const expectedRev = readReceiptSettingsLoaded && opRev > 0 ? opRev : undefined;
-    const expectedInst = readReceiptSettingsLoaded && opInst ? opInst : undefined;
-    if (!nextEnabled) {
-      unsettledPauseOps.set(opMutationId, { seq: opUserIntentSeq, originInst: opInst, originRev: opRev });
-      readReceiptPendingPauseSeq = opUserIntentSeq;
-      readReceiptPendingPauseMeta = { seq: opUserIntentSeq, originInst: opInst, originRev: opRev, mutationId: opMutationId };
-      readReceiptsPausedInTab = true;
-      pauseReadReceiptsInTab();
-      syncReadReceiptsButton();
-    }
-    const isStaleSnapshotInstance = (inst) => Boolean(
-      (inst && retiredReadReceiptInstanceIds.has(inst))
-      || (opInst
-        && readReceiptSettingsInstanceId
-        && readReceiptSettingsInstanceId !== opInst
-        && (!inst || inst !== readReceiptSettingsInstanceId))
-      || (opStreamOpenSeq !== readReceiptStreamOpenSeq && !inst)
-    );
-    const reconcileStalePauseResponse = ({ clearObsoleteFailure = false } = {}) => {
-      if (clearObsoleteFailure && readReceiptsFailedPauseInTab && !readReceiptPreservedTempPause && readReceiptFailedPauseSeq < opUserIntentSeq) {
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-      }
-      if (!nextEnabled && !readReceiptsFailedPauseInTab && !readReceiptPreservedTempPause && (!queuedReadReceiptIntent || queuedReadReceiptIntent.target !== false)) {
-        readReceiptsPausedInTab = false;
-        syncReadReceiptsButton();
-        if (readReadReceiptsPreference()) {
-          clearReadReceiptFeedback();
-          scheduleVisibleReadReceiptCheck(80);
-        }
-      }
-    };
-    const isReplacementRecoveredAfterBaseline = () => {
-      const sameInst = !opInst || !readReceiptSettingsInstanceId || readReceiptSettingsInstanceId === opInst;
-      const confirmedOriginPause = !nextEnabled && (
-        confirmedDurablePauseMutationIds.has(opMutationId)
-        || confirmedTemporaryPauseMutationIds.has(opMutationId)
-      );
-      const confirmedOriginPauseSuperseded = !nextEnabled && (
-        supersededConfirmedPauseMutationIds.has(opMutationId)
-        || inferredSupersededPauseByMutationId.has(opMutationId)
-      );
-      return !nextEnabled
-        && !sameInst
-        && readReceiptGlobalDefault === true
-        && !readReceiptTemporaryPause
-        && (!readReceiptsFailedPauseInTab || (!readReceiptPreservedTempPause && readReceiptFailedPauseSeq < opUserIntentSeq))
-        && (readReceiptReplacementSawEnable
-          || confirmedOriginPauseSuperseded
-          || (confirmedOriginPause && readReceiptReplacementPostClickEnableRev > 1));
-    };
-    const recordReplacementRecoveryReversible = () => {
-      const confirmedOriginPause = confirmedDurablePauseMutationIds.has(opMutationId)
-        || confirmedTemporaryPauseMutationIds.has(opMutationId);
-      if (readReceiptReplacementSawEnable || (confirmedOriginPause && readReceiptReplacementPostClickEnableRev > 1)) {
-        recordReversibleReadReceiptPause({
-          seq: opUserIntentSeq,
-          originInst: opInst,
-          originRev: opRev,
-          mutationId: opMutationId,
-          inst: readReceiptSettingsInstanceId,
-          kind: 'enable',
-          rev: readReceiptReplacementPostClickEnableRev || readReceiptSettingsRevision,
-        });
-      } else if (inferredSupersededPauseByMutationId.has(opMutationId)) {
-        const sup = inferredSupersededPauseByMutationId.get(opMutationId);
-        recordReversibleReadReceiptPause({
-          seq: opUserIntentSeq,
-          originInst: opInst,
-          originRev: opRev,
-          mutationId: opMutationId,
-          inst: sup.inst,
-          kind: 'enable',
-          rev: sup.rev,
-        });
-      }
-    };
-    const isSupersededByExplicitEnable = () => !nextEnabled
-      && readReceiptExplicitIntentSeq > opExplicitIntentSeq
-      && readReceiptLatestExplicitTarget === true;
-    try {
-      const res = await postReadReceiptSettings({
-        read_receipts: {
-          global_default: nextEnabled,
-          ...(expected !== undefined ? { expected_global_default: expected } : {}),
-          ...(expectedRev !== undefined ? { expected_revision: expectedRev } : {}),
-          ...(expectedInst !== undefined ? { expected_instance_id: expectedInst } : {}),
-          mutation_id: opMutationId,
-        },
-      });
-      if (hasNewerUserIntent()) {
+  // Asks the server for the setting, and keeps asking until it answers. A newer
+  // question ends this one, so an answer that may be old is never used.
+  async function loadReadReceipts() {
+    const requestID = ++readReceiptsRequestID;
+    for (let failures = 1; requestID === readReceiptsRequestID; failures += 1) {
+      try {
+        const { read_receipts: current } = await fetchJSON('/api/settings', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+        if (requestID === readReceiptsRequestID) applyReadReceipts(current.global_default);
         return;
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, refreshRetryDelayMs(failures)));
       }
-      const snap = res && res.read_receipts;
-      if (!snap || typeof snap.global_default !== 'boolean') {
-        throw new Error('Invalid read-receipt settings response');
-      }
-      const snapInst = typeof snap.instance_id === 'string' ? snap.instance_id : '';
-      const snapRev = Number(snap.revision || 0);
-      const supersededByNewerTempPause = Boolean(
-        !nextEnabled
-        && snapInst
-        && readReceiptLastTempPauseInst === snapInst
-        && readReceiptLastTempPauseRev > snapRev
-      );
-      const observedOriginEnableRev = snapInst ? (readReceiptPostClickEnableRevByInst.get(snapInst) || 0) : 0;
-      const supersededByObservedOriginEnable = Boolean(
-        !nextEnabled
-        && snapInst
-        && observedOriginEnableRev > snapRev
-      );
-      const staleInstanceOrStream = isStaleSnapshotInstance(snapInst);
-      if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
-        clearReadReceiptPendingPause();
-      }
-      if (staleInstanceOrStream) {
-        const replacementRecovered = isReplacementRecoveredAfterBaseline();
-        if (replacementRecovered) {
-          recordReplacementRecoveryReversible();
-        }
-        if (!nextEnabled && snap.global_default === false && snap.temporary_pause !== true && !supersededByNewerTempPause && !supersededByObservedOriginEnable) {
-          reconcileStalePauseResponse({ clearObsoleteFailure: true });
-        } else if (
-          replacementRecovered
-          || !(!nextEnabled && (readReceiptsPausedInTab || readReceiptPreservedTempPause) && !isSupersededByExplicitEnable() && queuedReadReceiptIntent === null)
-        ) {
-          reconcileStalePauseResponse({ clearObsoleteFailure: replacementRecovered });
-        }
-        return;
-      }
-      if (nextEnabled && snap.global_default !== true) {
-        if (applyReadReceiptSettings(snap, { settlingInFlightOp: true }) && queuedReadReceiptIntent === null) {
-          showReadReceiptFeedback('Read receipts remain paused.', 'error');
-        }
-        return;
-      }
-      const applied = applyReadReceiptSettings(snap, { fromMutation: true });
-      if (!applied) {
-        if (!supersededByNewerTempPause) {
-          reconcileStalePauseResponse({ clearObsoleteFailure: true });
-        }
-        return;
-      }
-      if (queuedReadReceiptIntent === null) {
-        if (nextEnabled) {
-          showReadReceiptFeedback('Read receipts enabled.', 'info');
-        } else {
-          showReadReceiptFeedback('Read receipts paused.', 'info');
-        }
-      }
-    } catch (err) {
-      if (hasNewerUserIntent()) {
-        return;
-      }
-      const rawRespSnap = err && err.payload && err.payload.read_receipts;
-      const rawRespInst = rawRespSnap && typeof rawRespSnap.instance_id === 'string' ? rawRespSnap.instance_id : '';
-      const discardRespSnap = Boolean(rawRespSnap && isStaleSnapshotInstance(rawRespInst));
-      const respSnap = discardRespSnap ? null : rawRespSnap;
-      const respInst = respSnap && typeof respSnap.instance_id === 'string' ? respSnap.instance_id : '';
-      const respMatchesCurrentInst = !respInst || !readReceiptSettingsInstanceId || respInst === readReceiptSettingsInstanceId;
-      const respRev = respSnap ? Number(respSnap.revision || 0) : 0;
-      const staleRespSnap = Boolean(
-        respSnap
-        && respMatchesCurrentInst
-        && readReceiptSettingsLoaded
-        && respRev > 0
-        && readReceiptSettingsRevision > 0
-        && respRev < readReceiptSettingsRevision
-      );
-      if (!nextEnabled && readReceiptPendingPauseSeq === opUserIntentSeq) {
-        clearReadReceiptPendingPause();
-      }
-      const supersededByExplicitEnable = isSupersededByExplicitEnable();
-      if (!discardRespSnap && err && err.status === 409 && respSnap && !staleRespSnap) {
-        const isTemporaryPause = respSnap.temporary_pause === true;
-        const clearOnConflictResolution = (nextEnabled === true && respSnap.global_default === true)
-          || (nextEnabled === false && respSnap.global_default === false && !isTemporaryPause);
-        const preserveLocalPause = !nextEnabled && !supersededByExplicitEnable && (respSnap.global_default === true || isTemporaryPause);
-        const conflictMutId = typeof respSnap.last_mutation_id === 'string' ? respSnap.last_mutation_id : '';
-        const isPredecessorConflictSnap = Boolean(
-          nextEnabled === true
-          && intent
-          && intent.originMutationId
-          && !intent.retriedPredecessorConflict
-          && (!conflictMutId || conflictMutId === intent.originMutationId)
-        );
-        const retireEnableOnPause = nextEnabled === true
-          && respSnap.global_default === false
-          && !isPredecessorConflictSnap;
-        const applied = applyReadReceiptSettings(respSnap, {
-          fromConflict: true,
-          clearConflictPause: clearOnConflictResolution,
-          preserveLocalPause,
-          retireEnableOnPause,
-        });
-        if (respSnap.global_default === nextEnabled && !(!nextEnabled && isTemporaryPause)) {
-          if (applied && queuedReadReceiptIntent === null) {
-            if (nextEnabled) {
-              showReadReceiptFeedback('Read receipts enabled.', 'info');
-            } else {
-              showReadReceiptFeedback('Read receipts paused.', 'info');
-            }
-          }
-          if (applied || nextEnabled || !readReadReceiptsPreference()) {
-            return;
-          }
-        }
-      }
-      const hasAuthoritativeNonDurableResp = Boolean(
-        respSnap
-        && !staleRespSnap
-        && (respSnap.global_default !== false || respSnap.temporary_pause === true)
-      );
-      const durablePauseAlreadyPersisted = !nextEnabled && !hasAuthoritativeNonDurableResp && (
-        readReceiptSettingsLoaded
-        && readReceiptGlobalDefault === false
-        && !readReceiptTemporaryPause
-        && (confirmedDurablePauseMutationIds.has(opMutationId) || readReceiptDurableOffSeq >= opUserIntentSeq)
-      );
-      if (durablePauseAlreadyPersisted) {
-        const confirmedOwnDurablePause = confirmedDurablePauseMutationIds.has(opMutationId);
-        if (!confirmedOwnDurablePause && readReceiptDurableOffRev > 0) {
-          recordReversibleReadReceiptPause({
-            seq: opUserIntentSeq,
-            originInst: opInst,
-            originRev: opRev,
-            mutationId: opMutationId,
-            inst: readReceiptSettingsInstanceId,
-            kind: 'durable_off',
-            rev: readReceiptDurableOffRev,
-          });
-        } else {
-          readReceiptReversiblePause = null;
-        }
-        readReceiptsPausedInTab = false;
-        readReceiptsFailedPauseInTab = false;
-        readReceiptFailedPauseSeq = 0;
-        readReceiptConfirmedTempPauseSeq = 0;
-        readReceiptPreservedTempPause = false;
-        readReceiptPreservedTempPauseMutationId = '';
-        readReceiptPreservedTempPauseSeq = 0;
-        readReceiptPreservedTempPauseSawDurableOff = false;
-        syncReadReceiptsButton();
-        if (queuedReadReceiptIntent === null && readReceiptGlobalDefault === false && !readReceiptTemporaryPause) {
-          showReadReceiptFeedback('Read receipts paused.', 'info');
-        }
-        return;
-      }
-      if (
-        !nextEnabled
-        && queuedReadReceiptIntent !== null
-        && queuedReadReceiptIntent.target === true
-        && queuedReadReceiptIntent.originMutationId === opMutationId
-        && opEpoch === readReceiptToggleEpoch
-        && (!respSnap || staleRespSnap || discardRespSnap || (err && err.status >= 500))
-      ) {
-        try {
-          const reconcileStreamSeq = readReceiptStreamOpenSeq;
-          const current = await fetchJSON('/api/settings');
-          if (
-            opEpoch !== readReceiptToggleEpoch
-            || hasNewerUserIntent()
-            || reconcileStreamSeq !== readReceiptStreamOpenSeq
-          ) {
-            return;
-          }
-          if (current && current.read_receipts) {
-            const curSnap = current.read_receipts;
-            const curInst = typeof curSnap.instance_id === 'string' ? curSnap.instance_id : '';
-            const curRev = Number(curSnap.revision || 0);
-            const curSameInst = (!opInst && !curInst) || (opInst && curInst === opInst);
-            if (!curSameInst || curRev > opRev) {
-              applyReadReceiptSettings(curSnap, { settlingInFlightOp: true });
-            }
-          }
-        } catch {}
-        if (opEpoch !== readReceiptToggleEpoch || hasNewerUserIntent()) {
-          return;
-        }
-      }
-      const isConflict = Boolean(err && err.status === 409);
-      if (
-        !nextEnabled
-        && isConflict
-        && discardRespSnap
-        && (!rawRespSnap || (rawRespSnap.global_default === true && rawRespSnap.temporary_pause !== true))
-      ) {
-        const sup = inferredSupersededPauseByMutationId.get(opMutationId);
-        if (sup && (!rawRespSnap || (sup.inst === rawRespInst && sup.rev <= Number(rawRespSnap.revision || 0)))) {
-          inferredSupersededPauseByMutationId.delete(opMutationId);
-        }
-      }
-      const sameInstance = !opInst || !readReceiptSettingsInstanceId || readReceiptSettingsInstanceId === opInst;
-      const replacementRecoveredAfterBaseline = isReplacementRecoveredAfterBaseline();
-      if (discardRespSnap) {
-        if (!nextEnabled && replacementRecoveredAfterBaseline) {
-          recordReplacementRecoveryReversible();
-          reconcileStalePauseResponse({ clearObsoleteFailure: true });
-        } else if (!nextEnabled && (readReceiptsPausedInTab || readReceiptPreservedTempPause) && !supersededByExplicitEnable && queuedReadReceiptIntent === null) {
-          readReceiptsPausedInTab = true;
-          readReceiptsFailedPauseInTab = true;
-          readReceiptFailedPauseSeq = opUserIntentSeq;
-          pauseReadReceiptsInTab();
-          syncReadReceiptsButton();
-          showReadReceiptFeedback('Unable to save read-receipt pause; read receipts paused in this tab.', 'error');
-        } else {
-          reconcileStalePauseResponse();
-        }
-        return;
-      }
-      if (staleRespSnap) {
-        reconcileStalePauseResponse({ clearObsoleteFailure: true });
-        return;
-      }
-      if ((!err || err.status !== 409) && !nextEnabled && respSnap && respSnap.global_default === false && respSnap.temporary_pause === true) {
-        applyReadReceiptSettings(respSnap, { preserveLocalPause: !supersededByExplicitEnable, settlingInFlightOp: true });
-      }
-      const sameInstEnableRev = sameInstance
-        ? Math.max(
-            readReceiptPostClickEnableRev,
-            (inferredSupersededPauseByMutationId.get(opMutationId)?.inst === readReceiptSettingsInstanceId
-              ? inferredSupersededPauseByMutationId.get(opMutationId).rev
-              : 0)
-          )
-        : 0;
-      const newerServerEnable = !isConflict && (
-        (sameInstance
-          && readReceiptGlobalDefault === true
-          && !readReceiptTemporaryPause
-          && sameInstEnableRev > opRev)
-        || replacementRecoveredAfterBaseline
-      );
-
-      if (!nextEnabled) {
-        if (!supersededByExplicitEnable && queuedReadReceiptIntent === null && !newerServerEnable) {
-          readReceiptsPausedInTab = true;
-          readReceiptsFailedPauseInTab = true;
-          readReceiptFailedPauseSeq = opUserIntentSeq;
-          pauseReadReceiptsInTab();
-          syncReadReceiptsButton();
-          showReadReceiptFeedback('Unable to save read-receipt pause; read receipts paused in this tab.', 'error');
-        } else if (newerServerEnable) {
-          if (sameInstance && sameInstEnableRev > opRev) {
-            recordReversibleReadReceiptPause({
-              seq: opUserIntentSeq,
-              originInst: opInst,
-              originRev: opRev,
-              mutationId: opMutationId,
-              inst: readReceiptSettingsInstanceId,
-              kind: 'enable',
-              rev: sameInstEnableRev,
-            });
-          } else if (replacementRecoveredAfterBaseline) {
-            recordReplacementRecoveryReversible();
-          }
-          reconcileStalePauseResponse({ clearObsoleteFailure: true });
-        }
-      } else {
-        let fallbackSnap = null;
-        try {
-          const fallbackStreamSeq = readReceiptStreamOpenSeq;
-          const current = await fetchJSON('/api/settings');
-          if (hasNewerUserIntent() || fallbackStreamSeq !== readReceiptStreamOpenSeq) {
-            return;
-          }
-          if (current && current.read_receipts) {
-            fallbackSnap = current.read_receipts;
-            const fbMutId = typeof fallbackSnap.last_mutation_id === 'string' ? fallbackSnap.last_mutation_id : '';
-            const fbRev = Number(fallbackSnap.revision || 0);
-            const fbInst = typeof fallbackSnap.instance_id === 'string' ? fallbackSnap.instance_id : '';
-            const fbSameInst = (!opInst && !fbInst) || (opInst && fbInst === opInst);
-            const isPredecessorFallbackSnap = Boolean(
-              isConflict
-              && intent
-              && intent.originMutationId
-              && !intent.retriedPredecessorConflict
-              && (!fbMutId || fbMutId === intent.originMutationId)
-            );
-            const retireEnableOnPause = fallbackSnap.global_default === false
-              && !isPredecessorFallbackSnap
-              && (isConflict || !fbSameInst || fbRev > opRev);
-            applyReadReceiptSettings(current.read_receipts, { settlingInFlightOp: true, retireEnableOnPause });
-          }
-        } catch {}
-        if (hasNewerUserIntent()) {
-          return;
-        }
-        if (isConflict && intent && intent.originMutationId && !intent.retriedPredecessorConflict) {
-          const fallbackInst = fallbackSnap && typeof fallbackSnap.instance_id === 'string' ? fallbackSnap.instance_id : '';
-          const candidateSnap = (fallbackSnap && !isStaleSnapshotInstance(fallbackInst))
-            ? fallbackSnap
-            : ((!discardRespSnap && !staleRespSnap && respSnap) ? respSnap : null);
-          if (candidateSnap && candidateSnap.global_default === false) {
-            const predInst = intent.originInst || '';
-            const candInst = typeof candidateSnap.instance_id === 'string' ? candidateSnap.instance_id : '';
-            const predInstMatches = (!predInst && !candInst) || (predInst && candInst === predInst);
-            const curInstMatches = !readReceiptSettingsInstanceId || !candInst || candInst === readReceiptSettingsInstanceId;
-            const predMutMatches = typeof candidateSnap.last_mutation_id === 'string'
-              && candidateSnap.last_mutation_id === intent.originMutationId;
-            const succRevMatches = Number(candidateSnap.revision || 0) === Number(intent.originRev || 0) + 1;
-            const latestIntentMatches = opEpoch === readReceiptToggleEpoch
-              && !hasNewerUserIntent()
-              && opExplicitIntentSeq === readReceiptExplicitIntentSeq
-              && readReceiptLatestExplicitTarget === true
-              && queuedReadReceiptIntent === null;
-            if (predInstMatches && curInstMatches && predMutMatches && succRevMatches && latestIntentMatches) {
-              applyReadReceiptSettings(candidateSnap, { settlingInFlightOp: true });
-              if (
-                opEpoch === readReceiptToggleEpoch
-                && !hasNewerUserIntent()
-                && opExplicitIntentSeq === readReceiptExplicitIntentSeq
-                && readReceiptLatestExplicitTarget === true
-                && queuedReadReceiptIntent === null
-              ) {
-                return await applyToggleReadReceiptIntent(true, opEpoch, {
-                  ...intent,
-                  retriedPredecessorConflict: true,
-                });
-              }
-            }
-          }
-        }
-        const fallbackInst = fallbackSnap && typeof fallbackSnap.instance_id === 'string' ? fallbackSnap.instance_id : '';
-        const settlingSnap = (fallbackSnap && !isStaleSnapshotInstance(fallbackInst))
-          ? fallbackSnap
-          : ((!discardRespSnap && !staleRespSnap && respSnap) ? respSnap : null);
-        if (
-          !confirmedEnableMutationIds.has(opMutationId)
-          && opExplicitIntentSeq > 0
-          && opExplicitIntentSeq === readReceiptOutstandingEnableSeq
-          && queuedReadReceiptIntent?.target !== true
-          && settlingSnap
-          && settlingSnap.global_default === false
-          && (isConflict || Number(settlingSnap.revision || 0) > opRev)
-        ) {
-          readReceiptOutstandingEnableSeq = 0;
-          readReceiptOutstandingEnableMutationId = '';
-          readReceiptOutstandingEnableInst = '';
-        }
-        syncReadReceiptsButton();
-        if (queuedReadReceiptIntent === null) {
-          if (confirmedEnableMutationIds.has(opMutationId) && readReadReceiptsPreference()) {
-            showReadReceiptFeedback('Read receipts enabled.', 'info');
-          } else if (!newerServerEnable) {
-            showReadReceiptFeedback((err && err.message) || 'Unable to update read-receipt setting; read receipts paused.', 'error');
-          }
-        }
-      }
-    } finally {
-      unsettledPauseOps.delete(opMutationId);
-      confirmedDurablePauseMutationIds.delete(opMutationId);
-      confirmedTemporaryPauseMutationIds.delete(opMutationId);
-      supersededConfirmedPauseMutationIds.delete(opMutationId);
-      inferredSupersededPauseByMutationId.delete(opMutationId);
-      confirmedEnableMutationIds.delete(opMutationId);
-      confirmedPauseOriginRevByMutationId.delete(opMutationId);
-      readReceiptMutationCompletedSeq += 1;
     }
   }
 
   async function toggleReadReceipts() {
-    if (!readReceiptSettingsLoaded) {
-      const advertisedNextEnabled = !readReadReceiptsPreference();
-      try {
-        const current = await fetchJSON('/api/settings');
-        if (current && current.read_receipts) {
-          applyReadReceiptSettings(current.read_receipts);
-        }
-      } catch {}
-      if (!readReceiptSettingsLoaded) return;
-      if (readReadReceiptsPreference() === advertisedNextEnabled) {
-        syncReadReceiptsButton();
-        return;
-      }
-      return toggleReadReceiptsWithTarget(advertisedNextEnabled);
-    }
-    return toggleReadReceiptsWithTarget(!readReadReceiptsPreference());
-  }
-
-  function retryReadReceiptPause() {
-    if (!readReceiptSettingsLoaded) return;
-    return toggleReadReceiptsWithTarget(false);
-  }
-
-  async function toggleReadReceiptsWithTarget(desired, { isQueuedDispatch = false, queuedIntent = null } = {}) {
-    if (!isQueuedDispatch && readReceiptToggleInFlight) {
-      if (queuedReadReceiptIntent === null
-        && desired === readReceiptInFlightTarget
-        && readReceiptSettingsAppliedSeq === readReceiptInFlightAppliedSeq) {
-        return;
-      }
-      if (queuedReadReceiptIntent !== null && queuedReadReceiptIntent.target === desired) {
-        return;
-      }
-    }
-    let activeIntent = isQueuedDispatch && queuedIntent ? queuedIntent : null;
-    if (!isQueuedDispatch) {
-      readReceiptExplicitIntentSeq += 1;
-      readReceiptLatestExplicitTarget = desired;
-      readReceiptOutstandingEnableSeq = desired ? readReceiptExplicitIntentSeq : 0;
-      if (!desired) {
-        readReceiptOutstandingEnableMutationId = '';
-        readReceiptOutstandingEnableInst = '';
-      }
-      readReceiptUserIntentSeq += 1;
-      readReceiptReversiblePause = null;
-      readReceiptDispatchDeferredByPreClick = false;
-      activeIntent = {
-        target: desired,
-        userIntentSeq: readReceiptUserIntentSeq,
-        explicitIntentSeq: readReceiptExplicitIntentSeq,
-        preClickKnownRev: Math.max(readReceiptPreClickKnownRev, readReceiptSettingsRevision),
-        preClickKnownInst: readReceiptSettingsInstanceId,
-      };
-    }
-    if (readReceiptToggleInFlight && !readReceiptInFlightConfirmedByServer) {
-      queuedReadReceiptIntent = {
-        ...activeIntent,
-        originInst: readReceiptSettingsInstanceId,
-        originRev: readReceiptSettingsRevision,
-        originAppliedSeq: readReceiptSettingsAppliedSeq,
-        originMutationId: readReceiptInFlightMutationId,
-      };
-      if (!desired) {
-        readReceiptPendingPauseSeq = activeIntent.userIntentSeq;
-        readReceiptsPausedInTab = true;
-        pauseReadReceiptsInTab();
-        syncReadReceiptsButton();
-      } else {
-        clearReadReceiptPendingPause();
-      }
-      return;
-    }
-    if (!activeIntent) {
-      activeIntent = {
-        target: desired,
-        userIntentSeq: readReceiptUserIntentSeq,
-        explicitIntentSeq: readReceiptExplicitIntentSeq,
-        preClickKnownRev: Math.max(readReceiptPreClickKnownRev, readReceiptSettingsRevision),
-        preClickKnownInst: readReceiptSettingsInstanceId,
-      };
-    }
-    const myEpoch = ++readReceiptToggleEpoch;
-    readReceiptToggleInFlight = true;
-    readReceiptInFlightConfirmedByServer = false;
-    let currentIntent = activeIntent;
+    if ($readReceiptsBtn.hasAttribute('aria-disabled')) return;
+    const enable = !readReceiptsEnabled;
+    $readReceiptsBtn.setAttribute('aria-disabled', 'true');
     try {
-      while (currentIntent !== null && myEpoch === readReceiptToggleEpoch) {
-        readReceiptInFlightTarget = currentIntent.target;
-        readReceiptInFlightConfirmedByServer = false;
-        readReceiptConfirmedTempPauseSeq = 0;
-        const sameInstPreClick = currentIntent.preClickKnownInst === readReceiptSettingsInstanceId;
-        readReceiptPreClickKnownRev = Math.max(
-          sameInstPreClick ? Math.max(readReceiptPreClickKnownRev, currentIntent.preClickKnownRev) : readReceiptPreClickKnownRev,
-          readReceiptSettingsRevision
-        );
-        readReceiptPreClickKnownRevByInst.set(
-          readReceiptSettingsInstanceId,
-          Math.max(readReceiptPreClickKnownRevByInst.get(readReceiptSettingsInstanceId) || 0, readReceiptPreClickKnownRev)
-        );
-        readReceiptPostClickEnableRev = 0;
-        readReceiptReplacementBaseRev = null;
-        readReceiptReplacementSawEnable = false;
-        readReceiptReplacementPostClickEnableRev = 0;
-        if (currentIntent.target) {
-          clearReadReceiptPendingPause();
-        }
-        await applyToggleReadReceiptIntent(currentIntent.target, myEpoch, currentIntent);
-        if (myEpoch !== readReceiptToggleEpoch) break;
-        currentIntent = queuedReadReceiptIntent;
-        queuedReadReceiptIntent = null;
-      }
-    } finally {
-      if (myEpoch === readReceiptToggleEpoch) {
-        readReceiptInFlightTarget = null;
-        readReceiptInFlightOriginInst = '';
-        readReceiptInFlightOriginRev = 0;
-        readReceiptInFlightAppliedSeq = 0;
-        readReceiptInFlightUserIntentSeq = 0;
-        readReceiptInFlightMutationId = '';
-        readReceiptInFlightPredecessorMutationId = '';
-        readReceiptInFlightPredecessorInst = '';
-        readReceiptInFlightPredecessorRev = 0;
-        queuedReadReceiptIntent = null;
-        readReceiptToggleInFlight = false;
-        readReceiptInFlightConfirmedByServer = false;
-      }
+      const { read_receipts: saved } = await postJSON('/api/settings', { read_receipts: { global_default: enable } }, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      applyReadReceipts(saved.global_default);
+      showThreadFeedback(readReceiptsEnabled ? 'Read receipts enabled.' : 'Read receipts paused.', 'request', 'info');
+    } catch {
+      // The change may have reached the server, and then the next click would undo it.
+      showThreadFeedback("Couldn't confirm the change to read receipts. Check the button before you try again.");
     }
+    $readReceiptsBtn.removeAttribute('aria-disabled');
+    loadReadReceipts();
   }
 
   function syncNotificationButton() {
@@ -12820,9 +11331,14 @@ html[data-theme="light"] .theme-icon-moon {
     try {
       const latest = await fetchLatestConversationMessage(conversationID);
       if (!latest || latest.IsFromMe) return;
+      // On v2-primary the event has the chat's legacy ID. The message has the
+      // ID that the list and the open chat go by.
+      const chatID = latest.ConversationID || conversationID;
+      if (chatID !== conversationID && notificationShouldSuppress(chatID)) return;
       const messageID = String(latest.MessageID || '');
       if (!rememberKnownMessage(messageID)) return;
-      const convo = conversationByID(conversationID);
+      if (chatID !== conversationID && !conversationByID(chatID)) await loadConversations();
+      const convo = conversationByID(chatID);
       const notificationMode = notificationModeOf(convo);
       if (notificationMode === NOTIFICATION_MODE_MUTED) return;
       if (notificationMode === NOTIFICATION_MODE_MENTIONS && !messageMentionsIdentity(latest)) return;
@@ -12834,13 +11350,13 @@ html[data-theme="light"] .theme-icon-moon {
       });
       notification.onclick = () => {
         window.focus();
-        const knownConvo = conversationByID(conversationID);
+        const knownConvo = conversationByID(chatID);
         if (knownConvo) {
           revealAndSelectConversation(knownConvo);
           return;
         }
         loadConversations().then(() => {
-          const refreshedConvo = conversationByID(conversationID);
+          const refreshedConvo = conversationByID(chatID);
           if (refreshedConvo) {
             revealAndSelectConversation(refreshedConvo);
           }
@@ -12891,11 +11407,14 @@ html[data-theme="light"] .theme-icon-moon {
 
   async function leaveWhatsAppGroup(convo = activeConversation) {
     if (!isLeaveableWhatsAppGroup(convo)) return;
+    if (state.v2Primary === null) throw new Error('OpenMessage is still starting up. Try again in a moment.');
     const groupName = String(convo.Name || 'this group').trim() || 'this group';
-    const confirmed = window.confirm(`Leave ${groupName} on WhatsApp and remove it from OpenMessage on this Mac?`);
+    const confirmed = window.confirm(state.v2Primary
+      ? `Leave ${groupName} on WhatsApp? The chat moves to Archive.`
+      : `Leave ${groupName} on WhatsApp and remove it from OpenMessage on this Mac?`);
     if (!confirmed) return;
 
-    await postJSON('/api/whatsapp/leave-group', {
+    const { archived } = await postJSON('/api/whatsapp/leave-group', {
       conversation_id: convo.ConversationID,
     });
 
@@ -12907,7 +11426,10 @@ html[data-theme="light"] .theme-icon-moon {
     if ($searchInput.value.trim()) {
       await renderConversationListPreservingSearch();
     }
-    showThreadFeedback('Left WhatsApp group.', 'request', 'info');
+    let done = 'Left WhatsApp group.';
+    if (archived === true) done = 'Left the group. The chat is in Archive.';
+    if (archived === false) done = "Left the group, but couldn't move the chat to Archive.";
+    showThreadFeedback(done, 'request', 'info');
   }
 
   async function copyTextToClipboard(text) {
@@ -13676,18 +12198,23 @@ html[data-theme="light"] .theme-icon-moon {
     return `${r.status} ${r.statusText}`;
   }
 
-  async function postJSON(url, body) {
+  async function postJSON(url, body, { timeoutMs = 0 } = {}) {
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const r = await fetch(API + url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller?.signal,
       });
       if (!r.ok) throw new Error(await responseError(r));
       const text = await r.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
+    } finally {
+      clearTimeout(timeoutID);
     }
   }
 
@@ -14735,47 +13262,25 @@ html[data-theme="light"] .theme-icon-moon {
       clearTimeout(threadFeedbackTimer);
       threadFeedbackTimer = null;
     }
-    threadFeedbackKind = '';
     $threadFeedback.textContent = '';
     $threadFeedback.classList.remove('active');
     $threadFeedback.removeAttribute('data-tone');
-    if ($sidebarFeedback) {
-      $sidebarFeedback.textContent = '';
-      $sidebarFeedback.classList.remove('active');
-      $sidebarFeedback.removeAttribute('data-tone');
-    }
     refreshOpenComposePopoverBounds();
   }
 
-  function showThreadFeedback(message, context = 'request', tone = 'error', kind = '') {
+  function showThreadFeedback(message, context = 'request', tone = 'error') {
     message = userFacingErrorMessage(message, context);
     if (!message) return;
     if (threadFeedbackTimer) {
       clearTimeout(threadFeedbackTimer);
     }
-    threadFeedbackKind = kind || '';
     $threadFeedback.textContent = message;
     $threadFeedback.dataset.tone = tone === 'info' ? 'info' : 'error';
     $threadFeedback.classList.add('active');
-    if ($sidebarFeedback) {
-      $sidebarFeedback.textContent = message;
-      $sidebarFeedback.dataset.tone = $threadFeedback.dataset.tone;
-      $sidebarFeedback.classList.add('active');
-    }
     refreshOpenComposePopoverBounds();
     threadFeedbackTimer = setTimeout(() => {
       clearThreadFeedback();
     }, 6000);
-  }
-
-  function showReadReceiptFeedback(message, tone = 'info') {
-    showThreadFeedback(message, 'request', tone, 'read-receipts');
-  }
-
-  function clearReadReceiptFeedback() {
-    if (threadFeedbackKind === 'read-receipts') {
-      clearThreadFeedback();
-    }
   }
 
   function touchStreamActivity() {
@@ -14800,6 +13305,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   function refreshFromStreamReconnect() {
     checkStatus();
+    loadReadReceipts();
     scheduleOutboxRefresh(0);
     if ($searchInput.value.trim()) {
       conversationsRefreshPendingAfterSearch = true;
@@ -15254,11 +13760,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function canSendVisibleReadReceipts() {
-    if (!readReadReceiptsPreference()) return false;
-    if (isReadReceiptDispatchBlockedByPreClickStatus()) {
-      readReceiptDispatchDeferredByPreClick = true;
-      return false;
-    }
+    if (!readReceiptsEnabled) return false;
     if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
     return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
@@ -15333,12 +13835,7 @@ html[data-theme="light"] .theme-icon-moon {
       });
     });
 
-    if (!claims.length || !readReadReceiptsPreference() || isReadReceiptDispatchBlockedByPreClickStatus()) {
-      if (isReadReceiptDispatchBlockedByPreClickStatus()) {
-        readReceiptDispatchDeferredByPreClick = true;
-      }
-      return;
-    }
+    if (!claims.length || !readReceiptsEnabled) return;
     if (activeReadReceiptController) {
       if (activeReadReceiptConvoId === convoId) {
         pendingReadReceiptRecheck = true;
@@ -15366,7 +13863,7 @@ html[data-theme="light"] .theme-icon-moon {
       .then(async res => {
         if (!res.ok) return;
         const data = await res.json().catch(() => null);
-        if (data && readReadReceiptsPreference() && !isReadReceiptDispatchBlockedByPreClickStatus() && Array.isArray(data.done_ids)) {
+        if (data && readReceiptsEnabled && Array.isArray(data.done_ids)) {
           const doneSet = new Set(data.done_ids);
           batch.forEach(c => {
             if (doneSet.has(c.payload.message_id)) {
@@ -16570,7 +15067,7 @@ html[data-theme="light"] .theme-icon-moon {
       const safeEmoji = escapeHtml(e);
       html += `<button type="button" data-emoji="${safeEmoji}">${safeEmoji}</button>`;
     });
-    html += `<button type="button" class="emoji-plus">+</button>`;
+    html += `<button type="button" class="emoji-plus" title="More reactions" aria-label="More reactions">+</button>`;
     html += '</div>';
     html += `<div class="emoji-full-panel" id="emoji-full-${safeMsgId}"></div>`;
 
@@ -21100,17 +19597,8 @@ html[data-theme="light"] .theme-icon-moon {
     return `History sync running${parts.length ? ' • ' + parts.join(' • ') : '…'}`;
   }
 
-  function applyAppStatus(status = {}, { allowLegacyReadReceiptRestart = false, skipReadReceipts = false, fromStatus = false, postClickStatus = false, syncStreamSeq = null } = {}) {
-    const { read_receipts: readReceiptsSnapshot, ...restStatus } = status || {};
-    appStatus = restStatus;
-    if (readReceiptsSnapshot && !skipReadReceipts) {
-      applyReadReceiptSettings(readReceiptsSnapshot, {
-        allowLegacyRestart: allowLegacyReadReceiptRestart,
-        fromStatus,
-        postClickStatus,
-        syncStreamSeq,
-      });
-    }
+  function applyAppStatus(status = {}) {
+    appStatus = status || {};
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
@@ -21870,17 +20358,15 @@ html[data-theme="light"] .theme-icon-moon {
     }
     $gmReconnectBtn.disabled = true;
     $gmReconnectBtn.textContent = 'Reconnecting...';
-    const reqToken = beginStatusReadReceiptRequest();
     try {
       const status = await postJSON('/api/google/reconnect', {});
-      applyStatusWithReadReceiptGuard(status || {}, reqToken);
+      applyAppStatus(status || {});
       // The request only starts a reconnect or a cookie-refresh retry; say
       // "reconnected" only once the status shows it.
       showThreadFeedback(googleStatus.connected ? 'Google Messages reconnected.' : 'Reconnecting Google Messages…', 'request', 'info');
     } catch (err) {
       showGoogleError(err.message || 'Failed to reconnect Google Messages', 'reconnect');
     } finally {
-      endStatusReadReceiptRequest(reqToken);
       if ($waOverlay.classList.contains('show')) {
         renderWhatsAppOverlay();
       }
@@ -21974,85 +20460,6 @@ html[data-theme="light"] .theme-icon-moon {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
-  function beginStatusReadReceiptRequest() {
-    const token = {
-      nonStatusAppliedSeq: readReceiptNonStatusAppliedSeq,
-      streamOpenSeq: readReceiptStreamOpenSeq,
-      userIntentSeq: readReceiptUserIntentSeq,
-      reqGen: ++readReceiptStatusReqSeq,
-    };
-    inFlightReadReceiptStatusRequests.set(token.reqGen, token);
-    return token;
-  }
-
-  function hasRelevantInFlightPreClickStatus(targetSeq = readReceiptUserIntentSeq) {
-    if (!(targetSeq > 0)) return false;
-    for (const req of inFlightReadReceiptStatusRequests.values()) {
-      if (req.userIntentSeq < targetSeq) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function isReadReceiptDispatchBlockedByPreClickStatus() {
-    if (!readReceiptReversiblePause || readReceiptReversiblePause.seq !== readReceiptUserIntentSeq) {
-      return false;
-    }
-    return hasRelevantInFlightPreClickStatus(readReceiptReversiblePause.seq);
-  }
-
-  function endStatusReadReceiptRequest(reqToken) {
-    if (!reqToken) return;
-    inFlightReadReceiptStatusRequests.delete(reqToken.reqGen);
-    if (readReceiptReversiblePause && !hasRelevantInFlightPreClickStatus(readReceiptReversiblePause.seq)) {
-      readReceiptReversiblePause = null;
-    }
-    if (readReceiptDispatchDeferredByPreClick && !isReadReceiptDispatchBlockedByPreClickStatus()) {
-      readReceiptDispatchDeferredByPreClick = false;
-      if (readReadReceiptsPreference() && activeConvoId) {
-        scheduleVisibleReadReceiptCheck(20);
-      }
-    }
-  }
-
-  function applyStatusWithReadReceiptGuard(status, reqToken) {
-    const snap = status && status.read_receipts;
-    const snapIsNewerSameInstance = Boolean(
-      snap
-      && snap.instance_id
-      && readReceiptSettingsInstanceId
-      && snap.instance_id === readReceiptSettingsInstanceId
-      && Number(snap.revision || 0) > readReceiptSettingsRevision
-    );
-    const skipReadReceipts = Boolean(
-      readReceiptSettingsLoaded
-      && !snapIsNewerSameInstance
-      && (reqToken.reqGen < readReceiptLastAppliedStatusReqGen
-        || readReceiptNonStatusAppliedSeq !== reqToken.nonStatusAppliedSeq
-        || readReceiptStreamOpenSeq !== reqToken.streamOpenSeq)
-    );
-    if (!skipReadReceipts && snap) {
-      readReceiptLastAppliedStatusReqGen = reqToken.reqGen;
-    } else if (skipReadReceipts && snap && reqToken.userIntentSeq < readReceiptUserIntentSeq) {
-      recordPreClickReadReceiptEvidence(snap);
-    }
-    const allowLegacyRestart = Boolean(
-      !skipReadReceipts
-      && snap && !snap.instance_id
-      && reqToken.streamOpenSeq > 0
-      && readReceiptNonStatusAppliedSeq === reqToken.nonStatusAppliedSeq
-      && readReceiptStreamOpenSeq === reqToken.streamOpenSeq
-    );
-    applyAppStatus(status, {
-      allowLegacyReadReceiptRestart: allowLegacyRestart,
-      skipReadReceipts,
-      fromStatus: true,
-      postClickStatus: reqToken.userIntentSeq >= readReceiptUserIntentSeq,
-      syncStreamSeq: reqToken.streamOpenSeq,
-    });
-  }
-
   async function checkStatus() {
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
@@ -22062,7 +20469,6 @@ html[data-theme="light"] .theme-icon-moon {
         renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
       }
     };
-    const reqToken = beginStatusReadReceiptRequest();
     try {
       const status = await fetchJSON('/api/status');
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
@@ -22086,10 +20492,7 @@ html[data-theme="light"] .theme-icon-moon {
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
-      applyStatusWithReadReceiptGuard(status, reqToken);
-      if (needsReadReceiptSync()) {
-        scheduleReadReceiptHydrationRetry();
-      }
+      applyAppStatus(status);
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -22100,15 +20503,10 @@ html[data-theme="light"] .theme-icon-moon {
     } catch {
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
-      if (needsReadReceiptSync()) {
-        scheduleReadReceiptHydrationRetry();
-      }
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();
       }
-    } finally {
-      endStatusReadReceiptRequest(reqToken);
     }
   }
 
@@ -22172,7 +20570,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   function startFallbackPolling() {
     if (fallbackStatusTimer || fallbackConversationsTimer || fallbackThreadTimer) return;
-    fallbackStatusTimer = setInterval(checkStatus, 10000);
+    fallbackStatusTimer = setInterval(() => {
+      checkStatus();
+      loadReadReceipts();
+    }, 10000);
     fallbackConversationsTimer = setInterval(() => {
       if (!$searchInput.value.trim()) loadConversations();
       scheduleOutboxRefresh();
@@ -22216,41 +20617,12 @@ html[data-theme="light"] .theme-icon-moon {
     source.onopen = () => {
       clearAllTyping();
       markHealthy();
-      readReceiptStreamOpenSeq += 1;
-      clearReadReceiptHydrationRetry();
       refreshFromStreamReconnect();
     };
     source.addEventListener('status', (evt) => {
       markHealthy();
       parseStreamEvent(evt.data);
       checkStatus();
-    });
-    source.addEventListener('settings', (evt) => {
-      markHealthy();
-      const payload = parseStreamEvent(evt.data);
-      if (payload && payload.read_receipts) {
-        applyReadReceiptSettings(payload.read_receipts, { syncStreamSeq: readReceiptStreamOpenSeq });
-      } else {
-        const reqAppliedSeq = readReceiptSettingsAppliedSeq;
-        const reqStreamSeq = readReceiptStreamOpenSeq;
-        fetchJSON('/api/settings')
-          .then(s => {
-            const snap = s && s.read_receipts;
-            if (!snap) return;
-            const snapIsNewerSameInstance = Boolean(
-              snap.instance_id
-              && readReceiptSettingsInstanceId
-              && snap.instance_id === readReceiptSettingsInstanceId
-              && Number(snap.revision || 0) > readReceiptSettingsRevision
-            );
-            if ((readReceiptSettingsAppliedSeq === reqAppliedSeq && readReceiptStreamOpenSeq === reqStreamSeq) || snapIsNewerSameInstance) {
-              applyReadReceiptSettings(snap, { syncStreamSeq: reqStreamSeq });
-            }
-          })
-          .catch(() => {
-            if (needsReadReceiptSync()) scheduleReadReceiptHydrationRetry();
-          });
-      }
     });
     source.addEventListener('conversations', () => {
       markHealthy();
@@ -22284,6 +20656,10 @@ html[data-theme="light"] .theme-icon-moon {
         payload.sender_name || '',
         payload.sender_number || ''
       );
+    });
+    source.addEventListener('settings', () => {
+      markHealthy();
+      loadReadReceipts();
     });
     source.addEventListener('heartbeat', () => {
       markHealthy();
@@ -24493,7 +22869,6 @@ html[data-theme="light"] .theme-icon-moon {
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
   if ($readReceiptsBtn) $readReceiptsBtn.addEventListener('click', toggleReadReceipts);
-  if ($readReceiptsRetryBtn) $readReceiptsRetryBtn.addEventListener('click', retryReadReceiptPause);
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));
@@ -24628,23 +23003,6 @@ html[data-theme="light"] .theme-icon-moon {
       },
       applyAppStatus(status = {}) {
         applyAppStatus(status || {});
-      },
-      reconnectEventStream() {
-        scheduleStreamReconnect('test', 0);
-      },
-      readReceiptState() {
-        return {
-          loaded: readReceiptSettingsLoaded,
-          globalDefault: readReceiptGlobalDefault,
-          revision: readReceiptSettingsRevision,
-          instanceId: readReceiptSettingsInstanceId,
-          pausedInTab: readReceiptsPausedInTab,
-          failedPauseInTab: readReceiptsFailedPauseInTab,
-          temporaryPause: readReceiptTemporaryPause,
-          pendingPauseSeq: readReceiptPendingPauseSeq,
-          preClickKnownRev: readReceiptPreClickKnownRev,
-          mutationCompletedSeq: readReceiptMutationCompletedSeq,
-        };
       },
       lastStatusRenderSig() {
         return lastStatusRenderSig;
@@ -24940,7 +23298,8 @@ html[data-theme="light"] .theme-icon-moon {
   initSidebarResizer();
   initMobileViewportSync();
   registerServiceWorker();
-  try { window.localStorage.removeItem(LEGACY_READ_RECEIPTS_PREF_KEY); } catch {}
+  // The switch used to live in this browser; the server's setting replaces it.
+  try { window.localStorage.removeItem('openmessage:send-read-receipts'); } catch {}
   syncReadReceiptsButton();
   syncNotificationButton();
   refreshNativeNotificationState()
@@ -24972,6 +23331,7 @@ html[data-theme="light"] .theme-icon-moon {
   loadQueuedSends();
   loadConversations();
   checkStatus();
+  loadReadReceipts();
   if ($shareTargetAttach) $shareTargetAttach.addEventListener('click', attachPendingShareTarget);
   if ($shareTargetCancel) $shareTargetCancel.addEventListener('click', cancelOrDismissShareTarget);
   loadInitialShareTarget();

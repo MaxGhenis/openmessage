@@ -2,9 +2,7 @@ package web
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -18,52 +16,15 @@ import (
 
 const readReceiptSettingsFilename = "read_receipts.sqlite3"
 
-// ErrGlobalDefaultMismatch indicates an optimistic-concurrency conflict on
-// expected_global_default when updating read-receipt settings.
-var ErrGlobalDefaultMismatch = errors.New("read receipt global_default changed concurrently")
-
-// ReadReceiptSettingsSnapshot is the client-visible global read-receipt state.
-type ReadReceiptSettingsSnapshot struct {
-	GlobalDefault  bool   `json:"global_default"`
-	Revision       uint64 `json:"revision"`
-	InstanceID     string `json:"instance_id,omitempty"`
-	TemporaryPause bool   `json:"temporary_pause,omitempty"`
-	LastMutationID string `json:"last_mutation_id,omitempty"`
-}
-
-// ReadReceiptMutationOptions configures optimistic concurrency checks and
-// mutation correlation when updating global read-receipt settings.
-type ReadReceiptMutationOptions struct {
-	ExpectedGlobalDefault *bool
-	ExpectedRevision      *uint64
-	ExpectedInstanceID    string
-	MutationID            string
-}
-
-// ReadReceiptSettingsStore persists the global read-receipt toggle in a
-// dedicated sidecar SQLite database with fail-closed opt-out and context
-// cancellation for in-flight dispatches.
+// ReadReceiptSettingsStore keeps the read-receipt switch in its own small
+// SQLite database and cancels sends in progress when it is turned off.
 type ReadReceiptSettingsStore struct {
-	writeMu        sync.Mutex
-	mu             sync.Mutex
-	db             *sql.DB
-	instanceID     string
-	globalDefault  bool
-	dispatchPaused bool
-	temporaryPause bool
-	revision       uint64
-	lastMutationID string
-	closed         bool
-	nextSendID     uint64
-	activeSends    map[uint64]context.CancelFunc
-}
-
-func newReadReceiptInstanceID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		return hex.EncodeToString(b[:])
-	}
-	return fmt.Sprintf("%x", time.Now().UnixNano())
+	writeMu       sync.Mutex
+	mu            sync.Mutex
+	db            *sql.DB // nil once closed
+	globalDefault bool
+	nextSendID    uint64
+	activeSends   map[uint64]context.CancelFunc
 }
 
 // OpenReadReceiptSettingsStore opens read_receipts.sqlite3 in dataDir (0600),
@@ -124,9 +85,7 @@ func OpenReadReceiptSettingsStore(dataDir string) (*ReadReceiptSettingsStore, er
 
 	return &ReadReceiptSettingsStore{
 		db:            db,
-		instanceID:    newReadReceiptInstanceID(),
 		globalDefault: err == nil && enabledInt != 0,
-		revision:      1,
 		activeSends:   make(map[uint64]context.CancelFunc),
 	}, nil
 }
@@ -137,7 +96,6 @@ func (s *ReadReceiptSettingsStore) Close() error {
 		return nil
 	}
 	s.mu.Lock()
-	s.closed = true
 	s.cancelActiveLocked()
 	db := s.db
 	s.db = nil
@@ -146,16 +104,6 @@ func (s *ReadReceiptSettingsStore) Close() error {
 		return db.Close()
 	}
 	return nil
-}
-
-// Snapshot returns the current effective global setting and monotonic revision.
-func (s *ReadReceiptSettingsStore) Snapshot() ReadReceiptSettingsSnapshot {
-	if s == nil {
-		return ReadReceiptSettingsSnapshot{}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.snapshotLocked()
 }
 
 // GlobalEnabled reports whether outbound read receipts are currently enabled.
@@ -168,90 +116,62 @@ func (s *ReadReceiptSettingsStore) GlobalEnabled() bool {
 	return s.globalEnabledLocked()
 }
 
-// SetGlobalDefault updates the global toggle with optional optimistic concurrency
-// checking. Turning receipts off latches fail-closed in-memory pause and cancels
-// active send contexts even if SQLite persistence fails.
-func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool, expected *bool) (ReadReceiptSettingsSnapshot, error) {
-	return s.SetGlobalDefaultWithOptions(enabled, ReadReceiptMutationOptions{
-		ExpectedGlobalDefault: expected,
-	})
-}
-
-// SetGlobalDefaultWithOptions updates the global toggle with atomic checks on
-// expected global_default, revision, and instance_id, and records MutationID
-// on the resulting snapshot so callers can correlate SSE confirmations.
-func (s *ReadReceiptSettingsStore) SetGlobalDefaultWithOptions(enabled bool, opts ReadReceiptMutationOptions) (ReadReceiptSettingsSnapshot, error) {
+// SetGlobalDefault changes the switch. Off takes effect before it is saved, so a
+// slow or failed save can't let a receipt out; On takes effect only once it is
+// saved. Changes run one at a time, and one whose ctx ends while it waits for its
+// turn is dropped. changed, if set, is called as soon as the change takes effect.
+func (s *ReadReceiptSettingsStore) SetGlobalDefault(ctx context.Context, enabled bool, changed func()) error {
 	if s == nil {
-		return ReadReceiptSettingsSnapshot{}, errors.New("read receipt settings store unavailable")
+		return errors.New("read receipt settings store unavailable")
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	s.mu.Lock()
-	if opts.ExpectedInstanceID != "" && opts.ExpectedInstanceID != s.instanceID {
-		snap := s.snapshotLocked()
-		s.mu.Unlock()
-		return snap, ErrGlobalDefaultMismatch
+	// An On in effect is already saved. Saving it again could hold up an Off.
+	if enabled && s.GlobalEnabled() {
+		return nil
 	}
-	if opts.ExpectedRevision != nil && *opts.ExpectedRevision != s.revision {
-		snap := s.snapshotLocked()
+
+	apply := func() {
+		s.mu.Lock()
+		s.globalDefault = enabled
+		if !enabled {
+			s.cancelActiveLocked()
+		}
 		s.mu.Unlock()
-		return snap, ErrGlobalDefaultMismatch
-	}
-	current := s.globalEnabledLocked()
-	if opts.ExpectedGlobalDefault != nil && *opts.ExpectedGlobalDefault != current {
-		snap := s.snapshotLocked()
-		s.mu.Unlock()
-		return snap, ErrGlobalDefaultMismatch
+		if changed != nil {
+			changed()
+		}
 	}
 	if !enabled {
-		// Latch in-memory opt-out and cancel active sends before SQLite
-		// persistence so busy-timeout contention cannot let in-flight receipts
-		// proceed, without publishing an intermediate temporary_pause snapshot.
-		s.dispatchPaused = true
-		s.cancelActiveLocked()
+		apply()
 	}
-	closed := s.closed
+	if err := s.save(enabled); err != nil {
+		return fmt.Errorf("persist read receipt settings: %w", err)
+	}
+	if enabled {
+		apply()
+	}
+	return nil
+}
+
+func (s *ReadReceiptSettingsStore) save(enabled bool) error {
+	s.mu.Lock()
 	db := s.db
 	s.mu.Unlock()
-
-	var err error
-	if closed || db == nil {
-		err = errors.New("read receipt settings store is closed")
-	} else {
-		enabledVal := 0
-		if enabled {
-			enabledVal = 1
-		}
-		_, err = db.Exec(
-			`INSERT INTO read_receipt_global (id, enabled, updated_at) VALUES (1, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
-			enabledVal,
-			time.Now().UnixMilli(),
-		)
+	if db == nil {
+		return errors.New("read receipt settings store is closed")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dispatchPaused = false
-	if err != nil {
-		if !enabled {
-			s.temporaryPause = true
-			s.cancelActiveLocked()
-			s.revision++
-			s.lastMutationID = opts.MutationID
-		}
-		return s.snapshotLocked(), fmt.Errorf("persist read receipt settings: %w", err)
-	}
-
-	s.globalDefault = enabled
-	s.temporaryPause = false
-	s.revision++
-	s.lastMutationID = opts.MutationID
-	if !enabled {
-		s.cancelActiveLocked()
-	}
-	return s.snapshotLocked(), nil
+	_, err := db.Exec(
+		`INSERT INTO read_receipt_global (id, enabled, updated_at) VALUES (1, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+		enabled,
+		time.Now().UnixMilli(),
+	)
+	return err
 }
 
 // ContextForSend returns a child context of parent that is cancelled
@@ -266,7 +186,7 @@ func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (conte
 		return ctx, cancel
 	}
 	s.mu.Lock()
-	if s.closed || !s.globalEnabledLocked() {
+	if !s.globalEnabledLocked() {
 		s.mu.Unlock()
 		cancel()
 		return ctx, cancel
@@ -285,17 +205,7 @@ func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (conte
 }
 
 func (s *ReadReceiptSettingsStore) globalEnabledLocked() bool {
-	return !s.closed && s.globalDefault && !s.dispatchPaused && !s.temporaryPause
-}
-
-func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot {
-	return ReadReceiptSettingsSnapshot{
-		GlobalDefault:  !s.closed && s.globalDefault && !s.temporaryPause,
-		Revision:       s.revision,
-		InstanceID:     s.instanceID,
-		TemporaryPause: s.temporaryPause,
-		LastMutationID: s.lastMutationID,
-	}
+	return s.db != nil && s.globalDefault
 }
 
 func (s *ReadReceiptSettingsStore) cancelActiveLocked() {

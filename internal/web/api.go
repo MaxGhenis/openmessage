@@ -261,9 +261,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if reads == nil {
 		reads = store
 	}
+	var state conversationState = store
+	if opts.V2Primary {
+		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
+	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
 	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
-	var settingsMu sync.Mutex
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -304,11 +307,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	publishStatus := func(connected bool) {
 		if opts.Events != nil {
 			opts.Events.PublishStatus(connected)
-		}
-	}
-	publishSettings := func(snap ReadReceiptSettingsSnapshot) {
-		if opts.Events != nil {
-			opts.Events.PublishSettings(snap)
 		}
 	}
 	recordGoogleSend := func(success bool) {
@@ -468,7 +466,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
-		payload["read_receipts"] = opts.ReadReceiptSettings.Snapshot()
 		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
 		hasWhatsAppMediaSender := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || opts.SendWhatsAppMediaContextWithID != nil
 		canSendWhatsAppMedia := hasWhatsAppMediaSender || (opts.V2 != nil && opts.V2Primary)
@@ -1216,11 +1213,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
-				httpError(w, "set notification mode: "+err.Error(), 400)
+			if err := state.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
+				conversationStateError(w, "set notification mode", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1245,15 +1242,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "favorite is required", 400)
 				return
 			}
-			if err := store.SetConversationFavorite(convID, *req.Favorite); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					httpError(w, "conversation not found", 404)
-					return
-				}
-				httpError(w, "set favorite: "+err.Error(), 500)
+			if err := state.SetConversationFavorite(convID, *req.Favorite); err != nil {
+				conversationStateError(w, "set favorite", err, 500)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					httpError(w, "conversation not found", 404)
@@ -1278,11 +1271,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationTab(convID, req.Tab); err != nil {
-				httpError(w, "set tab: "+err.Error(), 400)
+			if err := state.SetConversationTab(convID, req.Tab); err != nil {
+				conversationStateError(w, "set tab", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1414,8 +1407,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ids is required", 400)
 			return
 		}
-		if err := store.SetConversationsTab(req.IDs, req.Tab); err != nil {
-			httpError(w, "move conversations: "+err.Error(), 400)
+		if err := state.SetConversationsTab(req.IDs, req.Tab); err != nil {
+			conversationStateError(w, "move conversations", err, 400)
 			return
 		}
 		publishConversations()
@@ -3131,63 +3124,32 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, map[string]any{
-				"read_receipts": opts.ReadReceiptSettings.Snapshot(),
-			})
 		case http.MethodPost:
-			if opts.ReadReceiptSettings == nil {
-				httpError(w, "read receipt settings store unavailable", http.StatusServiceUnavailable)
-				return
-			}
 			var req struct {
-				ReadReceipts *struct {
-					GlobalDefault         *bool   `json:"global_default"`
-					ExpectedGlobalDefault *bool   `json:"expected_global_default"`
-					ExpectedRevision      *uint64 `json:"expected_revision"`
-					ExpectedInstanceID    string  `json:"expected_instance_id"`
-					MutationID            string  `json:"mutation_id"`
+				ReadReceipts struct {
+					GlobalDefault *bool `json:"global_default"`
 				} `json:"read_receipts"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if req.ReadReceipts == nil || req.ReadReceipts.GlobalDefault == nil {
+			if req.ReadReceipts.GlobalDefault == nil {
 				httpError(w, "read_receipts.global_default is required", http.StatusBadRequest)
 				return
 			}
-			settingsMu.Lock()
-			before := opts.ReadReceiptSettings.Snapshot()
-			snap, err := opts.ReadReceiptSettings.SetGlobalDefaultWithOptions(*req.ReadReceipts.GlobalDefault, ReadReceiptMutationOptions{
-				ExpectedGlobalDefault: req.ReadReceipts.ExpectedGlobalDefault,
-				ExpectedRevision:      req.ReadReceipts.ExpectedRevision,
-				ExpectedInstanceID:    req.ReadReceipts.ExpectedInstanceID,
-				MutationID:            req.ReadReceipts.MutationID,
-			})
-			if err == nil || (!*req.ReadReceipts.GlobalDefault && snap.Revision != before.Revision) {
-				publishSettings(snap)
-			}
-			settingsMu.Unlock()
-			if err != nil {
-				status := http.StatusInternalServerError
-				if errors.Is(err, ErrGlobalDefaultMismatch) {
-					status = http.StatusConflict
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"error":         err.Error(),
-					"read_receipts": snap,
-				})
+			if err := opts.ReadReceiptSettings.SetGlobalDefault(r.Context(), *req.ReadReceipts.GlobalDefault, opts.Events.PublishSettings); err != nil {
+				logger.Error().Err(err).Bool("enabled", *req.ReadReceipts.GlobalDefault).Msg("Failed to save the read receipt setting")
+				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, map[string]any{
-				"status":        "ok",
-				"read_receipts": snap,
-			})
 		default:
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
 		}
+		writeJSON(w, map[string]any{
+			"read_receipts": map[string]bool{"global_default": opts.ReadReceiptSettings.GlobalEnabled()},
+		})
 	})
 
 	mux.HandleFunc("/api/read-receipts", receiptDispatcher.handleReadReceipts)
@@ -3821,7 +3783,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		convo, err := store.GetConversation(req.ConversationID)
+		convo, err := reads.GetConversation(req.ConversationID)
+		if opts.V2Primary && errors.Is(err, sql.ErrNoRows) {
+			httpError(w, "conversation not found", 404)
+			return
+		}
 		if err != nil {
 			httpError(w, "get conversation: "+err.Error(), 500)
 			return
@@ -3838,17 +3804,40 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation is not a WhatsApp group", 400)
 			return
 		}
-		if err := opts.LeaveWhatsAppGroup(req.ConversationID); err != nil {
+		groupID := convo.ConversationID
+		if opts.V2Primary {
+			row, err := opts.V2.V2Store.GetConversation(convo.ConversationID)
+			if err != nil {
+				httpError(w, "get conversation: "+err.Error(), 500)
+				return
+			}
+			groupID = row.RemoteConversationID
+			if !strings.HasPrefix(groupID, "whatsapp:") || !strings.HasSuffix(groupID, "@g.us") {
+				httpError(w, "OpenMessage doesn't have this group's WhatsApp ID, so it can't leave it. Leave the group in WhatsApp instead.", http.StatusConflict)
+				return
+			}
+		}
+		if err := opts.LeaveWhatsAppGroup(groupID); err != nil {
 			httpError(w, err.Error(), 502)
 			return
 		}
-		publishMessages(req.ConversationID)
-		publishDrafts(req.ConversationID)
-		publishConversations()
-		writeJSON(w, map[string]any{
+		answer := map[string]any{
 			"success":         true,
-			"conversation_id": req.ConversationID,
-		})
+			"conversation_id": convo.ConversationID,
+		}
+		if opts.V2Primary {
+			// v2 keeps the chat, in Archive. The person has left by now, so a
+			// failure still answers success: they would try to leave again.
+			err := state.SetConversationTab(convo.ConversationID, db.TabArchive)
+			answer["archived"] = err == nil
+			if err != nil {
+				logger.Warn().Err(err).Str("conv_id", convo.ConversationID).Msg("Left WhatsApp group, but failed to archive its chat")
+			}
+		}
+		publishMessages(convo.ConversationID)
+		publishDrafts(convo.ConversationID)
+		publishConversations()
+		writeJSON(w, answer)
 	})
 
 	mux.HandleFunc("/api/unpair", func(w http.ResponseWriter, r *http.Request) {
