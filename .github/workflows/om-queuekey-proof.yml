@@ -1,0 +1,102 @@
+name: The queued-copy tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/web
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'refused text keeps|Google is still sending|keeps its Retry beside|its key clears|refused can still be retried|removed from its menu|keeps has no Remove|Remove leaves|Remove also stops|Remove waits|Remove stops|removing an older failed|has no Remove in its menu|towards the queue limit|waits to retry shows|stale failed queued|Too many|queue is full' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          web~e2e/ui.spec.js~a refused text keeps its Retry, also after a reload~internal/web/static/index.html~s/^    if (isFailedMessageStatus(message.Status)) return false;$//
+          web~e2e/ui.spec.js~a text Google is still sending clears the copy with the same ID~internal/web/static/index.html~s/^    if (message.MessageID === item.id) return true;$//
+          web~e2e/ui.spec.js~a failed message keeps its Retry beside the same words still being sent~internal/web/static/index.html~s/^    if (isSendingMessageStatus(message.Status)) return false;$//
+          web~e2e/ui.spec.js~a failed message keeps its Retry beside a delivered message with another key~internal/web/static/index.html~s/if (message.idempotency_key) return message.idempotency_key === item.id;/if (message.idempotency_key === item.id) return true;/
+          web~e2e/ui.spec.js~its key clears a failed copy of a sent photo~internal/web/static/index.html~s/if (message.idempotency_key) return message.idempotency_key === item.id;//
+          web~e2e/ui.spec.js~a failed message keeps its Retry beside another photo without a key~internal/web/static/index.html~s/^    if (item.type !== .text.) return false;$//
+          web~e2e/ui.spec.js~a text the phone waits to retry shows as sending~internal/web/static/index.html~s/ || s.includes(.AWAITING_RETRY.);/;/
+          web~e2e/ui.spec.js~a message that failed can be removed from its menu and stays gone~internal/web/static/index.html~s/^            const removed = removeQueuedSend(item\.id);$/            const removed = 0;/
+          web~e2e/ui.spec.js~a message waiting for a reconnect has no Remove in its menu~internal/web/static/index.html~s/return !!item \&\& item.status === .failed. \&\& !item.server_has_row;/return !!item \&\& !item.server_has_row;/
+          web~e2e/ui.spec.js~a refused message that the server keeps has no Remove~internal/web/static/index.html~s/if (item) item.server_has_row = true;//
+          web~e2e/ui.spec.js~a refused message that the server keeps has no Remove~internal/web/static/index.html~s/queuedSendCanBeRemoved(message \&\& message._pendingSendItem) ? {/message?._pendingSendItem?.status === "failed" ? {/
+          web~e2e/ui.spec.js~a refused message that the server keeps has no Remove~internal/web/static/index.html~s/ || !queuedSendCanBeRemoved(item)) return;/) return;/
+          web~e2e/ui.spec.js~Remove leaves a message that another tab is sending~internal/web/static/index.html~s/if (stored \&\& stored\.status === .sending. \&\& storedSendingQueuedSendIsLive(stored, lockState) !== false) {/if (false) {/
+          web~e2e/ui.spec.js~Remove also stops a new message that waits in another tab~internal/web/static/index.html~s/^            removedQueuedSends?\.postMessage(item\.id);$//
+          web~e2e/ui.spec.js~Remove also stops a new message that waits in another tab~internal/web/static/index.html~s/^            const removed = removeQueuedSend(item\.id);$/            removedQueuedSends?.postMessage(item.id); const removed = removeQueuedSend(item.id);/
+          web~e2e/ui.spec.js~Remove stops when you open another chat before its read is back~internal/web/static/index.html~s/if (threadToken !== activeThreadToken || !queuedSendCanBeRemoved(item)) return;/if (!queuedSendCanBeRemoved(item)) return;/
+          web~e2e/ui.spec.js~Remove also stops a day-old message that waits in another tab~internal/web/static/index.html~s/if (item \&\& item\.status !== .sending.) removeQueuedSend(item\.id);//
+          web~e2e/ui.spec.js~Remove waits for a refusal the page has not read yet~internal/web/static/index.html~s/^            await loadMessages(activeConvoId, { poll: true });$//
+          web~e2e/ui.spec.js~a message that was interrupted can be removed from its menu and stays gone~internal/web/static/index.html~s/ \&\& storedSendingQueuedSendIsLive(stored, lockState) !== false) {/) {/
+          web~e2e/ui.spec.js~removing an older failed message keeps the place in the thread~internal/web/static/index.html~s/stickToBottom: isThreadNearBottom() });/stickToBottom: true });/
+          web~e2e/ui.spec.js~removing an older failed message keeps the place in the thread~internal/web/static/index.html~s/renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: isThreadNearBottom() });/renderLoadedMessages({ stickToBottom: isThreadNearBottom() });/
+          web~e2e/ui.spec.js~failed messages do not count towards the queue limit~internal/web/static/index.html~s/pendingSendQueue\.filter(item => item\.status !== 'failed')\.length;/pendingSendQueue.length;/
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
