@@ -59,9 +59,11 @@ async function openChat(page, chat) {
 }
 
 async function scrollBy(page, distance) {
-  await page.locator('#messages-area').evaluate((el, by) => {
+  await page.locator('#messages-area').evaluate(async (el, by) => {
     el.dispatchEvent(new WheelEvent('wheel', { deltaY: by }));
     el.scrollTop += by;
+    // The page learns of a scroll in the next frame. A message before then could still move the thread.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }, distance);
 }
 
@@ -103,12 +105,20 @@ async function routeMark(page, at, handler) {
 
 const failMark = route => route.fulfill({ status: 500, json: { error: 'busy' } });
 
+// A wait that the test ends. The cleanup ends it too, so a failed test leaves no request held.
+const held = [];
+function hold() {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  held.push(release);
+  return { released, release };
+}
+
 // Holds the page's requests for the list from here on, until the returned function is called.
 async function holdList(page) {
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
+  const { released, release } = hold();
   await page.route(url => url.pathname === '/api/conversations', async route => {
-    await held;
+    await released;
     await route.continue();
   });
   return release;
@@ -126,12 +136,22 @@ async function expectStaysUnread(page, request, chat, count = 1) {
   await expect(unread(page, chat)).toHaveText(String(count));
 }
 
+// The cover lies over the message from near its top to near its end.
+async function expectCoveredBy(page, id, cover) {
+  await expect.poll(() => message(page, id).evaluate((el, selector) => {
+    const r = el.getBoundingClientRect();
+    return [0.3, 0.6, 0.9].every(share =>
+      !!document.elementFromPoint(r.left + r.width / 2, r.top + r.height * share)?.closest(selector));
+  }, cover)).toBe(true);
+}
+
 test.beforeEach(async ({ page, request }) => {
   await resetServer(request);
   await page.goto('/');
 });
 
 test.afterEach(async ({ page, request }) => {
+  held.splice(0).forEach(release => release());
   await page.unrouteAll({ behavior: 'wait' });
   await resetServer(request);
 });
@@ -223,12 +243,7 @@ for (const [what, close] of [
     await expect(page.locator('#context-menu')).toBeVisible();
     const { id } = await receive(request, lisa);
     await expect(message(page, id)).toBeInViewport();
-    // The menu covers the message from near its top to near its end.
-    await expect.poll(() => message(page, id).evaluate(el => {
-      const r = el.getBoundingClientRect();
-      return [0.3, 0.6, 0.9].every(share =>
-        document.elementFromPoint(r.left + r.width / 2, r.top + r.height * share)?.closest('#context-menu'));
-    })).toBe(true);
+    await expectCoveredBy(page, id, '#context-menu');
     await expectStaysUnread(page, request, lisa);
     await close(page);
     await expect(page.locator('#context-menu')).toBeHidden();
@@ -292,9 +307,89 @@ test('a message that arrives while a search result shows stays unread until the 
   await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
   await receive(request, lisa);
   await expectStaysUnread(page, request, lisa);
-  // Without a pointer or key, so only the redrawn thread can start the check.
+  // Without a pointer or key, so only the reloaded thread can start the check.
   await page.locator('#thread-search-clear').evaluate(button => button.click());
   await expectCleared(page, request, lisa);
+});
+
+test('a message under the search results is marked read when you empty the search box by typing', async ({ page, request }) => {
+  const body = `Old hit ${Date.now()}`;
+  await receive(request, lisa, { body });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  // As if there were enough results to cover the thread.
+  await page.addStyleTag({ content: '#thread-search-results { width: 2000px !important; height: 2000px !important; max-height: none !important; }' });
+  await page.locator('#thread-search-input').fill(body);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectCoveredBy(page, id, '#thread-search-results');
+  await expectStaysUnread(page, request, lisa);
+  await page.locator('#thread-search-input').press('ControlOrMeta+a');
+  await page.locator('#thread-search-input').press('Backspace');
+  await expect(page.locator('#thread-search-results')).toBeHidden();
+  await expectCleared(page, request, lisa);
+});
+
+test('search results that you close stay closed when another search is on its way', async ({ page, request }) => {
+  await receive(request, lisa, { body: `Closed hit ${Date.now()}` });
+  await openChat(page, lisa);
+  const results = page.locator('#thread-search-results');
+  const searches = [];
+  const { released, release } = hold();
+  await page.route(url => url.pathname.endsWith('/search') && url.searchParams.get('q').startsWith('Closed'), async route => {
+    searches.push(new URL(route.request().url()).searchParams.get('q'));
+    if (searches.length === 2) await released;
+    await route.continue();
+  });
+
+  await page.locator('#thread-search-input').fill('Closed');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').fill('Closed h');
+  await expect.poll(() => searches).toEqual(['Closed', 'Closed h']);
+  await page.locator('#messages-area').evaluate(area => area.click());
+  await expect(results).toBeHidden();
+  const answered = page.waitForResponse(response => response.url().includes('/search?'));
+  release();
+  await (await answered).finished();
+  await page.waitForTimeout(200);
+  await expect(results).toBeHidden();
+
+  // The same when you close them before the next search has started.
+  await page.locator('#thread-search-input').fill('Closed hi');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').evaluate(input => {
+    input.value = 'Closed hit';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#messages-area').click();
+  });
+  await expect(results).toBeHidden();
+  await page.waitForTimeout(500);
+  await expect(results).toBeHidden();
+  expect(searches).toEqual(['Closed', 'Closed h', 'Closed hi']);
+});
+
+test('emptying the search box brings back the latest messages, also when you click outside at once', async ({ page, request }) => {
+  const body = `Old hit ${Date.now()}`;
+  await receive(request, lisa, { body });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  await page.locator('#thread-search-input').fill(body);
+  const results = page.locator('#thread-search-results');
+  await results.locator('.thread-search-result').first().click();
+  await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
+  const { id } = await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  await expect(message(page, id)).toHaveCount(0);
+  await page.locator('#thread-search-input').fill('Old');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').evaluate(input => {
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#messages-area').click();
+  });
+  await expect(results).toBeHidden();
+  await expect(message(page, id)).toBeInViewport();
 });
 
 test('a message below the view is marked read when a search result shows it', async ({ page, request }) => {
@@ -332,11 +427,38 @@ test('a message seen before the list counts it is marked read when the list does
   await expectCleared(page, request, lisa);
 });
 
+test('a message that a steady scroll passes is marked read', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  const releaseList = await holdList(page);
+  await setFocus(page, false);
+  const { id } = await receive(request, lisa, { body: tall });
+  await expect(message(page, id)).toBeInViewport();
+  await page.waitForTimeout(400);
+  // The scroll never pauses while the message is in view. Focus comes back without its event.
+  await message(page, id).evaluate(async el => {
+    const area = el.closest('#messages-area');
+    const view = area.getBoundingClientRect();
+    const step = (view.bottom + 50 - el.getBoundingClientRect().top) / 40;
+    delete document.hasFocus;
+    area.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
+    for (let i = 0; i < 40; i++) {
+      area.scrollTop -= step;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  });
+  await expect(message(page, id)).not.toBeInViewport();
+  await page.waitForTimeout(400);
+  expect((await storedChat(request, lisa)).UnreadCount).toBe(1);
+  releaseList();
+  await expectCleared(page, request, lisa);
+});
+
 test('a failed mark-read is tried again', async ({ page, request }) => {
   await openChat(page, lisa);
   const at = await nextTime(request, lisa);
-  let fail;
-  const failed = new Promise(resolve => { fail = resolve; });
+  const { released: failed, release: fail } = hold();
   let tries = 0;
   await routeMark(page, at, async route => {
     tries += 1;
@@ -400,10 +522,9 @@ test('a message seen during a mark-read waits for its answer', async ({ page, re
   await openChat(page, lisa);
   const at = await nextTime(request, lisa);
   const marks = recordMarks(page);
-  let answer;
-  const held = new Promise(resolve => { answer = resolve; });
+  const { released: answered, release: answer } = hold();
   await routeMark(page, at, async route => {
-    await held;
+    await answered;
     await route.continue();
   });
   await receive(request, lisa, { timestamp_ms: at });
