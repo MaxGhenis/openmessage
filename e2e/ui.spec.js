@@ -14,12 +14,14 @@ const primaryRegressionSpecs = new Set([
   // observe (and in several cases cannot resolve) the mutation.
   'lets you leave a WhatsApp group from the thread header',
   'starts a new WhatsApp chat with a number from the platform picker',
-  'favorites conversations from the header and row context menu',
-  'keeps global search active when favoriting a search result',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
-  'lets you mute a thread from the header notification menu',
+  // The mode is stored and shown. But the page decides "mentions only" from the
+  // message's mentions_me flag, and v2 keeps none: its messages table has no
+  // such column and ingest drops the flag.
   'supports mentions-only notifications from the conversation context menu',
+  // The v2 reads give every conversation an unread count of 0.
+  'shows unread counts on a conversation row and its favorite chip',
   // Draft display/deletion still use the legacy fixture successfully, but the
   // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
   'sends an AI draft from the thread banner',
@@ -111,6 +113,29 @@ async function installFakeNotifications(page) {
     window.Notification = FakeNotification;
   });
 }
+
+// Puts chats where the fixtures start them: not a favorite, notifying, in
+// Recent. Every test shares the server, so the chats go back after the test too.
+const changedChats = new Set();
+
+async function resetChats(request, ...ids) {
+  for (const id of ids) {
+    changedChats.add(id);
+    for (const [route, data] of [
+      ['favorite', { favorite: false }],
+      ['notification-mode', { notification_mode: 'all' }],
+      ['tab', { tab: '' }],
+    ]) {
+      const response = await request.post(`/api/conversations/${id}/${route}`, { data });
+      expect(response.status(), `${route} of ${id}`).toBe(200);
+    }
+  }
+}
+
+test.afterEach(async ({ request }) => {
+  await resetChats(request, ...changedChats);
+  changedChats.clear();
+});
 
 test.beforeEach(async ({ page, request }, testInfo) => {
   test.fixme(
@@ -1283,21 +1308,10 @@ test('keeps sidebar search and tabs tightly stacked', async ({ page }) => {
 });
 
 test('favorites conversations from the header and row context menu', async ({ page, request }) => {
-  await request.post('/api/conversations/conv1/favorite', { data: { favorite: false } });
-  await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
-  await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
+  await resetChats(request, 'conv1', 'conv2');
   await page.reload();
 
   await openConversation(page, 'Sarah Chen');
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv2',
-      body: `Favorite badge check ${Date.now()}`,
-      sender_name: 'Marcus Johnson',
-      sender_number: '+12125550106',
-      timestamp_ms: 1738956601000,
-    },
-  });
 
   const headerFavorite = page.locator('#chat-header-favorite-btn');
   await expect(headerFavorite).toHaveAttribute('aria-pressed', 'false');
@@ -1319,13 +1333,11 @@ test('favorites conversations from the header and row context menu', async ({ pa
     .toBe(true);
 
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
-  await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
 
   const marcusFavorite = page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"]');
   await expect(marcusFavorite).toBeVisible();
-  await expect(marcusFavorite.locator('.favorite-unread')).toHaveText('1');
 
   await marcusFavorite.click();
   await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
@@ -1338,6 +1350,89 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
   await page.locator('#chat-header-favorite-btn').click();
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
+});
+
+test('shows unread counts on a conversation row and its favorite chip', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
+  await page.reload();
+
+  await openConversation(page, 'Sarah Chen');
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv2',
+      body: `Favorite badge check ${Date.now()}`,
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: 1738956601000,
+    },
+  });
+
+  const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
+  await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
+  await marcusRow.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
+  await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"] .favorite-unread')).toHaveText('1');
+});
+
+test('archives a chat from its row menu and brings it back', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const tab = name => page.locator(`#sidebar-tabs .sidebar-tab[data-tab="${name}"]`);
+  const chooseFromMenu = async label => {
+    await row.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+
+  await chooseFromMenu('Archive');
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Archive.');
+  await expect(row).toHaveCount(0);
+
+  // A reload drops what the page itself remembers of the move.
+  await page.reload();
+  await expect(rows.first()).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await tab('archive').click();
+  await expect(row).toBeVisible();
+
+  await chooseFromMenu('Move to Recent');
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Recent.');
+  await expect(row).toHaveCount(0);
+  await page.reload();
+  await expect(row).toBeVisible();
+  await tab('archive').click();
+  await expect(tab('archive')).toHaveClass(/active/);
+  await expect(row).toHaveCount(0);
+});
+
+test('a new message brings an archived chat back to Recent', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const chat = await page.evaluate(async () => {
+    const conversations = await (await fetch('/api/conversations?limit=200')).json();
+    return conversations.find(conversation => conversation.Name === 'Marcus Johnson');
+  });
+  const row = page.locator(`#conversation-list .convo-item[data-id="${chat.ConversationID}"]`);
+  await row.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Archive', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Archive.');
+  await expect(row).toHaveCount(0);
+
+  // Just later than the last one, so the chat keeps its place among the others.
+  const inbound = `Back from Archive ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: chat.LastMessageTS + 1,
+    },
+  });
+  await expect(row).toContainText(inbound);
 });
 
 // Holds the matching requests until release(), so a test can look at the page
@@ -1649,7 +1744,7 @@ const answerSearch = (page, change) => page.route(url => url.pathname === '/api/
 });
 
 test('the menu of a search result knows its tab and notification setting', async ({ page }) => {
-  // The v2 store this server reads has no tabs, so the result gets one here.
+  // The result gets a tab and a setting here, so no chat has to change.
   await answerSearch(page, ([first]) => [{ ...first, tab: 'archive', notification_mode: 'muted' }]);
   await page.locator('#search-input').fill('Jordan');
   const results = page.locator('#conversation-list .convo-item');
@@ -1725,7 +1820,7 @@ test('on a phone, one click on a search result opens it', async ({ page }) => {
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
-  await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
+  await resetChats(request, 'conv2');
   await page.reload();
 
   await page.locator('#search-input').fill('Marcus');
@@ -1740,6 +1835,10 @@ test('keeps global search active when favoriting a search result', async ({ page
   await expect(page.locator('#conversation-list')).toContainText('Marcus Johnson');
   await expect(page.locator('#conversation-list')).not.toContainText('Sarah Chen');
   await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"]')).toBeVisible();
+
+  // The results came again from the server, which knows it is a favorite.
+  await marcusRow.click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item').getByText('Remove from favorites', { exact: true })).toBeVisible();
 });
 
 test('inserts emoji into the compose message', async ({ page }) => {
@@ -2695,7 +2794,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
+  // In a pane under 352px, min(320px, calc(100cqw - 32px)) shrinks the reaction panel to fit inside it while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
@@ -3076,12 +3175,11 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
-  const target = page.locator('#messages-area .msg.received').last();
+// Opens the quick reaction bar of the message that is the target now, even if
+// others arrive after it.
+async function openReactionBar(page, target) {
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-  const answered = page.waitForResponse(response =>
-    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
@@ -3094,10 +3192,98 @@ async function reactToLastReceivedMessage(page) {
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  return { messageID, message, picker, panel: message.locator('.emoji-full-panel') };
+}
+
+async function reactToLastReceivedMessage(page) {
+  const { message, picker } = await openReactionBar(page, page.locator('#messages-area .msg.received').last());
+  const answered = page.waitForResponse(response =>
+    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
+  const emoji = (await picker.locator('button').first().textContent()).trim();
+  await picker.locator('button').first().click();
   return { message, emoji, response: await answered };
 }
+
+// Measures against the area's content, not the screen: focus in the search box can
+// scroll the area sideways, and a panel that runs past the edge then looks inside.
+async function expectInsideMessagesArea(locator) {
+  const space = await locator.evaluate(el => {
+    const area = document.getElementById('messages-area');
+    const start = area.getBoundingClientRect().left - area.scrollLeft;
+    const box = el.getBoundingClientRect();
+    return { left: box.left - start, right: start + area.clientWidth - box.right };
+  });
+  expect(space.left).toBeGreaterThanOrEqual(0);
+  expect(space.right).toBeGreaterThanOrEqual(0);
+}
+
+for (const width of [360, 300]) {
+  for (const [kind, thread, body] of [
+    ['a sent message', 'Paged Thread', 'Paged message 150'],
+    ['a received message', 'Paged Thread', 'Paged message 149'],
+    ['a group message', 'Strategy Lab', 'recent logistics outage'],
+  ]) {
+    test(`fits the reaction bar and the full panel beside ${kind} at ${width}px`, async ({ page }) => {
+      await openConversation(page, thread);
+      await page.setViewportSize({ width, height: 780 });
+      const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: body }));
+      const more = picker.getByRole('button', { name: 'More reactions' });
+
+      await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+      await expectInsideMessagesArea(picker);
+      await expectInsideMessagesArea(more);
+      await more.click();
+      await expect(panel).toHaveClass(/\bshow\b/);
+      await expectInsideMessagesArea(panel);
+    });
+  }
+}
+
+test('offers every quick reaction a phone hides in the full panel and sends the one chosen', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/react', async route => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { success: true, state: 'confirmed' } });
+  });
+  await openConversation(page, 'Paged Thread');
+  await page.setViewportSize({ width: 360, height: 780 });
+  const { messageID, picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  const hidden = await picker.locator('button[data-emoji]').evaluateAll(buttons =>
+    buttons.filter(button => getComputedStyle(button).display === 'none').map(button => button.dataset.emoji));
+  expect(hidden.length).toBeGreaterThan(0);
+
+  await picker.locator('.emoji-plus').click();
+  const offered = await panel.locator('.emoji-grid button').evaluateAll(buttons => buttons.map(button => button.dataset.emoji));
+  expect(offered).toEqual(expect.arrayContaining(hidden));
+
+  await panel.locator('.emoji-search input').fill('flame');
+  await panel.locator('.emoji-grid button[data-emoji="🔥"]').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ message_id: messageID, emoji: '🔥', action: 'add' });
+});
+
+test('shows all twelve quick reactions in a wide pane with a mouse', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openConversation(page, 'Paged Thread');
+  const { picker } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(12);
+});
+
+test.describe('quick reactions on a wide touch screen', () => {
+  test.use({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true });
+
+  test('shows six and a "+" of about 36px', async ({ page }) => {
+    await openConversation(page, 'Paged Thread');
+    // Too wide for the narrow-pane rule, so only the touch rule can hide the rest.
+    expect(await page.locator('#chat-pane').evaluate(el => el.clientWidth)).toBeGreaterThan(580);
+    const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+    await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('width', '36px');
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('height', '36px');
+    await picker.locator('.emoji-plus').tap();
+    await expect(panel).toHaveClass(/\bshow\b/);
+  });
+});
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
@@ -5940,8 +6126,14 @@ test('suppresses desktop notifications for the active visible thread', async ({ 
 });
 
 test('lets you mute a thread from the header notification menu', async ({ page, request }) => {
-  const inbound = `Muted inbound ${Date.now()}`;
+  const mutedInbound = `Muted inbound ${Date.now()}`;
+  const inbound = `Unmuted inbound ${Date.now()}`;
+  const sarahRow = page.locator('#conversation-list .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Sarah Chen', { exact: true }),
+  }).first();
 
+  await resetChats(request, 'conv1', 'conv2');
+  await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
   await openConversation(page, 'Sarah Chen');
@@ -5950,19 +6142,30 @@ test('lets you mute a thread from the header notification menu', async ({ page, 
   await page.locator('#context-menu .context-menu-item').getByText('Mute notifications', { exact: true }).click();
 
   await expect(page.locator('#thread-feedback')).toContainText('Notifications set to muted.');
-  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.notification-mode-badge')).toBeVisible();
+  await expect(sarahRow.locator('.notification-mode-badge')).toBeVisible();
 
+  // The chat you are looking at never notifies, so look at another one.
+  await openConversation(page, 'Weekend Plans');
   await request.post('/_e2e/messages', {
     data: {
-      body: inbound,
+      body: mutedInbound,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
       sender_number: '+14155550105',
     },
   });
+  await expect(sarahRow).toContainText(mutedInbound);
+  expect(await page.evaluate(() => window.__openMessageNotifications)).toEqual([]);
 
-  await expect(page.locator('#messages-area')).toContainText(inbound);
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(0);
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+    },
+  });
+  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([inbound]);
 });
 
 test('supports mentions-only notifications from the conversation context menu', async ({ page, request }) => {
@@ -5970,6 +6173,8 @@ test('supports mentions-only notifications from the conversation context menu', 
   const mentionInbound = `Checking in ${Date.now()}`;
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
 
+  await resetChats(request, 'conv2');
+  await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
 

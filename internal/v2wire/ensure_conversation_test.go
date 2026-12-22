@@ -60,10 +60,12 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	}
 
 	created.Title = "Custom Name"
-	created.IsFavorite = true
 	created.LastMessageAtMS = 999999
 	if err := store.UpsertConversation(created); err != nil {
 		t.Fatalf("UpsertConversation(update): %v", err)
+	}
+	if err := store.SetConversationFavorite(created.ConversationID, true); err != nil {
+		t.Fatalf("SetConversationFavorite(): %v", err)
 	}
 
 	reused, err := EnsureConversation(store, ConversationSeed{

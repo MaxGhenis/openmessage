@@ -408,6 +408,25 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 	return messages, nil
 }
 
+// incomingAfterQuery reads one range of messages_conversation_time_idx, up to
+// the first incoming message in it.
+const incomingAfterQuery = `
+	SELECT EXISTS (
+		SELECT 1 FROM messages
+		WHERE conversation_id = ? AND occurred_at_ms > ? AND direction = 'incoming'
+	)
+`
+
+// HasIncomingAfter reports whether the conversation has an incoming message
+// later than afterMS.
+func (r *MessageRepository) HasIncomingAfter(ctx context.Context, conversationID string, afterMS int64) (bool, error) {
+	var found bool
+	if err := r.store.db.QueryRowContext(ctx, incomingAfterQuery, conversationID, afterMS).Scan(&found); err != nil {
+		return false, fmt.Errorf("look for incoming messages in conversation %q: %w", conversationID, err)
+	}
+	return found, nil
+}
+
 // ListMessagesAroundMessage returns the anchor and its neighboring messages in
 // chronological order. Missing anchors and cross-conversation anchors wrap
 // ErrNotFound.
