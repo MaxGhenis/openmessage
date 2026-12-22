@@ -580,8 +580,9 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			}
 		}
 		events = append(events, convMessages...)
-		// The phone says how many messages it still has unread. It read every
-		// incoming one before those.
+		// The phone says how many of the newest incoming messages it has not read.
+		// Their times are whole seconds, so this stops just before the oldest of
+		// those: one that was read in the same second then counts as unread too.
 		var incoming []time.Time
 		for _, event := range convMessages {
 			if event.Message.Direction == "incoming" {
@@ -589,8 +590,12 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			}
 		}
 		sort.Slice(incoming, func(i, j int) bool { return incoming[i].After(incoming[j]) })
-		if unread := int(conversation.GetUnreadCount()); unread < len(incoming) {
-			events = append(events, selfReadEvent(whatsAppRemoteConversationID(chatJID), incoming[unread]))
+		if unread := int(conversation.GetUnreadCount()); conversation.UnreadCount != nil && len(incoming) > 0 && unread <= len(incoming) {
+			readAt := incoming[0]
+			if unread > 0 {
+				readAt = incoming[unread-1].Add(-time.Millisecond)
+			}
+			events = append(events, selfReadEvent(whatsAppRemoteConversationID(chatJID), readAt))
 		}
 	}
 	return events, nil

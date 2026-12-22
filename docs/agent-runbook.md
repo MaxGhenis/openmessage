@@ -537,10 +537,11 @@ v2-primary daemon:
   count is its incoming, undeleted messages newer than both the local device's
   `read_cursors` row and your own newest message, up to 100 (`UnreadCounts` in
   `internal/storage/sqlite/read_cursors.go`). `/api/mark-read` moves that cursor
-  and leaves the legacy count alone. Google and WhatsApp also move it when you
-  read a chat on the phone, and the history WhatsApp sends when you link it moves
-  it as far as the phone had read; Signal sends no such signal. Migration 0015
-  started every chat as read.
+  as far as the page has shown the chat (`up_to_ms`, or everything without it) and
+  leaves the legacy count alone. Google and WhatsApp also move it when you read a
+  chat on the phone, and the history WhatsApp sends when you link it moves it as
+  far as the phone had read; Signal sends no such signal. Migration 0015 started
+  every chat as read.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo

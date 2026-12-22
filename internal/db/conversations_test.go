@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -644,6 +645,42 @@ func TestSearchConversationsByMetadata(t *testing.T) {
 	}
 }
 
+func TestMarkConversationReadKeepsACountWithANewerMessage(t *testing.T) {
+	for name, test := range map[string]struct {
+		times  []int64
+		upToMS int64
+		want   int
+	}{
+		"a newer message":           {[]int64{1000, 2000}, 1999, 3},
+		"no message shown":          {[]int64{1000, 2000}, 0, 3},
+		"the newest message":        {[]int64{1000, 2000}, 2000, 0},
+		"everything":                {[]int64{1000, 2000}, math.MaxInt64, 0},
+		"no stored message, time 0": {nil, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t)
+			for id, times := range map[string][]int64{"chat": test.times, "other": {9000}} {
+				if err := store.UpsertConversation(&Conversation{ConversationID: id, UnreadCount: 3}); err != nil {
+					t.Fatal(err)
+				}
+				for _, atMS := range times {
+					if err := store.UpsertMessage(&Message{MessageID: fmt.Sprintf("%s-%d", id, atMS), ConversationID: id, TimestampMS: atMS}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := store.MarkConversationRead("chat", test.upToMS); err != nil {
+				t.Fatal(err)
+			}
+			for id, want := range map[string]int{"chat": test.want, "other": 3} {
+				if got, err := store.GetConversation(id); err != nil || got.UnreadCount != want {
+					t.Fatalf("%s = %+v, %v; want %d unread", id, got, err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestApplyConversationSnapshotGuardsStaleState(t *testing.T) {
 	store := newTestStore(t)
 
@@ -657,7 +694,7 @@ func TestApplyConversationSnapshotGuardsStaleState(t *testing.T) {
 	if err := store.UpsertConversation(seed); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := store.MarkConversationRead("conv-snap"); err != nil {
+	if err := store.MarkConversationRead("conv-snap", math.MaxInt64); err != nil {
 		t.Fatalf("mark read: %v", err)
 	}
 

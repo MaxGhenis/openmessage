@@ -1447,6 +1447,140 @@ test('a message in the open chat counts as unread only while nobody is looking',
   await expect(badge).toHaveCount(0);
 });
 
+test('a page that starts in a hidden window leaves its first chat unread until someone looks', async ({ page, request }) => {
+  await markChatsRead(request);
+  await openConversation(page, 'Sarah Chen');
+  const waiting = `Waiting in a hidden window ${Date.now()}`;
+  await receiveFromMarcus(page, request, waiting);
+
+  // With only his chat in the list, the page opens it by itself.
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    await route.fulfill({ response, json: conversations.filter(conversation => conversation.Name === 'Marcus Johnson') });
+  });
+  await page.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    document.hasFocus = () => false;
+  });
+  await page.goto('/');
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(page.locator('#messages-area')).toContainText(waiting);
+  await expect(badge).toHaveText('1');
+  expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
+
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    delete document.hasFocus;
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
+test('a chat that shows an old search result keeps a new message unread', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Marcus Johnson');
+  const old = `Search for this ${Date.now()}`;
+  await receiveFromMarcus(page, request, old);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+  await page.locator('#thread-search-input').fill(old);
+  await page.locator('#thread-search-results .thread-search-result').click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: old })).toBeVisible();
+
+  const unseen = `After the search ${Date.now()}`;
+  await receiveFromMarcus(page, request, unseen);
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(badge).toHaveText('1');
+  await expect(page.locator('#messages-area')).not.toContainText(unseen);
+  expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
+
+  await page.locator('#thread-search-clear').click();
+  await expect(page.locator('#messages-area')).toContainText(unseen);
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
+test('a message that the open chat could not load stays unread until it shows', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  const threadRead = conversationMessagesURLPredicate(await conversationIDNamed(page, 'Marcus Johnson'));
+  await page.route(threadRead, route => route.fulfill({ status: 500, json: { error: 'busy' } }));
+
+  const late = `Loaded late ${Date.now()}`;
+  await receiveFromMarcus(page, request, late);
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(badge).toHaveText('1');
+  expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
+
+  await page.unroute(threadRead);
+  await expect(page.locator('#messages-area')).toContainText(late);
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
+test('a message that only the list counts stays unread until the open chat shows it', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const [shown] = await (await request.get(`/api/conversations/${encodeURIComponent(id)}/messages?limit=1`)).json();
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  await page.route(conversationMessagesURLPredicate(id), async route => {
+    await released;
+    await route.continue();
+  });
+  const isMarkRead = sent => new URL(sent.url()).pathname === '/api/mark-read';
+  const asked = [];
+  page.on('request', sent => { if (isMarkRead(sent)) asked.push(sent.postDataJSON()); });
+
+  const late = `Counted first ${Date.now()}`;
+  const answered = page.waitForResponse(isMarkRead);
+  await receiveFromMarcus(page, request, late);
+  await answered;
+  expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
+  // The page takes the count away when it asks. The list brings it back, and the page doesn't ask again.
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(badge).toHaveText('1');
+  expect(asked).toEqual([{ conversation_id: id, up_to_ms: shown.TimestampMS }]);
+  await expect(page.locator('#messages-area')).not.toContainText(late);
+
+  release();
+  await expect(page.locator('#messages-area')).toContainText(late);
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
+test('with the older store, only the count that a chat was opened with is cleared', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), v2_primary: false } });
+  });
+  const statusRead = page.waitForResponse('**/api/status');
+  await page.reload();
+  await statusRead;
+  await openConversation(page, 'Marcus Johnson');
+  const late = `After opening ${Date.now()}`;
+  await receiveFromMarcus(page, request, late);
+  await expect(page.locator('#messages-area')).toContainText(late);
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(badge).toHaveText('1');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(badge).toHaveText('1');
+  expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
+
+  await openConversation(page, 'Sarah Chen');
+  await openConversation(page, 'Marcus Johnson');
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
 test('shows unread counts on a conversation row and its favorite chip', async ({ page, request }) => {
   await resetChats(request, 'conv2');
   await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });

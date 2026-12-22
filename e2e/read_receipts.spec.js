@@ -460,6 +460,11 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
 
   await openConversation(page, 'Lisa Rodriguez');
   await expect(page.locator('#messages-area')).toContainText(`Scroll stability line 15 (${baseTS})`);
+  // Marking the chat read is a write of its own. Let it land before the versions are read.
+  await expect.poll(async () => {
+    const conversations = await (await request.get('/api/conversations?limit=200')).json();
+    return conversations.find(conversation => conversation.Name === 'Lisa Rodriguez').UnreadCount;
+  }).toBe(0);
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
 
   await page.locator('#messages-area').evaluate((el) => {

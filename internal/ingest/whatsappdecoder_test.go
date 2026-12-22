@@ -431,10 +431,9 @@ func TestWhatsAppDecoderHistorySyncTwoMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode(): %v", err)
 	}
-	if len(events) != 3 {
-		t.Fatalf("history event count = %d, want 2 messages and a receipt: %+v", len(events), events)
+	if len(events) != 2 {
+		t.Fatalf("history event count = %d, want 2: %+v", len(events), events)
 	}
-	events = events[:2] // TestWhatsAppHistoryIsReadAsFarAsThePhoneRead covers the receipt.
 	wantIDs := []string{"history-first", "history-second"}
 	wantBodies := []string{"first historical body", "second historical body"}
 	wantDirections := []string{"incoming", "outgoing"}
@@ -467,7 +466,7 @@ func TestWhatsAppHistorySyncWorkerProjectsFirstAndImportsSecond(t *testing.T) {
 	}
 	i01WaitFor(t, "WhatsApp history projection/import", func() bool {
 		snapshot := harness.counters.Snapshot(waWorkerAccountID)
-		return snapshot.Projected == 1 && snapshot.Imported == 1 && snapshot.DecodedEvents == 3
+		return snapshot.Projected == 1 && snapshot.Imported == 1 && snapshot.DecodedEvents == 2
 	})
 
 	if got := i01QueryInt64(t, harness.path, `SELECT COUNT(*) FROM inbox`); got != 1 {

@@ -3,6 +3,7 @@ package v2read
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,6 +37,10 @@ func TestUnreadCountsAgreeAcrossListSearchAndSingleChat(t *testing.T) {
 	for i := range busy {
 		busy[i] = message{in, active, int64(i + 1)}
 	}
+	newestDeleted := slices.Clone(busy)
+	for i := 95; i < len(newestDeleted); i++ {
+		newestDeleted[i].state = deleted
+	}
 	// The "early" account's device is older than the store, as after a copy from
 	// legacy. The "late" account's device was linked 10 s after the store opened.
 	chats := map[string]struct {
@@ -53,7 +58,10 @@ func TestUnreadCountsAgreeAcrossListSearchAndSingleChat(t *testing.T) {
 		"answered":                    {"early", []message{{in, active, 1}, {out, active, 2}, {in, active, 3}}, nil, 1},
 		"answered in one millisecond": {"early", []message{{in, active, 1}, {out, active, 1}, {in, active, 1}}, nil, 1},
 		"deleted and edited":          {"early", []message{{in, deleted, 1}, {in, sqlite.MessageStateEdited, 2}}, nil, 1},
+		"deleted among unread":        {"early", []message{{in, active, 1}, {in, deleted, 2}, {in, active, 3}, {in, deleted, 4}}, nil, 2},
+		"answer deleted":              {"early", []message{{in, active, 1}, {out, deleted, 2}, {in, active, 3}}, nil, 1},
 		"more than 100":               {"early", busy, nil, 100},
+		"more than 100, 10 deleted":   {"early", newestDeleted, nil, 90},
 		"empty":                       {"early", nil, nil, 0},
 	}
 

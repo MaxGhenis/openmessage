@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -327,5 +328,32 @@ func TestMarkReadOnV2Primary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Chat a's unread messages are at newestMS - 1000 and newestMS. Each request
+// says how far the page has shown it.
+func TestMarkReadOnV2PrimaryStopsAtTheTimeShown(t *testing.T) {
+	h := newConversationStateHarness(t)
+	newestMS := h.seedUnread(t)
+	for _, step := range []struct {
+		upToMS int64
+		want   int
+	}{{0, 2}, {newestMS - 1001, 2}, {newestMS - 1, 1}, {0, 1}, {newestMS, 0}, {newestMS - 1, 0}} {
+		code, answer := postJSONTo(t, h.handler, "/api/mark-read", fmt.Sprintf(`{"conversation_id":"v2-a","up_to_ms":%d}`, step.upToMS))
+		if code != http.StatusOK {
+			t.Fatalf("answer = %d %v, want 200", code, answer)
+		}
+		if got := h.unread(t)["v2-a"]; got != step.want {
+			t.Fatalf("read up to %d (newest %d): %d unread, want %d", step.upToMS, newestMS, got, step.want)
+		}
+		select {
+		case event := <-h.events:
+			if event.Type != EventTypeConversations {
+				t.Fatalf("event = %+v, want a conversations event", event)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no conversations event was published")
+		}
 	}
 }

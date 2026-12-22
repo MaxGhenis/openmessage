@@ -144,8 +144,9 @@ const localDeviceOfConversation = `(
 // unreadCountsQuery counts the unread messages of each listed conversation: the
 // incoming, undeleted ones newer than both the local device's cursor and the
 // newest message sent from this account. It walks each conversation newest first
-// through messages_conversation_time_idx, stops at the cursor or after 100 rows,
-// and counts the rows before the first sent one, so it never reads old messages.
+// through messages_conversation_time_idx and stops at the cursor or after 100
+// rows of any state, so deleted rows among those 100 make the count lower. A
+// sent message ends the count even when it was deleted.
 //
 // A cursor with no message ID covers its whole millisecond. With no cursor,
 // reading starts when the device was created, or when this store was if that is
@@ -153,10 +154,11 @@ const localDeviceOfConversation = `(
 // A conversation whose account has no local device gets no row.
 const unreadCountsQuery = `
 	SELECT c.conversation_id, (
-		SELECT COALESCE(MIN(CASE direction WHEN 'outgoing' THEN position END) - 1, COUNT(*))
+		SELECT COUNT(*)
 		FROM (
-			SELECT m.direction,
-			       ROW_NUMBER() OVER (ORDER BY m.occurred_at_ms DESC, m.message_id DESC) AS position
+			SELECT m.state,
+			       COUNT(*) FILTER (WHERE m.direction = 'outgoing')
+			           OVER (ORDER BY m.occurred_at_ms DESC, m.message_id DESC) AS sent
 			FROM messages AS m
 			WHERE m.conversation_id = c.conversation_id
 			  AND (m.occurred_at_ms, m.message_id) > (
@@ -164,10 +166,10 @@ const unreadCountsQuery = `
 			          + (r.last_read_message_id IS NULL),
 			      COALESCE(r.last_read_message_id, '')
 			  )
-			  AND (m.direction = 'outgoing' OR m.state <> 'deleted')
 			ORDER BY m.occurred_at_ms DESC, m.message_id DESC
 			LIMIT 100
 		)
+		WHERE sent = 0 AND state <> 'deleted'
 	)
 	FROM conversations AS c
 	JOIN devices AS d ON d.device_id = ` + localDeviceOfConversation + `
@@ -204,11 +206,11 @@ func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
 }
 
 // MarkConversationRead moves the local device's cursor to the time of the newest
-// message stored in the conversation, never back. It names no message, since a
-// message that a cursor names can't be repaired into another conversation. It
-// writes nothing for a conversation that has no messages or whose account has no
-// local device.
-func (s *Store) MarkConversationRead(conversationID string) error {
+// message in the conversation that is no newer than upToMS, never back. It names
+// no message, since a message that a cursor names can't be repaired into another
+// conversation. It writes nothing for a conversation that has no such message or
+// whose account has no local device.
+func (s *Store) MarkConversationRead(conversationID string, upToMS int64) error {
 	_, err := s.db.Exec(`
 		INSERT INTO read_cursors (
 			account_id, device_id, conversation_id,
@@ -219,7 +221,7 @@ func (s *Store) MarkConversationRead(conversationID string) error {
 		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
 		JOIN messages AS m ON m.message_id = (
 			SELECT message_id FROM messages
-			WHERE conversation_id = c.conversation_id
+			WHERE conversation_id = c.conversation_id AND occurred_at_ms <= ?
 			ORDER BY occurred_at_ms DESC, message_id DESC
 			LIMIT 1
 		)
@@ -229,7 +231,7 @@ func (s *Store) MarkConversationRead(conversationID string) error {
 			last_read_at_ms      = excluded.last_read_at_ms,
 			updated_at_ms        = excluded.updated_at_ms
 		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
-	`, time.Now().UnixMilli(), conversationID)
+	`, time.Now().UnixMilli(), upToMS, conversationID)
 	if err != nil {
 		return fmt.Errorf("mark conversation %q read: %w", conversationID, mapConstraintError(err))
 	}

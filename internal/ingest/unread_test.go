@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -149,13 +150,19 @@ func TestUnreadCountsMatchAPlainCount(t *testing.T) {
 					save(*message)
 					did = fmt.Sprintf("delete of the message at %d", message.OccurredAtMS)
 				case action == 7:
-					if err := h.store.MarkConversationRead(chat.id); err != nil {
+					upToMS := int64(math.MaxInt64)
+					if random.Intn(4) > 0 {
+						upToMS = hwtStart.UnixMilli() + int64(random.Intn(span))*1000
+					}
+					if err := h.store.MarkConversationRead(chat.id, upToMS); err != nil {
 						t.Fatalf("MarkConversationRead(): %v", err)
 					}
 					for _, message := range chat.messages {
-						chat.read(message.OccurredAtMS)
+						if message.OccurredAtMS <= upToMS {
+							chat.read(message.OccurredAtMS)
+						}
 					}
-					did = "mark-read"
+					did = fmt.Sprintf("mark-read up to %d", upToMS)
 				default:
 					atMS := hwtStart.UnixMilli() + int64(random.Intn(span))*1000
 					chat.snapshot.Unread = random.Intn(3) == 0
@@ -246,18 +253,24 @@ func TestGoogleSnapshotReadsAChatOnlyAsFarAsItProves(t *testing.T) {
 }
 
 // TestWhatsAppHistoryIsReadAsFarAsThePhoneRead imports a chat, out of order,
-// after its account's device was made: messages 1 to 5, of which 2 is your own.
+// after its account's device was made: one message in each of the seconds 1 to 5,
+// of which 2 is your own, and any extra incoming ones.
 func TestWhatsAppHistoryIsReadAsFarAsThePhoneRead(t *testing.T) {
 	const historyMS = 1_700_000_000_000
 	for name, test := range map[string]struct {
 		phoneUnread *uint32
+		extra       []uint64
 		want        int
 	}{
-		"no count":                    {nil, 0},
-		"all read":                    {proto.Uint32(0), 0},
-		"two unread":                  {proto.Uint32(2), 2},
-		"unread since your own":       {proto.Uint32(3), 3},
-		"more unread than was synced": {proto.Uint32(9), 3},
+		"no count":                             {nil, nil, 3},
+		"all read":                             {proto.Uint32(0), nil, 0},
+		"two unread":                           {proto.Uint32(2), nil, 2},
+		"unread since your own":                {proto.Uint32(3), nil, 3},
+		"more unread than was synced":          {proto.Uint32(9), nil, 3},
+		"one unread of two in the last second": {proto.Uint32(1), []uint64{5}, 2},
+		"two unread, one from a shared second": {proto.Uint32(2), []uint64{4}, 3},
+		"two unread, after a shared second":    {proto.Uint32(2), []uint64{3}, 2},
+		"all read, two of them in one second":  {proto.Uint32(0), []uint64{5}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newWhatsAppWorkerHarness(t)
@@ -273,10 +286,10 @@ func TestWhatsAppHistoryIsReadAsFarAsThePhoneRead(t *testing.T) {
 				t.Fatalf("UpsertDevice(): %v", err)
 			}
 			chat := &waHistorySync.Conversation{ID: proto.String(waCanonicalChatJID), UnreadCount: test.phoneUnread}
-			for _, second := range []uint64{4, 5, 1, 3, 2} {
+			for i, second := range append([]uint64{4, 5, 1, 3, 2}, test.extra...) {
 				chat.Messages = append(chat.Messages, &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
 					Key: &waCommon.MessageKey{
-						RemoteJID: proto.String(waCanonicalChatJID), FromMe: proto.Bool(second == 2), ID: proto.String(fmt.Sprintf("m-%d", second)),
+						RemoteJID: proto.String(waCanonicalChatJID), FromMe: proto.Bool(second == 2), ID: proto.String(fmt.Sprintf("m-%d", i)),
 					},
 					Message:          &waE2E.Message{Conversation: proto.String("hello")},
 					MessageTimestamp: proto.Uint64(historyMS/1000 + second),

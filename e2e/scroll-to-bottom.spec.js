@@ -155,10 +155,20 @@ test('a thread left at its end by a long scroll follows it again after a refresh
 
 test('a thread at its end stays there while a message of several lines is typed', async ({ page, request }) => {
   await openThread(page, { latest: () => makeMessages(1, 60) });
+  // Measuring the message box can move the thread up. WebKit, which the Mac app
+  // uses, leaves it there. Chromium moves it back by itself, most likely by scroll
+  // anchoring, which WebKit lacks, so that is off here.
+  await area(page).evaluate(el => { el.style.overflowAnchor = 'none'; });
   const box = page.locator('#compose-input');
   await box.fill('one\ntwo\nthree\nfour');
   await expectAtLatest(page, 60);
+  // This listener runs right after the page's own, before a frame can scroll the thread.
+  await box.evaluate(input => input.addEventListener('input', () => {
+    const el = document.getElementById('messages-area');
+    window.__gapAfterKey = el.scrollHeight - el.scrollTop - el.clientHeight;
+  }));
   await box.press('x');
+  expect(await page.evaluate(() => window.__gapAfterKey)).toBeLessThanOrEqual(2);
   await expectAtLatest(page, 60);
   // Each refresh of the conversation list measures the box again.
   await refreshFromAnotherChat(page, request);

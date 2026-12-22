@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -3089,6 +3090,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
+			UpToMS         *int64 `json:"up_to_ms"` // the newest message shown; 0 shows none, absent means all
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -3098,15 +3100,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		if err := state.MarkConversationRead(req.ConversationID); err != nil {
+		upToMS := int64(math.MaxInt64)
+		if req.UpToMS != nil {
+			upToMS = *req.UpToMS
+		}
+		if err := state.MarkConversationRead(req.ConversationID, upToMS); err != nil {
 			conversationStateError(w, "mark read", err, 500)
 			return
 		}
 		// The legacy mirror is the legacy-primary dual-write seam, like the
 		// /api/v1 send split on V2Primary. On v2-primary the line above wrote v2.
-		if opts.V2 != nil && !opts.V2Primary {
-			nowMS := time.Now().UnixMilli()
-			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {
+		readAtMS := min(time.Now().UnixMilli(), upToMS)
+		if opts.V2 != nil && !opts.V2Primary && readAtMS > 0 {
+			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, readAtMS); err != nil {
 				logger.Warn().
 					Err(err).
 					Str("conv_id", req.ConversationID).
