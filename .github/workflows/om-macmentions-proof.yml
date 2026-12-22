@@ -1,0 +1,42 @@
+name: The Mac mention tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Mac mentions proof
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests pass
+        run: swift test --package-path macos/OpenMessage --filter NotificationMuteTests
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          file=macos/OpenMessage/Sources/NotificationManager.swift
+          broken() {
+            name=$1; from=$2; to=$3; run=$4
+            cp "$file" /tmp/kept
+            FROM="$from" TO="$to" perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if swift test --package-path macos/OpenMessage --filter "NotificationMuteTests/$run" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif ! grep -q 'XCTAssert' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep 'XCTAssert' out.txt | head -4
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'a mentions-only chat skips the rest' '(!isMentionsOnly || $0.mentions(identityName: identityName))' 'true' testWhichMessagesNotify
+          broken 'a muted chat stays quiet' 'guard !isMuted else { return [] }' '' testWhichMessagesNotify
+          broken "the service's mark counts" 'if mentionsMe == true { return true }' '' testWhichMessagesMentionYou
+          broken 'the name is a word of its own' '([^a-z0-9]|$)' '' testWhichMessagesMentionYou
+          broken 'a very short name does not count' 'name.utf16.count >= 3 &&' '' testWhichMessagesMentionYou
+          broken 'a name is measured as on the page' 'name.utf16.count >= 3' 'name.count >= 3' testWhichMessagesMentionYou
+          broken 'an error does not clear the name' 'statusCode == 200, ' '' testAnErrorIsNotAnAnswerWithoutAName
+          broken 'a name is not a pattern' 'NSRegularExpression.escapedPattern(for: name)' 'name' testWhichMessagesMentionYou
+          exit $bad
