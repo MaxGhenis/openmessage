@@ -1296,12 +1296,8 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 // persists the updated body in the legacy store.
 func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
 	var store *db.Store
-	var onMessages func(string)
-	var onConversations func()
 	if b != nil {
 		store = b.store
-		onMessages = b.callbacks.OnMessagesChange
-		onConversations = b.callbacks.OnConversationsChange
 	}
 	var editedMS int64
 	edited, err := store.EditPlatformMessage(db.PlatformEditParams{
@@ -1330,16 +1326,24 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			editedMS = ms
 			return err
 		},
-		OnMessagesChange:      onMessages,
-		OnConversationsChange: onConversations,
 	})
 	if err != nil {
 		return nil, err
 	}
 	// A later edit on the phone names this one by Signal's time for it. If that
-	// can't be stored, the later edit is stored as a message of its own.
+	// can't be stored, the later edit is stored as a message of its own. If the
+	// later edit came first, storing the time puts its text into the message, so
+	// the page is told, and the message returned, only after that.
 	if err := store.AddSignalEditTime(edited.MessageID, editedMS); err != nil {
 		b.logger.Warn().Err(err).Str("message_id", edited.MessageID).Msg("Failed to store the time of a Signal edit")
+	} else if stored, err := store.GetMessageByID(edited.MessageID); err == nil && stored != nil {
+		edited = stored
+	}
+	if b.callbacks.OnMessagesChange != nil {
+		b.callbacks.OnMessagesChange(edited.ConversationID)
+	}
+	if b.callbacks.OnConversationsChange != nil {
+		b.callbacks.OnConversationsChange()
 	}
 	return edited, nil
 }
@@ -4009,6 +4013,15 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if exact, err := b.store.GetMessageByID(timestampID); err == nil && exact != nil &&
 		exact.ConversationID == conversationID && exact.IsFromMe && exact.SourcePlatform == "signal" {
 		return exact
+	}
+	// The Signal Desktop import names my message by its chat and time. Once an
+	// edit has changed its text, this copy's text no longer finds it. A second
+	// row would take the edits that Signal repeats, and the startup cleanup
+	// could then keep an old edit instead of the latest. A row that isn't marked
+	// as edited is still found only by its text.
+	importedID := localOutgoingMessageID(conversationID, timestamp, "")
+	if imported, err := b.store.GetMessageByID(importedID); err == nil && imported != nil && imported.Edited {
+		return imported
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {

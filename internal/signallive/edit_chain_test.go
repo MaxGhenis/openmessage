@@ -3,6 +3,7 @@ package signallive
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -252,8 +253,12 @@ func TestSignalEditFromOpenMessageJoinsTheChain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if edited.Body != "B" || !edited.Edited {
-				t.Errorf("the edit returned %q, edited %v", edited.Body, edited.Edited)
+			returned := "B"
+			if len(tc.before) > 0 {
+				returned = "C" // the later edit, which was waiting for this one
+			}
+			if edited.Body != returned || !edited.Edited {
+				t.Errorf("the edit returned %q, edited %v; want %q", edited.Body, edited.Edited, returned)
 			}
 			if err := b.store.Close(); err != nil {
 				t.Fatal(err)
@@ -506,8 +511,8 @@ func TestSignalEditOfASendFoundByItsText(t *testing.T) {
 	}
 }
 
-// Signal has the edit once it answers, so the edit succeeds even if its time
-// then can't be stored.
+// Signal has the edit once it answers, so the edit succeeds, and the page is
+// told, even if its time then can't be stored.
 func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 	const m = int64(60_000)
 	original := now
@@ -522,14 +527,30 @@ func TestSignalEditFromOpenMessageSucceedsWithoutItsTime(t *testing.T) {
 		calls++
 		return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[{"recipientAddress":{"number":%q},"type":"SUCCESS"}]}`, chainStart+m, chainTaylor)), nil
 	})
-	b.callbacks.OnMessagesChange = func(string) { b.store.Close() }
-	if _, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B"); err != nil {
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER no_times BEFORE UPDATE OF signal_edit_times ON messages BEGIN SELECT RAISE(ABORT, 'no times'); END`); err != nil {
+		t.Fatal(err)
+	}
+	told := 0
+	b.callbacks.OnMessagesChange = func(string) { told++ }
+	edited, err := b.EditMessage("signal:"+chainTaylor, fmt.Sprintf("signal:%d", chainStart), "B")
+	if err != nil {
 		t.Fatalf("EditMessage() = %v, want success", err)
 	}
-	if calls != 1 {
-		t.Errorf("signal-cli was called %d times, want once", calls)
+	if edited.Body != "B" || !edited.Edited {
+		t.Errorf("the edit returned %q, edited %v; want B, edited", edited.Body, edited.Edited)
 	}
-	if got, want := chainThread(t, openChainBridge(t, dir)), []string{"B (edited)"}; !slices.Equal(got, want) {
+	if calls != 1 || told != 1 {
+		t.Errorf("signal-cli was called %d times and the page told %d times, want once each", calls, told)
+	}
+	if timed, err := b.store.SignalMessagesEditedAt("signal:"+chainTaylor, chainStart+m); err != nil || len(timed) != 0 {
+		t.Errorf("messages with the edit's time = %+v, %v; want none", timed, err)
+	}
+	if got, want := chainThread(t, b), []string{"B (edited)"}; !slices.Equal(got, want) {
 		t.Errorf("thread = %q, want %q", got, want)
 	}
 }
