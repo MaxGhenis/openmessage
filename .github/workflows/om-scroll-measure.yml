@@ -1,0 +1,79 @@
+name: What typing does to the thread (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: Measure ${{ matrix.browser }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Add the measuring code to the page
+        run: |
+          python3 - <<'PY'
+          p = "internal/web/static/index.html"
+          s = open(p).read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+          at = "[$messagesArea.scrollTop, $messagesArea.clientHeight, $composeInput.offsetHeight]"
+          rep("      const contentHeight = $composeInput.scrollHeight + borderY;\n",
+              "      const contentHeight = $composeInput.scrollHeight + borderY;\n      const m = { before: threadTop, collapsed: " + at + " };\n")
+          rep("      if ($messagesArea.scrollTop !== threadTop) $messagesArea.scrollTop = threadTop;\n",
+              "      m.set = " + at + ";\n"
+              "      if (window.__fix && $messagesArea.scrollTop !== threadTop) $messagesArea.scrollTop = threadTop;\n"
+              "      (window.__sizes ||= []).push(m);\n")
+          open(p, "w").write(s)
+          PY
+      - name: Add the measuring test
+        run: |
+          cat >> e2e/scroll-to-bottom.spec.js <<'JS'
+          for (const fix of [false, true]) {
+            test(`measure fix=${fix}`, async ({ page, request }) => {
+              await page.addInitScript(value => { window.__fix = value; }, fix);
+              await openThread(page, { latest: () => makeMessages(1, 60) });
+              const box = page.locator('#compose-input');
+              const gap = () => area(page).evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+              const log = async label => {
+                const sizes = await page.evaluate(() => { const s = window.__sizes || []; window.__sizes = []; return s; });
+                const gaps = [await gap()];
+                for (const ms of [50, 300, 700]) { await page.waitForTimeout(ms); gaps.push(await gap()); }
+                console.log(`MEASURE fix=${fix} ${label} gaps=${gaps.map(Math.round)} sizes=${JSON.stringify(sizes)}`);
+              };
+              await log('start');
+              await box.fill(['one', 'two', 'three', 'four'].join(String.fromCharCode(10)));
+              await log('filled');
+              await box.press('x');
+              await log('key');
+              await box.press('y');
+              await log('key2');
+              await refreshFromAnotherChat(page, request);
+              await log('refresh');
+            });
+          }
+          JS
+          node --check e2e/scroll-to-bottom.spec.js
+      - name: Measure
+        run: |
+          npx playwright test e2e/scroll-to-bottom.spec.js --browser=${{ matrix.browser }} --retries=0 --reporter=list --grep 'measure fix' 2>&1 | tee out.txt
+          grep -c MEASURE out.txt
