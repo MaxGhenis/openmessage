@@ -117,7 +117,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private let silenceLatchKey = "silenceNotifiedEpisodes"
     private var smsLatch: SilenceNotificationLatch
     private let smsLatchKey = "smsStoppedNotifiedEpisodes"
-    private var lastSeenTimestamps: [String: Int64] = [:]
+    private var chatTimes = ChatTimes()
     private var seenMessageIDs = Set<String>()
     private var seenMessageOrder: [String] = []
     private var preferenceEnabled: Bool
@@ -481,27 +481,29 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private func scanRecentConversations(notify: Bool) async {
         do {
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
             let conversations = try await fetchRecentConversations()
+            // Without a first list to compare with, everything in this one is old.
+            guard notify && chatTimes.hasStarted else {
+                chatTimes.start(at: now)
+                for conversation in conversations {
+                    let previous = chatTimes.readTo[conversation.conversationID] ?? 0
+                    chatTimes.read(conversation.conversationID, to: conversation.seenTS(after: previous))
+                }
+                return
+            }
             var askedForName = false
             for conversation in conversations {
-                let previousTS = lastSeenTimestamps[conversation.conversationID] ?? 0
-                if !notify || previousTS == 0 {
-                    lastSeenTimestamps[conversation.conversationID] = conversation.seenTS(after: previousTS)
-                    continue
-                }
-                guard conversation.newestTS > previousTS else {
-                    lastSeenTimestamps[conversation.conversationID] = conversation.seenTS(after: previousTS)
-                    continue
-                }
-
+                guard let since = chatTimes.unread(conversation.conversationID, newest: conversation.newestTS) else { continue }
                 if !conversation.isMuted {
                     if conversation.isMentionsOnly && !askedForName {
                         askedForName = true
                         await refreshIdentityName()
                     }
-                    await fetchAndNotify(conversation, since: previousTS)
+                    // If the messages can't be read, the next scan tries again.
+                    guard await fetchAndNotify(conversation, since: since) else { continue }
                 }
-                lastSeenTimestamps[conversation.conversationID] = conversation.seenTS(after: previousTS)
+                chatTimes.read(conversation.conversationID, to: conversation.newestTS)
             }
         } catch {
             logger.debug("Notification scan error: \(error)")
@@ -526,7 +528,8 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         identityName = name
     }
 
-    private func fetchAndNotify(_ conversation: ConversationSummary, since: Int64) async {
+    /// Returns false when the messages couldn't be read.
+    private func fetchAndNotify(_ conversation: ConversationSummary, since: Int64) async -> Bool {
         let conversationID = conversation.conversationID
         let name = conversation.name ?? "OpenMessage"
         do {
@@ -550,7 +553,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 }
 
             guard !incoming.isEmpty else {
-                return
+                return true
             }
 
             if incoming.count == 1, let latest = incoming.last {
@@ -559,7 +562,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                     body: latest.body ?? "New message",
                     conversationID: conversationID
                 )
-                return
+                return true
             }
 
             sendNotification(
@@ -567,8 +570,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 body: "\(incoming.count) new messages",
                 conversationID: conversationID
             )
+            return true
         } catch {
             logger.debug("Notification fetch error: \(error)")
+            return false
         }
     }
 
