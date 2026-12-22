@@ -7366,6 +7366,7 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptToggleInFlight = false;
   let readReceiptSettingsChanges = 0;
   let seenCheckTimer = null;
+  let seenScrollTimer = null;
   // For the open chat: the newest message time the user saw, the newest one that needs
   // no more sending, and whether a request, or the wait after a failed one, is under way.
   let seenInChat = null; // { upToMS, sentMS, busy }
@@ -16267,6 +16268,8 @@ html[data-theme="light"] .theme-icon-moon {
 
   function clearThreadSearchResults() {
     if ($threadSearchResults) {
+      // Typing closes the results only after the check that the key starts.
+      if (!$threadSearchResults.hidden) setTimeout(markSeenMessagesRead, 0);
       $threadSearchResults.hidden = true;
       $threadSearchResults.innerHTML = '';
     }
@@ -16420,6 +16423,11 @@ html[data-theme="light"] .theme-icon-moon {
     }
     syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
+    // Each scroll puts that check off, so a steady scroll also looks along the way.
+    seenScrollTimer ??= setTimeout(() => {
+      seenScrollTimer = null;
+      markSeenMessagesRead();
+    }, 100);
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;

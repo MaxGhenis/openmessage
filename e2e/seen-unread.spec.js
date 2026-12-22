@@ -103,12 +103,20 @@ async function routeMark(page, at, handler) {
 
 const failMark = route => route.fulfill({ status: 500, json: { error: 'busy' } });
 
+// A wait that the test ends. The cleanup ends it too, so a failed test leaves no request held.
+const held = [];
+function hold() {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  held.push(release);
+  return { released, release };
+}
+
 // Holds the page's requests for the list from here on, until the returned function is called.
 async function holdList(page) {
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
+  const { released, release } = hold();
   await page.route(url => url.pathname === '/api/conversations', async route => {
-    await held;
+    await released;
     await route.continue();
   });
   return release;
@@ -132,6 +140,7 @@ test.beforeEach(async ({ page, request }) => {
 });
 
 test.afterEach(async ({ page, request }) => {
+  held.splice(0).forEach(release => release());
   await page.unrouteAll({ behavior: 'wait' });
   await resetServer(request);
 });
@@ -292,8 +301,25 @@ test('a message that arrives while a search result shows stays unread until the 
   await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
   await receive(request, lisa);
   await expectStaysUnread(page, request, lisa);
-  // Without a pointer or key, so only the redrawn thread can start the check.
+  // Without a pointer or key, so only the reloaded thread can start the check.
   await page.locator('#thread-search-clear').evaluate(button => button.click());
+  await expectCleared(page, request, lisa);
+});
+
+test('a message under the search results is marked read when you empty the search box by typing', async ({ page, request }) => {
+  const body = `Old hit ${Date.now()}`;
+  await receive(request, lisa, { body });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  // As if there were enough results to fill the window.
+  await page.addStyleTag({ content: '#thread-search-results { position: fixed !important; inset: 0 !important; max-height: none !important; z-index: 99999 !important; }' });
+  await page.locator('#thread-search-input').fill(body);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  await page.locator('#thread-search-input').press('ControlOrMeta+a');
+  await page.locator('#thread-search-input').press('Backspace');
+  await expect(page.locator('#thread-search-results')).toBeHidden();
   await expectCleared(page, request, lisa);
 });
 
@@ -332,11 +358,36 @@ test('a message seen before the list counts it is marked read when the list does
   await expectCleared(page, request, lisa);
 });
 
+test('a message that a steady scroll passes is marked read', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  const releaseList = await holdList(page);
+  await setFocus(page, false);
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await page.waitForTimeout(400);
+  // The scroll never pauses while the message is in view. Focus comes back without its event.
+  await page.locator('#messages-area').evaluate(async el => {
+    delete document.hasFocus;
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
+    const step = el.clientHeight * 1.3 / 40;
+    for (let i = 0; i < 40; i++) {
+      el.scrollTop -= step;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  });
+  await expect(message(page, id)).not.toBeInViewport();
+  await page.waitForTimeout(400);
+  expect((await storedChat(request, lisa)).UnreadCount).toBe(1);
+  releaseList();
+  await expectCleared(page, request, lisa);
+});
+
 test('a failed mark-read is tried again', async ({ page, request }) => {
   await openChat(page, lisa);
   const at = await nextTime(request, lisa);
-  let fail;
-  const failed = new Promise(resolve => { fail = resolve; });
+  const { released: failed, release: fail } = hold();
   let tries = 0;
   await routeMark(page, at, async route => {
     tries += 1;
@@ -400,10 +451,9 @@ test('a message seen during a mark-read waits for its answer', async ({ page, re
   await openChat(page, lisa);
   const at = await nextTime(request, lisa);
   const marks = recordMarks(page);
-  let answer;
-  const held = new Promise(resolve => { answer = resolve; });
+  const { released: answered, release: answer } = hold();
   await routeMark(page, at, async route => {
-    await held;
+    await answered;
     await route.continue();
   });
   await receive(request, lisa, { timestamp_ms: at });
