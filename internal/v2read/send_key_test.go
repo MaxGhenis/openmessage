@@ -155,6 +155,28 @@ func (f *sendKeyFixture) mapPage(page []sqlite.Message) []*db.Message {
 	return msgs
 }
 
+// wantSend checks what the store keeps about a send: its state, the remote ID it
+// ended with, and how it got that ID.
+func (f *sendKeyFixture) wantSend(id string, state sqlite.OutboxState, remoteID string, source sqlite.ReconciliationSource) {
+	f.t.Helper()
+	item := f.item(id)
+	if item.State != state {
+		f.t.Fatalf("send is %q, want %q", item.State, state)
+	}
+	text := func(value *string) string {
+		if value == nil {
+			return "none"
+		}
+		return *value
+	}
+	if got := text(item.ResultRemoteID); got != remoteID {
+		f.t.Fatalf("result_remote_id = %q, want %q", got, remoteID)
+	}
+	if got := text(item.ReconciliationSource); got != string(source) {
+		f.t.Fatalf("reconciliation_source = %q, want %q", got, source)
+	}
+}
+
 // onlyKey returns the idempotency key of the conversation's one message.
 func (f *sendKeyFixture) onlyKey() string {
 	f.t.Helper()
@@ -291,15 +313,16 @@ func TestMessageNeverCarriesAnotherSendsKeyProperty(t *testing.T) {
 					switch {
 					case !google:
 					case tagged:
-						var outcome sqlite.ReconcileOutcome
-						outcome, err = f.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
-							AccountID: "acct", TransportRequestID: requestID, ResultRemoteID: remoteID,
-						})
-						if err == nil && (outcome == sqlite.ReconcileOutcomeReconciled || outcome == sqlite.ReconcileOutcomeEnriched) {
-							if send := byReqID[requestID]; send != nil && remoteID != requestID {
+						// The echo names every send that has gone out, whatever the store says it did.
+						if send := byReqID[requestID]; send != nil {
+							switch f.item(send.id).State {
+							case sqlite.OutboxUncertain, sqlite.OutboxStoreFailed, sqlite.OutboxConfirmed:
 								send.exactReconciled = true
 							}
 						}
+						_, err = f.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+							AccountID: "acct", TransportRequestID: requestID, ResultRemoteID: remoteID,
+						})
 					default:
 						_, err = f.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
 							AccountID:            "acct",
@@ -499,17 +522,21 @@ func TestGoogleMessageKeyDependsOnReconciliationSource(t *testing.T) {
 			f.settle("one", sqlite.OutboxUncertain, "")
 
 			if exact {
-				_, err := f.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+				outcome, err := f.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
 					AccountID:          "acct",
 					TransportRequestID: "req-one",
 					ResultRemoteID:     "remote-one",
 				})
 				f.must(err)
+				if outcome != sqlite.ReconcileOutcomeReconciled {
+					t.Fatalf("ReconcileConfirm() = %q, want reconciled", outcome)
+				}
+				f.wantSend("one", sqlite.OutboxConfirmed, "remote-one", sqlite.ReconciliationSourceExact)
 				if got := f.onlyKey(); got != "key-one" {
 					t.Fatalf("exact uncertain reconcile: idempotency_key = %q, want key-one", got)
 				}
 			} else {
-				_, err := f.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
+				outcome, err := f.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
 					AccountID:            "acct",
 					RemoteConversationID: "remote-conv",
 					RemoteMessageID:      "remote-one",
@@ -518,6 +545,10 @@ func TestGoogleMessageKeyDependsOnReconciliationSource(t *testing.T) {
 					OccurredAtMS:         sourceTestTimeMS,
 				})
 				f.must(err)
+				if outcome != sqlite.ReconcileOutcomeEnriched {
+					t.Fatalf("ReconcileUncorrelatedEcho() = %q, want enriched", outcome)
+				}
+				f.wantSend("one", sqlite.OutboxConfirmed, "remote-one", sqlite.ReconciliationSourceContentFallback)
 				if got := f.onlyKey(); got != "" {
 					t.Fatalf("content fallback uncertain reconcile: idempotency_key = %q, want empty", got)
 				}
@@ -583,6 +614,16 @@ func TestGoogleMessageKeyDependsOnReconciliationSource(t *testing.T) {
 				}
 			}
 
+			// The image has its ID now, but the send stays uncertain until its caption is in.
+			source := sqlite.ReconciliationSourceContentFallback
+			if exact {
+				source = sqlite.ReconciliationSourceExact
+			}
+			f.wantSend("cap", sqlite.OutboxUncertain, "remote-img", source)
+			if got := f.onlyKey(); got != "" {
+				t.Fatalf("exact=%v: idempotency_key before the caption = %q, want empty", exact, got)
+			}
+
 			// Even if the caption echo is tagged, the image's reconciliation source governs.
 			capOutcome, err := f.outbox.ReconcileCaptionEcho(ctx, sqlite.ReconcileRequest{
 				AccountID:          "acct",
@@ -593,6 +634,7 @@ func TestGoogleMessageKeyDependsOnReconciliationSource(t *testing.T) {
 			if capOutcome != sqlite.ReconcileOutcomeReconciled {
 				t.Fatalf("ReconcileCaptionEcho() = %q, want reconciled", capOutcome)
 			}
+			f.wantSend("cap", sqlite.OutboxConfirmed, "remote-img", source)
 
 			want := ""
 			if exact {
@@ -603,22 +645,29 @@ func TestGoogleMessageKeyDependsOnReconciliationSource(t *testing.T) {
 			}
 		}
 	})
+}
 
-	t.Run("legacy null reconciliation_source withholds key on Google", func(t *testing.T) {
-		f := newSendKeyFixture(t, "google_messages")
-		f.enqueue("one", "key-one", sqlite.OutboxKindText)
-		f.lease()
-		f.call("one")
-		f.settle("one", sqlite.OutboxConfirmed, "remote-one")
+// Sends from before the store kept a source have none. A Google one then shows
+// no key, as before. WhatsApp and Signal ones keep theirs: their answers always
+// name the message.
+func TestMessageKeyOfASendWithoutAReconciliationSource(t *testing.T) {
+	for bridgeKey, want := range map[string]string{"google_messages": "", "whatsmeow": "key-one", "signal_cli": "key-one"} {
+		t.Run(bridgeKey, func(t *testing.T) {
+			f := newSendKeyFixture(t, bridgeKey)
+			f.enqueue("one", "key-one", sqlite.OutboxKindText)
+			f.lease()
+			f.call("one")
+			f.settle("one", sqlite.OutboxConfirmed, "remote-one")
 
-		rawDB, err := sql.Open("sqlite", f.source.store.Path())
-		f.must(err)
-		defer rawDB.Close()
-		_, err = rawDB.ExecContext(ctx, `UPDATE outbox SET reconciliation_source = NULL WHERE outbox_id = 'outbox-one'`)
-		f.must(err)
+			rawDB, err := sql.Open("sqlite", f.source.store.Path())
+			f.must(err)
+			defer rawDB.Close()
+			_, err = rawDB.ExecContext(context.Background(), `UPDATE outbox SET reconciliation_source = NULL WHERE outbox_id = 'outbox-one'`)
+			f.must(err)
 
-		if got := f.onlyKey(); got != "" {
-			t.Fatalf("legacy null reconciliation_source: idempotency_key = %q, want empty", got)
-		}
-	})
+			if got := f.onlyKey(); got != want {
+				t.Fatalf("idempotency_key = %q, want %q", got, want)
+			}
+		})
+	}
 }
