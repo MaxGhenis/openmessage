@@ -1,0 +1,77 @@
+name: The nobody-on-record tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Peerless proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/bridgeadapters/... ./internal/ingest ./internal/messaging ./internal/migration ./internal/storage/... ./internal/tools ./internal/v2read ./internal/v2wire ./internal/web ./cmd/...
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'a chat whose people change' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          t() { go test "$1" -run "$2" -count=1; }
+          K=internal/ingest/send_target.go; O=internal/storage/sqlite/outbox.go; D=./internal/bridgeadapters/google; V=./internal/v2wire
+          nobody='check.Contradicts = len(remotePeers) > 0 || !direct \&\& unverifiableNonSelf'
+          broken 'the check refuses a stranger' $K "s/$nobody/_ = direct/" t ./internal/ingest 'TestCheckSendTargetCases/no_stored_peers,_someone_on_the_phone'
+          broken 'the oracle notices too' $K "s/$nobody/_ = direct/" t ./internal/ingest TestCheckSendTargetPropertiesHold
+          broken 'no message goes to a stranger' $K "s/$nobody/_ = direct/" t $D 'TestDispatchToAChatWithNobodyOnRecord/a_stranger'
+          broken 'a group member without an address counts' $K 's/ || !direct \&\& unverifiableNonSelf//' t ./internal/ingest 'TestCheckSendTargetCases/group_without_stored_peers,_someone_without_an_address'
+          broken 'in a private chat they do not' $K 's/!direct \&\& unverifiableNonSelf/unverifiableNonSelf/' t ./internal/ingest 'TestCheckSendTargetCases/no_stored_peers,_someone_without_an_address'
+          broken 'you can write to yourself' $K "s/$nobody/check.Contradicts = true/" t $D 'TestDispatchToAChatWithNobodyOnRecord/yourself'
+          broken 'a refused message is not sent again by hand' internal/messaging/service.go 's/"google_missing_peer_roster", textOperation, mediaOperation}/"google_missing_peer_roster"}/' t $D 'TestDispatchToAChatWithNobodyOnRecord/a_stranger'
+          broken 'the dispatcher refuses once there is somebody' internal/messaging/dispatch.go 's/if !expected.NamesPeople() \&\& conversation.Kind/if false \&\& conversation.Kind/' t ./internal/messaging TestATargetThatNamesNobodyIsRefusedOnceAPrivateChatHasSomebody
+          broken 'the page has to read the chat again' internal/v2wire/submit_native.go 's/if current == expected {/if current == expected || expected == "direct" {/' t $V TestSubmitV2GuardsAPrivateChatWhosePersonIsntKnownYet
+          broken 'a chat that gets somebody while a file is read' $O 's/^\t\t\tif item.ExpectedTarget != nil {$/\t\t\tif item.ExpectedTarget != nil \&\& item.ExpectedTarget.NamesPeople() {/' t $V TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead
+          store='s/if !target.NamesPeople() \&\& currentKind/if false \&\& currentKind/'
+          broken 'the last check refuses once there is somebody' $O "$store" t $V TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor
+          broken 'so does trying again' $O "$store" t $V TestASubmissionV2IsTriedAgainOnlyForTheSamePeople
+          broken 'and sending again by hand' $O "$store" t $V TestASubmissionV2ToNobodyIsNotSentAgainToSomebody
+          broken 'a chat with yourself still passes the last check' $O 's/currentKind == ConversationKindDirect \&\& len(effectivePeers) > 0 {/currentKind == ConversationKindDirect {/' t $V TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor
+          broken 'the older store gives its people' internal/v2wire/mirror.go 's/if err := mirrorGooglePeople(v2, .*; err != nil {/if err := error(nil); err != nil {/' t $D TestDispatchFromTheOlderStoreChecksItsPeople
+          M=internal/v2wire/mirror.go
+          broken 'your own number is stored as yours' $M 's/ensureGoogleIdentities(v2, selfKeys, true, nowMS)/ensureGoogleIdentities(v2, nil, true, nowMS)/' t $D 'TestDispatchFromTheOlderStoreChecksItsPeople/.*listed_twice'
+          broken 'even if it was stored before' $M 's/if missing || self \&\& !identity.IsSelf {/if missing {/' t $V TestMirrorCopiesAllOfAChatsPeopleOrNone
+          broken 'the people are copied all or none' $M 's/return v2.AddConversationMembers(conversationID, identityIDs)/for _, id := range identityIDs {\nif err := v2.AddConversationMembers(conversationID, []string{id}); err != nil {\nreturn err\n}\n}\nreturn nil/' t $V TestMirrorCopiesAllOfAChatsPeopleOrNone
+          broken 'the page claims nothing about a chat it could not read' internal/web/static/index.html "s/^        SourcePlatform: data.source_platform || platform,$/&\n        recipients: platform === 'sms' ? 'direct' : '',/" web e2e/ui.spec.js 'knows who a new chat reaches'
+          exit $bad
