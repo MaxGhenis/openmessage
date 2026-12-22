@@ -316,19 +316,21 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, sentAtMS, repairedRemoteID, idempotencyKey, err := s.sendInfoForMessage(message)
+		send, err := s.sendInfoForMessage(message, account.BridgeKey)
 		if err != nil {
 			return nil, err
 		}
-		dto.Status = status
-		dto.SentAtMS = sentAtMS
+		dto.Status = send.status
+		dto.SentAtMS = send.sentAtMS
+		dto.SendError = send.failure
+		dto.RetryOutboxID = send.retryOutboxID
 		// A Google row looks the same whether the phone's echo was matched by
 		// our ID or by its content, so Google messages get no key.
 		if dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal" {
-			dto.IdempotencyKey = idempotencyKey
+			dto.IdempotencyKey = send.idempotencyKey
 		}
-		if repairedRemoteID != "" {
-			dto.SourceID = repairedRemoteID
+		if send.repairedRemoteID != "" {
+			dto.SourceID = send.repairedRemoteID
 		}
 	}
 	attachment, ok, err := s.messageAttachment(context.Background(), message.MessageID)
@@ -434,7 +436,17 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// sendStatusForMessage maps an outgoing message's most recent outbox delivery
+// sendInfo is what an outgoing message's latest send says about it.
+type sendInfo struct {
+	status           string
+	sentAtMS         int64
+	repairedRemoteID string
+	idempotencyKey   string
+	failure          string // why it was not sent, in words
+	retryOutboxID    string // the send to retry, when that is safe and could work
+}
+
+// sendInfoForMessage maps an outgoing message's most recent outbox delivery
 // state onto the legacy status vocabulary the web UI already renders
 // (sending/sent/failed). It is deliberately honest per the durable-send
 // contract: queued/dispatching/not_dispatched/uncertain all read as "sending"
@@ -445,16 +457,16 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // row preserve their carried legacy send status; incoming or non-migrated rows
 // with no outbox row carry no status.
 //
-// The last string is the client's idempotency key, given only when the send
+// The idempotency key is the client's, given only when the send
 // went out and the message is certainly its own: confirmed with the remote ID
 // the message has, or store_failed (accepted, but not yet recorded on the
 // message). The outbox row is read after the message. That can't give a wrong
 // key: from these states a row only goes from store_failed to confirmed, or
 // gets the ID the phone gave the message, and stays the same send with the same
 // key. A message read before its confirmation gets the key next time.
-func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, string, error) {
+func (s *Source) sendInfoForMessage(message sqlite.Message, bridgeKey string) (sendInfo, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", 0, "", "", nil
+		return sendInfo{}, nil
 	}
 	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
@@ -462,7 +474,7 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		message.MessageID,
 	)
 	if err != nil {
-		return "", 0, "", "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return sendInfo{}, fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
 		if message.LegacySendStatus != nil {
@@ -470,19 +482,19 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 			if raw != "" {
 				switch {
 				case bridge.IsFailedSendStatus(raw):
-					return db.OutgoingSendStatusFailed, 0, "", "", nil
+					return sendInfo{status: db.OutgoingSendStatusFailed}, nil
 				case bridge.IsSendingSendStatus(raw):
-					return db.OutgoingSendStatusSending, 0, "", "", nil
+					return sendInfo{status: db.OutgoingSendStatusSending}, nil
 				default:
-					return raw, 0, "", "", nil
+					return sendInfo{status: raw}, nil
 				}
 			}
 		}
-		return "", 0, "", "", nil
+		return sendInfo{}, nil
 	}
 	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, 0, "", "", nil
+		return sendInfo{status: db.OutgoingSendStatusSending}, nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
 		if delivery.ConfirmedAtMS > message.OccurredAtMS {
@@ -498,10 +510,36 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		if delivery.State == sqlite.OutboxStoreFailed {
 			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
-		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, idempotencyKey, nil
-	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, 0, "", "", nil
+		return sendInfo{
+			status:           db.OutgoingSendStatusSent,
+			sentAtMS:         sentAtMS,
+			repairedRemoteID: repairedRemoteID,
+			idempotencyKey:   idempotencyKey,
+		}, nil
+	case sqlite.OutboxCanceled:
+		return sendInfo{status: db.OutgoingSendStatusFailed, failure: "Canceled before it was sent."}, nil
+	case sqlite.OutboxRejected:
+		info := sendInfo{status: db.OutgoingSendStatusFailed}
+		words, retry := bridge.DescribeSendFailure(bridgeKey, delivery.ErrorClass, delivery.ErrorCode, delivery.ErrorDetail)
+		info.failure = words
+		if !retry {
+			return info, nil
+		}
+		block, err := s.outbox.RetryBlocked(context.Background(), delivery.OutboxID)
+		if err != nil {
+			return sendInfo{}, fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		}
+		switch block {
+		case "":
+			info.retryOutboxID = delivery.OutboxID
+		case sqlite.RetryBlockedRecipients:
+			// The words ask for a retry that can't be given any more.
+			info.failure = bridge.SendRecipientsUnclear
+		default:
+			info.failure = "Not sent."
+		}
+		return info, nil
 	default:
-		return "", 0, "", "", nil
+		return sendInfo{}, nil
 	}
 }

@@ -384,7 +384,9 @@ func (a *Adapter) SendText(
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("send Google text: %w", err),
 			"google_text_send_failed",
-			"",
+			// Google may have taken an earlier try of this call, so even a
+			// sign-in error can't prove that nothing went out.
+			bridge.DispatchUncertain,
 		)
 		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
@@ -906,7 +908,7 @@ func (a *Adapter) SendMedia(
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("send Google media: %w", err),
 			"google_media_send_failed",
-			"",
+			bridge.DispatchUncertain, // as for a text
 		)
 		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
@@ -1022,9 +1024,9 @@ func (a *Adapter) SendMedia(
 				"",
 			)
 			// The media send has already succeeded, so the overall request cannot
-			// truthfully be classified as not dispatched even if a wrapped caption
-			// error carries that narrower certainty.
-			failure.Dispatch = ""
+			// truthfully be classified as refused or not dispatched, whatever the
+			// caption's error says.
+			failure.Dispatch = bridge.DispatchUncertain
 			return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 		}
 		if captionResponse == nil {

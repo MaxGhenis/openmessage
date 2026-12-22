@@ -717,7 +717,7 @@ func (a *v1API) v2Cancel(ctx context.Context, id string) (messaging.Delivery, er
 }
 
 func (a *v1API) v2Retry(ctx context.Context, id string) (messaging.Delivery, error) {
-	return a.v2.Service.RetryNotDispatched(ctx, id)
+	return a.v2.Service.Retry(ctx, id)
 }
 
 func (a *v1API) v2Repair(ctx context.Context, id string) (messaging.Delivery, error) {

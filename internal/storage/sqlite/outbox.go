@@ -198,6 +198,7 @@ type NewOutboxItem struct {
 	LocalMessageID               string
 	TransportRequestID           string
 	SendAgainOfOutboxID          string
+	SendAgainOfRejected          bool // the caller read that row as rejected, so it must still be
 	ExpectedRemoteConversationID string
 	ExpectedTarget               *ExpectedTarget
 	ReplayOnly                   bool
@@ -734,6 +735,21 @@ func (r *OutboxRepository) enqueue(
 	var row OutboxItem
 	switch affected {
 	case 1:
+		if item.SendAgainOfRejected {
+			var prior OutboxState
+			if err := tx.QueryRowContext(ctx, `
+				SELECT state FROM outbox WHERE outbox_id = ?
+			`, item.SendAgainOfOutboxID).Scan(&prior); err != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read the send it repeats: %w", item.OutboxID, err)
+			}
+			if prior != OutboxRejected {
+				// A retry of that send got in first.
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: send %q is now %q: %w",
+					item.OutboxID, item.SendAgainOfOutboxID, prior, ErrInvalidOutboxState,
+				)
+			}
+		}
 		var actualRemoteID string
 		var actualKind ConversationKind
 		haveConv := false
@@ -2473,13 +2489,165 @@ func (r *OutboxRepository) RetryNotDispatched(
 	return r.commitSendStateChange(ctx, tx, "retry not dispatched", outboxID, nowMS, result)
 }
 
+// RetryBlock says why a refused send must not go out again, whatever refused
+// it. It is empty when nothing does.
+type RetryBlock string
+
+const (
+	// RetryBlockedMessage: the message was deleted or moved to another
+	// conversation, or was already sent again as a new one.
+	RetryBlockedMessage RetryBlock = "message"
+	// RetryBlockedRecipients: the conversation can't be shown to still be the
+	// one, with the same people, that the message was written to.
+	RetryBlockedRecipients RetryBlock = "recipients"
+)
+
+// RetryBlocked reports what stops the send from being retried now.
+func (r *OutboxRepository) RetryBlocked(ctx context.Context, outboxID string) (RetryBlock, error) {
+	// A writable transaction would take the write lock for this read.
+	tx, err := r.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", fmt.Errorf("check retry of outbox item %q: begin read transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	block, err := retryBlockedTx(ctx, tx, outboxID)
+	if err != nil {
+		return "", fmt.Errorf("check retry of outbox item %q: %w", outboxID, err)
+	}
+	return block, nil
+}
+
+func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBlock, error) {
+	item, err := scanOutboxItem(tx.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE outbox_id = ?
+	`, outboxID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", notFound("outbox item", outboxID)
+	}
+	if err != nil {
+		return "", err
+	}
+	var remoteID, bridgeKey string
+	var kind ConversationKind
+	var messageUsable, sentAgain bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT c.remote_conversation_id, c.kind, a.bridge_key,
+			EXISTS (
+				SELECT 1 FROM messages AS m
+				WHERE m.message_id = ? AND m.conversation_id = c.conversation_id AND m.state <> 'deleted'
+			),
+			EXISTS (SELECT 1 FROM outbox AS o WHERE o.send_again_of_outbox_id = ?)
+		FROM conversations AS c
+		JOIN accounts AS a ON a.account_id = c.account_id
+		WHERE c.conversation_id = ? AND c.account_id = ?
+	`, item.LocalMessageID, outboxID, item.ConversationID, item.AccountID).Scan(
+		&remoteID, &kind, &bridgeKey, &messageUsable, &sentAgain,
+	); errors.Is(err, sql.ErrNoRows) {
+		return RetryBlockedRecipients, nil
+	} else if err != nil {
+		return "", fmt.Errorf("read conversation %q: %w", item.ConversationID, err)
+	}
+	if !messageUsable || sentAgain {
+		return RetryBlockedMessage, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(remoteID), DisplacedRemoteIDPrefix) {
+		return RetryBlockedRecipients, nil
+	}
+	if bridgeKey != "google_messages" && bridgeKey != "google" {
+		return "", nil
+	}
+
+	// A roster change refuses only the sends waiting at the time, so a send
+	// refused earlier is checked here. A group must not have gained anyone
+	// either, although a waiting send allows that.
+	target, err := item.ExpectedTarget()
+	if err != nil {
+		return "", err
+	}
+	if !target.NamesPeople() {
+		return RetryBlockedRecipients, nil
+	}
+	if !target.ExactPeers {
+		target.ExactPeers = true
+		target.RemoteConversationID = "" // such a send may follow its chat to a new thread
+	}
+	peers, err := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, target)
+	if err != nil {
+		return "", fmt.Errorf("read peer roster: %w", err)
+	}
+	selfIDs, err := selfIdentityIDsTx(ctx, tx, item.AccountID)
+	if err != nil {
+		return "", fmt.Errorf("read self identities: %w", err)
+	}
+	if !expectedTargetMatchesCurrent(target, kind, remoteID, peers, selfIDs) {
+		return RetryBlockedRecipients, nil
+	}
+	return "", nil
+}
+
+// RetryRejected puts a refused text or media send back in the queue, due now,
+// under the same row, message and transport request ID, so however often it is
+// asked for, one refusal gives one new attempt. The message moves to now, as
+// if it had just been written. class and code are the refusal the caller
+// judged safe to retry; the row must still hold them.
+func (r *OutboxRepository) RetryRejected(
+	ctx context.Context,
+	outboxID, class, code string,
+) error {
+	nowMS, err := r.nowMS("retry rejected outbox item")
+	if err != nil {
+		return err
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	block, err := retryBlockedTx(ctx, tx, outboxID)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	if block != "" {
+		return fmt.Errorf("retry rejected outbox item %q: %w: blocked by its %s", outboxID, ErrInvalidOutboxState, block)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'queued',
+			error_class = NULL,
+			error_code = NULL,
+			error_detail = NULL,
+			next_attempt_at_ms = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND state = 'rejected'
+		  AND kind IN ('text', 'media')
+		  AND error_class = ?
+		  AND error_code = ?
+	`, nowMS, nowMS, outboxID, class, code)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	// commitSendStateChange undoes this when the row above didn't change.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE messages
+		SET occurred_at_ms = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE message_id = (SELECT local_message_id FROM outbox WHERE outbox_id = ?)
+	`, nowMS, nowMS, outboxID); err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: move its message to now: %w", outboxID, err)
+	}
+	return r.commitSendStateChange(ctx, tx, "retry rejected", outboxID, nowMS, result)
+}
+
 // ReactionTargetUnsentCode is the error code of a reaction the messaging
 // dispatcher holds, before the transport call, because the message it targets
 // is this account's own and that message's send has not gone out yet. Such a
 // reaction is next due just after the send.
 const ReactionTargetUnsentCode = "reaction_target_unsent"
 
-// commitSendStateChange finishes Cancel and RetryNotDispatched. When the
+// commitSendStateChange finishes Cancel and the two retries. When the
 // update changed the row, the reactions held for it as their target's send
 // (ReactionTargetUnsentCode) are made due 1 ms after now, in the same
 // transaction: the send is due now, or canceled and never going out, and
@@ -3695,7 +3863,8 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key
+	SELECT outbox_id, state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key,
+		COALESCE(error_class, ''), COALESCE(error_code, ''), COALESCE(error_detail, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3705,18 +3874,22 @@ const latestOutboxStateQuery = `
 // LocalMessageDelivery describes the most recent outbox delivery state for a
 // local outgoing message.
 type LocalMessageDelivery struct {
+	OutboxID       string
 	State          OutboxState
 	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
 	IdempotencyKey string
+	ErrorClass     string
+	ErrorCode      string
+	ErrorDetail    string // can hold raw transport errors; not for display
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
 // confirmation timestamp (falling back to updated_at_ms on legacy rows), last
 // update timestamp, transport result remote ID (populated on confirmed and
-// store-failed sends), and idempotency key of the most recent outbox row for an
-// optimistic outgoing message.
+// store-failed sends), idempotency key and last error of the most recent outbox
+// row for an optimistic outgoing message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3724,7 +3897,10 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID, &delivery.IdempotencyKey)
+	).Scan(
+		&delivery.OutboxID, &value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID,
+		&delivery.IdempotencyKey, &delivery.ErrorClass, &delivery.ErrorCode, &delivery.ErrorDetail,
+	)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}

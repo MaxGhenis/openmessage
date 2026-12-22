@@ -950,8 +950,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
 			adapter.EnqueueTextResult(adapter.acceptedText())
+		case "signed_out":
+			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureReauthRequired, Operation: "send_text", Fingerprint: "e2e_signed_out", Dispatch: bridge.DispatchNotCalled, Cause: fmt.Errorf("scripted signed-out result")})
+		case "other_people":
+			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureRecipientMismatch, Operation: "send_text", Fingerprint: "e2e_other_people", Dispatch: bridge.DispatchNotCalled, Cause: fmt.Errorf("scripted other-people result")})
 		default:
-			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
+			http.Error(w, "next_result must be success, uncertain, signed_out or other_people", http.StatusBadRequest)
 			return
 		}
 		writeJSON(w, map[string]any{"success": true})

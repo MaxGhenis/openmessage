@@ -206,8 +206,9 @@ func TestSendTextConversationFailuresAreClassifiedNotCalled(t *testing.T) {
 
 func TestSendTextSendFailuresAreClassifiedUncertain(t *testing.T) {
 	tests := []struct {
-		name string
-		fake *fakeTextSendClient
+		name     string
+		fake     *fakeTextSendClient
+		dispatch bridge.DispatchCertainty
 	}{
 		{
 			name: "transport error",
@@ -215,6 +216,7 @@ func TestSendTextSendFailuresAreClassifiedUncertain(t *testing.T) {
 				conversationResult: &gmproto.Conversation{},
 				sendErr:            errors.New("transport timeout"),
 			},
+			dispatch: bridge.DispatchUncertain,
 		},
 		{
 			name: "nil response",
@@ -233,7 +235,7 @@ func TestSendTextSendFailuresAreClassifiedUncertain(t *testing.T) {
 				RequestID:    "request-id",
 			})
 			failure := requireTextOpError(t, err)
-			if failure.Class != bridge.FailureTransient || failure.Dispatch != "" ||
+			if failure.Class != bridge.FailureTransient || failure.Dispatch != test.dispatch ||
 				failure.Operation != "send_text" || failure.Fingerprint != "google_text_send_failed" {
 				t.Fatalf("failure = %+v, want ambiguous transient google_text_send_failed", failure)
 			}
@@ -257,7 +259,7 @@ func TestSendTextTransientAndRejectedFailuresDoNotRetireGeneration(t *testing.T)
 				conversationResult: &gmproto.Conversation{},
 				sendErr:            errors.New("transport timeout"),
 			},
-			dispatch:    "",
+			dispatch:    bridge.DispatchUncertain,
 			fingerprint: "google_text_send_failed",
 		},
 		{
@@ -1098,8 +1100,9 @@ func TestSendMediaPreDispatchTransportFailuresAreClassifiedNotCalled(t *testing.
 // over-reconnect throttle vector the runbook warns about.
 func TestSendMediaTransientFailuresDoNotRetireGeneration(t *testing.T) {
 	tests := []struct {
-		name string
-		fake *fakeMediaSendClient
+		name     string
+		fake     *fakeMediaSendClient
+		dispatch bridge.DispatchCertainty
 	}{
 		{
 			name: "ambiguous transport error",
@@ -1108,6 +1111,7 @@ func TestSendMediaTransientFailuresDoNotRetireGeneration(t *testing.T) {
 				conversationResult: &gmproto.Conversation{},
 				sendErrors:         []error{errors.New("transport timeout")},
 			},
+			dispatch: bridge.DispatchUncertain,
 		},
 		{
 			name: "nil send response",
@@ -1142,7 +1146,7 @@ func TestSendMediaTransientFailuresDoNotRetireGeneration(t *testing.T) {
 				RequestID:    "request-id",
 			})
 			failure := requireMediaOpError(t, err)
-			if failure.Class != bridge.FailureTransient || failure.Dispatch != "" ||
+			if failure.Class != bridge.FailureTransient || failure.Dispatch != test.dispatch ||
 				failure.Operation != "send_media" || failure.Fingerprint != "google_media_send_failed" {
 				t.Fatalf("failure = %+v, want ambiguous transient google_media_send_failed", failure)
 			}
@@ -1153,6 +1157,64 @@ func TestSendMediaTransientFailuresDoNotRetireGeneration(t *testing.T) {
 			}
 			if host.GoogleStatus().NeedsRepair {
 				t.Fatal("transient media send failure parked the Google lifecycle")
+			}
+		})
+	}
+}
+
+// A sign-in error from the send itself doesn't prove that nothing went out, so
+// the outbox must not record it as refused. One from the lookup or the upload
+// does prove it.
+func TestSignInErrorsAreRefusedOnlyBeforeTheSend(t *testing.T) {
+	expired := errors.New("HTTP 401: invalid authentication credentials")
+	sent := &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}
+	text := func(fake *fakeTextSendClient) func(*testing.T) error {
+		return func(t *testing.T) error {
+			a := newTextSendTestAdapter(t, fake)
+			a.canRepair = nil
+			_, err := a.SendText(context.Background(), bridge.TextRequest{
+				Conversation: bridge.ConversationRef{RemoteID: "conversation-id"},
+				Body:         "hello",
+				RequestID:    "request-id",
+			})
+			return err
+		}
+	}
+	media := func(caption string, fake *fakeMediaSendClient) func(*testing.T) error {
+		return func(t *testing.T) error {
+			a := newMediaSendTestAdapter(t, fake)
+			a.canRepair = nil
+			_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+				Conversation: bridge.ConversationRef{RemoteID: "conversation-id"},
+				Reader:       strings.NewReader("x"),
+				Size:         1,
+				Caption:      caption,
+				RequestID:    "request-id",
+			})
+			return err
+		}
+	}
+	uploaded, conversation := &gmproto.MediaContent{MediaID: "media-id"}, &gmproto.Conversation{}
+	for _, test := range []struct {
+		name string
+		send func(*testing.T) error
+		want bridge.DispatchCertainty
+	}{
+		{"text lookup", text(&fakeTextSendClient{conversationErr: expired}), bridge.DispatchNotCalled},
+		{"text send", text(&fakeTextSendClient{conversationResult: conversation, sendErr: expired}), bridge.DispatchUncertain},
+		{"photo upload", media("", &fakeMediaSendClient{conversationResult: conversation, uploadErr: expired}), bridge.DispatchNotCalled},
+		{"photo send", media("", &fakeMediaSendClient{
+			conversationResult: conversation, uploadResult: uploaded, sendErrors: []error{expired},
+		}), bridge.DispatchUncertain},
+		{"caption send", media("caption", &fakeMediaSendClient{
+			conversationResult: conversation, uploadResult: uploaded,
+			sendResults: []*gmproto.SendMessageResponse{sent, nil}, sendErrors: []error{nil, expired},
+		}), bridge.DispatchUncertain},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			failure, ok := asOpError(test.send(t))
+			if !ok || failure.Class != bridge.FailureUpgradeRequired || failure.Dispatch != test.want {
+				t.Fatalf("failure = %+v, want upgrade_required with dispatch %q", failure, test.want)
 			}
 		})
 	}
@@ -1232,6 +1294,7 @@ func TestSendMediaCaptionFailureRemainsAmbiguousAfterMediaSuccess(t *testing.T) 
 		name        string
 		sendResults []*gmproto.SendMessageResponse
 		sendErrors  []error
+		dispatch    bridge.DispatchCertainty
 		fingerprint string
 	}{
 		{
@@ -1241,6 +1304,7 @@ func TestSendMediaCaptionFailureRemainsAmbiguousAfterMediaSuccess(t *testing.T) 
 				nil,
 			},
 			sendErrors:  []error{nil, errors.New("caption timeout")},
+			dispatch:    bridge.DispatchUncertain,
 			fingerprint: "google_caption_send_failed",
 		},
 		{
@@ -1278,7 +1342,7 @@ func TestSendMediaCaptionFailureRemainsAmbiguousAfterMediaSuccess(t *testing.T) 
 				RequestID:    "request-id",
 			})
 			failure := requireMediaOpError(t, err)
-			if failure.Class != bridge.FailureTransient || failure.Dispatch != "" ||
+			if failure.Class != bridge.FailureTransient || failure.Dispatch != test.dispatch ||
 				failure.Operation != "send_media" || failure.Fingerprint != test.fingerprint {
 				t.Fatalf("failure = %+v, want ambiguous transient %s", failure, test.fingerprint)
 			}
