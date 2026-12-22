@@ -1287,21 +1287,14 @@ func withEnvOverride(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
-// configureIncomingMessages reads mute and archive state, and brings a chat
-// back from Archive, in the store the page shows: v2 on a v2-primary install,
-// else the legacy store. The messages carry legacy conversation IDs, which the
-// v2 reads accept.
+// configureIncomingMessages reads a chat's mode from the store the page shows:
+// v2 on a v2-primary install, else the legacy store. The messages carry legacy
+// conversation IDs, which the v2 reads accept. Only the legacy store needs a
+// step to bring a chat back from Archive; the v2 reads work that out.
 func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string, v2Primary bool, stack *v2Stack) *notify.MacOSNotifier {
-	conversation, unarchive := a.Store.GetConversation, a.Store.UnarchiveConversation
+	conversation, unarchive := a.Store.GetConversation, true
 	if v2Primary && stack != nil {
-		conversation = v2read.New(stack.Store).GetConversation
-		unarchive = func(id string) (bool, error) {
-			found, err := conversation(id)
-			if err != nil || found.Tab != db.TabArchive {
-				return false, err
-			}
-			return true, stack.Store.SetConversationArchived(found.ConversationID, false)
-		}
+		conversation, unarchive = v2read.New(stack.Store).GetConversation, false
 	}
 	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, conversation, identityName)
 	if macNotifier.Enabled() {
@@ -1311,16 +1304,18 @@ func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName s
 	return macNotifier
 }
 
-func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier, unarchive func(id string) (bool, error)) {
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier, unarchive bool) {
 	a.OnIncomingMessage = func(message *db.Message) {
 		if !notifier.Accept(message) {
 			return
 		}
-		changed, err := unarchive(message.ConversationID)
-		if err != nil {
-			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
-		} else if changed && a.OnConversationsChange != nil {
-			a.OnConversationsChange()
+		if unarchive {
+			changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+			if err != nil {
+				a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
+			} else if changed && a.OnConversationsChange != nil {
+				a.OnConversationsChange()
+			}
 		}
 		notifier.ShowAccepted(message)
 	}

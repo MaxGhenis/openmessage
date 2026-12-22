@@ -97,7 +97,11 @@ func (s *Source) mapConversation(
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),
 	}
-	if conversation.ArchivedAtMS != nil {
+	archived, err := s.archived(conversation)
+	if err != nil {
+		return nil, fmt.Errorf("map conversation %q: %w", conversation.ConversationID, err)
+	}
+	if archived {
 		mapped.Tab = db.TabArchive
 	}
 	if mapped.SourcePlatform == "sms" {
@@ -110,6 +114,18 @@ func (s *Source) mapConversation(
 		}
 	}
 	return mapped, nil
+}
+
+// archived reports whether a conversation is in Archive. An incoming message
+// later than its archive time brings it back, unless its mode is muted or
+// mentions-only: v2 stores no mentions, so there the archive time decides.
+func (s *Source) archived(conversation sqlite.Conversation) (bool, error) {
+	at := conversation.ArchivedAtMS
+	if at == nil || conversation.LastMessageAtMS <= *at || conversation.NotificationMode != sqlite.NotificationModeAll {
+		return at != nil, nil
+	}
+	newer, err := s.messages.HasIncomingAfter(context.Background(), conversation.ConversationID, *at)
+	return !newer, err
 }
 
 type participantInfo struct {

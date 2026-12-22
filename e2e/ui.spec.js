@@ -1408,6 +1408,33 @@ test('archives a chat from its row menu and brings it back', async ({ page, requ
   await expect(row).toHaveCount(0);
 });
 
+test('a new message brings an archived chat back to Recent', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const chat = await page.evaluate(async () => {
+    const conversations = await (await fetch('/api/conversations?limit=200')).json();
+    return conversations.find(conversation => conversation.Name === 'Marcus Johnson');
+  });
+  const row = page.locator(`#conversation-list .convo-item[data-id="${chat.ConversationID}"]`);
+  await row.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Archive', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Archive.');
+  await expect(row).toHaveCount(0);
+
+  // Just later than the last one, so the chat keeps its place among the others.
+  const inbound = `Back from Archive ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: chat.LastMessageTS + 1,
+    },
+  });
+  await expect(row).toContainText(inbound);
+});
+
 // Holds the matching requests until release(), so a test can look at the page
 // while they are on the way. Held requests go on to the routes set up before.
 async function holdRequests(page, match) {
@@ -6012,9 +6039,13 @@ test('suppresses desktop notifications for the active visible thread', async ({ 
 });
 
 test('lets you mute a thread from the header notification menu', async ({ page, request }) => {
-  const inbound = `Muted inbound ${Date.now()}`;
+  const mutedInbound = `Muted inbound ${Date.now()}`;
+  const inbound = `Unmuted inbound ${Date.now()}`;
+  const sarahRow = page.locator('#conversation-list .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Sarah Chen', { exact: true }),
+  }).first();
 
-  await resetChats(request, 'conv1');
+  await resetChats(request, 'conv1', 'conv2');
   await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
@@ -6024,19 +6055,30 @@ test('lets you mute a thread from the header notification menu', async ({ page, 
   await page.locator('#context-menu .context-menu-item').getByText('Mute notifications', { exact: true }).click();
 
   await expect(page.locator('#thread-feedback')).toContainText('Notifications set to muted.');
-  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.notification-mode-badge')).toBeVisible();
+  await expect(sarahRow.locator('.notification-mode-badge')).toBeVisible();
 
+  // The chat you are looking at never notifies, so look at another one.
+  await openConversation(page, 'Weekend Plans');
   await request.post('/_e2e/messages', {
     data: {
-      body: inbound,
+      body: mutedInbound,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
       sender_number: '+14155550105',
     },
   });
+  await expect(sarahRow).toContainText(mutedInbound);
+  expect(await page.evaluate(() => window.__openMessageNotifications)).toEqual([]);
 
-  await expect(page.locator('#messages-area')).toContainText(inbound);
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(0);
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+    },
+  });
+  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([inbound]);
 });
 
 test('supports mentions-only notifications from the conversation context menu', async ({ page, request }) => {

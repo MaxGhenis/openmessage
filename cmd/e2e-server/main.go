@@ -791,7 +791,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if strings.EqualFold(strings.TrimSpace(req.Status), "read") {
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
-		events.PublishMessages(v2ConversationID)
+		// The daemon's transports publish the legacy ID too (cmd/serve.go).
+		events.PublishMessages(req.ConversationID)
 		events.PublishConversations()
 		signalE2EChange()
 		writeJSON(w, map[string]any{

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 const repositoryTestTimeMS int64 = 1_800_000_000_000
@@ -328,18 +329,20 @@ func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
 	store := openRepositoryTestStore(t)
 	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(repositoryTestAccount("account-a")))
 	const pastMS = int64(1_700_000_000_000) // the setters stamp the real clock
+	const lastMessageMS = pastMS - 5
 	chat := func(id string) Conversation {
 		return Conversation{
 			ConversationID: id, AccountID: "account-a", RemoteConversationID: "remote-" + id,
 			Kind: ConversationKindDirect, Title: id, NotificationMode: NotificationModeAll, MetadataJSON: `{}`,
-			LastMessageAtMS: pastMS, CreatedAtMS: pastMS, UpdatedAtMS: pastMS,
+			LastMessageAtMS: lastMessageMS, CreatedAtMS: pastMS, UpdatedAtMS: pastMS,
 		}
 	}
 	first, second := chat("first"), chat("second")
+	second.LastMessageAtMS = 0 // no message yet
 	mustRepositoryWrite(t, "UpsertConversation(first)", store.UpsertConversation(first))
 	mustRepositoryWrite(t, "UpsertConversation(second)", store.UpsertConversation(second))
-	// check compares both rows with want, taking the clock's two columns from the
-	// store once it has seen that they moved as they should.
+	// check compares both rows with want, taking updated_at_ms from the store
+	// once it has seen that it moved as it should.
 	check := func(step string) {
 		t.Helper()
 		for _, want := range []*Conversation{&first, &second} {
@@ -349,9 +352,6 @@ func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
 				t.Fatalf("%s: updated_at_ms of %s went back from %d to %d", step, want.ConversationID, want.UpdatedAtMS, got.UpdatedAtMS)
 			}
 			want.UpdatedAtMS = got.UpdatedAtMS
-			if want.ArchivedAtMS != nil && got.ArchivedAtMS != nil {
-				want.ArchivedAtMS = got.ArchivedAtMS
-			}
 			assertRepositoryEqual(t, step, got, *want)
 		}
 	}
@@ -365,8 +365,10 @@ func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
 	mustRepositoryWrite(t, "favorite", store.SetConversationFavorite("second", true))
 	second.IsFavorite = true
 	check("favorite second")
+	// Archive keeps the time of the last message, so that a later message shows.
+	archivedMS := lastMessageMS
 	mustRepositoryWrite(t, "archive", store.SetConversationArchived("first", true))
-	first.ArchivedAtMS = new(int64)
+	first.ArchivedAtMS = &archivedMS
 	check("archive first")
 
 	// One chat that doesn't exist leaves the others as they were.
@@ -384,8 +386,14 @@ func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
 		}
 	}
 
+	beforeMS := time.Now().UnixMilli()
 	mustRepositoryWrite(t, "bulk archive", store.SetConversationsArchived([]string{"first", "second"}, true))
-	second.ArchivedAtMS = new(int64)
+	stored, err := store.GetConversation("second")
+	mustRepositoryRead(t, "bulk archive", err)
+	if stored.ArchivedAtMS == nil || *stored.ArchivedAtMS < beforeMS {
+		t.Fatalf("archive time of a chat without messages is missing or before %d, the time of the call", beforeMS)
+	}
+	second.ArchivedAtMS = stored.ArchivedAtMS
 	check("bulk archive")
 	mustRepositoryWrite(t, "bulk restore", store.SetConversationsArchived([]string{"first", "second"}, false))
 	first.ArchivedAtMS, second.ArchivedAtMS = nil, nil

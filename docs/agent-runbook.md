@@ -523,13 +523,16 @@ v2-primary daemon:
   alone. They take a v2 or an older remote ID, answer 404 for an unknown one,
   and a bulk move changes every chat or none. v2 stores Archive but no custom
   tabs, so a move into a custom tab answers 409, although `/api/tabs` still
-  creates them. A new message brings an archived chat back unless its mode
-  silences the message, and the server's own macOS notifications follow the
-  mode; both use v2 (`configureIncomingMessages` in `cmd/serve.go`). Only the
-  setters in `internal/storage/sqlite/repositories.go` change these three
-  columns on an existing row: `UpsertConversation` sets them when it inserts
-  and keeps them when it updates, since ingest writes back a row it read
-  earlier.
+  creates them. Archiving stores the time of the chat's last message in
+  `archived_at_ms`, and an incoming message later than that brings the chat
+  back. Nothing clears the column then: the v2 reads work it out (`archived` in
+  `internal/v2read/map.go`). A muted or mentions-only chat stays in Archive.
+  Changing the mode leaves a chat where it is, so that setter also updates
+  `archived_at_ms`.
+  The server's own macOS notifications follow v2's mode. Only the setters in
+  `internal/storage/sqlite/repositories.go` change these three columns on an
+  existing row: `UpsertConversation` sets them when it inserts and keeps them
+  when it updates, since ingest writes back a row it read earlier.
 - **Mark-read still changes nothing the web UI shows.** On v2-primary,
   `/api/mark-read` writes only to the legacy store, with the v2 ID the UI
   would send, and answers 200. The UI never posts it there, since v2 reads
