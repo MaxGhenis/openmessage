@@ -823,16 +823,22 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if req.DraftID == "" {
 			req.DraftID = fmt.Sprintf("draft-%d", nextID.Add(1))
 		}
-		if err := store.UpsertDraft(&db.Draft{
+		req.ConversationID = v2ConversationIDForLegacy(store, req.ConversationID)
+		// A draft sends once, so each test's new one replaces the thread's last.
+		previous, err := store.ListDrafts(req.ConversationID)
+		for _, draft := range previous {
+			err = errors.Join(err, store.DeleteDraft(draft.DraftID))
+		}
+		if err := errors.Join(err, store.UpsertDraft(&db.Draft{
 			DraftID:        req.DraftID,
 			ConversationID: req.ConversationID,
 			Body:           req.Body,
 			CreatedAt:      time.Now().UnixMilli(),
-		}); err != nil {
+		})); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		events.PublishDrafts(v2ConversationIDForLegacy(store, req.ConversationID))
+		events.PublishDrafts(req.ConversationID)
 		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"draft_id": req.DraftID,
@@ -1129,21 +1135,11 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 
 // withPrimaryFixtureProjection preserves fixture-only legacy metadata at the
 // v2-primary read boundary. Production remains authoritative for message and
-// conversation state; this adapter only translates IDs for legacy draft
-// fixtures and restores metadata intentionally absent from the clean schema.
+// conversation state; this adapter only restores metadata absent from the clean schema.
 // A chat's unread count, favorite, notification mode and tab always come from
 // the v2 reads.
 func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/drafts" {
-			clone := r.Clone(r.Context())
-			query := clone.URL.Query()
-			query.Set("conversation_id", legacyConversationIDForV2(legacy, query.Get("conversation_id")))
-			clone.URL.RawQuery = query.Encode()
-			next.ServeHTTP(w, clone)
-			return
-		}
-
 		if r.Method != http.MethodGet || (r.URL.Path != "/api/conversations" && r.URL.Path != "/api/search") {
 			next.ServeHTTP(w, r)
 			return

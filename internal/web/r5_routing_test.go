@@ -352,7 +352,7 @@ func TestR5LegacySendEndpointsQuiescedInV2Primary(t *testing.T) {
 	t.Cleanup(func() { _ = legacy.Close() })
 	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{V2Primary: true})
 
-	for _, path := range []string{"/api/send", "/api/send-media", "/api/send-gif", "/api/drafts/send"} {
+	for _, path := range []string{"/api/send", "/api/send-media", "/api/send-gif"} {
 		t.Run(path, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader("{}")))

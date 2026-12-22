@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
@@ -36,7 +37,7 @@ func draftMessageHandler(a *app.App) server.ToolHandlerFunc {
 		}
 
 		now := time.Now()
-		draftID := fmt.Sprintf("draft_%d", now.UnixMilli())
+		draftID := "draft_" + uuid.NewString() // the app sends one message per draft ID
 
 		err := a.Store.UpsertDraft(&db.Draft{
 			DraftID:        draftID,

@@ -19,9 +19,6 @@ const primaryRegressionSpecs = new Set([
   // message's mentions_me flag, and v2 keeps none: its messages table has no
   // such column and ingest drops the flag.
   'supports mentions-only notifications from the conversation context menu',
-  // Draft display/deletion still use the legacy fixture successfully, but the
-  // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
-  'sends an AI draft from the thread banner',
 ]);
 
 async function openConversation(page, name) {
@@ -143,7 +140,6 @@ test.beforeEach(async ({ page, request }, testInfo) => {
     data: {
       body: hikingDraft,
       conversation_id: 'conv1',
-      draft_id: 'draft1',
     },
   });
   await page.goto('/');
@@ -6657,15 +6653,69 @@ test('paging up with the keyboard stops following, so a later resize keeps the p
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
   const draftReply = `Draft sent ${Date.now()}`;
+  let presses = 0;
+  await page.route('**/api/drafts/send', route => (++presses === 1 ? route.abort('failed') : route.continue()));
 
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('.draft-banner')).toHaveCount(1);
   await page.locator('.draft-text').fill(draftReply);
+  // The page knows which store sends once the app's status is in.
+  await page.waitForFunction(() => window.__openMessageTestHooks?.lastStatusRenderSig());
+  await page.locator('.draft-send-btn').click();
+  // The connection drops, so the page can't say whether that press sent it.
+  await expect(page.locator('#thread-feedback')).toHaveText(
+    "The connection was lost, so this draft may have been sent. It's safe to press Send again: it won't send twice.");
   await page.locator('.draft-send-btn').click();
 
   await expect(page.locator('.draft-banner')).toHaveCount(0);
   await expect(page.locator('#messages-area')).toContainText(draftReply);
 });
+
+for (const when of ['after', 'during']) {
+  test(`a draft sent from a thread search result stays gone when older messages load ${when} the send`, async ({ page }) => {
+    const area = page.locator('#messages-area');
+    const older = 'Hey! Are you free for dinner tonight?';
+    const loadOlder = async () => {
+      await area.evaluate(el => {
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForFunction(() => !!window.__releaseThreadRead);
+      await page.evaluate(() => window.__releaseThreadRead());
+      await expect(area).toContainText(older);
+    };
+
+    await openConversation(page, 'Sarah Chen');
+    // Start the result's view at the match, so there are older messages to load.
+    await page.route('**/messages-around?**before=60**', async route => {
+      const response = await route.fetch();
+      const messages = await response.json();
+      const match = messages.findIndex(message => String(message.Body || '').includes('reservation'));
+      await route.fulfill({ response, json: messages.slice(match) });
+    });
+    // The jump itself can ask for them, so hold them until the test wants them.
+    await holdThreadRead(page, '/messages?before=');
+    await page.locator('#thread-search-input').fill('reservation');
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
+    await expect(area).not.toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
+
+    if (when === 'during') {
+      await page.route('**/api/drafts/send', async route => {
+        await loadOlder();
+        await route.continue();
+      });
+    }
+    await page.locator('.draft-text').fill(`Draft sent from search ${Date.now()}`);
+    await page.locator('.draft-send-btn').click();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+
+    if (when === 'after') await loadOlder();
+    await expect(area).toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+}
 
 test('discards an AI draft from the thread banner', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
@@ -17068,6 +17118,90 @@ test.describe('a chat whose people change', () => {
     const accepted = await sent;
     expect(recipientsSent(accepted)).toBe('group');
     expect(accepted.ok()).toBe(true);
+  });
+
+  test('refuses an AI draft once the chat is a group, and the next Send goes there', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const answer = () => page.waitForResponse('**/api/drafts/send');
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+
+    const refused = answer();
+    await send.click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(page.locator('#thread-feedback')).toContainText(notSent);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+    expect(await storedBodies(page)).not.toContain(edited);
+
+    const sent = answer();
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+
+  const openDraft = async (page, request, edited) => {
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+  };
+
+  test('names the group and keeps the edited AI draft when the list and drafts fail to load after a refusal', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const isDraftsRead = url => url.pathname === '/api/drafts';
+    await openDraft(page, request, edited);
+    await page.route(url => url.pathname === '/api/conversations', route => route.abort('failed'));
+    await page.route(isDraftsRead, route => route.abort('failed'));
+    await setPeople(request, group, rachel, emily);
+
+    await send.click();
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    // The messages are back without the draft. The page asks for it again.
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+    await page.unroute(isDraftsRead);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+
+    const sent = page.waitForResponse('**/api/drafts/send');
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+  });
+
+  test('says nothing in another chat when an AI draft is refused late', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    await openDraft(page, request, 'Edited for Rachel');
+    await setPeople(request, group, rachel, emily);
+    let release;
+    const switched = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/drafts/send', async route => {
+      await switched;
+      await route.continue();
+    });
+    await page.locator('.draft-banner .draft-send-btn').click();
+    await openConversation(page, 'Sarah Chen');
+
+    // The page logs a refusal after it has shown any warning.
+    const answer = page.waitForResponse('**/api/drafts/send');
+    const logged = page.waitForEvent('console', message => message.text().startsWith('Failed to send draft'));
+    release();
+    expect((await answer).status()).toBe(409);
+    await logged;
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await openConversation(page, group);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
   });
 
   test('still sends to an open group when another person joins it', async ({ page, request }) => {

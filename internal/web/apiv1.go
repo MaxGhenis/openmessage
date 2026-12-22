@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -191,6 +192,84 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, submissionResponse(submission))
+}
+
+// sendDraft queues a stored AI draft as submitText queues the compose box. It
+// goes to the conversation stored with the draft, and the draft's ID is its
+// key, so pressing Send twice sends once. Accepted, it returns the conversation.
+func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body, recipients string) (string, bool) {
+	if !a.canSubmit() {
+		a.logger.Error().Msg("V2 draft send dependencies are not configured")
+		httpError(w, "Sending is starting up — try again.", http.StatusServiceUnavailable)
+		return "", false
+	}
+	draft, err := a.legacy.GetDraft(draftID)
+	if err != nil {
+		a.writeDraftError(w, err)
+		return "", false
+	}
+	if draft == nil {
+		httpError(w, "This draft is no longer here. It may already have been sent.", http.StatusNotFound)
+		return "", false
+	}
+	if recipients == "" {
+		// A page opened before an update names nobody, so it may not show who is here now.
+		chat, err := v2read.New(a.v2.V2Store).GetConversation(draft.ConversationID)
+		if err != nil {
+			a.writeDraftError(w, err)
+			return "", false
+		}
+		// A draft from before v2 has its chat's old ID. No reload shows it: the send answers 404.
+		if chat.Recipients != "" && chat.ConversationID == draft.ConversationID {
+			httpError(w, "Reload this page to see who is in this chat, then send the draft.", http.StatusConflict)
+			return "", false
+		}
+	}
+	submission, err := v2wire.SubmitTextV2(r.Context(), a.nativeDeps(), v2wire.TextInput{
+		ConversationID: draft.ConversationID,
+		Body:           body,
+		IdempotencyKey: draft.DraftID,
+
+		ExpectedRecipients: recipients,
+	})
+	if err != nil {
+		a.writeDraftError(w, err)
+		return "", false
+	}
+	if submission.State == messaging.OutboxCanceled || submission.State == messaging.OutboxRejected {
+		// An earlier press queued this send, and it ended without going out.
+		httpError(w, "This draft's first send was canceled or failed. Copy its text into the message box to send it.", http.StatusConflict)
+		return "", false
+	}
+	if err := a.legacy.DeleteDraft(draft.DraftID); err != nil {
+		// The message is queued, and its key stops a second one.
+		a.logger.Error().Err(err).Str("draft_id", draft.DraftID).Msg("Failed to delete a sent draft")
+	}
+	writeJSON(w, submissionResponse(submission))
+	return draft.ConversationID, true
+}
+
+// writeDraftError answers with v1ErrorResponse's status and a sentence: the
+// draft banner shows the text as it comes, where the compose box has its own.
+func (a *v1API) writeDraftError(w http.ResponseWriter, err error) {
+	code, _ := v1ErrorResponse(err)
+	message := "Couldn't send this draft. Try again."
+	switch {
+	case errors.Is(err, v2wire.ErrRecipientsChanged):
+		message = v2wire.ErrRecipientsChanged.Error() // The page has its own sentence for this one.
+	case errors.Is(err, messaging.ErrIdempotencyConflict):
+		message = "This draft's first send had different text. Check the chat before sending it again."
+	case errors.Is(err, sqlite.ErrDisplacedConversation):
+		message = "This conversation's thread now belongs to another chat, so it can't send."
+	case code == http.StatusConflict:
+		message = "This conversation changed. Open it again, then send the draft."
+	case code == http.StatusNotFound:
+		message = "This draft's conversation is no longer here."
+	case code == http.StatusNotImplemented:
+		message = "This conversation can't send right now."
+	}
+	a.logger.Warn().Err(err).Msg("V2 draft send failed")
+	httpError(w, message, code)
 }
 
 var afterMediaPreflightHook func(conversationID string)
@@ -844,9 +923,13 @@ func (a *v1API) nativeDeps() v2wire.NativeDeps {
 	}
 }
 
+func (a *v1API) canSubmit() bool {
+	return (a.primary || a.legacy != nil) &&
+		a.v2 != nil && a.v2.Service != nil && a.v2.V2Store != nil && a.v2.Registry != nil
+}
+
 func (a *v1API) submitDependenciesAvailable(w http.ResponseWriter) bool {
-	legacyAvailable := a.primary || a.legacy != nil
-	if legacyAvailable && a.v2.Service != nil && a.v2.V2Store != nil && a.v2.Registry != nil {
+	if a.canSubmit() {
 		return true
 	}
 	a.internalUnavailable(w, "v2 submission dependencies are not configured")
