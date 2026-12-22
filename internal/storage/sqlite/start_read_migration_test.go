@@ -7,10 +7,11 @@ import (
 	"testing"
 )
 
-const startReadChecksum = "7534e27050d791fd3048800bfbe003eb080d3ca39d9bbe684c4f8af9090310bb"
+const startReadChecksum = "ea4f71f6aac1fe062d179ddf0f1cd38a633d4a0a05fba3cbd783cbd6a48f0f0d"
 
 // TestStartReadMigrationMovesEachChatToItsNewestMessage runs migration 0015 on
 // a version 14 store. The stored messages of each chat are at 1000 and 2000 ms.
+// Account b's device was created after them, at 3000.
 func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 	position := slices.IndexFunc(embeddedMigrations, func(m migration) bool { return m.name == "start_read" })
 	if position < 0 {
@@ -26,21 +27,24 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 		t.Fatalf("sql.Open(): %v", err)
 	}
 	old := &Store{db: database}
+	_, err = database.Exec(`UPDATE store_metadata SET created_at_ms = 1`)
+	mustRepositoryWrite(t, "date the store", err)
 	for _, device := range []struct {
 		id, account string
 		kind        DeviceKind
 		current     bool
+		createdMS   int64
 	}{
-		{"a-spare", "account-a", DeviceKindLocalInstallation, false},
-		{"z-current", "account-a", DeviceKindLocalInstallation, true},
-		{"b-2", "account-b", DeviceKindLocalInstallation, false},
-		{"b-1", "account-b", DeviceKindLocalInstallation, false},
-		{"phone", "account-c", DeviceKindRemoteEndpoint, false},
+		{"a-spare", "account-a", DeviceKindLocalInstallation, false, 4000},
+		{"z-current", "account-a", DeviceKindLocalInstallation, true, 500},
+		{"b-2", "account-b", DeviceKindLocalInstallation, false, 4000},
+		{"b-1", "account-b", DeviceKindLocalInstallation, false, 3000},
+		{"phone", "account-c", DeviceKindRemoteEndpoint, false, 500},
 	} {
 		seedMessageAccount(t, old, device.account, "signal")
 		mustRepositoryWrite(t, "UpsertDevice", old.UpsertDevice(Device{
 			DeviceID: device.id, AccountID: device.account, Kind: device.kind, State: DeviceStateActive,
-			IsCurrent: device.current, CreatedAtMS: repositoryTestTimeMS, UpdatedAtMS: repositoryTestTimeMS,
+			IsCurrent: device.current, CreatedAtMS: device.createdMS, UpdatedAtMS: device.createdMS,
 		}))
 	}
 	for _, chat := range []struct{ id, account string }{
@@ -80,7 +84,7 @@ func TestStartReadMigrationMovesEachChatToItsNewestMessage(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	want := []string{
 		"a-spare old-cursor none 0",
-		"b-1 second-account none 2000",
+		"b-1 second-account none 3000",
 		"z-current later-cursor none 9000",
 		"z-current no-cursor none 2000",
 		"z-current old-cursor none 2000",
