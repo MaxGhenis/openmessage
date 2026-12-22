@@ -5062,6 +5062,8 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     const reason = req.failure()?.errorText || 'failed';
     // A reload cancels any blob that is still loading, such as a video in the thread.
     if (leavingPage && reason === 'net::ERR_ABORTED') return;
+    // The page first opens the latest chat, which can hold a PDF. Headless Chromium can't show one.
+    if (req.resourceType() === 'document') return;
     if (req.url().startsWith('blob:')) blobFailures.push(`${req.url()}: ${reason}`);
   });
   page.on('console', msg => {
