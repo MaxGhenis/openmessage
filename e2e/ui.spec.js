@@ -16828,8 +16828,12 @@ test.describe('a chat whose people change', () => {
     const targets = page.locator('#forward-list .forward-target');
     await openConversation(page, 'Sarah Chen');
     const message = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
-    await message.hover();
-    await message.locator('.action-forward').click();
+    // Photos that earlier tests left in this thread can load after the hover and move it
+    // away from the pointer, so hover again until the button takes the click.
+    await expect(async () => {
+      await message.hover();
+      await message.locator('.action-forward').click({ timeout: 1000 });
+    }).toPass();
     await setPeople(request, group, rachel, emily);
     await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
 
