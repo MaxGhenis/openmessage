@@ -719,6 +719,40 @@ test('ignores a message peeking 3px into the pane until its middle half is visib
   expect(askedSourceIDs(captured)).toContain(peekMsg.source_id);
 });
 
+test('opening Platforms keeps the switch as it was set', async ({ page }) => {
+  const button = page.locator('#read-receipts-btn');
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  await page.evaluate(() => window.openWhatsAppOverlay().catch(() => {}));
+  await expect(page.locator('#wa-overlay')).toHaveClass(/show/);
+  expect(await button.getAttribute('aria-pressed')).toBe('true');
+});
+
+test('a status reply from before a click does not undo it', async ({ page }) => {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  let read = 0;
+  let answered = 0;
+  await page.route('**/api/status', async (route) => {
+    const response = await route.fetch();
+    read++;
+    await released;
+    await route.fulfill({ response });
+    answered++;
+  });
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect.poll(() => read).toBeGreaterThan(0);
+
+  const button = page.locator('#read-receipts-btn');
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  release();
+  await expect.poll(() => answered === read).toBe(true);
+  await page.waitForTimeout(250);
+  expect(await button.getAttribute('aria-pressed')).toBe('true');
+});
+
 test('pausing aborts an in-flight read-receipt request and failed /api/settings writes keep server state', async ({ page, request }) => {
   const baseTS = Date.now() + 60000;
   const inflightMsg = await postSyntheticMessage(request, {

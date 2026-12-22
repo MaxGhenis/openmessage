@@ -7356,6 +7356,7 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingReadReceiptRecheck = false;
   let readReceiptsEnabled = false;
   let readReceiptToggleInFlight = false;
+  let readReceiptSettingsChanges = 0;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -11119,6 +11120,12 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  // For a click or a settings event, which a status reply still on its way is older than.
+  function applyChangedReadReceiptSettings(settings) {
+    readReceiptSettingsChanges++;
+    applyReadReceiptSettings(settings);
+  }
+
   async function toggleReadReceipts() {
     if (readReceiptToggleInFlight) return;
     readReceiptToggleInFlight = true;
@@ -11134,7 +11141,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (!snap || typeof snap.global_default !== 'boolean') {
         throw new Error('Invalid read-receipt settings response');
       }
-      applyReadReceiptSettings(snap);
+      applyChangedReadReceiptSettings(snap);
       showThreadFeedback(
         readReadReceiptsPreference() ? 'Read receipts enabled.' : 'Read receipts paused.',
         'request',
@@ -11144,7 +11151,7 @@ html[data-theme="light"] .theme-icon-moon {
       try {
         const current = await fetchJSON('/api/settings');
         if (current && current.read_receipts) {
-          applyReadReceiptSettings(current.read_receipts);
+          applyChangedReadReceiptSettings(current.read_receipts);
         }
       } catch {}
       syncReadReceiptsButton();
@@ -19669,9 +19676,6 @@ html[data-theme="light"] .theme-icon-moon {
 
   function applyAppStatus(status = {}) {
     appStatus = status || {};
-    if (appStatus.read_receipts) {
-      applyReadReceiptSettings(appStatus.read_receipts);
-    }
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
@@ -20546,6 +20550,7 @@ html[data-theme="light"] .theme-icon-moon {
         renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
       }
     };
+    const settingsChangesBefore = readReceiptSettingsChanges;
     try {
       const status = await fetchJSON('/api/status');
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
@@ -20570,6 +20575,7 @@ html[data-theme="light"] .theme-icon-moon {
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
+      if (readReceiptSettingsChanges === settingsChangesBefore) applyReadReceiptSettings(status.read_receipts);
       const activePlatform = sourcePlatformOf(activeConversation);
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
@@ -20702,10 +20708,10 @@ html[data-theme="light"] .theme-icon-moon {
       markHealthy();
       const payload = parseStreamEvent(evt.data);
       if (payload && payload.read_receipts) {
-        applyReadReceiptSettings(payload.read_receipts);
+        applyChangedReadReceiptSettings(payload.read_receipts);
       } else {
         fetchJSON('/api/settings')
-          .then(s => { if (s && s.read_receipts) applyReadReceiptSettings(s.read_receipts); })
+          .then(s => { if (s && s.read_receipts) applyChangedReadReceiptSettings(s.read_receipts); })
           .catch(() => {});
       }
     });
