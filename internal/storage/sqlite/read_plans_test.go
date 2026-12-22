@@ -197,12 +197,13 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 			notScan: []string{"c", "p"},
 		},
 		{
-			name:  "cross-account recency list reads both arms of the recency index",
+			name:  "cross-account recency list seeks the newest, the archived and the favorites",
 			query: conversationsByRecencyQuery,
 			args:  []any{200, 200, 200},
 			want: []string{
 				"SEARCH conversations USING INDEX conversations_recency_idx (archived_at_ms=?)",
 				"SEARCH conversations USING INDEX conversations_recency_idx (archived_at_ms>?)",
+				"SEARCH conversations USING INDEX conversations_favorite_idx (is_favorite=?)",
 			},
 			notScan: []string{"conversations"},
 		},

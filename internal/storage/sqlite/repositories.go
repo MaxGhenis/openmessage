@@ -979,7 +979,7 @@ func (s *Store) ListConversationsByRecency(accountID string) ([]Conversation, er
 	return conversations, nil
 }
 
-// conversationsByRecencyQuery is ListConversationsByRecencyAllAccounts in one
+// newestConversationsQuery reads the newest limit conversations in one
 // statement over conversations_recency_idx (archived_at_ms, last_message_at_ms
 // DESC, conversation_id). Unarchived conversations are its archived_at_ms IS
 // NULL prefix, already in recency order, so that arm stops after limit rows.
@@ -988,7 +988,7 @@ func (s *Store) ListConversationsByRecency(accountID string) ([]Conversation, er
 // value; IS NOT NULL would plan as a table scan without statistics); the range
 // is ordered by archive time first, so that arm reads and sorts all of them.
 // The read is therefore bounded by the limit plus their count, not the table.
-const conversationsByRecencyQuery = `
+const newestConversationsQuery = `
 	SELECT * FROM (
 		SELECT ` + conversationColumns + `
 		FROM conversations
@@ -1008,9 +1008,23 @@ const conversationsByRecencyQuery = `
 	LIMIT ?
 `
 
-// ListConversationsByRecencyAllAccounts returns at most limit conversations
-// across every account, newest first, with conversation ID as a deterministic
-// tie-breaker.
+// conversationsByRecencyQuery is ListConversationsByRecencyAllAccounts in one
+// statement. UNION drops a favorite that is already among the newest. Finding
+// the favorites reads only conversations_favorite_idx and their own rows.
+const conversationsByRecencyQuery = `
+	SELECT * FROM (` + newestConversationsQuery + `)
+	UNION
+	SELECT ` + conversationColumns + `
+	FROM conversations
+	WHERE is_favorite = 1
+	ORDER BY last_message_at_ms DESC, conversation_id
+`
+
+// ListConversationsByRecencyAllAccounts returns the newest limit conversations
+// across every account and every favorite older than those, archived ones
+// included, so it can return more than limit. They are newest first, with
+// conversation ID as a deterministic tie-breaker. A limit of 0 or less returns
+// none.
 func (s *Store) ListConversationsByRecencyAllAccounts(limit int) ([]Conversation, error) {
 	if limit <= 0 {
 		return []Conversation{}, nil

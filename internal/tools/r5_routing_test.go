@@ -147,6 +147,18 @@ func TestR5MCPReadHandlersUseConfiguredSource(t *testing.T) {
 		}
 	})
 
+	// The v2 list adds older favorites past the limit. The tool promises a maximum.
+	t.Run("list conversations keeps to its limit", func(t *testing.T) {
+		result, err := listConversationsHandler(a, options)(context.Background(), toolRequest(map[string]any{"limit": float64(1)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := resultText(t, result)
+		if result.IsError || !strings.Contains(text, "v2-conversation") || strings.Contains(text, "v2-direct") {
+			t.Fatalf("limit 1 returned %q, want only v2-conversation", text)
+		}
+	})
+
 	t.Run("get messages", func(t *testing.T) {
 		result, err := getMessagesHandler(a, options)(context.Background(), toolRequest(map[string]any{
 			"phone_number": "+15551230000",
