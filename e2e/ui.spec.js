@@ -6306,10 +6306,11 @@ test('supports mentions-only notifications from the conversation context menu', 
   await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([mentionInbound]);
 });
 
-test('supports message right-click actions', async ({ page }) => {
+test('supports message right-click actions', async ({ page, request }) => {
+  const body = await addSarahMessage(request);
   await openConversation(page, 'Sarah Chen');
 
-  const targetMessage = page.locator('#messages-area .msg.received').filter({ hasText: 'Hey! Are you free for dinner tonight?' }).first();
+  const targetMessage = page.locator('#messages-area .msg.received').filter({ hasText: body });
   await targetMessage.click({ button: 'right' });
   await expect(page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true })).toBeVisible();
   await page.locator('#context-menu .context-menu-item').getByText('Copy text', { exact: true }).click();
@@ -6319,7 +6320,7 @@ test('supports message right-click actions', async ({ page }) => {
   await targetMessage.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
-  await expect(page.locator('#reply-to-text')).toContainText('Hey! Are you free for dinner tonight?');
+  await expect(page.locator('#reply-to-text')).toContainText(body);
 });
 
 test('preserves draft edits during SSE refresh', async ({ page, request }) => {
@@ -7026,9 +7027,10 @@ test.describe('narrow viewport', () => {
     await expect(failure).toBeInViewport({ ratio: 1 });
   });
 
-  test('browser back closes the idle Forward dialog', async ({ page }) => {
+  test('browser back closes the idle Forward dialog', async ({ page, request }) => {
+    const body = await addSarahMessage(request);
     await openConversation(page, 'Sarah Chen');
-    const message = page.locator('#messages-area .msg.received').filter({ hasText: 'Hey! Are you free for dinner tonight?' }).first();
+    const message = page.locator('#messages-area .msg.received').filter({ hasText: body });
     await message.click({ button: 'right' });
     await page.locator('#context-menu [data-action="forward-message"]').click();
     await expect(page.locator('#forward-overlay')).toBeVisible();
