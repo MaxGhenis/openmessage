@@ -12243,18 +12243,23 @@ html[data-theme="light"] .theme-icon-moon {
     return `${r.status} ${r.statusText}`;
   }
 
-  async function postJSON(url, body) {
+  async function postJSON(url, body, { timeoutMs = 0 } = {}) {
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const r = await fetch(API + url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller?.signal,
       });
       if (!r.ok) throw new Error(await responseError(r));
       const text = await r.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
+    } finally {
+      clearTimeout(timeoutID);
     }
   }
 
@@ -14944,10 +14949,11 @@ html[data-theme="light"] .theme-icon-moon {
   // reached it, so only the reloaded thread says whether this worked.
   async function retryRefusedSend(message, button) {
     button.disabled = true;
+    clearThreadFeedback(); // an earlier Retry may have failed
     const convoId = activeConvoId;
     let failed = false;
     try {
-      await postJSON(`/api/v1/outbox/${encodeURIComponent(message.retry_outbox_id)}/retry`, {});
+      await postJSON(`/api/v1/outbox/${encodeURIComponent(message.retry_outbox_id)}/retry`, {}, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
     } catch (err) {
       console.error('Failed to retry send:', err);
       failed = true;

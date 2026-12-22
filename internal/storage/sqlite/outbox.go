@@ -2510,24 +2510,26 @@ func (r *OutboxRepository) RetryBlocked(ctx context.Context, outboxID string) (R
 		return "", fmt.Errorf("check retry of outbox item %q: begin read transaction: %w", outboxID, err)
 	}
 	defer tx.Rollback()
-	block, err := retryBlockedTx(ctx, tx, outboxID)
+	block, _, err := retryBlockedTx(ctx, tx, outboxID)
 	if err != nil {
 		return "", fmt.Errorf("check retry of outbox item %q: %w", outboxID, err)
 	}
 	return block, nil
 }
 
-func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBlock, error) {
+// retryBlockedTx also returns the target a Google send must be retried with. It
+// names exactly the people the message was written to, in the chat as it is now.
+func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBlock, *ExpectedTarget, error) {
 	item, err := scanOutboxItem(tx.QueryRowContext(ctx, `
 		SELECT `+outboxColumns+`
 		FROM outbox
 		WHERE outbox_id = ?
 	`, outboxID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", notFound("outbox item", outboxID)
+		return "", nil, notFound("outbox item", outboxID)
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var remoteID, bridgeKey string
 	var kind ConversationKind
@@ -2545,18 +2547,18 @@ func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBloc
 	`, item.LocalMessageID, outboxID, item.ConversationID, item.AccountID).Scan(
 		&remoteID, &kind, &bridgeKey, &messageUsable, &sentAgain,
 	); errors.Is(err, sql.ErrNoRows) {
-		return RetryBlockedRecipients, nil
+		return RetryBlockedRecipients, nil, nil
 	} else if err != nil {
-		return "", fmt.Errorf("read conversation %q: %w", item.ConversationID, err)
+		return "", nil, fmt.Errorf("read conversation %q: %w", item.ConversationID, err)
 	}
 	if !messageUsable || sentAgain {
-		return RetryBlockedMessage, nil
+		return RetryBlockedMessage, nil, nil
 	}
 	if strings.HasPrefix(strings.TrimSpace(remoteID), DisplacedRemoteIDPrefix) {
-		return RetryBlockedRecipients, nil
+		return RetryBlockedRecipients, nil, nil
 	}
 	if bridgeKey != "google_messages" && bridgeKey != "google" {
-		return "", nil
+		return "", nil, nil
 	}
 
 	// A roster change refuses only the sends waiting at the time, so a send
@@ -2564,34 +2566,36 @@ func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBloc
 	// either, although a waiting send allows that.
 	target, err := item.ExpectedTarget()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !target.NamesPeople() {
-		return RetryBlockedRecipients, nil
+		return RetryBlockedRecipients, nil, nil
 	}
 	if !target.ExactPeers {
 		target.ExactPeers = true
-		target.RemoteConversationID = "" // such a send may follow its chat to a new thread
+		target.RemoteConversationID = remoteID // such a send may follow its chat to a new thread
 	}
 	peers, err := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, target)
 	if err != nil {
-		return "", fmt.Errorf("read peer roster: %w", err)
+		return "", nil, fmt.Errorf("read peer roster: %w", err)
 	}
 	selfIDs, err := selfIdentityIDsTx(ctx, tx, item.AccountID)
 	if err != nil {
-		return "", fmt.Errorf("read self identities: %w", err)
+		return "", nil, fmt.Errorf("read self identities: %w", err)
 	}
 	if !expectedTargetMatchesCurrent(target, kind, remoteID, peers, selfIDs) {
-		return RetryBlockedRecipients, nil
+		return RetryBlockedRecipients, nil, nil
 	}
-	return "", nil
+	return "", target, nil
 }
 
 // RetryRejected puts a refused text or media send back in the queue, due now,
 // under the same row, message and transport request ID, so however often it is
 // asked for, one refusal gives one new attempt. The message moves to now, as
 // if it had just been written. class and code are the refusal the caller
-// judged safe to retry; the row must still hold them.
+// judged safe to retry; the row must still hold them. A Google send is stored
+// with its stricter target, so the dispatcher and the phone's own list are
+// held to the same people as the check here.
 func (r *OutboxRepository) RetryRejected(
 	ctx context.Context,
 	outboxID, class, code string,
@@ -2605,12 +2609,16 @@ func (r *OutboxRepository) RetryRejected(
 		return fmt.Errorf("retry rejected outbox item %q: begin transaction: %w", outboxID, err)
 	}
 	defer tx.Rollback()
-	block, err := retryBlockedTx(ctx, tx, outboxID)
+	block, target, err := retryBlockedTx(ctx, tx, outboxID)
 	if err != nil {
 		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
 	}
 	if block != "" {
 		return fmt.Errorf("retry rejected outbox item %q: %w: blocked by its %s", outboxID, ErrInvalidOutboxState, block)
+	}
+	targetJSON, err := marshalExpectedTarget(target)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
@@ -2618,6 +2626,7 @@ func (r *OutboxRepository) RetryRejected(
 			error_class = NULL,
 			error_code = NULL,
 			error_detail = NULL,
+			expected_target_json = COALESCE(?, expected_target_json),
 			next_attempt_at_ms = ?,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
@@ -2625,7 +2634,7 @@ func (r *OutboxRepository) RetryRejected(
 		  AND kind IN ('text', 'media')
 		  AND error_class = ?
 		  AND error_code = ?
-	`, nowMS, nowMS, outboxID, class, code)
+	`, targetJSON, nowMS, nowMS, outboxID, class, code)
 	if err != nil {
 		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
 	}

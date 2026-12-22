@@ -17296,13 +17296,28 @@ test.describe('a refused send', () => {
     await expect(message.locator('.msg-send-error')).toContainText(signedOut);
     await expect(message.locator('.msg-retry-send')).toBeEnabled();
 
-    await page.evaluate(() => { document.getElementById('thread-feedback').textContent = ''; });
     reach = true;
     await message.locator('.msg-retry-send').click();
     await expect(message.locator('.msg-send-error')).toHaveCount(0);
     await expect(message).toHaveCount(1);
     await page.waitForTimeout(300);
     expect(await page.locator('#thread-feedback').textContent()).toBe('');
+  });
+
+  test('gives up on a Retry that gets no answer', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    const retry = message.locator('.msg-retry-send');
+    await expect(retry).toBeVisible();
+    await page.clock.install();
+    await page.route(isRetry, () => {});
+    const asked = page.waitForRequest(sent => isRetry(new URL(sent.url())));
+    await retry.click();
+    await asked;
+    await expect(retry).toBeDisabled();
+
+    await page.clock.fastForward(15_000);
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't retry this message.");
+    await expect(retry).toBeEnabled();
   });
 
   test('offers no Retry when it could reach other people', async ({ page, request }) => {

@@ -30,6 +30,7 @@ func DescribeSendFailure(bridgeKey, class, code, detail string) (words string, r
 		if google && strings.Contains(detail, ": send Google ") {
 			return "This may have been sent. Check your phone.", false
 		}
+		// WhatsApp's library returns these errors only before it sends.
 		if fromSend {
 			return "Not sent. The app was signed out of " + platform + ". Reconnect it, then retry.", true
 		}
@@ -45,7 +46,7 @@ func DescribeSendFailure(bridgeKey, class, code, detail string) (words string, r
 		}
 	case FailureMisconfigured:
 		switch {
-		case whatsApp && code == "send_media":
+		case whatsApp && code == "send_media" && strings.Contains(detail, "(ffmpeg) unavailable"):
 			return "Not sent. The app needs ffmpeg to convert this file. Install it, then retry.", true
 		case code == "blob_missing":
 			return "Not sent. The app no longer has this file. Attach it again.", false

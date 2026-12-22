@@ -43,7 +43,8 @@ func TestDescribeSendFailure(t *testing.T) {
 		{whatsApp, "reauth_required", "operation", "", unexplained, false},
 		{"other", "reauth_required", "send_text", "", unexplained, false},
 
-		{whatsApp, "misconfigured", "send_media", "", ffmpeg, true},
+		{whatsApp, "misconfigured", "send_media", "send_media: misconfigured: WhatsApp GIF transcoder (ffmpeg) unavailable: not found", ffmpeg, true},
+		{whatsApp, "misconfigured", "send_media", "send_media: misconfigured: something else", unexplained, false},
 		{whatsApp, "misconfigured", "send_text", "", unexplained, false},
 		{google, "misconfigured", "send_media", "", unexplained, false},
 		{whatsApp, "unsupported", "send_media", "", cannotSend, false},

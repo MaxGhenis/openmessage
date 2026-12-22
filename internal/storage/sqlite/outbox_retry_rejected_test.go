@@ -208,8 +208,22 @@ func TestARefusedSendIsNotRetriedOnceItsMessageOrPeopleChanged(t *testing.T) {
 			if test.want != "" {
 				wantState = OutboxRejected
 			}
-			if got := r.row(r.item.OutboxID).State; got != wantState {
-				t.Fatalf("state = %q, want %q", got, wantState)
+			row := r.row(r.item.OutboxID)
+			if row.State != wantState {
+				t.Fatalf("state = %q, want %q", row.State, wantState)
+			}
+			if test.want != "" || test.target == nil {
+				if !reflect.DeepEqual(row.ExpectedTargetJSON, r.item.ExpectedTargetJSON) {
+					t.Fatalf("stored target changed: %v", row.ExpectedTargetJSON)
+				}
+				return
+			}
+			conversation, err := r.store.GetConversation("conversation-a")
+			mustRepositoryRead(t, "GetConversation", err)
+			want := *test.target
+			want.ExactPeers, want.RemoteConversationID = true, conversation.RemoteConversationID
+			if target, err := row.ExpectedTarget(); err != nil || !reflect.DeepEqual(target, &want) {
+				t.Fatalf("stored target = %+v, %v; want %+v", target, err, want)
 			}
 		})
 	}
