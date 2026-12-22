@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -255,11 +256,17 @@ func (s *Store) AdvanceReadCursor(ctx context.Context, cursor ReadCursor) error 
 	return nil
 }
 
-// MarkConversationRead advances the local device's cursor to the time of the
-// newest message in the conversation. It names no message, since a message that
-// a cursor names can't be repaired into another conversation. It writes nothing
-// for a conversation that has no messages or whose account has no local device.
+// MarkConversationRead marks every message in the conversation read.
 func (s *Store) MarkConversationRead(conversationID string) error {
+	return s.MarkConversationReadUpTo(conversationID, math.MaxInt64)
+}
+
+// MarkConversationReadUpTo advances the local device's cursor to the time of the
+// newest message no later than upToMS, and so covers every message at that time.
+// It names no message, since a message that a cursor names can't be repaired
+// into another conversation. It writes nothing for a conversation that has no
+// such message or whose account has no local device.
+func (s *Store) MarkConversationReadUpTo(conversationID string, upToMS int64) error {
 	ctx := context.Background()
 	cursor := ReadCursor{ConversationID: conversationID, UpdatedAtMS: time.Now().UnixMilli()}
 	err := s.db.QueryRowContext(ctx, `
@@ -267,10 +274,10 @@ func (s *Store) MarkConversationRead(conversationID string) error {
 		FROM conversations AS c
 		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
 		JOIN messages AS m ON m.conversation_id = c.conversation_id
-		WHERE c.conversation_id = ?
+		WHERE c.conversation_id = ? AND m.occurred_at_ms <= ?
 		ORDER BY m.occurred_at_ms DESC
 		LIMIT 1
-	`, conversationID).Scan(&cursor.AccountID, &cursor.DeviceID, &cursor.LastReadAtMS)
+	`, conversationID, upToMS).Scan(&cursor.AccountID, &cursor.DeviceID, &cursor.LastReadAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

@@ -1,0 +1,301 @@
+const { test, expect } = require('@playwright/test');
+
+const ONE_PIXEL_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const sarah = { id: 'conv1', name: 'Sarah Chen', number: '+14155550105' }; // SMS
+const lisa = { id: 'conv5', name: 'Lisa Rodriguez', number: '+12025550109' }; // WhatsApp
+const taylor = { id: 'signal:+14155550115', name: 'Taylor Price', number: '+14155550115' };
+// Taller than the thread's view.
+const tall = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join('\n');
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const message = (page, id) => page.locator(`#messages-area .msg[data-msg-id="${id}"]`);
+const unread = (page, chat) => page.locator('#conversation-list .convo-item')
+  .filter({ has: page.getByText(chat.name, { exact: true }) }).first().locator('.convo-unread');
+const sentReceipts = async request => (await request.get('/_e2e/read-receipts')).json();
+
+async function storedChats(request) {
+  return (await request.get('/api/conversations?limit=200')).json();
+}
+
+async function storedChat(request, chat) {
+  return (await storedChats(request)).find(conversation => conversation.Name === chat.name);
+}
+
+async function resetServer(request) {
+  await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
+  for (const { ConversationID, UnreadCount } of await storedChats(request)) {
+    if (UnreadCount) await request.post('/api/mark-read', { data: { conversation_id: ConversationID } });
+  }
+  await request.delete('/_e2e/read-receipts');
+}
+
+// Adds a message just after the chat's newest one, so it is new whatever times
+// other tests used there. Returns its ID and time.
+async function receive(request, chat, data = {}) {
+  const { ConversationID } = await storedChat(request, chat);
+  const [newest] = await (await request.get(`/api/conversations/${encodeURIComponent(ConversationID)}/messages?limit=1`)).json();
+  const at = data.timestamp_ms || newest.TimestampMS + 1;
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: chat.id, body: `Seen check ${at}`, sender_name: chat.name, sender_number: chat.number, ...data, timestamp_ms: at,
+    },
+  });
+  expect(response.ok()).toBe(true);
+  return { id: (await response.json()).v2_message_id, at };
+}
+
+async function openChat(page, chat) {
+  await page.locator('#conversation-list .convo-name').getByText(chat.name, { exact: true }).first().click();
+  await expect(page.locator('#chat-header-name')).toHaveText(chat.name);
+  await expect(page.locator('#messages-area .msg').last()).toBeInViewport();
+  // The first scroll to the bottom ignores the reader for 180 ms.
+  await page.waitForTimeout(400);
+}
+
+async function scrollBy(page, distance) {
+  await page.locator('#messages-area').evaluate((el, by) => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: by }));
+    el.scrollTop += by;
+  }, distance);
+}
+
+async function setFocus(page, focused) {
+  await page.evaluate(value => {
+    if (!value) {
+      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+      return;
+    }
+    delete document.hasFocus;
+    window.dispatchEvent(new Event('focus'));
+  }, focused);
+}
+
+// Records what the page posts to /api/mark-read from here on.
+function recordMarks(page) {
+  const marks = [];
+  page.on('request', sent => {
+    if (new URL(sent.url()).pathname === '/api/mark-read') marks.push(sent.postDataJSON());
+  });
+  return marks;
+}
+
+const times = marks => marks.filter(mark => 'up_to_ms' in mark).map(mark => mark.up_to_ms);
+
+async function expectCleared(page, request, chat, options) {
+  await expect.poll(async () => (await storedChat(request, chat)).UnreadCount, options).toBe(0);
+  await expect(unread(page, chat)).toHaveCount(0);
+}
+
+async function expectStaysUnread(page, request, chat, count = 1) {
+  await expect(unread(page, chat)).toHaveText(String(count));
+  await page.waitForTimeout(400);
+  expect((await storedChat(request, chat)).UnreadCount).toBe(count);
+  await expect(unread(page, chat)).toHaveText(String(count));
+}
+
+test.beforeEach(async ({ page, request }) => {
+  await resetServer(request);
+  await page.goto('/');
+});
+
+test.afterEach(async ({ page, request }) => {
+  await page.unrouteAll({ behavior: 'wait' });
+  await resetServer(request);
+});
+
+for (const [what, chat, data] of [
+  ['an SMS', sarah],
+  ['a WhatsApp message', lisa],
+  ['a Signal message', taylor],
+  ['a photo without a caption', lisa, { body: '[Photo]', media_mime: 'image/png', media_base64: ONE_PIXEL_PNG_BASE64 }],
+]) {
+  test(`${what} on screen in the open chat is marked read, with receipts off`, async ({ page, request }) => {
+    await openChat(page, chat);
+    const marks = recordMarks(page);
+    const { at } = await receive(request, chat, data);
+    await expect.poll(() => times(marks)).toContain(at);
+    await expectCleared(page, request, chat);
+    await expect(page).toHaveTitle('OpenMessage');
+    expect(Math.max(...times(marks))).toBe(at);
+    expect(await sentReceipts(request)).toEqual([]);
+  });
+}
+
+test('a message below the view stays unread until you scroll to it', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  const marks = recordMarks(page);
+  await scrollBy(page, -500);
+  const { id } = await receive(request, lisa, { body: tall });
+  await expect(message(page, id)).toBeAttached();
+  await expectStaysUnread(page, request, lisa);
+  await expect(message(page, id)).not.toBeInViewport();
+  // Its first 100 pixels are not enough.
+  await scrollBy(page, await message(page, id).evaluate(el =>
+    el.getBoundingClientRect().top + 100 - el.closest('#messages-area').getBoundingClientRect().bottom));
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa);
+  // With the count still above 0, no time is sent twice.
+  expect(times(marks)).toEqual([...new Set(times(marks))]);
+  await scrollBy(page, 5000);
+  await expectCleared(page, request, lisa);
+});
+
+test('a message that arrives without focus or in a hidden window stays unread until you are back', async ({ page, request }) => {
+  await openChat(page, lisa);
+  await setFocus(page, false);
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa);
+  await setFocus(page, true);
+  await expectCleared(page, request, lisa);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+  });
+  await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expectCleared(page, request, lisa);
+});
+
+test('a message behind an open photo stays unread until the photo closes', async ({ page, request }) => {
+  const photo = await receive(request, lisa, { body: '[Photo]', media_mime: 'image/png', media_base64: ONE_PIXEL_PNG_BASE64 });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  await message(page, photo.id).locator('.msg-media img').click();
+  await expect(page.locator('.msg-image-fullscreen')).toBeVisible();
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa);
+  await page.keyboard.press('Escape');
+  await expectCleared(page, request, lisa);
+});
+
+// WhatsApp times are whole seconds, so a burst can share one.
+test('a message below the view stays unread when the one on screen has the same time', async ({ page, request }) => {
+  await openChat(page, lisa);
+  await setFocus(page, false);
+  const first = await receive(request, lisa, { body: tall });
+  const second = await receive(request, lisa, { body: tall, timestamp_ms: first.at });
+  await expect(message(page, second.id)).toBeAttached();
+  await expectStaysUnread(page, request, lisa, 2);
+  // The IDs decide which of the two is lower. The upper one fills the view.
+  await page.locator('#messages-area').evaluate(el => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
+    const upper = Array.from(el.querySelectorAll('.msg.received')).at(-2);
+    el.scrollTop += upper.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom;
+  });
+  await page.waitForTimeout(300);
+  await setFocus(page, true);
+  await expectStaysUnread(page, request, lisa, 2);
+  await scrollBy(page, 5000);
+  await expectCleared(page, request, lisa);
+});
+
+test('a message that arrives while a search result shows stays unread until the search is cleared', async ({ page, request }) => {
+  const body = `Old hit ${Date.now()}`;
+  await receive(request, lisa, { body });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  await page.locator('#thread-search-input').fill(body);
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
+  await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  await page.locator('#thread-search-clear').click();
+  await expectCleared(page, request, lisa);
+});
+
+test('a message drawn before the list counts it is marked read when the list does', async ({ page, request }) => {
+  await openChat(page, lisa);
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    await sleep(1500);
+    await route.fulfill({ response });
+  });
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectCleared(page, request, lisa);
+});
+
+test('a failed mark-read is tried again', async ({ page, request }) => {
+  await openChat(page, lisa);
+  const marks = recordMarks(page);
+  // Fail late, when nothing but the retry is left to start another check.
+  let failUntil = 0;
+  await page.route('**/api/mark-read', async route => {
+    failUntil ||= Date.now() + 1500;
+    const left = failUntil - Date.now();
+    if (left <= 0) return route.continue();
+    await sleep(left);
+    await route.fulfill({ status: 500, json: { error: 'busy' } });
+  });
+  const { at } = await receive(request, lisa);
+  await expectCleared(page, request, lisa, { timeout: 12_000 });
+  expect(times(marks).filter(time => time === at)).toHaveLength(2);
+});
+
+test('opening an unread chat marks it read once', async ({ page, request }) => {
+  await openChat(page, sarah);
+  await receive(request, lisa);
+  await expect(unread(page, lisa)).toHaveText('1');
+  // A list answer from before the click would bring the count back.
+  await page.waitForTimeout(500);
+  const marks = recordMarks(page);
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  expect(marks).toEqual([{ conversation_id: (await storedChat(request, lisa)).ConversationID }]);
+});
+
+test('a chat is marked read after one with later messages', async ({ page, request }) => {
+  const newestTime = async chat => (await storedChat(request, chat)).LastMessageTS;
+  const chats = await newestTime(lisa) > await newestTime(sarah) ? [lisa, sarah] : [sarah, lisa];
+  for (const chat of chats) {
+    await openChat(page, chat);
+    await receive(request, chat);
+    await expectCleared(page, request, chat);
+  }
+});
+
+test('pausing receipts leaves the count to clear and sends no receipt', async ({ page, request }) => {
+  await openChat(page, lisa);
+  await setFocus(page, false);
+  await request.post('/api/settings', { data: { read_receipts: { global_default: true } } });
+  const button = page.locator('#read-receipts-btn');
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  await receive(request, lisa, { body: tall });
+  await expectStaysUnread(page, request, lisa);
+  // The notice about the setting makes the thread shorter. Away from its end,
+  // the thread doesn't follow that, so the notice starts no new check.
+  await scrollBy(page, -200);
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event('focus'));
+    document.getElementById('read-receipts-btn').click();
+  });
+  await expectCleared(page, request, lisa);
+  await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await page.waitForTimeout(250);
+  expect(await sentReceipts(request)).toEqual([]);
+});
+
+test('with the older store the page does not ask to clear part of a count', async ({ page, request }) => {
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), v2_primary: false } });
+  });
+  await page.reload();
+  await openChat(page, lisa);
+  const marks = recordMarks(page);
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa);
+  expect(times(marks)).toEqual([]);
+});

@@ -3113,6 +3113,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
+			// UpToMS leaves later messages unread. Only v2 can clear part of a count.
+			UpToMS *int64 `json:"up_to_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -3122,7 +3124,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		if err := state.MarkConversationRead(req.ConversationID); err != nil {
+		var err error
+		if req.UpToMS == nil {
+			err = state.MarkConversationRead(req.ConversationID)
+		} else if v2, ok := state.(v2ConversationState); ok {
+			err = v2.MarkConversationReadUpTo(req.ConversationID, *req.UpToMS)
+		} else {
+			httpError(w, "up_to_ms needs the newer message store", http.StatusConflict)
+			return
+		}
+		if err != nil {
 			conversationStateError(w, "mark read", err, 500)
 			return
 		}

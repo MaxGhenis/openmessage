@@ -1095,7 +1095,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	})
 
 	mux.Handle("/", withPrimaryFixtureProjection(
-		withSyntheticReadReceipts(base, &syntheticReadReceipts),
+		withSyntheticReadReceipts(withMarkReadSignal(base, signalE2EChange), &syntheticReadReceipts),
 		store,
 		v2read.New(v2Store),
 	))
@@ -1344,6 +1344,17 @@ func withSyntheticReadReceipts(next http.Handler, receipts *sync.Map) http.Handl
 			}
 		}
 		_ = json.NewEncoder(w).Encode(messages)
+	})
+}
+
+// withMarkReadSignal calls signalE2EChange after each /api/mark-read, for the
+// reason given there: the page posts one for a message it shows in the open chat.
+func withMarkReadSignal(next http.Handler, signal func()) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if r.URL.Path == "/api/mark-read" {
+			signal()
+		}
 	})
 }
 

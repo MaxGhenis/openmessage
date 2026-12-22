@@ -548,8 +548,14 @@ v2-primary daemon:
   sent until it goes out. With no `read_cursors` row, the count is the messages
   newer than the device and the store. The page posts `/api/mark-read` when you open a chat.
   That moves the cursor to the chat's newest message and leaves the legacy count
-  alone, so a message that arrives in the open chat stays counted until you open it
-  again or reply. Google and WhatsApp also move it when you read a chat on the
+  alone. While the chat is open in a visible, focused window, the page also posts
+  `up_to_ms`, the time of the lowest incoming message on screen, and the cursor
+  moves that far. A message below the view, or one that arrives while the window is
+  hidden, stays counted until you see it or reply. Neither post sends a read receipt,
+  whatever that setting is. The cursor is a time, so a message that arrives later
+  with the same time counts as read too; WhatsApp's times are whole seconds. The
+  legacy store can't clear part of a count, so it answers `up_to_ms` with 409.
+  Google and WhatsApp also move the cursor when you read a chat on the
   phone: Google to the newest message its snapshot shows, WhatsApp to the newest
   stored message its receipt names. A receipt that names no stored message moves
   nothing, and neither does the unread count in WhatsApp's history. Signal sends no
