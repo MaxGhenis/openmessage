@@ -178,16 +178,20 @@ test('a thread at its end stays there while a message of several lines is typed'
 // The list gives Sarah Chen's chat the count unread.now until the page marks it
 // read as far as its newest message, number unread.newest.
 async function countUnread(page, unread) {
+  let id;
   await page.route(url => url.pathname === '/api/conversations', async route => {
     const response = await route.fetch();
     const conversations = await response.json();
+    id = conversations.find(chat => chat.Name === 'Sarah Chen').ConversationID;
     await route.fulfill({
       response,
-      json: conversations.map(chat => (chat.Name === 'Sarah Chen' ? { ...chat, UnreadCount: unread.now } : chat)),
+      json: conversations.map(chat => (chat.ConversationID === id ? { ...chat, UnreadCount: unread.now } : chat)),
     });
   });
   await page.route('**/api/mark-read', route => {
-    const upToMS = route.request().postDataJSON().up_to_ms;
+    const { conversation_id: marked, up_to_ms: upToMS } = route.request().postDataJSON();
+    // openThread opens Marcus Johnson's chat first, which an earlier test can leave unread.
+    if (marked !== id) return route.fallback();
     unread.asked.push(upToMS);
     if (upToMS >= timeOf(unread.newest)) unread.now = 0;
     return route.fulfill({ json: { status: 'ok' } });
