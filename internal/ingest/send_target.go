@@ -25,12 +25,13 @@ type SendTargetCheck struct {
 	Shared      int
 }
 
-// CheckSendTarget applies historySnapshotContradicts' rule to a send: the
+// CheckSendTarget applies historySnapshotContradicts' rule to a send, and also
+// compares the kinds when the stored conversation names nobody: the
 // stored conversation comes from the dispatcher's ConversationRef and the
 // snapshot from the transport's lookup of RemoteID just before sending. For
-// ordinary sends (ExactPeers == false), a ref without Kind or Peers, or a
-// snapshot that names no one but this account, proves nothing either way;
-// otherwise the kinds must agree and the rosters must pass #176's consistency
+// ordinary sends (ExactPeers == false), the kinds must agree unless the ref has
+// no Kind. A ref without Peers, or a snapshot that names no one but this
+// account, proves nothing more; otherwise the rosters must pass #176's consistency
 // rule (a direct thread's peer set must match exactly, and a group's must share
 // at least one member), leaving out snapshot entries whose address v2keys
 // cannot key. When ref.ExactPeers is true (adopted Google threads), the
@@ -93,11 +94,14 @@ func CheckSendTarget(
 	check.StoredPeers = len(storedPeers)
 	check.RemotePeers = len(remotePeers)
 
-	if ref.Kind == "" || len(storedPeers) == 0 {
+	if ref.Kind == "" {
 		return check
 	}
 	if remoteKind != ref.Kind {
 		check.Contradicts = true
+		return check
+	}
+	if len(storedPeers) == 0 {
 		return check
 	}
 	if ref.ExactPeers {

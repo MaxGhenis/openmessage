@@ -796,8 +796,8 @@ func (a *Adapter) SendMedia(
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
 	// An upload can run for up to five minutes, long enough for the chat to
-	// change. A ref that names no people has nothing to check again.
-	recheckAfterUpload := req.Conversation.Kind != "" && len(req.Conversation.Peers) > 0
+	// change. A ref without a kind has nothing to check again.
+	recheckAfterUpload := req.Conversation.Kind != ""
 	if recheckAfterUpload {
 		// Another required lookup runs after UploadMedia; reopen the silence gate
 		// without clearing this intent's failure count until both lookups succeed.
