@@ -1,0 +1,33 @@
+name: Receipt tests leave the setting off (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Receipts left proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The next file finds receipts off
+        run: |
+          bad=0; T=e2e/read_receipts.spec.js; git fetch -q --depth 1 origin 3fa6ec899c12b161598cc98e17e8ca73081673c9; cp $T /tmp/new.js
+          run() { node_modules/.bin/playwright test $T e2e/ui.spec.js --retries=0 --reporter=line --grep "$1" > /tmp/out.txt 2>&1; r=$?; grep -E '^ +[0-9]+ (passed|failed)' /tmp/out.txt; return $r; }
+          if run 'read_receipts|thread feedback uses neutral'; then echo 'PROOF OK: both files pass in a row'; else grep -m5 -A8 'Error:' /tmp/out.txt; bad=1; fi
+          git show 3fa6ec899c12b161598cc98e17e8ca73081673c9:$T > $T
+          if run 'Google claims a downloaded|thread feedback uses neutral'; then echo 'PROOF FAILED: the old file leaves receipts off'; bad=1; elif grep -q 'Read receipts paused' /tmp/out.txt; then echo 'PROOF OK: the old file leaves receipts on'; else tail -30 /tmp/out.txt; bad=1; fi
+          cp /tmp/new.js $T; exit $bad
