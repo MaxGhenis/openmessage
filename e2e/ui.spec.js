@@ -13,11 +13,8 @@ const primaryRegressionSpecs = new Set([
   // dependencies are still the legacy store, so the primary read model cannot
   // observe (and in several cases cannot resolve) the mutation.
   'lets you leave a WhatsApp group from the thread header',
-  'starts a new WhatsApp chat with a number from the platform picker',
   'favorites conversations from the header and row context menu',
   'keeps global search active when favoriting a search result',
-  'new message surfaces existing routes for the same number',
-  'forwards text and media messages',
   'lets you mute a thread from the header notification menu',
   'supports mentions-only notifications from the conversation context menu',
   // Draft display/deletion still use the legacy fixture successfully, but the
@@ -2908,7 +2905,7 @@ test('does not group same-name chats when participant identifiers differ', async
 
 test('new message surfaces existing routes for the same number', async ({ page }) => {
   await page.locator('#new-msg-btn').click();
-  await page.locator('#new-msg-phone').fill('+1 (415) 555-0199');
+  await page.locator('#new-msg-phone').fill('+1 (469) 555-0142'); // Jordan Rivera
 
   await expect(page.locator('#new-msg-helper')).toContainText('Choose the route you want');
   await expect(page.locator('#new-msg-routes')).toContainText('SMS');
@@ -2916,8 +2913,14 @@ test('new message surfaces existing routes for the same number', async ({ page }
   await expect(page.locator('#new-msg-go')).toContainText('Open SMS route');
 });
 
-test('forwards text and media messages', async ({ page }) => {
+test('forwards text and media messages', async ({ page, request }) => {
   const textToForward = 'There is a new Thai place on Valencia';
+  const caption = `Lisbon photo ${Date.now()}`;
+  const posted = await request.post('/_e2e/messages', { data: {
+    body: caption, conversation_id: 'wa1', sender_name: 'Jordan Rivera', sender_number: '+14695550142',
+    media_mime: 'image/gif', media_base64: 'R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+  } });
+  expect(posted.ok(), await posted.text()).toBe(true);
 
   await openConversation(page, 'Sarah Chen');
   const textMessage = page.locator('#messages-area .msg').filter({ hasText: textToForward }).first();
@@ -2936,19 +2939,19 @@ test('forwards text and media messages', async ({ page }) => {
 
   await openConversation(page, 'Jordan Rivera');
   await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
-  const mediaMessage = page.locator('#messages-area .msg').filter({ hasText: 'Lisbon photo' }).last();
+  const mediaMessage = page.locator('#messages-area .msg').filter({ hasText: caption }).last();
   await expect(mediaMessage.locator('img[src*="/api/media/"]')).toBeVisible();
   await mediaMessage.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item[data-action="forward-message"]').click();
 
   await expect(page.locator('#forward-overlay')).toBeVisible();
-  await expect(page.locator('#forward-preview')).toContainText('Image: Lisbon photo');
+  await expect(page.locator('#forward-preview')).toContainText(`Image: ${caption}`);
   await page.locator('#forward-search').fill('Taylor');
   await page.locator('#forward-list .forward-target').filter({ hasText: 'Taylor Price' }).click();
 
   await expect(page.locator('#thread-feedback')).toContainText('Forwarded to Taylor Price.');
   await openConversation(page, 'Taylor Price');
-  const forwardedMedia = page.locator('#messages-area .msg').filter({ hasText: 'Lisbon photo' }).last();
+  const forwardedMedia = page.locator('#messages-area .msg').filter({ hasText: caption }).last();
   await expect(forwardedMedia.locator('img[src*="/api/media/"]')).toBeVisible();
 });
 
