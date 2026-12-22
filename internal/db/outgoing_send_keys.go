@@ -275,24 +275,39 @@ func (s *Store) CompleteOutgoingSendKeyForWire(key, wireID, messageID, status st
 	return err
 }
 
-func (s *Store) ReleaseOutgoingSendKey(key string) error {
-	_, err := s.db.Exec(`
-		DELETE FROM outgoing_send_keys
-		WHERE idempotency_key = ? AND delivery_status != ?
-	`, key, OutgoingSendDeliveryDelivered)
-	return err
+// ReleaseOutgoingSendKey gives back the claim of a send that sent nothing.
+// takenOverAtMS is the time that ReclaimOutgoingSendKey took the claim over
+// from, or 0 for a new claim. A new claim is deleted, so a retry sends the
+// message. A claim that was taken over goes back to the earlier send, which may
+// have gone out: it's failed again, and its time allows one repeat again.
+func (s *Store) ReleaseOutgoingSendKey(key string, takenOverAtMS int64) error {
+	return s.releaseOutgoingSendKey(key, takenOverAtMS,
+		`delivery_status != ?`, OutgoingSendDeliveryDelivered)
 }
 
-// ReleaseUnboundOutgoingSendKey releases a pre-dispatch claim only if no
-// wire_id or delivery_status has been bound yet.
-func (s *Store) ReleaseUnboundOutgoingSendKey(key string) error {
+// ReleaseUnboundOutgoingSendKey releases a pre-dispatch claim like
+// ReleaseOutgoingSendKey, but only if no wire_id or delivery_status has been
+// bound yet.
+func (s *Store) ReleaseUnboundOutgoingSendKey(key string, takenOverAtMS int64) error {
+	return s.releaseOutgoingSendKey(key, takenOverAtMS,
+		`status = ? AND wire_id = '' AND delivery_status = ''`, OutgoingSendStatusSending)
+}
+
+func (s *Store) releaseOutgoingSendKey(key string, takenOverAtMS int64, condition, value string) error {
+	if takenOverAtMS == 0 {
+		_, err := s.db.Exec(`DELETE FROM outgoing_send_keys WHERE idempotency_key = ? AND `+condition, key, value)
+		return err
+	}
 	_, err := s.db.Exec(`
-		DELETE FROM outgoing_send_keys
-		WHERE idempotency_key = ?
-			AND status = ?
-			AND wire_id = ''
-			AND delivery_status = ''
-	`, key, OutgoingSendStatusSending)
+		UPDATE outgoing_send_keys
+		SET status = ?,
+			message_id = '',
+			wire_id = '',
+			delivery_status = '',
+			evidence_ts_ms = 0,
+			updated_at = ?
+		WHERE idempotency_key = ? AND `+condition,
+		OutgoingSendStatusFailed, takenOverAtMS, key, value)
 	return err
 }
 
