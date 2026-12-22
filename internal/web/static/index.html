@@ -7358,7 +7358,9 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptToggleInFlight = false;
   let readReceiptSettingsChanges = 0;
   let seenCheckTimer = null;
-  let seenUpToMS = 0; // for the open chat
+  // For the open chat: the newest message time the user saw, the newest one that needs
+  // no more sending, and whether a request, or the wait after a failed one, is under way.
+  let seenInChat = null; // { upToMS, sentMS, busy }
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -13821,12 +13823,12 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function threadIsOnScreen() {
-    if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
+    if (!activeConvoId || !activeConversation) return false;
     return document.visibilityState === 'visible' && document.hasFocus();
   }
 
   function canSendVisibleReadReceipts() {
-    if (!readReadReceiptsPreference() || !threadIsOnScreen()) return false;
+    if (!readReadReceiptsPreference() || !activeThreadHasCommitted || !threadIsOnScreen()) return false;
     return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
 
@@ -13839,15 +13841,19 @@ html[data-theme="light"] .theme-icon-moon {
     scheduleSeenCheck(delay);
   }
 
-  // At least half of the message, or half of the view, with nothing on top.
+  // At least half of the message, or half of the view, with nothing on top. Four
+  // points down the part in view tell how much of it is uncovered.
   function isMessageOnScreen(msgEl, viewRect) {
     const r = msgEl.getBoundingClientRect();
     const left = Math.max(r.left, viewRect.left);
     const right = Math.min(r.right, viewRect.right);
     const top = Math.max(r.top, viewRect.top);
     const bottom = Math.min(r.bottom, viewRect.bottom);
-    if (right - left <= 1 || bottom - top < Math.min(r.height, viewRect.bottom - viewRect.top) / 2) return false;
-    return msgEl.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+    const height = bottom - top;
+    if (right - left <= 1 || height <= 1) return false;
+    const uncovered = [1, 3, 5, 7].filter(eighth =>
+      msgEl.contains(document.elementFromPoint((left + right) / 2, top + height * eighth / 8))).length / 4;
+    return height * uncovered >= Math.min(r.height, viewRect.bottom - viewRect.top) / 2;
   }
 
   function newestTimeOnScreen() {
@@ -13866,25 +13872,28 @@ html[data-theme="light"] .theme-icon-moon {
     seenCheckTimer = setTimeout(markSeenMessagesRead, delay);
   }
 
-  // Clears the open chat's unread count as far as it is on screen. This sends no
-  // read receipt, so it doesn't follow that setting.
-  function markSeenMessagesRead() {
-    if (state.v2Primary !== true || !threadIsOnScreen() || !(activeConversation.UnreadCount > 0)) return;
-    const upToMS = newestTimeOnScreen();
-    if (upToMS <= seenUpToMS) return;
-    seenUpToMS = upToMS;
-    const convoId = activeConvoId;
-    fetch(API + '/api/mark-read', {
+  // Clears the open chat's unread count as far as the user has seen it. This sends no
+  // read receipt, so it doesn't follow that setting. Opening a chat or a search result
+  // empties the thread first, so every message drawn belongs to the open chat.
+  async function markSeenMessagesRead() {
+    if (state.v2Primary !== true || !(activeConversation?.UnreadCount > 0)) return;
+    const seen = seenInChat;
+    if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
+    if (seen.busy || seen.upToMS <= seen.sentMS) return;
+    seen.busy = true;
+    const upToMS = seen.upToMS;
+    const res = await fetch(API + '/api/mark-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: convoId, up_to_ms: upToMS }),
-    }).then(res => {
-      if (res.status >= 500) throw new Error(`mark-read: ${res.status}`);
-    }).catch(() => {
-      if (activeConvoId !== convoId) return;
-      seenUpToMS = 0;
-      scheduleSeenCheck(5000);
-    });
+      signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS),
+      body: JSON.stringify({ conversation_id: activeConvoId, up_to_ms: upToMS }),
+    }).catch(() => null);
+    // A 4xx answer would be the same next time, so only other failures are tried again.
+    if (res && res.status < 500) seen.sentMS = upToMS;
+    else await new Promise(resolve => setTimeout(resolve, 5000));
+    seen.busy = false;
+    // Send what the user saw meanwhile, or what failed, unless another chat is open.
+    if (seen === seenInChat) markSeenMessagesRead();
   }
 
   // The part of the thread that the window shows, or null.
@@ -14021,7 +14030,7 @@ html[data-theme="light"] .theme-icon-moon {
       clearTimeout(readReceiptTimer);
       readReceiptTimer = null;
       pendingReadReceiptRecheck = false;
-      seenUpToMS = 0;
+      seenInChat = { upToMS: 0, sentMS: 0, busy: false };
       if (activeReadReceiptController) {
         activeReadReceiptController.abort();
         activeReadReceiptController = null;

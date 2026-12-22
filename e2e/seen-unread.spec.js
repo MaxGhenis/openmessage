@@ -62,6 +62,14 @@ async function scrollBy(page, distance) {
   }, distance);
 }
 
+// Scrolls until the message's top is this share of the view's height below its top.
+async function scrollTopTo(page, id, share) {
+  await scrollBy(page, await message(page, id).evaluate((el, by) => {
+    const view = el.closest('#messages-area').getBoundingClientRect();
+    return el.getBoundingClientRect().top - view.top - by * view.height;
+  }, share));
+}
+
 async function setFocus(page, focused) {
   await page.evaluate(value => {
     if (!value) {
@@ -179,6 +187,31 @@ test('a message behind an open photo stays unread until the photo closes', async
   await expectCleared(page, request, lisa);
 });
 
+test('a message that something mostly covers stays unread until it is uncovered', async ({ page, request }) => {
+  await openChat(page, lisa);
+  await setFocus(page, false);
+  const { id } = await receive(request, lisa, { body: tall });
+  await expect(message(page, id)).toBeAttached();
+  await expectStaysUnread(page, request, lisa);
+  // The message fills three quarters of the view. The cover leaves its middle free,
+  // but less than half of the view shows the message.
+  await scrollTopTo(page, id, 0.25);
+  await page.locator('#messages-area').evaluate(el => {
+    const view = el.getBoundingClientRect();
+    const cover = document.createElement('div');
+    cover.id = 'test-cover';
+    cover.style.cssText = `position: fixed; z-index: 99999; background: gray; left: ${view.left}px; width: ${view.width}px;
+      top: ${view.top + view.height * 0.25}px; height: ${view.height * 0.75 * 0.44}px`;
+    document.body.append(cover);
+  });
+  await page.waitForTimeout(300);
+  await setFocus(page, true);
+  await expectStaysUnread(page, request, lisa);
+  await page.evaluate(() => document.getElementById('test-cover').remove());
+  await setFocus(page, true);
+  await expectCleared(page, request, lisa);
+});
+
 // WhatsApp times are whole seconds, so a burst can share one.
 test('a message below the view stays unread when the one on screen has the same time', async ({ page, request }) => {
   await openChat(page, lisa);
@@ -214,6 +247,22 @@ test('a message that arrives while a search result shows stays unread until the 
   await expectCleared(page, request, lisa);
 });
 
+test('a message below the view is marked read when a search result shows it', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  await scrollBy(page, -500);
+  const body = `New hit ${Date.now()}`;
+  const { id } = await receive(request, lisa, { body });
+  await expect(message(page, id)).toBeAttached();
+  await expectStaysUnread(page, request, lisa);
+  await page.locator('#thread-search-input').fill(body);
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(message(page, id)).toBeInViewport();
+  await expectCleared(page, request, lisa);
+  await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
+});
+
 test('a message drawn before the list counts it is marked read when the list does', async ({ page, request }) => {
   await openChat(page, lisa);
   await page.route(url => url.pathname === '/api/conversations', async route => {
@@ -240,7 +289,74 @@ test('a failed mark-read is tried again', async ({ page, request }) => {
   });
   const { at } = await receive(request, lisa);
   await expectCleared(page, request, lisa, { timeout: 12_000 });
-  expect(times(marks).filter(time => time === at)).toHaveLength(2);
+  expect(times(marks)).toHaveLength(2);
+  expect(times(marks)[1]).toBe(at);
+});
+
+test('a message seen before a failed mark-read is marked read though you scroll up and leave', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  let failing = true;
+  const failed = [];
+  await page.route('**/api/mark-read', async route => {
+    if (!failing) return route.continue();
+    await route.fulfill({ status: 500, json: { error: 'busy' } });
+    failed.push(route.request().postDataJSON().up_to_ms);
+  });
+  const { id, at } = await receive(request, lisa, { body: tall });
+  await expect.poll(() => failed, { timeout: 12_000 }).toContain(at);
+  // A new message holds the thread at its end for a moment.
+  await page.waitForTimeout(400);
+  await scrollTopTo(page, id, 1.1);
+  await expect(message(page, id)).not.toBeInViewport();
+  await page.waitForTimeout(300);
+  await setFocus(page, false);
+  failing = false;
+  await expectCleared(page, request, lisa, { timeout: 12_000 });
+});
+
+test('scrolling does not cut short the wait after a failed mark-read', async ({ page, request }) => {
+  await openChat(page, lisa);
+  const tries = [];
+  await page.route('**/api/mark-read', async route => {
+    tries.push(Date.now());
+    if (tries.length > 1) return route.continue();
+    await route.fulfill({ status: 500, json: { error: 'busy' } });
+  });
+  await receive(request, lisa);
+  await expect.poll(() => tries.length).toBeGreaterThan(0);
+  for (let i = 0; i < 5; i++) {
+    await page.locator('#messages-area').dispatchEvent('scroll');
+    await page.waitForTimeout(200);
+  }
+  await expectCleared(page, request, lisa, { timeout: 12_000 });
+  // The wait is 5 seconds. The clocks of the page and the test can differ a little.
+  expect(tries[1] - tries[0]).toBeGreaterThan(4900);
+});
+
+test('a message seen during a mark-read waits for its answer', async ({ page, request }) => {
+  await openChat(page, lisa);
+  let answer;
+  const held = new Promise(resolve => { answer = resolve; });
+  let running = 0;
+  let most = 0;
+  await page.route('**/api/mark-read', async route => {
+    running += 1;
+    most = Math.max(most, running);
+    await held;
+    const response = await route.fetch();
+    running -= 1;
+    await route.fulfill({ response });
+  });
+  await receive(request, lisa);
+  await expect.poll(() => running).toBe(1);
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa, 2);
+  answer();
+  await expectCleared(page, request, lisa);
+  expect(most).toBe(1);
 });
 
 test('opening an unread chat marks it read once', async ({ page, request }) => {
