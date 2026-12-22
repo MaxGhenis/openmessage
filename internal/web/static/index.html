@@ -14361,10 +14361,13 @@ html[data-theme="light"] .theme-icon-moon {
     });
     // A phone change can leave the old text cached under the reused number. Drop only that
     // row, from either list: a refresh that began before the change can bring it back.
+    // When one list has both rows, the server sent both, so they are two messages.
+    const lists = [existing, incoming].map(list => new Set(list.map(messageIDString)));
     for (const m of [...byId.values()]) {
       const id = messageIDString(m);
       if (!id.startsWith('saved:')) continue;
       const number = id.split(':')[1];
+      if (lists.some(ids => ids.has(id) && ids.has(number))) continue;
       const old = byId.get(number);
       if (old && old.ConversationID === m.ConversationID && old.TimestampMS === m.TimestampMS && old.Body === m.Body) {
         byId.delete(number);

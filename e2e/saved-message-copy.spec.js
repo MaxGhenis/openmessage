@@ -102,6 +102,25 @@ for (const mismatch of [
   });
 }
 
+test('700 and saved:700 both show when the server sends both, even with the same text and time', async ({ page }) => {
+  const ts = 1_700_000_000_000;
+  const savedID = 'saved:700:0123456789abcdef';
+  const messages = [
+    makeSMSMessage(savedID, 'Same words', ts),
+    makeSMSMessage('700', 'Same words', ts),
+    makeSMSMessage('701', 'Companion message', ts + 60_000),
+  ];
+  const thread = { latest: () => messages };
+  await openSarahThread(page, thread);
+  await expect(area(page).locator('.msg').filter({ hasText: 'Same words' })).toHaveCount(2);
+
+  messages.push(makeSMSMessage('702', 'After a refresh', ts + 120_000));
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(area(page)).toContainText('After a refresh');
+  await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
+});
+
 async function expectOlderPageReplaces700(page, { duringRefresh = false } = {}) {
   const baseTS = 1_700_000_000_000;
   const oldBody = 'Old cached message replaced on older page';

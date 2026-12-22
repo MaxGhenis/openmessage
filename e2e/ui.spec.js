@@ -5627,9 +5627,9 @@ test('ignores stale avatar fetches when reusing an avatar node', async ({ page }
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[0].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
   });
-  await expect
-    .poll(async () => page.evaluate(() => document.querySelector('#e2e-avatar-host img')?.alt || ''))
-    .not.toBe('First Avatar photo');
+  // Time enough to paint it, had the page taken the late answer.
+  await page.waitForTimeout(200);
+  await expect(page.locator('#e2e-avatar-host img')).toHaveCount(0);
 
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[1].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
