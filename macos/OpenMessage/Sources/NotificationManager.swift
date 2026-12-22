@@ -481,11 +481,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private func scanRecentConversations(notify: Bool) async {
         do {
-            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            // Before the list, so that it counts even when the list can't be read.
+            if !notify { chatTimes.start(at: Int64(Date().timeIntervalSince1970 * 1000)) }
             let conversations = try await fetchRecentConversations()
-            // Without a first list to compare with, everything in this one is old.
-            guard notify && chatTimes.hasStarted else {
-                chatTimes.start(at: now)
+            guard notify else {
                 for conversation in conversations {
                     let previous = chatTimes.readTo[conversation.conversationID] ?? 0
                     chatTimes.read(conversation.conversationID, to: conversation.seenTS(after: previous))
@@ -494,7 +493,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             }
             var askedForName = false
             for conversation in conversations {
-                guard let since = chatTimes.unread(conversation.conversationID, newest: conversation.newestTS) else { continue }
+                guard let since = chatTimes.unread(conversation.conversationID, newest: conversation.newestTS) else {
+                    chatTimes.meet(conversation.conversationID, at: conversation.seenTS(after: 0))
+                    continue
+                }
                 if !conversation.isMuted {
                     if conversation.isMentionsOnly && !askedForName {
                         askedForName = true

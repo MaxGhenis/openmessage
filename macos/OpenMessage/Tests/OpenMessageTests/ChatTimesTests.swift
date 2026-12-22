@@ -29,10 +29,37 @@ final class ChatTimesTests: XCTestCase {
         XCTAssertNil(started().unread("old", newest: 60))
     }
 
-    func testNothingIsNewBeforeTheFirstList() {
-        let times = ChatTimes()
-        XCTAssertFalse(times.hasStarted)
-        XCTAssertNil(times.unread("known", newest: 90))
-        XCTAssertTrue(started().hasStarted)
+    func testALateMessageInAnOldChatIsNewOnceTheChatHasShownUp() {
+        var times = started()
+        times.meet("old", at: 60)
+        XCTAssertEqual(times.unread("old", newest: 95), 60)
+        // Seeing it again changes nothing.
+        times.meet("old", at: 95)
+        XCTAssertEqual(times.unread("old", newest: 95), 60)
+    }
+
+    func testYourOwnMessageInANewChatHidesNoReply() {
+        var times = started()
+        times.meet("yours", at: 120)
+        XCTAssertEqual(times.unread("yours", newest: 110), 100)
+    }
+
+    func testOldMessagesThatComeIntoAnEmptyChatAreNotNew() {
+        var times = started()
+        times.read("empty", to: 0)
+        times.meet("empty", at: 0)
+        XCTAssertNil(times.unread("empty", newest: 60))
+        XCTAssertEqual(times.unread("empty", newest: 120), 100)
+    }
+
+    func testAnotherStartCountsForChatsNotSeenYet() {
+        var times = started()
+        times.start(at: 300)
+        XCTAssertNil(times.unread("new", newest: 250))
+        XCTAssertEqual(times.unread("known", newest: 250), 90)
+    }
+
+    func testNothingIsNewBeforeTheStart() {
+        XCTAssertNil(ChatTimes().unread("new", newest: 90))
     }
 }
