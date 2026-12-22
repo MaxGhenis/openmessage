@@ -781,8 +781,9 @@ func (a *Adapter) SendMedia(
 	// Unlike SendText/SendReaction, SendMedia has a 5-minute upload budget in
 	// the dispatcher, so we bound each phone RPC (GetConversation, SendMessage,
 	// optional caption) individually to WholeCallTimeout (45 s) while letting
-	// UploadMedia use the full upload budget (reserving WholeCallTimeout at
-	// the tail of ctx's deadline when enough headroom exists).
+	// UploadMedia use the full upload budget (reserving WholeCallTimeout for
+	// each call up to SendMessage at the tail of ctx's deadline, when enough
+	// headroom exists).
 	lookupCtx, cancelLookup := context.WithTimeout(ctx, a.lookupTimeout())
 	conversation, err := a.getConversationBounded(lookupCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	cancelLookup()
@@ -794,7 +795,10 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
-	if req.Conversation.ExactPeers {
+	// An upload can run for up to five minutes, long enough for the chat to
+	// change. A ref that names no people has nothing to check again.
+	recheckAfterUpload := req.Conversation.Kind != "" && len(req.Conversation.Peers) > 0
+	if recheckAfterUpload {
 		// Another required lookup runs after UploadMedia; reopen the silence gate
 		// without clearing this intent's failure count until both lookups succeed.
 		a.phoneAnswered("")
@@ -818,7 +822,12 @@ func (a *Adapter) SendMedia(
 	uploadCtx := ctx
 	var cancelUpload context.CancelFunc
 	if deadline, ok := bridge.TransportDeadline(ctx); ok {
-		reserve := deadline.Add(-a.lookupTimeout())
+		// Leave time for each phone call that follows the upload.
+		tail := a.lookupTimeout()
+		if recheckAfterUpload {
+			tail *= 2
+		}
+		reserve := deadline.Add(-tail)
 		if time.Until(reserve) <= 0 {
 			return bridge.SendResult{}, preDispatchMediaError(
 				"google_media_upload_budget_exhausted",
@@ -852,9 +861,8 @@ func (a *Adapter) SendMedia(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
-	if req.Conversation.ExactPeers {
-		// Uploads can run for up to five minutes; revalidate exact-peer
-		// recipients against the phone immediately before sending the payload.
+	if recheckAfterUpload {
+		// Check the recipients against the phone again right before sending.
 		recheckCtx, cancelRecheck := context.WithTimeout(ctx, a.lookupTimeout())
 		refreshed, err := a.getConversationBounded(recheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 		cancelRecheck()
