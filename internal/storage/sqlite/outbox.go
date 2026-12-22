@@ -210,32 +210,45 @@ type NewOutboxItem struct {
 }
 
 // OutboxItem mirrors one row in outbox. Nullable database fields are pointers.
+// ReconciliationSource records how an outbox row's remote ID was paired.
+type ReconciliationSource string
+
+const (
+	// ReconciliationSourceExact indicates the remote ID came directly from
+	// the send response or an echo carrying the outbox row's TransportRequestID.
+	ReconciliationSourceExact ReconciliationSource = "exact"
+	// ReconciliationSourceContentFallback indicates the remote ID was paired
+	// by uncorrelated echo content/timestamp matching rather than an exact ID.
+	ReconciliationSourceContentFallback ReconciliationSource = "content_fallback"
+)
+
 type OutboxItem struct {
-	OutboxID            string
-	AccountID           string
-	ConversationID      string
-	Kind                OutboxKind
-	IdempotencyKey      string
-	PayloadHash         string
-	Operation           string
-	State               OutboxState
-	LocalMessageID      *string
-	TransportRequestID  string
-	SendAgainOfOutboxID *string
-	ResultRemoteID      *string
-	ErrorClass          *string
-	ErrorCode           *string
-	ErrorDetail         *string
-	AttemptCount        int64
-	LeaseOwner          *string
-	LeaseToken          *string
-	LeaseExpiresAtMS    *int64
-	TransportCalledAtMS *int64
-	ScheduledForMS      int64
-	NextAttemptAtMS     *int64
-	ExpectedTargetJSON  *string
-	CreatedAtMS         int64
-	UpdatedAtMS         int64
+	OutboxID             string
+	AccountID            string
+	ConversationID       string
+	Kind                 OutboxKind
+	IdempotencyKey       string
+	PayloadHash          string
+	Operation            string
+	State                OutboxState
+	LocalMessageID       *string
+	TransportRequestID   string
+	SendAgainOfOutboxID  *string
+	ResultRemoteID       *string
+	ReconciliationSource *string
+	ErrorClass           *string
+	ErrorCode            *string
+	ErrorDetail          *string
+	AttemptCount         int64
+	LeaseOwner           *string
+	LeaseToken           *string
+	LeaseExpiresAtMS     *int64
+	TransportCalledAtMS  *int64
+	ScheduledForMS       int64
+	NextAttemptAtMS      *int64
+	ExpectedTargetJSON   *string
+	CreatedAtMS          int64
+	UpdatedAtMS          int64
 }
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
@@ -3033,6 +3046,7 @@ func (r *OutboxRepository) Confirm(
 		UPDATE outbox
 		SET state = 'confirmed',
 			result_remote_id = ?,
+			reconciliation_source = CASE WHEN ? <> transport_request_id THEN 'exact' ELSE reconciliation_source END,
 			error_class = NULL,
 			error_code = NULL,
 			error_detail = NULL,
@@ -3047,7 +3061,7 @@ func (r *OutboxRepository) Confirm(
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
-	`, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
+	`, resultRemoteID, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
 	if err != nil {
 		return fmt.Errorf("confirm outbox item %q: update: %w", confirmation.OutboxID, err)
 	}
@@ -3120,7 +3134,7 @@ func (r *OutboxRepository) ReconcileConfirm(
 	}
 	defer tx.Rollback()
 
-	outcome, err := r.reconcileConfirmTx(ctx, tx, req)
+	outcome, err := r.reconcileConfirmTx(ctx, tx, req, ReconciliationSourceExact)
 	if err != nil {
 		return "", err
 	}
@@ -3148,6 +3162,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	req ReconcileRequest,
+	source ReconciliationSource,
 ) (ReconcileOutcome, error) {
 	var (
 		outboxID                string
@@ -3200,7 +3215,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			kind == OutboxKindMedia &&
 			captionText(localBody) != "" &&
 			(bridgeKey == "google_messages" || bridgeKey == "google") {
-			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID)
+			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID, source)
 			if berr != nil {
 				return "", berr
 			}
@@ -3221,6 +3236,10 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			UPDATE outbox
 			SET state = 'confirmed',
 				result_remote_id = ?,
+				reconciliation_source = CASE
+					WHEN ? = 'content_fallback' OR ? <> transport_request_id THEN ?
+					ELSE reconciliation_source
+				END,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3229,7 +3248,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
-		`, req.ResultRemoteID, confirmedAtMS, nowMS, outboxID)
+		`, req.ResultRemoteID, string(source), req.ResultRemoteID, string(source), confirmedAtMS, nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
@@ -3271,6 +3290,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
+				reconciliation_source = ?,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -3278,7 +3298,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			WHERE outbox_id = ?
 			  AND state = 'confirmed'
 			  AND result_remote_id = transport_request_id
-		`, req.ResultRemoteID, nowMS, outboxID)
+		`, req.ResultRemoteID, string(source), nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
 		}
@@ -3438,6 +3458,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 		UPDATE outbox
 		SET state = 'store_failed',
 			result_remote_id = ?,
+			reconciliation_source = CASE WHEN ? <> transport_request_id THEN 'exact' ELSE reconciliation_source END,
 			error_detail = ?,
 			next_attempt_at_ms = NULL,
 			lease_owner = NULL,
@@ -3451,6 +3472,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
 	`,
+		transportResultID,
 		transportResultID,
 		nullableOutboxText(detail),
 		nowMS,
@@ -3872,7 +3894,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT outbox_id, state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), idempotency_key,
+	SELECT outbox_id, state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), COALESCE(reconciliation_source, ''), idempotency_key,
 		COALESCE(error_class, ''), COALESCE(error_code, ''), COALESCE(error_detail, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
@@ -3883,15 +3905,16 @@ const latestOutboxStateQuery = `
 // LocalMessageDelivery describes the most recent outbox delivery state for a
 // local outgoing message.
 type LocalMessageDelivery struct {
-	OutboxID       string
-	State          OutboxState
-	ConfirmedAtMS  int64
-	UpdatedAtMS    int64
-	ResultRemoteID string
-	IdempotencyKey string
-	ErrorClass     string
-	ErrorCode      string
-	ErrorDetail    string // can hold raw transport errors; not for display
+	OutboxID             string
+	State                OutboxState
+	ConfirmedAtMS        int64
+	UpdatedAtMS          int64
+	ResultRemoteID       string
+	ReconciliationSource string
+	IdempotencyKey       string
+	ErrorClass           string
+	ErrorCode            string
+	ErrorDetail          string // can hold raw transport errors; not for display
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
@@ -3908,7 +3931,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
 	).Scan(
 		&delivery.OutboxID, &value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID,
-		&delivery.IdempotencyKey, &delivery.ErrorClass, &delivery.ErrorCode, &delivery.ErrorDetail,
+		&delivery.ReconciliationSource, &delivery.IdempotencyKey, &delivery.ErrorClass, &delivery.ErrorCode, &delivery.ErrorDetail,
 	)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
@@ -4048,6 +4071,7 @@ const outboxColumns = `
 	transport_request_id,
 	send_again_of_outbox_id,
 	result_remote_id,
+	reconciliation_source,
 	error_class,
 	error_code,
 	error_detail,
@@ -4082,6 +4106,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.TransportRequestID,
 		&pending.SendAgainOfOutboxID,
 		&pending.ResultRemoteID,
+		&pending.ReconciliationSource,
 		&pending.ErrorClass,
 		&pending.ErrorCode,
 		&pending.ErrorDetail,
@@ -4131,6 +4156,7 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.TransportRequestID,
 		&intent.SendAgainOfOutboxID,
 		&intent.ResultRemoteID,
+		&intent.ReconciliationSource,
 		&intent.ErrorClass,
 		&intent.ErrorCode,
 		&intent.ErrorDetail,
@@ -4195,6 +4221,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.TransportRequestID,
 		&item.SendAgainOfOutboxID,
 		&item.ResultRemoteID,
+		&item.ReconciliationSource,
 		&item.ErrorClass,
 		&item.ErrorCode,
 		&item.ErrorDetail,

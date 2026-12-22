@@ -26,21 +26,26 @@ import (
 
 // A page finds its own send in the conversation by the key it sent it with. On
 // v2 the message carries the key once WhatsApp or Signal has accepted the send,
-// and never on Google.
-func TestV2ConversationMessagesCarrySendKeysExceptOnGoogle(t *testing.T) {
+// and on Google once it is confirmed with an exact remote ID (not a provisional
+// request ID).
+func TestV2ConversationMessagesCarrySendKeys(t *testing.T) {
 	const conversationID = "v2-conversation"
 	for _, tc := range []struct {
+		name                 string
 		platform             bridge.Platform
 		accountID, bridgeKey string
+		returnRequestID      bool
 		wantKey              any
 	}{
-		{bridge.PlatformGoogle, "google-primary", "google_messages", nil},
-		{bridge.PlatformWhatsApp, "whatsapp-primary", "whatsmeow", "client-key"},
-		{bridge.PlatformSignal, "signal-primary", "signal_cli", "client-key"},
+		{"google", bridge.PlatformGoogle, "google-primary", "google_messages", false, "client-key"},
+		{"google-provisional", bridge.PlatformGoogle, "google-primary", "google_messages", true, nil},
+		{"whatsapp", bridge.PlatformWhatsApp, "whatsapp-primary", "whatsmeow", false, "client-key"},
+		{"signal", bridge.PlatformSignal, "signal-primary", "signal_cli", false, "client-key"},
 	} {
-		t.Run(string(tc.platform), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newA3Harness(t, true)
 			h.registry.accountID, h.registry.platform = tc.accountID, tc.platform
+			h.sender.returnRequestID = tc.returnRequestID
 			h.handler = APIHandlerWithOptions(h.legacy, nil, zerolog.Nop(), nil, APIOptions{
 				Reads:     v2read.New(h.v2),
 				V2Primary: true,
