@@ -565,6 +565,7 @@ type Bridge struct {
 	undecryptableBackfillSeen    map[string]struct{}
 	undecryptableBackfillDBMu    sync.Mutex
 	recentlyLeftGroups           map[string]time.Time
+	KeepLeftGroups               bool // leaving a group deletes nothing from store
 	convWriteMu                  sync.Mutex
 	groupReconcileMu             sync.Mutex
 	groupSyncTasksMu             sync.Mutex
@@ -2394,7 +2395,8 @@ func (b *Bridge) LeaveGroup(conversationID string) error {
 		return err
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
-	if chatJID.Server != watypes.GroupServer {
+	// ParseJID reads some malformed IDs as another group's.
+	if chatJID.Server != watypes.GroupServer || waConversationID(chatJID) != conversationID {
 		return errors.New("conversation is not a WhatsApp group")
 	}
 
@@ -4099,7 +4101,7 @@ func (b *Bridge) getConversationLocked(conversationID string) (*db.Conversation,
 }
 
 func (b *Bridge) deleteConversationLocked(conversationID string) error {
-	if b == nil || b.store == nil {
+	if b == nil || b.store == nil || b.KeepLeftGroups {
 		return nil
 	}
 	b.convWriteMu.Lock()

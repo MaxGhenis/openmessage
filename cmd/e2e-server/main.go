@@ -615,9 +615,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		SignalQRCode: func() (any, error) {
 			return map[string]any{"png_data_url": "data:image/png;base64,ZmFrZQ=="}, nil
 		},
-		LeaveWhatsAppGroup: func(conversationID string) error {
-			return store.DeleteConversation(conversationID)
-		},
+		LeaveWhatsAppGroup: func(string) error { return nil },
 		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 			messageID := fmt.Sprintf("whatsapp:e2e-media-%d", nextID.Add(1))
 			now := time.Now().UnixMilli()
@@ -1477,6 +1475,17 @@ func seedFixture(store *db.Store) error {
 			SourceID:       "seed-group-1",
 		},
 	}); err != nil {
+		return err
+	}
+	// Leaving a group takes its WhatsApp ID, and no other group here has one.
+	const potteryGroup = "whatsapp:120363019999999999@g.us"
+	if err := seedSyntheticConversation(store, &db.Conversation{
+		ConversationID: potteryGroup, Name: "Pottery Class", IsGroup: true, SourcePlatform: "whatsapp",
+		Participants: `[{"name":"Noah Patel","number":"+13105550113"}]`, LastMessageTS: 1738700000000,
+	}, []*db.Message{{
+		MessageID: "wa-pottery", ConversationID: potteryGroup, SenderName: "Noah Patel", SenderNumber: "+13105550113",
+		Body: "The kiln is free on Thursday", TimestampMS: 1738700000000, Status: "delivered", SourcePlatform: "whatsapp",
+	}}); err != nil {
 		return err
 	}
 	if err := store.UpsertConversation(&db.Conversation{

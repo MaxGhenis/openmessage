@@ -12,7 +12,6 @@ const primaryRegressionSpecs = new Set([
   // These controls submit v2 conversation IDs to handlers whose mutation
   // dependencies are still the legacy store, so the primary read model cannot
   // observe (and in several cases cannot resolve) the mutation.
-  'lets you leave a WhatsApp group from the thread header',
   'starts a new WhatsApp chat with a number from the platform picker',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
@@ -546,11 +545,11 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#sidebar-source-filters')).toContainText('Signal');
   // One duplicate WhatsApp direct chat coalesces into a multi-route row in
   // the primary lane, so the WhatsApp chip counts one fewer thread.
-  await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /WhatsApp 7/i })).toBeVisible();
 
-  await page.getByRole('button', { name: /WhatsApp 6/i }).click();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
 
-  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(6);
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(7);
   await expect(page.locator('#conversation-list')).toContainText('Weekend Hiking Group');
   await expect(page.locator('#conversation-list')).toContainText('Lisa Rodriguez');
   await expect(page.locator('#conversation-list')).toContainText('Jordan Rivera');
@@ -792,18 +791,72 @@ test('lets you scroll the platforms screen when pairing cards expand', async ({ 
     .toBeGreaterThan(30);
 });
 
-test('lets you leave a WhatsApp group from the thread header', async ({ page }) => {
-  page.on('dialog', (dialog) => dialog.accept());
-
-  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
-  await openConversation(page, 'Weekend Hiking Group');
-
+// Opens the one fixture group with a WhatsApp ID. The page asks before it
+// leaves; the result collects what it asked.
+async function openLeavableGroup(page) {
+  const questions = [];
+  page.on('dialog', (dialog) => {
+    questions.push(dialog.message());
+    dialog.accept();
+  });
+  // The outbox button shows once the page knows which store serves it.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Pottery Class');
   await expect(page.locator('#chat-header-leave-group-btn')).toBeVisible();
+  return questions;
+}
+
+test('lets you leave a WhatsApp group from the thread header', async ({ page, request }) => {
+  await resetChats(request, await conversationIDNamed(page, 'Pottery Class'));
+  await page.reload();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
+  const questions = await openLeavableGroup(page);
+
   await page.locator('#chat-header-leave-group-btn').click();
 
-  await expect(page.locator('#thread-feedback')).toContainText('Left WhatsApp group.');
-  await expect(page.locator('#conversation-list')).not.toContainText('Weekend Hiking Group');
+  await expect(page.locator('#thread-feedback')).toHaveText('Left the group. The chat is in Archive.');
+  expect(questions).toEqual(['Leave Pottery Class on WhatsApp? The chat moves to Archive.']);
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
   await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+
+  // A reload drops what the page itself remembers.
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-item').first()).toBeVisible();
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
+  await page.locator('#sidebar-tabs .sidebar-tab[data-tab="archive"]').click();
+  await openConversation(page, 'Pottery Class');
+  await expect(page.locator('#messages-area')).toContainText('The kiln is free on Thursday');
+});
+
+test('asks nothing about leaving a group until the page knows where the chat will go', async ({ page }) => {
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  let asked = false;
+  page.on('dialog', (dialog) => {
+    asked = true;
+    dialog.dismiss();
+  });
+  await openConversation(page, 'Pottery Class');
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('OpenMessage is still starting up. Try again in a moment.');
+  expect(asked).toBe(false);
+});
+
+test('says what went wrong when you leave a WhatsApp group', async ({ page }) => {
+  const answers = [
+    { status: 502, json: { error: 'leave WhatsApp group: info query timed out' } },
+    { json: { success: true, archived: false } },
+  ];
+  await page.route('**/api/whatsapp/leave-group', route => route.fulfill(answers.shift()));
+  await openLeavableGroup(page);
+  const feedback = page.locator('#thread-feedback');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText('leave WhatsApp group: info query timed out');
+  await expect(page.locator('#chat-header-name')).toHaveText('Pottery Class');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
 });
 
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
@@ -1108,8 +1161,6 @@ test('opens contact details from the thread header name', async ({ page }) => {
 });
 
 test('shows the group member count and member list from the header', async ({ page }) => {
-  // Weekend Plans rather than Weekend Hiking Group: the leave-group test
-  // earlier in this file removes the hiking group from the shared server.
   await openConversation(page, 'Weekend Plans');
 
   await expect(page.locator('#chat-header-status')).toHaveText('2 members');
