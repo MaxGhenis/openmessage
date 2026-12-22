@@ -1,0 +1,39 @@
+name: Three browser tests hold (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Flaky proof 2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: Each test passes 40 times without a retry
+        run: |
+          bad=0
+          # Tests share one server and add messages to its chats, so each ten runs get a new one.
+          for i in 1 2 3 4; do
+            for name in 'a late 404 cannot hide a photo' 'compose emoji picker fills available' 'fullscreen modal traps focus'; do
+              if npx playwright test --retries=0 --repeat-each=10 -g "$name" > out.txt 2>&1; then
+                echo "PROOF OK $i: $name: $(grep -E '^ +[0-9]+ passed' out.txt)"
+              else
+                echo "PROOF FAILED $i: $name"; grep -vE '^\[[0-9]+/' out.txt | cut -c1-300 | head -60; bad=1
+              fi
+            done
+          done
+          exit $bad
