@@ -157,13 +157,19 @@ func TestUnreadCountsMatchAPlainCount(t *testing.T) {
 					}
 					did = "mark-read"
 				case action < 10:
-					// The receipt is newer than every message. It may name one that
-					// isn't stored, or nothing else.
+					// The receipt is newer than every message. It often names several
+					// that share a time, and may name one that isn't stored, or
+					// nothing else.
 					var named []string
 					for range random.Intn(3) {
-						message := chat.messages[random.Intn(len(chat.messages))]
-						named = append(named, message.RemoteMessageID)
-						chat.reads = append(chat.reads, plainRead{message.OccurredAtMS, message.MessageID})
+						picked := chat.messages[random.Intn(len(chat.messages))]
+						for _, message := range chat.messages {
+							if message.MessageID == picked.MessageID ||
+								message.OccurredAtMS == picked.OccurredAtMS && random.Intn(2) == 0 {
+								named = append(named, message.RemoteMessageID)
+								chat.reads = append(chat.reads, plainRead{message.OccurredAtMS, message.MessageID})
+							}
+						}
 					}
 					if len(named) == 0 || random.Intn(3) == 0 {
 						named = append(named, "not-stored")
