@@ -130,7 +130,7 @@ func TestUnreadCountsMatchAPlainCount(t *testing.T) {
 			for step := range 200 {
 				chat := chats[random.Intn(len(chats))]
 				var did string
-				switch action := random.Intn(12); {
+				switch action := random.Intn(13); {
 				case action < 6 || len(chat.messages) == 0:
 					id := fmt.Sprintf("%s-%03d-%d", chat.id, random.Intn(1000), step)
 					message := sqlite.Message{
@@ -181,6 +181,17 @@ func TestUnreadCountsMatchAPlainCount(t *testing.T) {
 						t.Fatalf("advanceReadCursor(): %v", err)
 					}
 					did = fmt.Sprintf("receipt naming %v", named)
+				case action == 10:
+					upToMS := someTimeMS()
+					if err := h.store.MarkConversationReadUpTo(chat.id, upToMS); err != nil {
+						t.Fatalf("MarkConversationReadUpTo(): %v", err)
+					}
+					for _, message := range chat.messages {
+						if message.OccurredAtMS <= upToMS {
+							chat.reads = append(chat.reads, plainRead{atMS: message.OccurredAtMS})
+						}
+					}
+					did = fmt.Sprintf("mark-read up to %d", upToMS)
 				default:
 					atMS := someTimeMS()
 					chat.snapshot.Unread = random.Intn(3) == 0

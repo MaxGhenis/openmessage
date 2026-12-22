@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -409,5 +410,76 @@ func TestMarkReadOnV2Primary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMarkReadUpToOnV2Primary(t *testing.T) {
+	for name, test := range map[string]struct {
+		id           string
+		beforeNewest time.Duration
+		status       int
+		unread       int
+	}{
+		"v2 ID":              {"v2-a", time.Second, http.StatusOK, 1},
+		"older remote ID":    {"remote-a", time.Second, http.StatusOK, 1},
+		"before any message": {"v2-a", time.Hour, http.StatusOK, 2},
+		"newest message":     {"v2-a", 0, http.StatusOK, 0},
+		"unknown ID":         {"gone", 0, http.StatusNotFound, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newConversationStateHarness(t)
+			upToMS := h.seedUnread(t) - test.beforeNewest.Milliseconds()
+			legacyBefore := h.legacyRows(t)
+
+			code, answer := postJSONTo(t, h.handler, "/api/mark-read", fmt.Sprintf(`{"conversation_id":%q,"up_to_ms":%d}`, test.id, upToMS))
+
+			if code != test.status {
+				t.Fatalf("answer = %d %v, want %d", code, answer, test.status)
+			}
+			if got := h.unread(t)["v2-a"]; got != test.unread {
+				t.Fatalf("unread after = %d, want %d", got, test.unread)
+			}
+			if got := h.legacyRows(t); !reflect.DeepEqual(got, legacyBefore) {
+				t.Fatalf("legacy rows changed from %+v to %+v", legacyBefore, got)
+			}
+			outbox, err := sqlite.NewOutboxRepository(h.v2, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if due, queued, err := outbox.EarliestDue(context.Background()); err != nil || queued {
+				t.Fatalf("outbox has a send due %v (%v), want none", due, err)
+			}
+		})
+	}
+}
+
+// The older store has one count for the whole chat, so it refuses to clear a part.
+func TestMarkReadUpToNeedsV2(t *testing.T) {
+	legacy, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	if err := legacy.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "a", UnreadCount: 3}); err != nil {
+		t.Fatal(err)
+	}
+	broker := NewEventBroker()
+	subscription, events := broker.Subscribe()
+	t.Cleanup(func() { broker.Unsubscribe(subscription) })
+	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{Events: broker})
+
+	code, answer := postJSONTo(t, handler, "/api/mark-read", `{"conversation_id":"c1","up_to_ms":1000}`)
+
+	if code != http.StatusConflict {
+		t.Fatalf("answer = %d %v, want 409", code, answer)
+	}
+	conversation, err := legacy.GetConversation("c1")
+	if err != nil || conversation.UnreadCount != 3 {
+		t.Fatalf("conversation = %+v, %v; want 3 unread", conversation, err)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("event = %+v, want none", event)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

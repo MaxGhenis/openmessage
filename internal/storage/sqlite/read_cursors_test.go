@@ -250,6 +250,42 @@ func TestMarkConversationReadCoversItsWholeMillisecond(t *testing.T) {
 	check("opened again", 0, 3000, true)
 }
 
+func TestMarkConversationReadUpTo(t *testing.T) {
+	store, _ := openOutboxTestRepository(t, time.Now)
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+	seedOutboxTestDevice(t, store, "device-a", "account-a")
+	mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
+		AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a", UpdatedAtMS: 1,
+	}))
+	for id, atMS := range map[string]int64{"message-1": 1000, "message-2": 2000, "message-3": 2000, "message-4": 3000} {
+		mustExec(t, store.db, `
+			INSERT INTO messages (
+				message_id, conversation_id, account_id, remote_message_id,
+				direction, occurred_at_ms, created_at_ms, updated_at_ms
+			) VALUES (?, 'conversation-a', 'account-a', ?, 'incoming', ?, 1, 1)
+		`, id, id, atMS)
+	}
+	for _, step := range []struct {
+		upToMS, cursorMS int64
+		unread           int
+	}{
+		{999, 0, 4},
+		{1500, 1000, 3},
+		{2000, 2000, 1},
+		{9999, 3000, 0},
+		{1000, 3000, 0},
+	} {
+		mustRepositoryWrite(t, "MarkConversationReadUpTo", store.MarkConversationReadUpTo("conversation-a", step.upToMS))
+		counts, err := store.UnreadCounts([]string{"conversation-a"})
+		mustRepositoryRead(t, "UnreadCounts", err)
+		cursor, err := store.GetReadCursor("device-a", "conversation-a")
+		mustRepositoryRead(t, "GetReadCursor", err)
+		if counts["conversation-a"] != step.unread || cursor.LastReadAtMS != step.cursorMS || cursor.LastReadMessageID != nil {
+			t.Fatalf("up to %d: %d unread, cursor %+v; want %d at %d and no message", step.upToMS, counts["conversation-a"], cursor, step.unread, step.cursorMS)
+		}
+	}
+}
+
 // A scheduled message is stored when it is written, but it answers the chat only
 // once it goes out.
 func TestAnUnsentMessageLeavesTheChatUnread(t *testing.T) {

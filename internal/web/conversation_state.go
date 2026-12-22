@@ -85,6 +85,14 @@ func (s v2ConversationState) MarkConversationRead(id string) error {
 	return s.v2.V2Store.MarkConversationRead(ids[0])
 }
 
+func (s v2ConversationState) MarkConversationReadUpTo(id string, upToMS int64) error {
+	ids, err := s.resolve(id)
+	if err != nil {
+		return err
+	}
+	return s.v2.V2Store.MarkConversationReadUpTo(ids[0], upToMS)
+}
+
 // resolve returns the v2 IDs of conversations named by a v2 ID or by the older
 // remote ID.
 func (s v2ConversationState) resolve(ids ...string) ([]string, error) {
