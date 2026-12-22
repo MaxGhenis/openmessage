@@ -1,0 +1,50 @@
+name: Browser tests with a longer Sarah Chen chat (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  whole:
+    name: Whole suite, ${{ matrix.tests }} tests, ${{ matrix.extra }} extra
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tests: old, extra: 2 }
+          - { tests: new, extra: 2 }
+          - { tests: new, extra: 10 }
+          - { tests: new, extra: 25 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        env:
+          EXTRA: ${{ matrix.extra }}
+          TESTS: ${{ matrix.tests }}
+        run: |
+          if [ "$TESTS" = old ]; then cp .probe/ui.old.js e2e/ui.spec.js; fi
+          rc=0; npx playwright test --reporter=line > out.txt 2>&1 || rc=$?
+          grep -E '^ +[0-9]+\) |^ +[0-9]+ (passed|failed|flaky|skipped)|Expected substring|^    Error:' out.txt || true
+          grep -E -A45 '^ +[0-9]+\) ' out.txt | cut -c1-240 | head -300 || true
+          grep -q 'extra messages added' out.txt || { echo "PROOF BROKEN: no messages were added"; exit 1; }
+          if [ "$TESTS" = old ]; then
+            if [ $rc = 0 ]; then echo "PROOF FAILED: the old tests pass with $EXTRA extra"; exit 1; fi
+            echo "PROOF OK: the old tests fail with $EXTRA extra"
+          else
+            if [ $rc != 0 ] || grep -qE '^ +[0-9]+ flaky' out.txt; then echo "PROOF FAILED: the new tests with $EXTRA extra"; exit 1; fi
+            echo "PROOF OK: the new tests pass with $EXTRA extra"
+          fi
