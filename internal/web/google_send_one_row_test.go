@@ -46,7 +46,7 @@ func TestSentTextEndsAsOneRow(t *testing.T) {
 						if !tagged {
 							id = ""
 						}
-						if err := client.StoreAndReconcileGoogleMessage(store, zerolog.Nop(), id, &db.Message{
+						if _, err := client.StoreAndReconcileGoogleMessage(store, zerolog.Nop(), id, &db.Message{
 							MessageID: "18001", ConversationID: thread, Body: body, IsFromMe: true,
 							Status: "OUTGOING_DELIVERED", TimestampMS: sent.UnixMilli() + 200, SourcePlatform: "sms",
 						}, arrives == "before the acknowledgement" || arrives == "after it"); err != nil {
