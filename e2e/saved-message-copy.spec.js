@@ -121,6 +121,14 @@ test('700 and saved:700 both show when the server sends both, even with the same
     await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
     await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
   }
+
+  // The page already has both, so an answer with only the saved copy takes neither away.
+  messages.splice(messages.findIndex(message => message.MessageID === '700'), 1);
+  messages.push(makeSMSMessage('704', 'After the last refresh', ts + 704_000));
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(area(page).locator('.msg[data-msg-id="704"]')).toHaveCount(1);
+  await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
 });
 
 async function expectOlderPageReplaces700(page, { duringRefresh = false, reused = false } = {}) {
