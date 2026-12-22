@@ -212,7 +212,8 @@ func fillTableReconciliations(
 	add("scheduled_messages", int64(len(dataset.scheduled)), report.Target.Counts["outbox"], int64(len(dataset.scheduled)), "mapped_or_counted_skip")
 	add("outbox", dataset.scheduleByStatus["pending"], report.Target.Counts["outbox"], report.Target.Counts["outbox"], "pending_only")
 	add("outbox_attachments", state.expectedPendingMedia, report.Target.Counts["outbox_attachments"], report.Target.Counts["outbox_attachments"], "scheduled_media_blob")
-	add("read_cursors", int64(len(dataset.conversations)), report.Target.Counts["read_cursors"], report.Target.Counts["read_cursors"], "lossy_approximation")
+	// An empty conversation needs no cursor.
+	add("read_cursors", state.expectedCursors, report.Target.Counts["read_cursors"], report.Target.Counts["read_cursors"], "lossy_approximation")
 
 	for _, dropped := range []struct {
 		name  string

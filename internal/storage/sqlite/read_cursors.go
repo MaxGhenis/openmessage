@@ -159,22 +159,30 @@ const readPoint = `(
 // newest message sent from this account. It walks each conversation newest first
 // through messages_conversation_time_idx and stops at the readPoint or after 100
 // rows of any state, so deleted rows among those 100 make the count lower. A
-// sent message ends the count even when it was deleted. A conversation whose
-// account has no local device gets no row.
+// sent message ends the count even when it was deleted. One whose every send is
+// still waiting, canceled or refused was never sent, so it ends nothing. A
+// conversation whose account has no local device gets no row.
 const unreadCountsQuery = `
 	SELECT c.conversation_id, (
 		SELECT COUNT(*)
 		FROM (
-			SELECT m.state,
-			       COUNT(*) FILTER (WHERE m.direction = 'outgoing')
-			           OVER (ORDER BY m.occurred_at_ms DESC, m.message_id DESC) AS sent
-			FROM messages AS m
-			WHERE m.conversation_id = c.conversation_id
-			  AND (m.occurred_at_ms, m.message_id) > ` + readPoint + `
-			ORDER BY m.occurred_at_ms DESC, m.message_id DESC
-			LIMIT 100
+			SELECT direction, state,
+			       SUM(sent) OVER (ORDER BY occurred_at_ms DESC, message_id DESC) AS sent_since
+			FROM (
+				SELECT m.message_id, m.occurred_at_ms, m.direction, m.state,
+				       m.direction = 'outgoing' AND COALESCE((
+				           SELECT MAX(o.state NOT IN ('queued', 'not_dispatched', 'canceled', 'rejected'))
+				           FROM outbox AS o
+				           WHERE o.local_message_id = m.message_id
+				       ), 1) AS sent
+				FROM messages AS m
+				WHERE m.conversation_id = c.conversation_id
+				  AND (m.occurred_at_ms, m.message_id) > ` + readPoint + `
+				ORDER BY m.occurred_at_ms DESC, m.message_id DESC
+				LIMIT 100
+			)
 		)
-		WHERE sent = 0 AND state <> 'deleted'
+		WHERE sent_since = 0 AND direction = 'incoming' AND state <> 'deleted'
 	)
 	FROM conversations AS c
 	JOIN devices AS d ON d.device_id = ` + localDeviceOfConversation + `

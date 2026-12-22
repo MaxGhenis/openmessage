@@ -535,9 +535,10 @@ v2-primary daemon:
   when it updates, since ingest writes back a row it read earlier.
 - **Unread counts come from v2 on v2-primary, and none is stored.** A chat's
   count is its incoming, undeleted messages newer than both the local device's
-  `read_cursors` row and your own newest message, up to 100 (`UnreadCounts` in
-  `internal/storage/sqlite/read_cursors.go`). With no row, it is those newer than
-  the device and the store. The page posts `/api/mark-read` when you open a chat.
+  `read_cursors` row and the newest message you sent, up to 100 (`UnreadCounts` in
+  `internal/storage/sqlite/read_cursors.go`). A scheduled message doesn't count as
+  sent until it goes out. With no `read_cursors` row, the count is the messages
+  newer than the device and the store. The page posts `/api/mark-read` when you open a chat.
   That moves the cursor to the chat's newest message and leaves the legacy count
   alone, so a message that arrives in the open chat stays counted until you open it
   again or reply. Google and WhatsApp also move it when you read a chat on the

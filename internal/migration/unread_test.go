@@ -20,8 +20,11 @@ func TestCopyFromLegacyKeepsItsUnreadCounts(t *testing.T) {
 	legacyPath := filepath.Join(root, "legacy.sqlite3")
 	legacy, err := legacydb.New(legacyPath)
 	mustNoError(t, err)
-	wants := map[string]int{"none-read": 3, "some-read": 2, "all-read": 0, "empty": 0}
+	wants := map[string]int{"none-read": 3, "more-than-stored": 3, "some-read": 2, "all-read": 0, "empty": 0}
 	for id, unread := range wants {
+		if id == "more-than-stored" {
+			unread = 5
+		}
 		mustNoError(t, legacy.UpsertConversation(&legacydb.Conversation{
 			ConversationID: id, Name: id, Participants: `[]`, SourcePlatform: "sms",
 			LastMessageTS: fixtureBaseMS + 3, UnreadCount: unread,

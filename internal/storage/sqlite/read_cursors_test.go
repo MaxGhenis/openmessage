@@ -250,6 +250,42 @@ func TestMarkConversationReadCoversItsWholeMillisecond(t *testing.T) {
 	check("opened again", 0, 3000, true)
 }
 
+// A scheduled message is stored when it is written, but it answers the chat only
+// once it goes out.
+func TestAnUnsentMessageLeavesTheChatUnread(t *testing.T) {
+	for state, want := range map[OutboxState]int{
+		OutboxQueued: 1, OutboxNotDispatched: 1, OutboxCanceled: 1, OutboxRejected: 1,
+		OutboxDispatching: 0, OutboxUncertain: 0, OutboxConfirmed: 0, OutboxStoreFailed: 0,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			store, outbox := openOutboxTestRepository(t, func() time.Time { return time.UnixMilli(outboxTestTimeMS) })
+			seedMessageIdentity(t, store, "identity-a", "account-a")
+			seedMessageConversation(t, store, "conversation-a", "account-a")
+			seedOutboxTestDevice(t, store, "device-a", "account-a")
+			mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
+				AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a", UpdatedAtMS: 1,
+			}))
+			seedOutboxTestMessage(t, store, "message-unread", "account-a", "conversation-a")
+			item := outboxTestItem("scheduled")
+			item.ScheduledForMS = outboxTestTimeMS + 86_400_000
+			mustEnqueueOutgoingOutbox(t, outbox, item, "tomorrow")
+			mustExec(t, store.db, `
+				UPDATE outbox
+				SET state = ?1,
+					next_attempt_at_ms  = CASE ?1 WHEN 'not_dispatched' THEN 1 END,
+					lease_owner         = CASE ?1 WHEN 'dispatching' THEN 'owner' END,
+					lease_token         = CASE ?1 WHEN 'dispatching' THEN 'token' END,
+					lease_expires_at_ms = CASE ?1 WHEN 'dispatching' THEN 1 END
+			`, string(state))
+			counts, err := store.UnreadCounts([]string{"conversation-a"})
+			mustRepositoryRead(t, "UnreadCounts", err)
+			if counts["conversation-a"] != want {
+				t.Fatalf("unread with the reply %s = %d, want %d", state, counts["conversation-a"], want)
+			}
+		})
+	}
+}
+
 func assertReadCursor(t *testing.T, store *Store, want ReadCursor) {
 	t.Helper()
 	got, err := store.GetReadCursor(want.DeviceID, want.ConversationID)
