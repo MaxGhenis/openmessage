@@ -34,10 +34,11 @@ type chainStep struct {
 	mine     bool   // my message, or for a reaction, to my message
 	noAuthor bool   // a reaction that doesn't say whose message it is
 	remove   bool   // a reaction taken back
+	quote    map[string]any
 }
 
 func (s chainStep) line() string {
-	data := map[string]any{"timestamp": chainStart + s.at, "message": s.body}
+	data := map[string]any{"timestamp": chainStart + s.at, "message": s.body, "quote": s.quote}
 	if s.kind == "react" {
 		reaction := map[string]any{"emoji": s.body, "targetAuthor": chainTaylor, "targetSentTimestamp": chainStart + s.target}
 		if s.mine {
@@ -55,7 +56,7 @@ func (s chainStep) line() string {
 	env := map[string]any{"source": chainTaylor, "sourceName": "Taylor", "timestamp": chainStart + s.at}
 	switch {
 	case s.mine && s.kind != "react":
-		sent := map[string]any{"destination": chainTaylor, "timestamp": chainStart + s.at, "message": s.body}
+		sent := map[string]any{"destination": chainTaylor, "timestamp": chainStart + s.at, "message": s.body, "quote": s.quote}
 		if s.kind == "edit" {
 			sent = map[string]any{"destination": chainTaylor, "editMessage": edit}
 		}

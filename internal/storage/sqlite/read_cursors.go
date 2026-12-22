@@ -23,8 +23,9 @@ type ReadCursor struct {
 }
 
 // UpsertReadCursor advances a cursor monotonically by read time. An older
-// write succeeds without changing the stored cursor; an equal time replaces
-// the message position and update timestamp.
+// write succeeds without changing the stored cursor. An equal time replaces the
+// message position and update timestamp, except that a named message doesn't
+// replace a cursor without one, which covers the whole millisecond.
 func (s *Store) UpsertReadCursor(cursor ReadCursor) error {
 	if err := upsertReadCursor(
 		context.Background(),
@@ -80,7 +81,9 @@ func upsertReadCursor(
 			last_read_message_id = excluded.last_read_message_id,
 			last_read_at_ms      = excluded.last_read_at_ms,
 			updated_at_ms        = excluded.updated_at_ms
-		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
+		WHERE excluded.last_read_at_ms > read_cursors.last_read_at_ms
+		   OR (excluded.last_read_at_ms = read_cursors.last_read_at_ms
+		       AND (read_cursors.last_read_message_id IS NOT NULL OR excluded.last_read_message_id IS NULL))
 	`,
 		cursor.AccountID,
 		cursor.DeviceID,
@@ -206,11 +209,11 @@ func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
 }
 
 // MarkConversationRead moves the local device's cursor to the time of the newest
-// message in the conversation that is no newer than upToMS, never back. It names
-// no message, since a message that a cursor names can't be repaired into another
-// conversation. It writes nothing for a conversation that has no such message or
-// whose account has no local device.
-func (s *Store) MarkConversationRead(conversationID string, upToMS int64) error {
+// message in the conversation, never back. It names no message, since a message
+// that a cursor names can't be repaired into another conversation. It writes
+// nothing for a conversation that has no messages or whose account has no local
+// device.
+func (s *Store) MarkConversationRead(conversationID string) error {
 	_, err := s.db.Exec(`
 		INSERT INTO read_cursors (
 			account_id, device_id, conversation_id,
@@ -221,7 +224,7 @@ func (s *Store) MarkConversationRead(conversationID string, upToMS int64) error 
 		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
 		JOIN messages AS m ON m.message_id = (
 			SELECT message_id FROM messages
-			WHERE conversation_id = c.conversation_id AND occurred_at_ms <= ?
+			WHERE conversation_id = c.conversation_id
 			ORDER BY occurred_at_ms DESC, message_id DESC
 			LIMIT 1
 		)
@@ -231,7 +234,7 @@ func (s *Store) MarkConversationRead(conversationID string, upToMS int64) error 
 			last_read_at_ms      = excluded.last_read_at_ms,
 			updated_at_ms        = excluded.updated_at_ms
 		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
-	`, time.Now().UnixMilli(), upToMS, conversationID)
+	`, time.Now().UnixMilli(), conversationID)
 	if err != nil {
 		return fmt.Errorf("mark conversation %q read: %w", conversationID, mapConstraintError(err))
 	}

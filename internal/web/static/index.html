@@ -13888,57 +13888,6 @@ html[data-theme="light"] .theme-icon-moon {
       });
   }
 
-  // What the page has marked read in the open chat since it was selected.
-  let openChatMark = { busy: false, upToMS: null, openedUnread: false };
-
-  // Marks the open chat read up to the newest message it shows, while someone is
-  // looking at the end of the thread. The list can count a message before the
-  // thread has it, so the server gets the time shown here, and the count stays
-  // until the server has answered.
-  function markOpenConversationRead() {
-    if (state.v2Primary !== true || !(activeConversation?.UnreadCount > 0) || !notificationShouldSuppress(activeConvoId)) return;
-    if (!activeThreadHasCommitted || threadSearchMode === 'centered') return;
-    if (!(threadShouldFollowBottom || isThreadNearBottom()) || lastRenderedWindowEnd < loadedMessages.length) return;
-    const mark = openChatMark;
-    const conversationID = activeConvoId;
-    const upToMS = loadedMessages.findLast(message => !message._pendingSend)?.TimestampMS || 0;
-    if (mark.busy || upToMS === mark.upToMS) return;
-    mark.busy = true;
-    fetch(API + '/api/mark-read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: conversationID, up_to_ms: upToMS }),
-    }).catch(() => null).then(response => {
-      if (!response?.ok) {
-        setTimeout(() => {
-          mark.busy = false;
-          markOpenConversationRead();
-        }, 5000);
-        return;
-      }
-      mark.busy = false;
-      mark.upToMS = upToMS;
-      applyConversationPatch(conversationID, { UnreadCount: 0 });
-      redrawConversationList();
-      updateChatHeaderPlatform();
-      // A newer message may have been counted in the meantime.
-      scheduleConversationsRefresh();
-    });
-  }
-
-  // In the older store a count can come before its message, so only the count
-  // that the chat was opened with is cleared there, once.
-  function clearOlderStoreCount() {
-    if (state.v2Primary !== false || !openChatMark.openedUnread) return;
-    openChatMark.openedUnread = false;
-    applyConversationPatch(activeConvoId, { UnreadCount: 0 });
-    fetch(API + '/api/mark-read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: activeConvoId }),
-    }).catch(() => {});
-  }
-
   // ─── Select Conversation ───
   async function selectConversation(convo, { fromPopState = false } = {}) {
     // A menu or route button may still hold a conversation from before a list refresh.
@@ -13961,7 +13910,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
-    openChatMark = { busy: false, upToMS: null, openedUnread: convo.UnreadCount > 0 };
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
     if (!fromPopState) {
@@ -13975,9 +13923,18 @@ html[data-theme="light"] .theme-icon-moon {
       syncConversationURL(convo.ConversationID, { push });
     }
 
-    clearOlderStoreCount();
+    // Mark as read
+    if (convo.UnreadCount > 0) {
+      convo.UnreadCount = 0;
+      fetch(API + '/api/mark-read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversation_id: convo.ConversationID }),
+      }).catch(() => {});
+    }
+
     syncSidebarSelectionState();
-    if (!$searchInput.value.trim()) {
+    if (convo.UnreadCount === 0 && !$searchInput.value.trim()) {
       renderConversations(allConversations);
     }
 
@@ -14147,7 +14104,6 @@ html[data-theme="light"] .theme-icon-moon {
   $scrollToLatestBtn.addEventListener('click', event => {
     if (!activeConvoId || !loadedMessages.length) return;
     renderLoadedMessages({ stickToBottom: true });
-    scheduleThreadBottomScroll(true);
     loadMessages(activeConvoId, { poll: true, forceBottom: true });
     // The button hides now. After a key press, the focus goes on to the message box.
     if (event.detail === 0) $composeInput.focus();
@@ -14834,12 +14790,10 @@ html[data-theme="light"] .theme-icon-moon {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       expirePendingReactions();
-      markOpenConversationRead();
       scheduleVisibleReadReceiptCheck(60);
     }
   });
   window.addEventListener('focus', () => {
-    markOpenConversationRead();
     scheduleVisibleReadReceiptCheck(60);
   });
   if (window.visualViewport) {
@@ -15352,10 +15306,10 @@ html[data-theme="light"] .theme-icon-moon {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
-      // Nothing changed, so leave the thread where it is. A caller that asks for the bottom scrolls there itself.
       syncFullscreenPhotoNav();
-      if (stickToBottom && isThreadNearBottom()) threadShouldFollowBottom = true;
-      scheduleVisibleReadReceiptCheck(60);
+      if (stickToBottom) {
+        scheduleThreadBottomScroll(true);
+      }
       return;
     }
     lastThreadSignature = sig;
@@ -16062,7 +16016,10 @@ html[data-theme="light"] .theme-icon-moon {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
-      const bottomRequested = !older && (pendingInitialThreadLoad || pendingForceBottom || !poll);
+      const shouldStickToBottom = (!older && pendingInitialThreadLoad)
+        || (!older && pendingForceBottom)
+        || (!older && !poll)
+        || (!older && wasNearBottom);
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -16088,11 +16045,9 @@ html[data-theme="light"] .theme-icon-moon {
         older,
         previousScrollTop,
         previousScrollHeight,
-        stickToBottom: bottomRequested || wasNearBottom,
+        stickToBottom: shouldStickToBottom,
         preserveAnchor: previousAnchor,
       });
-      if (bottomRequested) scheduleThreadBottomScroll(true);
-      if (!older) markOpenConversationRead();
       scheduleThreadDateDividerRefresh();
     } catch (err) {
       console.error('Failed to load messages:', err);
@@ -16280,7 +16235,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
     syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
-    markOpenConversationRead();
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -16291,7 +16245,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (threadDistanceFromBottom() < 120 && lastRenderedWindowEnd < loadedMessages.length) {
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
-      markOpenConversationRead();
     }
   });
 
@@ -16806,13 +16759,10 @@ html[data-theme="light"] .theme-icon-moon {
       // Hide overflow while measuring at height:auto so collapsing to rows="1"
       // cannot trigger a temporary scrollbar and cause a premature line wrap.
       $composeInput.style.overflowY = 'hidden';
-      // The collapsed box gives the thread more room, which can move it. WebKit doesn't move it back.
-      const threadTop = $messagesArea.scrollTop;
       $composeInput.style.height = 'auto';
       const contentHeight = $composeInput.scrollHeight + borderY;
       $composeInput.style.height = Math.min(contentHeight, maxInputHeight) + 'px';
       $composeInput.style.overflowY = contentHeight > maxInputHeight ? 'auto' : 'hidden';
-      if ($messagesArea.scrollTop !== threadTop) $messagesArea.scrollTop = threadTop;
     }
     const hasText = !!$composeInput.value.trim();
     if (editingMsg) {
@@ -20547,11 +20497,7 @@ html[data-theme="light"] .theme-icon-moon {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) {
-          syncOutboxMode();
-          clearOlderStoreCount();
-          redrawConversationList();
-        }
+        if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
       }
     } catch {
@@ -20762,7 +20708,6 @@ html[data-theme="light"] .theme-icon-moon {
           }
         }
       }
-      markOpenConversationRead();
       if (searching) return;
       const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
       if (requestedConversationID && requestedConversationID !== activeConvoId) {

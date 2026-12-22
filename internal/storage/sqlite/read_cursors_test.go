@@ -2,7 +2,6 @@ package sqlite
 
 import (
 	"errors"
-	"math"
 	"testing"
 	"time"
 )
@@ -176,17 +175,16 @@ func TestGetReadCursorMissingReturnsNotFound(t *testing.T) {
 	}
 }
 
-// TestMarkConversationReadStopsAtTheGivenTime marks one chat read again and
-// again. Its unread messages are at 1000, 2000 and 3000 ms, and its cursor
-// starts at 0.
-func TestMarkConversationReadStopsAtTheGivenTime(t *testing.T) {
+// A receipt from the phone that names one of two messages at the newest time
+// must not bring the other back as unread.
+func TestMarkConversationReadCoversItsWholeMillisecond(t *testing.T) {
 	store, _ := openOutboxTestRepository(t, time.Now)
 	seedMessageConversation(t, store, "conversation-a", "account-a")
 	seedOutboxTestDevice(t, store, "device-a", "account-a")
 	mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
 		AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a", UpdatedAtMS: 1,
 	}))
-	for id, atMS := range map[string]int64{"message-1": 1000, "message-2": 2000, "message-3": 3000} {
+	for id, atMS := range map[string]int64{"message-1": 1000, "message-2": 2000, "message-3": 2000} {
 		mustExec(t, store.db, `
 			INSERT INTO messages (
 				message_id, conversation_id, account_id, remote_message_id,
@@ -194,29 +192,36 @@ func TestMarkConversationReadStopsAtTheGivenTime(t *testing.T) {
 			) VALUES (?, 'conversation-a', 'account-a', ?, 'incoming', ?, 1, 1)
 		`, id, id, atMS)
 	}
-	for _, step := range []struct {
-		upToMS, cursorMS int64
-		unread           int
-	}{
-		{0, 0, 3},
-		{999, 0, 3},
-		{1000, 1000, 2},
-		{2999, 2000, 1},
-		{1000, 2000, 1},
-		{math.MaxInt64, 3000, 0},
-	} {
-		mustRepositoryWrite(t, "MarkConversationRead", store.MarkConversationRead("conversation-a", step.upToMS))
+	receipt := func(atMS int64) {
+		t.Helper()
+		id := "message-2"
+		mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
+			AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a",
+			LastReadMessageID: &id, LastReadAtMS: atMS, UpdatedAtMS: 2,
+		}))
+	}
+	check := func(step string, unread int, atMS int64, named bool) {
+		t.Helper()
 		counts, err := store.UnreadCounts([]string{"conversation-a"})
 		mustRepositoryRead(t, "UnreadCounts", err)
 		cursor, err := store.GetReadCursor("device-a", "conversation-a")
 		mustRepositoryRead(t, "GetReadCursor", err)
-		if counts["conversation-a"] != step.unread || cursor.LastReadAtMS != step.cursorMS || cursor.LastReadMessageID != nil {
-			t.Fatalf("read up to %d: %d unread, cursor %+v; want %d and %d", step.upToMS, counts["conversation-a"], cursor, step.unread, step.cursorMS)
-		}
-		if untouched := cursor.UpdatedAtMS == 1; untouched != (step.cursorMS == 0) {
-			t.Fatalf("read up to %d wrote the cursor: %v", step.upToMS, !untouched)
+		if counts["conversation-a"] != unread || cursor.LastReadAtMS != atMS || (cursor.LastReadMessageID != nil) != named {
+			t.Fatalf("%s: %d unread, cursor %+v; want %d at %d, named %v", step, counts["conversation-a"], cursor, unread, atMS, named)
 		}
 	}
+
+	check("at first", 3, 0, false)
+	receipt(2000)
+	check("receipt before the chat is opened", 1, 2000, true)
+	mustRepositoryWrite(t, "MarkConversationRead", store.MarkConversationRead("conversation-a"))
+	check("opened", 0, 2000, false)
+	receipt(2000)
+	check("receipt at the same time", 0, 2000, false)
+	receipt(3000)
+	check("later receipt", 0, 3000, true)
+	mustRepositoryWrite(t, "MarkConversationRead", store.MarkConversationRead("conversation-a"))
+	check("opened again", 0, 3000, true)
 }
 
 func assertReadCursor(t *testing.T, store *Store, want ReadCursor) {

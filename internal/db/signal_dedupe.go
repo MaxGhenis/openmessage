@@ -16,9 +16,10 @@ const signalDuplicateRanks = `
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
 // that share a conversation, sender and timestamp, and deletes the rest with
 // their search index entries. If only another row has the photo or file, the
-// kept row takes it. With nothing to delete, which is the usual case,
-// it only reads: the Signal Desktop importer skips any message this would
-// delete (see SignalDuplicateWouldBeDropped).
+// kept row takes it. Replies to a deleted row lose their link, because a reply
+// that links to a missing message can't be edited. With nothing to delete, which
+// is the usual case, it only reads: the Signal Desktop importer skips any
+// message this would delete (see SignalDuplicateWouldBeDropped).
 func (s *Store) dedupeSignalMessages() error {
 	const duplicates = `message_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`
 	// Reads idx_messages_signal_identity in group order; ranking the rows, as
@@ -52,6 +53,13 @@ func (s *Store) dedupeSignalMessages() error {
 			AND messages.conversation_id = attachment.conversation_id
 			AND messages.sender_number = attachment.sender_number
 			AND messages.timestamp_ms = attachment.timestamp_ms`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE messages SET reply_to_id = ''
+		WHERE source_platform = 'signal' AND (conversation_id, reply_to_id) IN (
+			SELECT conversation_id, message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1
+		)`); err != nil {
 		return err
 	}
 	if _, err := s.deleteMessages(tx, duplicates); err != nil {

@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"fmt"
-	"math"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -150,19 +149,13 @@ func TestUnreadCountsMatchAPlainCount(t *testing.T) {
 					save(*message)
 					did = fmt.Sprintf("delete of the message at %d", message.OccurredAtMS)
 				case action == 7:
-					upToMS := int64(math.MaxInt64)
-					if random.Intn(4) > 0 {
-						upToMS = hwtStart.UnixMilli() + int64(random.Intn(span))*1000
-					}
-					if err := h.store.MarkConversationRead(chat.id, upToMS); err != nil {
+					if err := h.store.MarkConversationRead(chat.id); err != nil {
 						t.Fatalf("MarkConversationRead(): %v", err)
 					}
 					for _, message := range chat.messages {
-						if message.OccurredAtMS <= upToMS {
-							chat.read(message.OccurredAtMS)
-						}
+						chat.read(message.OccurredAtMS)
 					}
-					did = fmt.Sprintf("mark-read up to %d", upToMS)
+					did = "mark-read"
 				default:
 					atMS := hwtStart.UnixMilli() + int64(random.Intn(span))*1000
 					chat.snapshot.Unread = random.Intn(3) == 0

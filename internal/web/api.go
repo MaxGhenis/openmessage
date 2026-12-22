@@ -13,7 +13,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -3094,9 +3093,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
-			// The newest message shown: 0 shows none, absent means all. Only the
-			// v2 store reads it. The older store clears the whole count.
-			UpToMS *int64 `json:"up_to_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
@@ -3106,17 +3102,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		var err error
-		if v2State, ok := state.(v2ConversationState); ok {
-			upToMS := int64(math.MaxInt64)
-			if req.UpToMS != nil {
-				upToMS = *req.UpToMS
-			}
-			err = v2State.MarkConversationRead(req.ConversationID, upToMS)
-		} else {
-			err = store.MarkConversationRead(req.ConversationID)
-		}
-		if err != nil {
+		if err := state.MarkConversationRead(req.ConversationID); err != nil {
 			conversationStateError(w, "mark read", err, 500)
 			return
 		}
