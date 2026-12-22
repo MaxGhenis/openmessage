@@ -270,16 +270,24 @@ func (f *changingFile) Read(p []byte) (int, error) {
 }
 
 func TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead(t *testing.T) {
-	for name, people := range map[string][]string{"known person": {"+15550001111"}, "person not known yet": nil} {
+	const alice, bob = "+15550001111", "+15550002222"
+	group := googleChat{group: true, people: []string{alice, bob}}
+	for name, tc := range map[string]struct {
+		people []string
+		after  googleChat
+	}{
+		"known person to a group":          {[]string{alice}, group},
+		"known person to someone else":     {[]string{alice}, googleChat{people: []string{bob}}},
+		"person not known yet, to a group": {nil, group},
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGoogleChatFixture(t)
-			chat := googleChat{id: "chat", people: people}
+			chat := googleChat{id: "chat", people: tc.people}
+			tc.after.id = chat.id
 			f.save(chat)
 			_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
 				ConversationID: chat.id, Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: f.recipients(chat.id),
-				Content: &changingFile{Reader: strings.NewReader("file"), change: func() {
-					f.save(googleChat{id: chat.id, group: true, people: []string{"+15550001111", "+15550002222"}})
-				}},
+				Content: &changingFile{Reader: strings.NewReader("file"), change: func() { f.save(tc.after) }},
 			})
 			if !errors.Is(err, ErrRecipientsChanged) {
 				t.Fatalf("submit = %v, want ErrRecipientsChanged", err)
@@ -289,6 +297,114 @@ func TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The people a submission is held to are the ones its value was checked
+// against, whichever way the chat changes right after they are read.
+func TestSubmitV2HoldsAMessageToThePeopleItChecked(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for name, tc := range map[string]struct{ read, after []string }{
+		"someone else, then Alice": {[]string{bob}, []string{alice}},
+		"nobody known, then Alice": {nil, []string{alice}},
+		"Alice, then someone else": {[]string{alice}, []string{bob}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			f.save(googleChat{id: "chat", people: []string{alice}})
+			shown := f.recipients("chat")
+			f.save(googleChat{id: "chat", people: tc.read})
+			afterReadingPeers = func() { f.save(googleChat{id: "chat", people: tc.after}) }
+			t.Cleanup(func() { afterReadingPeers = nil })
+			_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
+				ConversationID: "chat", Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: shown,
+				Content: &changingFile{Reader: strings.NewReader("file"), change: func() {
+					f.save(googleChat{id: "chat", people: []string{bob}})
+				}},
+			})
+			if stored := f.stored("chat"); !errors.Is(err, ErrRecipientsChanged) || stored[0] != 0 {
+				t.Fatalf("a message for Alice = %v with %d rows stored in a chat with Bob, want ErrRecipientsChanged and none", err, stored[0])
+			}
+		})
+	}
+}
+
+// The value a client is shown must be the one a submission works out, or
+// nothing could be sent to that chat.
+func TestSubmitV2TakesTheValueShownWhoeverIsInTheChat(t *testing.T) {
+	const self, alice, bob = "+15550009999", "+15550001111", "+15550002222"
+	for name, extra := range map[string]struct {
+		kind, canonical, raw string
+		active               bool
+	}{
+		"someone who left":                      {"e164", "+15550003333", "+15550003333", false},
+		"someone without an address":            {"legacy_participant", "legacy-participant:chat:0", "legacy-participant:chat:0", true},
+		"an email that starts with a number":    {"e164", "+15550004444", "+15550004444@one.example", true},
+		"your number, not marked as your own":   {"phone", self, self, true},
+		"your number written another way, left": {"phone", self, "(555) 000-9999", false},
+	} {
+		for _, others := range [][]string{nil, {alice}} {
+			t.Run(fmt.Sprintf("%s and %d others", name, len(others)), func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.save(googleChat{id: "chat", people: others})
+				f.receive("chat", "message-chat")
+				if err := f.store.UpsertIdentity(sqlite.Identity{
+					IdentityID: "identity-extra", AccountID: googleAccountID, Kind: sqlite.IdentityKind(extra.kind),
+					CanonicalValue: extra.canonical, RawValue: extra.raw, MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				people := []sqlite.ConversationParticipant{{IdentityID: "identity-extra", Role: sqlite.ParticipantRoleMember, IsActive: extra.active}}
+				for _, address := range append([]string{self}, others...) {
+					people = append(people, sqlite.ConversationParticipant{IdentityID: "identity-" + address, Role: sqlite.ParticipantRoleMember, IsActive: true})
+				}
+				if err := f.store.ReplaceConversationParticipants("chat", people); err != nil {
+					t.Fatal(err)
+				}
+				value := f.recipients("chat")
+				for _, kind := range submissionKinds {
+					if _, err := f.submit(kind, "chat", kind, value); err != nil {
+						t.Fatalf("submit %s with the value shown, %q: %v", kind, value, err)
+					}
+				}
+				for _, err := range f.lastChecks(len(submissionKinds)) {
+					if err != nil {
+						t.Errorf("the last check before the send = %v, want it to pass", err)
+					}
+				}
+				if len(others) > 0 || !extra.active {
+					return
+				}
+				// Whoever it was for, it isn't for Bob.
+				if _, err := f.submit("text", "chat", "waits", value); err != nil {
+					t.Fatal(err)
+				}
+				f.save(googleChat{id: "chat", people: []string{bob}})
+				if rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10}); err != nil || slices.ContainsFunc(rows, func(row sqlite.PendingRow) bool {
+					return row.State == sqlite.OutboxQueued
+				}) {
+					t.Errorf("a message still waits for a chat that is now with Bob: %+v, %v", rows, err)
+				}
+			})
+		}
+	}
+}
+
+// lastChecks takes the chat's waiting submissions through the last step before
+// each is sent.
+func (f *googleChatFixture) lastChecks(want int) []error {
+	f.t.Helper()
+	ctx := context.Background()
+	leases, err := f.outbox.LeaseDue(ctx, sqlite.LeaseRequest{Owner: "test", Now: time.Now().Add(time.Second), Duration: time.Minute, Limit: 10})
+	if err != nil || len(leases) != want {
+		f.t.Fatalf("LeaseDue() = %d rows, %v; want %d", len(leases), err, want)
+	}
+	var results []error
+	for _, lease := range leases {
+		results = append(results, f.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
+			OutboxID: lease.OutboxID, LeaseToken: *lease.LeaseToken, StartedAt: time.Now(), ExpectedRemoteConversationID: "remote-chat",
+		}))
+	}
+	return results
 }
 
 // A message can wait in the queue for the phone, and its chat can change
@@ -316,14 +432,7 @@ func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
 					t.Fatalf("submit: %v", err)
 				}
 				f.save(tc.after)
-				ctx := context.Background()
-				leases, err := f.outbox.LeaseDue(ctx, sqlite.LeaseRequest{Owner: "test", Now: time.Now().Add(time.Second), Duration: time.Minute, Limit: 10})
-				if err != nil || len(leases) != 1 {
-					t.Fatalf("LeaseDue() = %d rows, %v; want the waiting one", len(leases), err)
-				}
-				err = f.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-					OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken, StartedAt: time.Now(), ExpectedRemoteConversationID: "remote-chat",
-				})
+				err := f.lastChecks(1)[0]
 				if tc.sends && err != nil {
 					t.Errorf("the last check before the send = %v, want it to pass", err)
 				}

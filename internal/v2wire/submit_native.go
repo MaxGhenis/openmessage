@@ -165,29 +165,57 @@ func validateNativeSubmitDeps(ctx context.Context, deps NativeDeps) error {
 	return nil
 }
 
-// expectRecipients captures who a submission to a Google chat is for, then
-// refuses it if that is no longer the db.Conversation.Recipients value the
-// caller read. The capture comes first: enqueue and dispatch check it again,
-// so no change after it goes unnoticed. A private chat with nobody to name yet
-// can only be held to staying private.
+// afterReadingPeers lets a test change the chat right after expectRecipients
+// read who is in it.
+var afterReadingPeers func()
+
+// expectRecipients captures who a submission to a Google chat is for, and
+// refuses it unless they are who the caller's db.Conversation.Recipients value
+// names. Both come from one read of the chat's people, so the ones enqueue and
+// dispatch check again are the ones the caller was shown. A private chat with
+// nobody to name yet can only be held to staying private.
 func expectRecipients(
 	ctx context.Context,
 	deps NativeDeps,
 	conversation sqlite.Conversation,
 	expected, idempotencyKey string,
 ) (*sqlite.ExpectedTarget, error) {
-	target, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	if expected == "" {
+		target, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+		if err != nil {
+			return nil, fmt.Errorf("capture native google expected target %q: %w", conversation.ConversationID, err)
+		}
+		return target, nil
+	}
+	current := "" // only Google chats have a value
+	var peers []sqlite.Identity
+	if conversation.AccountID == googleAccountID {
+		var err error
+		peers, err = deps.V2.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
+		if err != nil {
+			return nil, fmt.Errorf("read recipients of v2 conversation %q: %w", conversation.ConversationID, err)
+		}
+		current = v2read.GoogleRecipients(conversation.Kind, peers)
+	}
+	if afterReadingPeers != nil {
+		afterReadingPeers()
+	}
+	if err := checkExpectedRecipients(ctx, deps, conversation.AccountID, current, expected, idempotencyKey); err != nil {
+		return nil, err
+	}
+	if conversation.AccountID != googleAccountID || conversation.ConversationID == conversation.RemoteConversationID {
+		return nil, nil
+	}
+	target, _, err := googleExpectedTargetForPeers(deps.V2, conversation, peers, nil)
 	if err != nil {
 		return nil, fmt.Errorf("capture native google expected target %q: %w", conversation.ConversationID, err)
 	}
-	if expected == "" {
-		return target, nil
-	}
-	if err := checkExpectedRecipients(ctx, deps, conversation, expected, idempotencyKey); err != nil {
-		return nil, err
-	}
-	if target == nil && conversation.AccountID == googleAccountID && conversation.ConversationID != conversation.RemoteConversationID {
+	if target == nil {
+		// Nobody is known yet, or only an own number that isn't marked as one.
 		target = &sqlite.ExpectedTarget{Kind: conversation.Kind, RemoteConversationID: conversation.RemoteConversationID}
+		for _, peer := range peers {
+			target.PeerIdentityIDs = append(target.PeerIdentityIDs, peer.IdentityID)
+		}
 	}
 	return target, nil
 }
@@ -201,28 +229,23 @@ func recipientsError(err error, expected string) error {
 	return err
 }
 
-// checkExpectedRecipients compares the chat's value now with the one the
+// checkExpectedRecipients compares the chat's current value with the one the
 // caller read. "direct" means a private chat whose person wasn't known yet, so
 // it still matches once they are. A key that is already stored passes, because
 // enqueue then returns the stored row and creates nothing.
 func checkExpectedRecipients(
 	ctx context.Context,
 	deps NativeDeps,
-	conversation sqlite.Conversation,
-	expected, idempotencyKey string,
+	accountID, current, expected, idempotencyKey string,
 ) error {
-	current, err := v2read.New(deps.V2).GetConversation(conversation.ConversationID)
-	if err != nil {
-		return fmt.Errorf("read recipients of v2 conversation %q: %w", conversation.ConversationID, err)
-	}
-	if current.Recipients == expected || expected == "direct" && strings.HasPrefix(current.Recipients, "direct:") {
+	if current == expected || expected == "direct" && strings.HasPrefix(current, "direct:") {
 		return nil
 	}
 	outbox, err := sqlite.NewOutboxRepository(deps.V2, time.Now)
 	if err != nil {
 		return err
 	}
-	_, err = outbox.FindByIdempotencyKey(ctx, conversation.AccountID, idempotencyKey)
+	_, err = outbox.FindByIdempotencyKey(ctx, accountID, idempotencyKey)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return ErrRecipientsChanged
 	}

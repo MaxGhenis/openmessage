@@ -159,6 +159,18 @@ func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) str
 	return "direct:" + hex.EncodeToString(sum[:16])
 }
 
+// GoogleRecipients is the db.Conversation.Recipients value of a Google chat
+// with these peers, its active participants other than the account itself.
+func GoogleRecipients(kind sqlite.ConversationKind, peers []sqlite.Identity) string {
+	infos := make([]participantInfo, 0, len(peers))
+	for _, peer := range peers {
+		infos = append(infos, participantInfo{
+			dto: participantDTO{Number: peer.CanonicalValue}, raw: peer.RawValue, isActive: true,
+		})
+	}
+	return googleRecipients(kind, infos)
+}
+
 type participantInfo struct {
 	dto      participantDTO
 	raw      string
