@@ -141,7 +141,7 @@ type Conversation struct {
 	RemoteRevision       *string
 	NotificationMode     NotificationMode
 	IsFavorite           bool
-	ArchivedAtMS         *int64
+	ArchivedAtMS         *int64 // the last message's time when archived; v2read says if it still is
 	LastMessageAtMS      int64
 	MetadataJSON         string
 	CreatedAtMS          int64
