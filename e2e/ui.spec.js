@@ -6399,14 +6399,26 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('.sidebar')).toBeVisible();
 });
 
+const contactRow = (page, name) => page.locator('#contacts-list .contact-row-name').getByText(name, { exact: true });
+
+async function pressOpenInContacts(page, name) {
+  await page.locator('#contacts-btn').click();
+  // Contacts moves the focus to its search field a moment after it opens.
+  await expect(page.locator('#contacts-search-input')).toBeFocused();
+  await contactRow(page, name).click();
+  await page.locator('#cd-open-convo').click();
+}
+
+// The look-up of a single chat, not its messages.
+const isChatLookup = url => /^\/api\/conversations\/[^/]+$/.test(url.pathname);
+
 test("opens a person's chat from Contacts, even one the list leaves out", async ({ page }) => {
   const openFromContacts = async (name) => {
-    await page.locator('#contacts-btn').click();
-    await page.locator('#contacts-list .contact-row-name').getByText(name, { exact: true }).click();
-    await page.locator('#cd-open-convo').click();
+    await pressOpenInContacts(page, name);
     await expect(page.locator('#contacts-overlay')).not.toHaveClass(/show/);
     await expect(page.locator('#chat-header-name')).toHaveText(name);
   };
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
   await openFromContacts('Sarah Chen');
   await expect(page.locator('#messages-area .msg').first()).toBeVisible();
 
@@ -6417,6 +6429,86 @@ test("opens a person's chat from Contacts, even one the list leaves out", async 
   await page.reload();
   await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
   await openFromContacts('Rachel Green');
+});
+
+for (const [what, moveOn] of [
+  ['closing Contacts and opening another chat', async page => {
+    await page.keyboard.press('Escape');
+    await openConversation(page, 'Sarah Chen');
+  }],
+  ['closing Contacts and coming back to the same person', async page => {
+    await page.keyboard.press('Escape');
+    await page.locator('#contacts-btn').click();
+  }],
+  ['picking someone else', page => contactRow(page, 'Sarah Chen').click()],
+  ['moving down the chat list', async page => {
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#chat-header-name')).not.toHaveText('Marcus Johnson');
+  }],
+]) {
+  test(`drops a slow answer from Contacts after ${what}`, async ({ page, request }) => {
+    const name = page.locator('#chat-header-name');
+    const contacts = page.locator('#contacts-overlay');
+    await openConversation(page, 'Marcus Johnson');
+    const lookup = await holdRequests(page, isChatLookup);
+    await pressOpenInContacts(page, 'Rachel Green');
+    await moveOn(page);
+    const before = [await name.textContent(), await contacts.getAttribute('class')];
+
+    const answered = page.waitForResponse(response => isChatLookup(new URL(response.url())));
+    await lookup.release();
+    await (await answered).finished();
+    // A message sent now shows up only after the page has dealt with the answer.
+    const body = `After the answer ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+    });
+    await expect(page.locator('#conversation-list')).toContainText(body);
+    expect([await name.textContent(), await contacts.getAttribute('class')]).toEqual(before);
+  });
+}
+
+test('Contacts opens the newest chat that exists and stops at any other error', async ({ page }) => {
+  const name = page.locator('#chat-header-name');
+  const contacts = page.locator('#contacts-overlay');
+  // Sarah's chat is in the list. Give her a newer one that isn't.
+  const listedID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.route(url => url.pathname.startsWith('/api/people/'), async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), conversation_ids: ['newest', listedID] } });
+  });
+  let answer = { status: 500, json: { error: 'database is locked' } };
+  await page.route(url => url.pathname === '/api/conversations/newest', route => route.fulfill(answer));
+  await page.route(url => url.pathname === '/api/conversations/newest/messages', route => route.fulfill({ json: [] }));
+
+  await openConversation(page, 'Marcus Johnson');
+  await pressOpenInContacts(page, 'Sarah Chen');
+  await expect(contacts.getByRole('status')).toHaveText("Couldn't open this conversation.");
+  await expect(contacts.getByRole('status')).toBeVisible();
+  await expect(name).toHaveText('Marcus Johnson');
+
+  // The button still works, and a chat that isn't there gives way to the next one.
+  answer = { status: 404, json: { error: 'not found' } };
+  await page.locator('#cd-open-convo').click();
+  await expect(name).toHaveText('Sarah Chen');
+  await expect(contacts).toBeHidden();
+
+  // The newer chat wins, though the older one is open and in the list.
+  answer = { json: { ConversationID: 'newest', Name: 'Sarah on her new phone' } };
+  await pressOpenInContacts(page, 'Sarah Chen');
+  await expect(name).toHaveText('Sarah on her new phone');
+  await expect(contacts).toBeHidden();
+});
+
+test('says Contacts could not open a chat after the person is loaded again', async ({ page }) => {
+  await openConversation(page, 'Marcus Johnson');
+  await page.route(isChatLookup, route => route.fulfill({ status: 500, json: { error: 'database is locked' } }));
+  const lookup = await holdRequests(page, isChatLookup);
+  await pressOpenInContacts(page, 'Rachel Green');
+  await contactRow(page, 'Rachel Green').click();
+  await expect(page.locator('#cd-open-convo')).toBeVisible();
+  await lookup.release();
+  await expect(page.locator('#contacts-overlay').getByRole('status')).toHaveText("Couldn't open this conversation.");
 });
 
 test.describe('narrow viewport', () => {
@@ -6532,6 +6624,16 @@ test.describe('narrow viewport', () => {
     await expect(page.locator('#context-menu')).toBeVisible();
     await backToList(page);
     await expect(page.locator('#context-menu')).toBeHidden();
+  });
+
+  test('says in view that Contacts could not open a chat', async ({ page }) => {
+    await page.route(isChatLookup, route => route.fulfill({ status: 500, json: { error: 'database is locked' } }));
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+    await pressOpenInContacts(page, 'Sarah Chen');
+    const failure = page.locator('#contacts-overlay').getByText("Couldn't open this conversation.");
+    await expect(failure).toBeVisible();
+    await expect(failure).toBeInViewport({ ratio: 1 });
   });
 
   test('browser back closes the idle Forward dialog', async ({ page }) => {

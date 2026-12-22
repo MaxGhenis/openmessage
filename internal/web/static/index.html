@@ -245,6 +245,13 @@ html, body {
 .cd-due-pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-left: 4px; }
 .cd-due-pill.overdue { background: rgba(229, 72, 77, 0.16); color: #ff6b6b; }
 .cd-due-pill.ok { background: rgba(60, 200, 120, 0.14); color: #36c47a; }
+.cd-error { margin-top: 10px; color: var(--bad-text); font-size: 13px; }
+/* Side by side, a phone leaves the person no width, so they go under the list. */
+@media (max-width: 520px) {
+  .contacts-overlay { flex-direction: column; }
+  .contacts-pane-left { flex: 0 0 50%; width: auto; min-height: 0; }
+  .contacts-pane-right { padding: 20px; }
+}
 
 .wa-overlay {
   display: none;
@@ -7518,6 +7525,7 @@ html[data-theme="light"] .theme-icon-moon {
   const $contactsDetailEmpty = document.getElementById('contacts-detail-empty');
   const $contactsDetailBody = document.getElementById('contacts-detail-body');
   let contactsCurrentKey = null;
+  let personLookup = 0; // moves on when a chat being looked up from Contacts is no longer wanted
   let contactsSearchTimer = null;
   let contactsPeople = [];
   let contactsSortMode = 'recent';
@@ -14005,6 +14013,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (pending.conversationId !== activeConvoId) removePendingReaction(pending, false);
     }
     activeThreadToken += 1;
+    personLookup += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     threadRefreshTimerIsRetry = false;
@@ -20052,6 +20061,7 @@ html[data-theme="light"] .theme-icon-moon {
     if ($contactsSearchInput) { $contactsSearchInput.value = ''; setTimeout(() => $contactsSearchInput.focus(), 80); }
   }
   function closeContacts() {
+    personLookup += 1;
     if ($contactsOverlay) $contactsOverlay.classList.remove('show');
     scheduleVisibleReadReceiptCheck(80);
   }
@@ -20132,6 +20142,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function selectPerson(key) {
+    if (key !== contactsCurrentKey) personLookup += 1; // saving a tag reloads the same person
     contactsCurrentKey = key;
     $contactsList.querySelectorAll('.contact-row').forEach(r => r.classList.toggle('active', r.dataset.key === key));
     $contactsDetailEmpty.style.display = 'none';
@@ -20171,7 +20182,7 @@ html[data-theme="light"] .theme-icon-moon {
           <div class="cd-sub">${escapeHtml(formatLastContacted(p.last_contacted_ts))} · ${p.message_count || 0} messages</div>
         </div>
       </div>
-      ${(p.conversation_ids && p.conversation_ids.length) ? `<div class="cd-section"><button class="cd-btn primary" id="cd-open-convo">Open conversation${p.conversation_ids.length > 1 ? 's' : ''}</button></div>` : ''}
+      ${(p.conversation_ids && p.conversation_ids.length) ? `<div class="cd-section"><button class="cd-btn primary" id="cd-open-convo">Open conversation${p.conversation_ids.length > 1 ? 's' : ''}</button><p class="cd-error" id="cd-open-error" role="status"></p></div>` : ''}
       <div class="cd-section">
         <div class="cd-label">Contact information</div>
         ${infoRows}
@@ -20201,23 +20212,24 @@ html[data-theme="light"] .theme-icon-moon {
     wirePersonDetail(p);
   }
 
+  // The loaded list leaves out older chats and can use other IDs, so ask the server.
   async function openPersonConversation(p) {
-    const ids = (p && p.conversation_ids) || [];
-    if (!ids.length) return;
-    closeContacts();
-    let convo = ids.map(conversationByID).find(Boolean); // ids are most-recent-first
-    if (!convo) {
-      // The list leaves out older chats, and on a v2-primary server these are
-      // the legacy IDs. The server finds the chat either way.
-      for (const id of ids) {
-        convo = await fetchJSON(`/api/conversations/${encodeURIComponent(id)}`).catch(() => null);
-        if (convo) break;
-      }
+    const lookup = ++personLookup;
+    // The panel can be drawn again meanwhile, so find the line when it's needed.
+    const showError = text => document.getElementById('cd-open-error')?.replaceChildren(text);
+    showError('');
+    let response = null;
+    for (const id of p.conversation_ids) { // ids are most-recent-first
+      response = await fetch(API + `/api/conversations/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS) }).catch(() => null);
+      if (response?.status !== 404) break; // only a 404 means the chat isn't there
     }
+    const convo = response?.ok ? await response.json().catch(() => null) : null;
+    if (lookup !== personLookup) return;
     if (!convo) {
-      showThreadFeedback("Couldn't open this conversation.");
+      showError("Couldn't open this conversation.");
       return;
     }
+    closeContacts();
     await revealAndSelectConversation(convo);
   }
 
