@@ -14965,6 +14965,7 @@ html[data-theme="light"] .theme-icon-moon {
       failed = true;
     }
     if (activeConvoId !== convoId) return;
+    const lastFetch = latestThreadFetchGeneration;
     if (threadSearchMode === 'centered') {
       await clearThreadSearch(); // the message is now at the end of the thread
     } else {
@@ -14973,6 +14974,10 @@ html[data-theme="light"] .theme-icon-moon {
     // Refused again within the same minute, it looks the same and keeps this button.
     button.disabled = false;
     if (!failed || activeConvoId !== convoId) return;
+    if (activeThreadCommittedGeneration <= lastFetch) { // the reload failed too
+      showThreadFeedback("Couldn't check whether that was sent. Pressing Retry again won't send it twice.", 'send');
+      return;
+    }
     const current = loadedMessages.find(m => messageIDString(m) === messageIDString(message));
     if (!current || isFailedMessageStatus(current.Status)) {
       showThreadFeedback("Couldn't retry this message.", 'send');
