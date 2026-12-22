@@ -10,7 +10,6 @@ const taylor = { id: 'signal:+14155550115', name: 'Taylor Price', number: '+1415
 // Taller than the thread's view.
 const tall = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join('\n');
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const message = (page, id) => page.locator(`#messages-area .msg[data-msg-id="${id}"]`);
 const unread = (page, chat) => page.locator('#conversation-list .convo-item')
   .filter({ has: page.getByText(chat.name, { exact: true }) }).first().locator('.convo-unread');
@@ -32,12 +31,16 @@ async function resetServer(request) {
   await request.delete('/_e2e/read-receipts');
 }
 
-// Adds a message just after the chat's newest one, so it is new whatever times
-// other tests used there. Returns its ID and time.
-async function receive(request, chat, data = {}) {
+// Just after the chat's newest message, so it is new whatever times other tests used there.
+async function nextTime(request, chat) {
   const { ConversationID } = await storedChat(request, chat);
   const [newest] = await (await request.get(`/api/conversations/${encodeURIComponent(ConversationID)}/messages?limit=1`)).json();
-  const at = data.timestamp_ms || newest.TimestampMS + 1;
+  return newest.TimestampMS + 1;
+}
+
+// Adds a message, at the next time unless the data has one. Returns its ID and time.
+async function receive(request, chat, data = {}) {
+  const at = data.timestamp_ms || await nextTime(request, chat);
   const response = await request.post('/_e2e/messages', {
     data: {
       conversation_id: chat.id, body: `Seen check ${at}`, sender_name: chat.name, sender_number: chat.number, ...data, timestamp_ms: at,
@@ -91,6 +94,25 @@ function recordMarks(page) {
 }
 
 const times = marks => marks.filter(mark => 'up_to_ms' in mark).map(mark => mark.up_to_ms);
+
+// Handles the page's requests to mark up to this time. All others go through.
+async function routeMark(page, at, handler) {
+  await page.route('**/api/mark-read', route =>
+    (route.request().postDataJSON().up_to_ms === at ? handler(route) : route.continue()));
+}
+
+const failMark = route => route.fulfill({ status: 500, json: { error: 'busy' } });
+
+// Holds the page's requests for the list from here on, until the returned function is called.
+async function holdList(page) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    await held;
+    await route.continue();
+  });
+  return release;
+}
 
 async function expectCleared(page, request, chat, options) {
   await expect.poll(async () => (await storedChat(request, chat)).UnreadCount, options).toBe(0);
@@ -187,6 +209,33 @@ test('a message behind an open photo stays unread until the photo closes', async
   await expectCleared(page, request, lisa);
 });
 
+for (const [what, close] of [
+  ['Escape', page => page.keyboard.press('Escape')],
+  ['a click', page => page.locator('#attach-btn').click()],
+]) {
+  test(`a message under the attachment menu stays unread until ${what} closes the menu`, async ({ page, request }) => {
+    await openChat(page, lisa);
+    // Another handler may stop the event.
+    await page.evaluate(() => {
+      for (const name of ['pointerup', 'keyup']) document.body.addEventListener(name, event => event.stopPropagation());
+    });
+    await page.locator('#attach-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    const { id } = await receive(request, lisa);
+    await expect(message(page, id)).toBeInViewport();
+    // The menu covers the message from near its top to near its end.
+    await expect.poll(() => message(page, id).evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return [0.3, 0.6, 0.9].every(share =>
+        document.elementFromPoint(r.left + r.width / 2, r.top + r.height * share)?.closest('#context-menu'));
+    })).toBe(true);
+    await expectStaysUnread(page, request, lisa);
+    await close(page);
+    await expect(page.locator('#context-menu')).toBeHidden();
+    await expectCleared(page, request, lisa);
+  });
+}
+
 test('a message that something mostly covers stays unread until it is uncovered', async ({ page, request }) => {
   await openChat(page, lisa);
   await setFocus(page, false);
@@ -243,7 +292,8 @@ test('a message that arrives while a search result shows stays unread until the 
   await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
   await receive(request, lisa);
   await expectStaysUnread(page, request, lisa);
-  await page.locator('#thread-search-clear').click();
+  // Without a pointer or key, so only the redrawn thread can start the check.
+  await page.locator('#thread-search-clear').evaluate(button => button.click());
   await expectCleared(page, request, lisa);
 });
 
@@ -263,49 +313,60 @@ test('a message below the view is marked read when a search result shows it', as
   await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
 });
 
-test('a message drawn before the list counts it is marked read when the list does', async ({ page, request }) => {
+test('a message seen before the list counts it is marked read when the list does, though you scroll up', async ({ page, request }) => {
+  await receive(request, lisa, { body: tall });
   await openChat(page, lisa);
-  await page.route(url => url.pathname === '/api/conversations', async route => {
-    const response = await route.fetch();
-    await sleep(1500);
-    await route.fulfill({ response });
-  });
+  await expectCleared(page, request, lisa);
+  const releaseList = await holdList(page);
   const { id } = await receive(request, lisa);
   await expect(message(page, id)).toBeInViewport();
+  // Long enough to be seen. The thread also stays at its end for a moment.
+  await page.waitForTimeout(400);
+  await scrollTopTo(page, id, 1.1);
+  await expect(message(page, id)).not.toBeInViewport();
+  expect((await storedChat(request, lisa)).UnreadCount).toBe(1);
+  await expect(unread(page, lisa)).toHaveCount(0);
+  // The scroll starts a check of its own, which must be over before the list arrives.
+  await page.waitForTimeout(400);
+  releaseList();
   await expectCleared(page, request, lisa);
 });
 
 test('a failed mark-read is tried again', async ({ page, request }) => {
   await openChat(page, lisa);
-  const marks = recordMarks(page);
-  // Fail late, when nothing but the retry is left to start another check.
-  let failUntil = 0;
-  await page.route('**/api/mark-read', async route => {
-    failUntil ||= Date.now() + 1500;
-    const left = failUntil - Date.now();
-    if (left <= 0) return route.continue();
-    await sleep(left);
-    await route.fulfill({ status: 500, json: { error: 'busy' } });
+  const at = await nextTime(request, lisa);
+  let fail;
+  const failed = new Promise(resolve => { fail = resolve; });
+  let tries = 0;
+  await routeMark(page, at, async route => {
+    tries += 1;
+    if (tries > 1) return route.continue();
+    await failed;
+    await failMark(route);
   });
-  const { at } = await receive(request, lisa);
+  await receive(request, lisa, { timestamp_ms: at });
+  await expect.poll(() => tries).toBe(1);
+  // Fail late, when nothing but the retry is left to start another check.
+  await expectStaysUnread(page, request, lisa);
+  fail();
   await expectCleared(page, request, lisa, { timeout: 12_000 });
-  expect(times(marks)).toHaveLength(2);
-  expect(times(marks)[1]).toBe(at);
+  expect(tries).toBe(2);
 });
 
 test('a message seen before a failed mark-read is marked read though you scroll up and leave', async ({ page, request }) => {
   await receive(request, lisa, { body: tall });
   await openChat(page, lisa);
   await expectCleared(page, request, lisa);
+  const at = await nextTime(request, lisa);
   let failing = true;
-  const failed = [];
-  await page.route('**/api/mark-read', async route => {
+  let failures = 0;
+  await routeMark(page, at, async route => {
     if (!failing) return route.continue();
-    await route.fulfill({ status: 500, json: { error: 'busy' } });
-    failed.push(route.request().postDataJSON().up_to_ms);
+    await failMark(route);
+    failures += 1;
   });
-  const { id, at } = await receive(request, lisa, { body: tall });
-  await expect.poll(() => failed, { timeout: 12_000 }).toContain(at);
+  const { id } = await receive(request, lisa, { body: tall, timestamp_ms: at });
+  await expect.poll(() => failures).toBeGreaterThan(0);
   // A new message holds the thread at its end for a moment.
   await page.waitForTimeout(400);
   await scrollTopTo(page, id, 1.1);
@@ -318,13 +379,13 @@ test('a message seen before a failed mark-read is marked read though you scroll 
 
 test('scrolling does not cut short the wait after a failed mark-read', async ({ page, request }) => {
   await openChat(page, lisa);
+  const at = await nextTime(request, lisa);
   const tries = [];
-  await page.route('**/api/mark-read', async route => {
+  await routeMark(page, at, route => {
     tries.push(Date.now());
-    if (tries.length > 1) return route.continue();
-    await route.fulfill({ status: 500, json: { error: 'busy' } });
+    return tries.length > 1 ? route.continue() : failMark(route);
   });
-  await receive(request, lisa);
+  await receive(request, lisa, { timestamp_ms: at });
   await expect.poll(() => tries.length).toBeGreaterThan(0);
   for (let i = 0; i < 5; i++) {
     await page.locator('#messages-area').dispatchEvent('scroll');
@@ -337,36 +398,36 @@ test('scrolling does not cut short the wait after a failed mark-read', async ({ 
 
 test('a message seen during a mark-read waits for its answer', async ({ page, request }) => {
   await openChat(page, lisa);
+  const at = await nextTime(request, lisa);
+  const marks = recordMarks(page);
   let answer;
   const held = new Promise(resolve => { answer = resolve; });
-  let running = 0;
-  let most = 0;
-  await page.route('**/api/mark-read', async route => {
-    running += 1;
-    most = Math.max(most, running);
+  await routeMark(page, at, async route => {
     await held;
-    const response = await route.fetch();
-    running -= 1;
-    await route.fulfill({ response });
+    await route.continue();
   });
-  await receive(request, lisa);
-  await expect.poll(() => running).toBe(1);
-  const { id } = await receive(request, lisa);
-  await expect(message(page, id)).toBeInViewport();
+  await receive(request, lisa, { timestamp_ms: at });
+  await expect.poll(() => times(marks)).toContain(at);
+  const second = await receive(request, lisa);
+  await expect(message(page, second.id)).toBeInViewport();
   await expectStaysUnread(page, request, lisa, 2);
+  expect(times(marks).at(-1)).toBe(at);
   answer();
   await expectCleared(page, request, lisa);
-  expect(most).toBe(1);
+  expect(times(marks).at(-1)).toBe(second.at);
 });
 
 test('opening an unread chat marks it read once', async ({ page, request }) => {
   await openChat(page, david);
   await receive(request, lisa);
   await expect(unread(page, lisa)).toHaveText('1');
-  // A list answer from before the click would bring the count back.
-  await page.waitForTimeout(500);
+  // A list answer from before the page's request would bring the count back.
+  const releaseList = await holdList(page);
   const marks = recordMarks(page);
+  const marked = page.waitForResponse('**/api/mark-read');
   await openChat(page, lisa);
+  await marked;
+  releaseList();
   await expectCleared(page, request, lisa);
   expect(marks).toEqual([{ conversation_id: (await storedChat(request, lisa)).ConversationID }]);
 });

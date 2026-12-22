@@ -13841,7 +13841,7 @@ html[data-theme="light"] .theme-icon-moon {
     scheduleSeenCheck(delay);
   }
 
-  // At least half of the message, or half of the view, with nothing on top. Four
+  // About half of the message, or half of the view, with nothing on top. Four
   // points down the part in view tell how much of it is uncovered.
   function isMessageOnScreen(msgEl, viewRect) {
     const r = msgEl.getBoundingClientRect();
@@ -13874,12 +13874,13 @@ html[data-theme="light"] .theme-icon-moon {
 
   // Clears the open chat's unread count as far as the user has seen it. This sends no
   // read receipt, so it doesn't follow that setting. Opening a chat or a search result
-  // empties the thread first, so every message drawn belongs to the open chat.
+  // empties the thread first, so every message drawn belongs to the open chat. A message
+  // can be seen before the list counts it, so the count holds back only the request.
   async function markSeenMessagesRead() {
-    if (state.v2Primary !== true || !(activeConversation?.UnreadCount > 0)) return;
+    if (state.v2Primary !== true || !activeConversation) return;
     const seen = seenInChat;
     if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
-    if (seen.busy || seen.upToMS <= seen.sentMS) return;
+    if (!(activeConversation.UnreadCount > 0) || seen.busy || seen.upToMS <= seen.sentMS) return;
     seen.busy = true;
     const upToMS = seen.upToMS;
     const res = await fetch(API + '/api/mark-read', {
@@ -14933,6 +14934,11 @@ html[data-theme="light"] .theme-icon-moon {
   window.addEventListener('focus', () => {
     scheduleVisibleReadReceiptCheck(60);
   });
+  // A click or a key can close what covered a message, and has done so 80 ms after its
+  // release. Each release has its own timer, so fast typing can't keep putting a check off.
+  const checkSeenAfterRelease = () => setTimeout(markSeenMessagesRead, 80);
+  document.addEventListener('pointerup', checkSeenAfterRelease, true);
+  document.addEventListener('keyup', checkSeenAfterRelease, true);
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', () => {
       scheduleVisibleReadReceiptCheck(80);
