@@ -143,6 +143,10 @@ func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) str
 	var addresses []string
 	for _, info := range infos {
 		address := strings.TrimSpace(info.dto.Number)
+		// IdentityKey can strip the domain from a plus-prefixed email.
+		if raw := strings.TrimSpace(info.raw); strings.Contains(raw, "@") {
+			address = strings.ToLower(raw)
+		}
 		if info.isActive && !info.isSelf && address != "" && !strings.HasPrefix(address, legacyParticipantPrefix) {
 			addresses = append(addresses, address)
 		}
@@ -210,17 +214,20 @@ func participantsJSON(conversationID string, infos []participantInfo) (string, e
 
 // directPeerName picks the display name for a direct conversation from its
 // remote peer, preferring the peer's name and falling back to the canonical
-// address so the thread is at least addressable by number.
+// address so the thread is at least addressable by number. A peer who left
+// names it only if nobody else can: googleRecipients counts the active ones.
 func directPeerName(infos []participantInfo) string {
-	for _, info := range infos {
-		if info.isSelf {
-			continue
-		}
-		if name := strings.TrimSpace(info.dto.Name); name != "" {
-			return name
-		}
-		if number := strings.TrimSpace(info.dto.Number); number != "" {
-			return number
+	for _, active := range []bool{true, false} {
+		for _, info := range infos {
+			if info.isSelf || info.isActive != active {
+				continue
+			}
+			if name := strings.TrimSpace(info.dto.Name); name != "" {
+				return name
+			}
+			if number := strings.TrimSpace(info.dto.Number); number != "" {
+				return number
+			}
 		}
 	}
 	return ""

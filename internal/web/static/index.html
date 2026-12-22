@@ -13252,11 +13252,15 @@ html[data-theme="light"] .theme-icon-moon {
   async function reloadChangedRecipients(err, conversationID) {
     if (err.message !== RECIPIENTS_CHANGED_MESSAGE) return;
     await loadConversations();
+    const listGeneration = conversationsCommittedGeneration;
     // The list has only the newest chats. An older one, opened from search, isn't in it.
     const convo = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationID)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS })
-      .catch(() => activeConversation);
+      .catch(() => null);
     if (activeConvoId !== conversationID) return;
-    const reloaded = selectConversation(convo);
+    // selectConversation prefers the listed chat, which is old if the list didn't
+    // load, and newer than this one if the list was read again meanwhile.
+    if (convo && conversationsCommittedGeneration === listGeneration) applyConversationPatch(conversationID, convo);
+    const reloaded = selectConversation(convo || activeConversation);
     showThreadFeedback(RECIPIENTS_CHANGED_MESSAGE, 'send');
     await reloaded;
   }
@@ -22827,6 +22831,7 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
 
+    const platform = newMsgPlatform;
     $newMsgGo.disabled = true;
     $newMsgGo.innerHTML = '<span class="spinner" aria-hidden="true"></span>Connecting...';
     $newMsgError.style.display = 'none';
@@ -22841,7 +22846,7 @@ html[data-theme="light"] .theme-icon-moon {
       const resp = await fetch(API + '/api/new-conversation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone_number: phone, platform: newMsgPlatform }),
+        body: JSON.stringify({ phone_number: phone, platform }),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -22851,18 +22856,15 @@ html[data-theme="light"] .theme-icon-moon {
       closeNewMsg();
       // Refresh conversation list and select the new one
       await loadConversations();
-      const convo = conversations.find(c => c.ConversationID === data.conversation_id);
-      if (convo) {
-        revealAndSelectConversation(convo);
-      } else {
-        // Conversation might not be in the list yet, create a minimal one
-        revealAndSelectConversation({
-          ConversationID: data.conversation_id,
-          Name: data.name || phone,
-          SourcePlatform: data.source_platform || newMsgPlatform,
-          recipients: newMsgPlatform === 'sms' ? 'direct' : '',
-        });
-      }
+      // The list has only the newest chats, and a new one may not be stored yet.
+      const convo = conversations.find(c => c.ConversationID === data.conversation_id)
+        || await fetchJSON(`/api/conversations/${encodeURIComponent(data.conversation_id)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }).catch(() => null);
+      revealAndSelectConversation(convo || {
+        ConversationID: data.conversation_id,
+        Name: data.name || phone,
+        SourcePlatform: data.source_platform || platform,
+        recipients: platform === 'sms' ? 'direct' : '',
+      });
     } catch (err) {
       const isAbort = err && err.name === 'AbortError';
       $newMsgError.textContent = isAbort

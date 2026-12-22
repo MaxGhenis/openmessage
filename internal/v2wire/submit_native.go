@@ -62,22 +62,15 @@ func SubmitTextV2(
 	if err != nil {
 		return messaging.Submission{}, err
 	}
-	expectedTarget, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	expectedTarget, err := expectRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey)
 	if err != nil {
-		return messaging.Submission{}, fmt.Errorf(
-			"capture native google expected target %q: %w",
-			conversation.ConversationID,
-			err,
-		)
-	}
-	if err := checkExpectedRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey); err != nil {
 		return messaging.Submission{}, err
 	}
 	expectedRemoteID := ""
 	if expectedTarget != nil {
 		expectedRemoteID = conversation.RemoteConversationID
 	}
-	return deps.Service.SendText(ctx, messaging.SendTextCommand{
+	submission, err := deps.Service.SendText(ctx, messaging.SendTextCommand{
 		CommonCommand: messaging.CommonCommand{
 			AccountID:                    conversation.AccountID,
 			ConversationID:               conversation.ConversationID,
@@ -89,6 +82,7 @@ func SubmitTextV2(
 		Body:             input.Body,
 		ReplyToMessageID: replyToMessageID,
 	})
+	return submission, recipientsError(err, input.ExpectedRecipients)
 }
 
 // SubmitMediaV2 is the streaming media counterpart to SubmitTextV2.
@@ -126,22 +120,15 @@ func SubmitMediaV2(
 	if err != nil {
 		return messaging.Submission{}, err
 	}
-	expectedTarget, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	expectedTarget, err := expectRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey)
 	if err != nil {
-		return messaging.Submission{}, fmt.Errorf(
-			"capture native google expected target %q: %w",
-			conversation.ConversationID,
-			err,
-		)
-	}
-	if err := checkExpectedRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey); err != nil {
 		return messaging.Submission{}, err
 	}
 	expectedRemoteID := ""
 	if expectedTarget != nil {
 		expectedRemoteID = conversation.RemoteConversationID
 	}
-	return deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
+	submission, err := deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
 		CommonCommand: messaging.CommonCommand{
 			AccountID:                    conversation.AccountID,
 			ConversationID:               conversation.ConversationID,
@@ -156,6 +143,7 @@ func SubmitMediaV2(
 		Caption:          input.Caption,
 		ReplyToMessageID: replyToMessageID,
 	})
+	return submission, recipientsError(err, input.ExpectedRecipients)
 }
 
 func validateNativeSubmitDeps(ctx context.Context, deps NativeDeps) error {
@@ -177,22 +165,52 @@ func validateNativeSubmitDeps(ctx context.Context, deps NativeDeps) error {
 	return nil
 }
 
-// checkExpectedRecipients refuses a submission when the chat's
-// db.Conversation.Recipients is no longer the value the caller read. Empty
-// means the caller has none. "direct" means a private chat whose person wasn't
-// known yet, so it still matches once they are. Text and media call it after
-// capturing their ExpectedTarget: a change before this read is refused here,
-// and enqueue refuses one after it. A key that is already stored passes,
-// because enqueue then returns the stored row and creates nothing.
+// expectRecipients captures who a submission to a Google chat is for, then
+// refuses it if that is no longer the db.Conversation.Recipients value the
+// caller read. The capture comes first: enqueue and dispatch check it again,
+// so no change after it goes unnoticed. A private chat with nobody to name yet
+// can only be held to staying private.
+func expectRecipients(
+	ctx context.Context,
+	deps NativeDeps,
+	conversation sqlite.Conversation,
+	expected, idempotencyKey string,
+) (*sqlite.ExpectedTarget, error) {
+	target, err := nativeGoogleExpectedTarget(deps.V2, conversation)
+	if err != nil {
+		return nil, fmt.Errorf("capture native google expected target %q: %w", conversation.ConversationID, err)
+	}
+	if expected == "" {
+		return target, nil
+	}
+	if err := checkExpectedRecipients(ctx, deps, conversation, expected, idempotencyKey); err != nil {
+		return nil, err
+	}
+	if target == nil && conversation.AccountID == googleAccountID && conversation.ConversationID != conversation.RemoteConversationID {
+		target = &sqlite.ExpectedTarget{Kind: conversation.Kind, RemoteConversationID: conversation.RemoteConversationID}
+	}
+	return target, nil
+}
+
+// recipientsError tells a caller that gave a recipients value that the chat
+// changed between expectRecipients and enqueue, so it can show who is there now.
+func recipientsError(err error, expected string) error {
+	if expected != "" && errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		return fmt.Errorf("%w: %w", ErrRecipientsChanged, err)
+	}
+	return err
+}
+
+// checkExpectedRecipients compares the chat's value now with the one the
+// caller read. "direct" means a private chat whose person wasn't known yet, so
+// it still matches once they are. A key that is already stored passes, because
+// enqueue then returns the stored row and creates nothing.
 func checkExpectedRecipients(
 	ctx context.Context,
 	deps NativeDeps,
 	conversation sqlite.Conversation,
 	expected, idempotencyKey string,
 ) error {
-	if expected == "" {
-		return nil
-	}
 	current, err := v2read.New(deps.V2).GetConversation(conversation.ConversationID)
 	if err != nil {
 		return fmt.Errorf("read recipients of v2 conversation %q: %w", conversation.ConversationID, err)

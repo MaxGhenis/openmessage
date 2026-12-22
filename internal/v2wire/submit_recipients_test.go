@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand"
 	"path/filepath"
@@ -251,6 +252,104 @@ func TestSubmitV2GuardsAPrivateChatWhosePersonIsntKnownYet(t *testing.T) {
 	}
 	if after := f.stored(chat.id); after != before {
 		t.Errorf("refused submissions left rows, messages, files = %v, want %v", after, before)
+	}
+}
+
+// changingFile is a file whose chat changes while the app reads it.
+type changingFile struct {
+	io.Reader
+	change func()
+}
+
+func (f *changingFile) Read(p []byte) (int, error) {
+	if f.change != nil {
+		f.change()
+		f.change = nil
+	}
+	return f.Reader.Read(p)
+}
+
+func TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead(t *testing.T) {
+	for name, people := range map[string][]string{"known person": {"+15550001111"}, "person not known yet": nil} {
+		t.Run(name, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			chat := googleChat{id: "chat", people: people}
+			f.save(chat)
+			_, err := SubmitMediaV2(context.Background(), f.deps, MediaInput{
+				ConversationID: chat.id, Filename: "photo.jpg", MIME: "image/jpeg", IdempotencyKey: "key", ExpectedRecipients: f.recipients(chat.id),
+				Content: &changingFile{Reader: strings.NewReader("file"), change: func() {
+					f.save(googleChat{id: chat.id, group: true, people: []string{"+15550001111", "+15550002222"}})
+				}},
+			})
+			if !errors.Is(err, ErrRecipientsChanged) {
+				t.Fatalf("submit = %v, want ErrRecipientsChanged", err)
+			}
+			if stored := f.stored(chat.id); stored[0] != 0 || stored[1] != 0 {
+				t.Fatalf("a refused file left %d rows and %d messages", stored[0], stored[1])
+			}
+		})
+	}
+}
+
+// A message can wait in the queue for the phone, and its chat can change
+// meanwhile. The last step before the send checks who it was for.
+func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
+	const alice, bob = "+15550001111", "+15550002222"
+	for _, tc := range []struct {
+		name          string
+		before, after googleChat
+		sends         bool
+	}{
+		{"nothing changes", googleChat{people: []string{alice}}, googleChat{people: []string{alice}}, true},
+		{"private chat becomes a group", googleChat{people: []string{alice}}, googleChat{group: true, people: []string{alice, bob}}, false},
+		{"unknown person becomes known", googleChat{}, googleChat{people: []string{alice}}, true},
+		{"chat with an unknown person becomes a group", googleChat{}, googleChat{group: true, people: []string{alice, bob}}, false},
+		{"group gains a person", googleChat{group: true, people: []string{alice}}, googleChat{group: true, people: []string{alice, bob}}, true},
+	} {
+		for _, kind := range submissionKinds {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				tc.before.id, tc.after.id = "chat", "chat"
+				f.save(tc.before)
+				f.receive("chat", "message-chat")
+				if _, err := f.submit(kind, "chat", "key", f.recipients("chat")); err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				f.save(tc.after)
+				ctx := context.Background()
+				leases, err := f.outbox.LeaseDue(ctx, sqlite.LeaseRequest{Owner: "test", Now: time.Now().Add(time.Second), Duration: time.Minute, Limit: 10})
+				if err != nil || len(leases) != 1 {
+					t.Fatalf("LeaseDue() = %d rows, %v; want the waiting one", len(leases), err)
+				}
+				err = f.outbox.MarkTransportCalled(ctx, sqlite.Attempt{
+					OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken, StartedAt: time.Now(), ExpectedRemoteConversationID: "remote-chat",
+				})
+				if tc.sends && err != nil {
+					t.Errorf("the last check before the send = %v, want it to pass", err)
+				}
+				if !tc.sends && !errors.Is(err, sqlite.ErrExpectedTargetChanged) {
+					t.Errorf("the last check before the send = %v, want ErrExpectedTargetChanged", err)
+				}
+			})
+		}
+	}
+}
+
+// The projector gives up on such a row, as it does on one without a target. An
+// error would make it try again without end.
+func TestProjectorSkipsASubmissionToAPersonNotKnownYet(t *testing.T) {
+	f := newGoogleChatFixture(t)
+	f.save(googleChat{id: "chat"})
+	if _, err := f.submit("text", "chat", "key", f.recipients("chat")); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: "chat", Limit: 10})
+	if err != nil || len(rows) != 1 || rows[0].ExpectedTargetJSON == nil {
+		t.Fatalf("ListPending() = %+v, %v; want one row with a target", rows, err)
+	}
+	projector := &Projector{Legacy: openLegacyTestStore(t), V2Store: f.store}
+	if id, ok, err := projector.legacyConversationIDForRow(rows[0]); ok || err != nil {
+		t.Errorf("legacyConversationIDForRow() = %q, %t, %v; want no chat and no error", id, ok, err)
 	}
 }
 

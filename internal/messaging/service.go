@@ -489,6 +489,7 @@ func (s *MessageService) SendReaction(
 		OutboxID:           outboxID,
 		AccountID:          cmd.AccountID,
 		ConversationID:     cmd.ConversationID,
+		ExpectedTarget:     cmd.ExpectedTarget,
 		Kind:               sqlite.OutboxKindReaction,
 		IdempotencyKey:     cmd.IdempotencyKey,
 		PayloadHash:        payloadHash,

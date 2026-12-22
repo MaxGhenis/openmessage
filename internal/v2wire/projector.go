@@ -161,7 +161,9 @@ func (p *Projector) legacyConversationGuardForRow(
 		if err != nil {
 			return "", nil, false, err
 		}
-		if expected != nil && row.AccountID == googleAccountID {
+		// A target without peers can't show that the legacy chat is the same
+		// one, now or later, so its row is treated like one with no target.
+		if expected != nil && len(expected.PeerKeys) > 0 && row.AccountID == googleAccountID {
 			status, cerr := checkLegacyAgainstExpectedTarget(p.Legacy, p.V2Store, expected)
 			if cerr != nil {
 				return "", nil, false, cerr
