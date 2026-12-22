@@ -117,6 +117,13 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 			notScan: []string{"c", "d", "devices", "m", "messages", "r"},
 		},
 		{
+			name:    "the last incoming message reads each chat from its end",
+			query:   lastIncomingQuery,
+			args:    []any{`["conversation-a","conversation-b"]`},
+			want:    []string{"SEARCH messages USING INDEX messages_conversation_time_idx (conversation_id=?)"},
+			notScan: []string{"messages"},
+		},
+		{
 			name:    "search by sender seeks the sender index per identity",
 			query:   senderSQL,
 			args:    senderArgs,
