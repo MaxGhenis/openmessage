@@ -223,6 +223,7 @@ func TestSendMediaRechecksExactPeersAfterUploadAndRefusesMembershipSwap(t *testi
 func TestSendMediaChecksAnyChatAgainAfterUpload(t *testing.T) {
 	const targetCarol = "+15550100003"
 	private, group := storedThreadRef("direct", targetVic), storedThreadRef("group", targetVic, targetCarol)
+	unknown := bridge.ConversationRef{RemoteID: "remote-conversation", Kind: "direct"}
 	for _, test := range []struct {
 		name          string
 		ref           bridge.ConversationRef
@@ -234,7 +235,9 @@ func TestSendMediaChecksAnyChatAgainAfterUpload(t *testing.T) {
 		{"private chat is with someone else", private, phoneThread(false, targetVic), phoneThread(false, targetLee), 2, true},
 		{"private chat stays the same", private, phoneThread(false, targetVic), phoneThread(false, targetVic), 2, false},
 		{"group gains a member", group, phoneThread(true, targetVic, targetCarol), phoneThread(true, targetVic, targetCarol, targetLee), 2, false},
-		{"nobody stored to compare", bridge.ConversationRef{RemoteID: "remote-conversation", Kind: "direct"}, phoneThread(false, targetVic), phoneThread(false, targetVic), 1, false},
+		{"private chat with nobody stored becomes a group", unknown, phoneThread(false, targetVic), phoneThread(true, targetVic, targetLee), 2, true},
+		{"private chat with nobody stored stays private", unknown, phoneThread(false, targetVic), phoneThread(false, targetVic), 2, false},
+		{"no kind stored to compare", bridge.ConversationRef{RemoteID: "remote-conversation"}, phoneThread(false, targetVic), phoneThread(true, targetVic, targetLee), 1, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fake := &fakeMediaSendClient{
