@@ -1,0 +1,110 @@
+name: The open-chat unread tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/ingest ./internal/storage/... ./internal/v2read ./internal/v2wire ./internal/web ./cmd/...
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/seen-unread.spec.js --retries=0 --reporter=line || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          go~./internal/storage/sqlite~TestMarkConversationReadUpTo~internal/storage/sqlite/read_cursors.go~s/m\.occurred_at_ms <= ?/m.occurred_at_ms <= MAX(?, 9223372036854775807)/
+          go~./internal/ingest~TestUnreadCountsMatchAPlainCount~internal/storage/sqlite/read_cursors.go~s/m\.occurred_at_ms <= ?/m.occurred_at_ms < ?/
+          go~./internal/web~TestMarkReadUpToOnV2Primary~internal/web/api.go~s/err = v2\.MarkConversationReadUpTo(req\.ConversationID, \*req\.UpToMS)/err = v2.MarkConversationRead(req.ConversationID)/
+          go~./internal/web~TestMarkReadUpToNeedsV2~internal/web/api.go~s/if req\.UpToMS == nil {/if _, ok := state.(v2ConversationState); req.UpToMS == nil || !ok {/
+          web~e2e/seen-unread.spec.js~on screen in the open chat is marked read~internal/web/static/index.html~s/if (threadIsOnScreen()) seen\.upToMS/if (canSendVisibleReadReceipts()) seen.upToMS/
+          web~e2e/seen-unread.spec.js~a message below the view stays unread until you scroll to it~internal/web/static/index.html~s/nodes\.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect))/nodes.length - 1/
+          web~e2e/seen-unread.spec.js~a message below the view stays unread until you scroll to it~internal/web/static/index.html~s/return height \* uncovered >= .*;/return uncovered > 0;/
+          web~e2e/seen-unread.spec.js~a message below the view stays unread until you scroll to it~internal/web/static/index.html~s/seen\.busy || seen\.upToMS <= seen\.sentMS) return;/seen.busy || !seen.upToMS) return;/
+          web~e2e/seen-unread.spec.js~a message that arrives without focus or in a hidden window stays unread until you are back~internal/web/static/index.html~s/return document\.visibilityState === 'visible' && document\.hasFocus();/return document.visibilityState === 'visible';/
+          web~e2e/seen-unread.spec.js~a message that arrives without focus or in a hidden window stays unread until you are back~internal/web/static/index.html~s/return document\.visibilityState === 'visible' && document\.hasFocus();/return document.hasFocus();/
+          web~e2e/seen-unread.spec.js~a message behind an open photo stays unread until the photo closes~internal/web/static/index.html~s/msgEl\.contains(document\.elementFromPoint(.*)))\.length/true).length/
+          web~e2e/seen-unread.spec.js~a message below the view stays unread when the one on screen has the same time~internal/web/static/index.html~s/return ms \&\& timeOf(nodes\[lowest + 1\]) === ms ? ms - 1 : ms;/return ms;/
+          web~e2e/seen-unread.spec.js~a message that arrives while a search result shows stays unread until the search is cleared~internal/web/static/index.html~s/^    scheduleSeenCheck(delay);$/    \/\/ no seen check/
+          web~e2e/seen-unread.spec.js~a message seen before the list counts it~internal/web/static/index.html~s/if (refreshedActive\.UnreadCount > 0) scheduleSeenCheck(80);/\/\/ no seen check/
+          web~e2e/seen-unread.spec.js~a failed mark-read is tried again~internal/web/static/index.html~s/if (res \&\& res\.status < 500) seen\.sentMS/if (true) seen.sentMS/
+          web~e2e/seen-unread.spec.js~opening an unread chat marks it read once~internal/web/static/index.html~s/if (!(activeConversation\.UnreadCount > 0) || seen\.busy/if (seen.busy/
+          web~e2e/seen-unread.spec.js~a chat is marked read after one with later messages~internal/web/static/index.html~s/^      seenInChat = { upToMS/      seenInChat ??= { upToMS/
+          web~e2e/seen-unread.spec.js~pausing receipts leaves the count to clear and sends no receipt~internal/web/static/index.html~s/^  function pauseReadReceiptsInTab() {$/  function pauseReadReceiptsInTab() { clearTimeout(seenCheckTimer);/
+          web~e2e/seen-unread.spec.js~with the older store the page does not ask to clear part of a count~internal/web/static/index.html~s/if (state\.v2Primary !== true || !activeConversation) return;/if (!activeConversation) return;/
+          web~e2e/seen-unread.spec.js~though you scroll up and leave~internal/web/static/index.html~s/seen\.upToMS = Math\.max(seen\.upToMS, newestTimeOnScreen());/seen.upToMS = newestTimeOnScreen();/
+          web~e2e/seen-unread.spec.js~when a search result shows it~internal/web/static/index.html~s/if (threadIsOnScreen()) seen\.upToMS/if (activeThreadHasCommitted \&\& threadIsOnScreen()) seen.upToMS/
+          web~e2e/seen-unread.spec.js~that something mostly covers~internal/web/static/index.html~s/\[1, 3, 5, 7\]\.filter(eighth/[4, 4, 4, 4].filter(eighth/
+          web~e2e/seen-unread.spec.js~cut short the wait~internal/web/static/index.html~s/^    else await new Promise(resolve => setTimeout(resolve, 5000));$//
+          web~e2e/seen-unread.spec.js~seen during a mark-read waits~internal/web/static/index.html~s/ > 0) || seen\.busy || / > 0) || /
+          web~e2e/seen-unread.spec.js~a message seen before the list counts it~internal/web/static/index.html~s/if (state\.v2Primary !== true || !activeConversation) return;/if (state.v2Primary !== true || !(activeConversation?.UnreadCount > 0)) return;/
+          web~e2e/seen-unread.spec.js~until Escape closes the menu~internal/web/static/index.html~s/^  document\.addEventListener('keyup', checkSeenAfterRelease, true);$//
+          web~e2e/seen-unread.spec.js~until a click closes the menu~internal/web/static/index.html~s/^  document\.addEventListener('pointerup', checkSeenAfterRelease, true);$//
+          web~e2e/seen-unread.spec.js~until Escape closes the menu~internal/web/static/index.html~s/('keyup', checkSeenAfterRelease, true)/('keyup', checkSeenAfterRelease)/
+          web~e2e/seen-unread.spec.js~until a click closes the menu~internal/web/static/index.html~s/('pointerup', checkSeenAfterRelease, true)/('pointerup', checkSeenAfterRelease)/
+          web~e2e/seen-unread.spec.js~a failed mark-read is tried again~internal/web/static/index.html~s/^    if (seen === seenInChat) markSeenMessagesRead();$//
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
