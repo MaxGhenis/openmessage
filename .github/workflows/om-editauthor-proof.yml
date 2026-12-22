@@ -1,0 +1,42 @@
+name: The edit author tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Edit author proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go vet ./internal/signallive && go test ./internal/signallive -count=1
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          broken() {
+            name=$1; file=$2; script=$3; pkg=$4; run=$5
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test "$pkg" -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'an edit is by the message'"'"'s author' internal/db/signal_edits.go 's~return (edit.IsFromMe || !m.IsFromMe) \&\& strings.EqualFold(strings.TrimSpace(edit.SenderNumber), strings.TrimSpace(m.SenderNumber))~return true~' ./internal/signallive TestSignalEditByAnotherPersonLeavesTheMessage
+          broken 'an unnamed person isn'"'"'t me' internal/db/signal_edits.go 's~return (edit.IsFromMe || !m.IsFromMe) \&\& ~return ~' ./internal/signallive TestSignalEditByAnotherPersonLeavesTheMessage
+          broken 'nor is their waiting edit' internal/db/signal_edits.go 's~strings.HasPrefix(m.MessageID, signalStandInPrefix) \&\& signalEditIsBy(m, message)~strings.HasPrefix(m.MessageID, signalStandInPrefix)~' ./internal/signallive TestSignalEditByAnotherPersonLeavesTheMessage
+          broken 'two messages at one time' internal/db/signal_edits.go 's~if signalSentMS(m) == edit.TimestampMS \&\& signalEditIsBy(edit, m) {~if signalSentMS(m) == edit.TimestampMS {~' ./internal/signallive TestSignalEditWithTwoMessagesAtTheSameTime
+          broken 'an edit without a target is skipped' internal/signallive/client.go 's~edit.TargetSentTimestamp == 0 || edit.DataMessage == nil~edit.DataMessage == nil~' ./internal/signallive TestSignalEditThatIsIncompleteLeavesTheMessage
+          exit $bad
