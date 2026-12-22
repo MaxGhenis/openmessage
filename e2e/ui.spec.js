@@ -6347,10 +6347,18 @@ test('paging up with the keyboard stops following, so a later resize keeps the p
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
   const draftReply = `Draft sent ${Date.now()}`;
+  let presses = 0;
+  await page.route('**/api/drafts/send', route => (++presses === 1 ? route.abort('failed') : route.continue()));
 
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('.draft-banner')).toHaveCount(1);
   await page.locator('.draft-text').fill(draftReply);
+  // The page knows which store sends once the app's status is in.
+  await page.waitForFunction(() => window.__openMessageTestHooks?.lastStatusRenderSig());
+  await page.locator('.draft-send-btn').click();
+  // The connection drops, so the page can't say whether that press sent it.
+  await expect(page.locator('#thread-feedback')).toHaveText(
+    "The connection was lost, so this draft may have been sent. It's safe to press Send again: it won't send twice.");
   await page.locator('.draft-send-btn').click();
 
   await expect(page.locator('.draft-banner')).toHaveCount(0);
@@ -16533,6 +16541,62 @@ test.describe('a chat whose people change', () => {
     expect((await sent).ok()).toBe(true);
     await expect.poll(() => storedBodies(page)).toContain(edited);
     await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+
+  const openDraft = async (page, request, edited) => {
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+  };
+
+  test('names the group and keeps the edited AI draft when the list and drafts fail to load after a refusal', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const isDraftsRead = url => url.pathname === '/api/drafts';
+    await openDraft(page, request, edited);
+    await page.route(url => url.pathname === '/api/conversations', route => route.abort('failed'));
+    await page.route(isDraftsRead, route => route.abort('failed'));
+    await setPeople(request, group, rachel, emily);
+
+    await send.click();
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    // The messages are back without the draft. The page asks for it again.
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+    await page.unroute(isDraftsRead);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+
+    const sent = page.waitForResponse('**/api/drafts/send');
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+  });
+
+  test('says nothing in another chat when an AI draft is refused late', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    await openDraft(page, request, 'Edited for Rachel');
+    await setPeople(request, group, rachel, emily);
+    let release;
+    const switched = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/drafts/send', async route => {
+      await switched;
+      await route.continue();
+    });
+    await page.locator('.draft-banner .draft-send-btn').click();
+    await openConversation(page, 'Sarah Chen');
+
+    // The page logs a refusal after it has shown any warning.
+    const answer = page.waitForResponse('**/api/drafts/send');
+    const logged = page.waitForEvent('console', message => message.text().startsWith('Failed to send draft'));
+    release();
+    expect((await answer).status()).toBe(409);
+    await logged;
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await openConversation(page, group);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
   });
 
   test('still sends to an open group when another person joins it', async ({ page, request }) => {

@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -210,6 +211,19 @@ func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body,
 	if draft == nil {
 		httpError(w, "This draft is no longer here. It may already have been sent.", http.StatusNotFound)
 		return "", false
+	}
+	if recipients == "" {
+		// A page opened before an update names nobody, so it may not show who is here now.
+		chat, err := v2read.New(a.v2.V2Store).GetConversation(draft.ConversationID)
+		if err != nil {
+			a.writeDraftError(w, err)
+			return "", false
+		}
+		// A draft from before v2 has its chat's old ID. No reload shows it: the send answers 404.
+		if chat.Recipients != "" && chat.ConversationID == draft.ConversationID {
+			httpError(w, "Reload this page to see who is in this chat, then send the draft.", http.StatusConflict)
+			return "", false
+		}
 	}
 	submission, err := v2wire.SubmitTextV2(r.Context(), a.nativeDeps(), v2wire.TextInput{
 		ConversationID: draft.ConversationID,

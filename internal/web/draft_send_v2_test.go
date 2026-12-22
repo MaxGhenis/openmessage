@@ -170,7 +170,7 @@ func TestV2PrimaryDraftSendQueuesEditedTextAndRemovesDraft(t *testing.T) {
 	id, stream := harness.events.Subscribe()
 	defer harness.events.Unsubscribe(id)
 
-	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"as I edited it"}`)
+	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"as I edited it","expected_recipients":"direct"}`)
 
 	assertA3Status(t, response, http.StatusOK)
 	rows := harness.assertQueued(t, "as I edited it")
@@ -199,7 +199,7 @@ func TestV2PrimaryDraftSendQueuesEditedTextAndRemovesDraft(t *testing.T) {
 func TestV2PrimaryDraftSendIgnoresConversationInRequest(t *testing.T) {
 	harness := newV2DraftHarness(t)
 
-	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","conversation_id":"`+v2DraftOther+`"}`)
+	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","conversation_id":"`+v2DraftOther+`","expected_recipients":"direct"}`)
 
 	assertA3Status(t, response, http.StatusOK)
 	harness.assertQueued(t, "hello")
@@ -231,7 +231,7 @@ func TestV2PrimaryConcurrentDraftSendsQueueOneMessage(t *testing.T) {
 		recorders[i] = httptest.NewRecorder()
 		sends.Go(func() {
 			harness.handler.ServeHTTP(recorders[i], httptest.NewRequest(http.MethodPost,
-				"http://127.0.0.1/api/drafts/send", strings.NewReader(`{"draft_id":"`+v2DraftID+`","body":"once"}`)))
+				"http://127.0.0.1/api/drafts/send", strings.NewReader(`{"draft_id":"`+v2DraftID+`","body":"once","expected_recipients":"direct"}`)))
 		})
 	}
 	sends.Wait()
@@ -248,7 +248,7 @@ func TestV2PrimaryConcurrentDraftSendsQueueOneMessage(t *testing.T) {
 
 func TestV2PrimaryFailedDraftSendKeepsDraft(t *testing.T) {
 	harness := newV2DraftHarness(t)
-	payload := `{"draft_id":"` + v2DraftID + `","body":"try twice"}`
+	payload := `{"draft_id":"` + v2DraftID + `","body":"try twice","expected_recipients":"direct"}`
 	harness.registry.text = nil
 
 	assertDraftError(t, harness.sendDraft(t, payload), http.StatusNotImplemented, "This conversation can't send right now.")
@@ -263,14 +263,19 @@ func TestV2PrimaryFailedDraftSendKeepsDraft(t *testing.T) {
 }
 
 func TestV2PrimaryDraftForUnknownConversationKeepsDraft(t *testing.T) {
-	harness := newV2DraftHarness(t)
-	harness.putDraft(t, "legacy-only-thread")
+	// The second ID is the one the old store had for a chat that v2 has too.
+	for _, conversationID := range []string{"legacy-only-thread", "remote-" + v2DraftThread} {
+		t.Run(conversationID, func(t *testing.T) {
+			harness := newV2DraftHarness(t)
+			harness.putDraft(t, conversationID)
 
-	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello"}`)
+			response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello"}`)
 
-	assertDraftError(t, response, http.StatusNotFound, "This draft's conversation is no longer here.")
-	harness.assertQueued(t)
-	harness.assertDraft(t, true)
+			assertDraftError(t, response, http.StatusNotFound, "This draft's conversation is no longer here.")
+			harness.assertQueued(t)
+			harness.assertDraft(t, true)
+		})
+	}
 }
 
 func TestV2PrimaryUnknownDraftAnswers404(t *testing.T) {
@@ -290,11 +295,11 @@ func TestV2PrimaryDraftSendSucceedsWhenDeleteFails(t *testing.T) {
 	// The message is on its way, so the answer is success. The draft is still
 	// there to press again, and its key keeps that to one message.
 	for range 2 {
-		assertA3Status(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"sent"}`), http.StatusOK)
+		assertA3Status(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"sent","expected_recipients":"direct"}`), http.StatusOK)
 		harness.assertQueued(t, "sent")
 		harness.assertDraft(t, true)
 	}
-	assertDraftError(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"sent, then edited"}`),
+	assertDraftError(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"sent, then edited","expected_recipients":"direct"}`),
 		http.StatusConflict, "This draft's first send had different text. Check the chat before sending it again.")
 	harness.assertQueued(t, "sent")
 }
@@ -322,7 +327,7 @@ func TestV2PrimaryDraftStaysWhenItsFirstSendNeverWentOut(t *testing.T) {
 	for state, end := range ends {
 		t.Run(state, func(t *testing.T) {
 			harness := newV2DraftHarness(t)
-			payload := `{"draft_id":"` + v2DraftID + `","body":"never sent"}`
+			payload := `{"draft_id":"` + v2DraftID + `","body":"never sent","expected_recipients":"direct"}`
 			unblock := harness.blockDraftDelete(t)
 			assertA3Status(t, harness.sendDraft(t, payload), http.StatusOK)
 			outboxID := harness.assertQueued(t, "never sent")[0].OutboxID
@@ -348,7 +353,7 @@ func TestV2PrimaryDraftForDisplacedThreadSaysItCannotSend(t *testing.T) {
 		t.Fatalf("DisplaceConversationRemoteID() = (%t, %v), want true", displaced, err)
 	}
 
-	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello"}`)
+	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","expected_recipients":"direct"}`)
 
 	assertDraftError(t, response, http.StatusConflict, "This conversation's thread now belongs to another chat, so it can't send.")
 	harness.assertQueued(t)
@@ -368,4 +373,33 @@ func TestV2PrimaryDraftIsRefusedOnceThePeopleChanged(t *testing.T) {
 	assertA3Status(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello","expected_recipients":"direct"}`), http.StatusOK)
 	harness.assertQueued(t, "hello")
 	harness.assertDraft(t, false)
+}
+
+// A page opened before an update names nobody, so it can't send a Google draft
+// to people it may not show. WhatsApp and Signal chats have nobody to name.
+func TestV2PrimaryDraftThatNamesNobodyIsRefusedOnlyForGoogle(t *testing.T) {
+	for bridgeKey, refused := range map[string]bool{"google_messages": true, "whatsmeow": false, "signal_cli": false} {
+		t.Run(bridgeKey, func(t *testing.T) {
+			harness := newV2DraftHarness(t)
+			account, err := harness.v2.GetAccount("google-primary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			account.BridgeKey = bridgeKey // The chat's platform comes from this.
+			if err := harness.v2.UpsertAccount(account); err != nil {
+				t.Fatal(err)
+			}
+
+			response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello"}`)
+
+			if refused {
+				assertDraftError(t, response, http.StatusConflict, "Reload this page to see who is in this chat, then send the draft.")
+				harness.assertQueued(t)
+			} else {
+				assertA3Status(t, response, http.StatusOK)
+				harness.assertQueued(t, "hello")
+			}
+			harness.assertDraft(t, refused)
+		})
+	}
 }

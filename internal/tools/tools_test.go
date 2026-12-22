@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
@@ -55,7 +56,8 @@ func TestRegisterTools(t *testing.T) {
 }
 
 // The app sends one message per draft ID, so drafts made in the same
-// millisecond must not share one, and the ID must be a valid idempotency key.
+// millisecond must not share one: the ID is random, whatever the clock says. It
+// must also be a valid idempotency key.
 func TestDraftMessageGivesEachDraftItsOwnID(t *testing.T) {
 	a := testApp(t)
 	handler := draftMessageHandler(a)
@@ -77,6 +79,10 @@ func TestDraftMessageGivesEachDraftItsOwnID(t *testing.T) {
 		t.Fatalf("%d drafts are stored, want %d", len(drafts), count)
 	}
 	for _, draft := range drafts {
+		id, err := uuid.Parse(strings.TrimPrefix(draft.DraftID, "draft_"))
+		if err != nil || id.Version() != 4 {
+			t.Fatalf("draft ID %q isn't a random UUID (%v)", draft.DraftID, err)
+		}
 		if key, err := v2IdempotencyKey(map[string]any{"idempotency_key": draft.DraftID}); err != nil || key != draft.DraftID {
 			t.Fatalf("draft ID %q as a key = %q (%v)", draft.DraftID, key, err)
 		}

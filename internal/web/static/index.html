@@ -13230,6 +13230,7 @@ html[data-theme="light"] .theme-icon-moon {
     const convo = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationID)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS })
       .catch(() => activeConversation);
     if (activeConvoId !== conversationID) return;
+    applyConversationPatch(conversationID, convo); // selectConversation prefers the listed chat
     const reloaded = selectConversation(convo);
     showThreadFeedback(RECIPIENTS_CHANGED_MESSAGE, 'send');
     await reloaded;
@@ -13974,7 +13975,7 @@ html[data-theme="light"] .theme-icon-moon {
   const THREAD_RENDER_WINDOW_STEP = 70;
   let loadedMessages = [];
   let loadedDrafts = [];
-  let draftEdits = new Map();
+  const draftEdits = new Map(); // by draft ID; an edit outlives a reload of the thread, not its draft
   let oldestLoadedTS = 0;
   let newestLoadedTS = 0;
   let oldestLoadedID = '';
@@ -14055,7 +14056,6 @@ html[data-theme="light"] .theme-icon-moon {
     }
     loadedMessages = [];
     loadedDrafts = [];
-    draftEdits = new Map();
     oldestLoadedTS = 0;
     newestLoadedTS = 0;
     oldestLoadedID = '';
@@ -14448,6 +14448,8 @@ html[data-theme="light"] .theme-icon-moon {
         `/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`,
         { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
       );
+      // Only an answer says which drafts are gone: a failed fetch must not drop an edit.
+      if (isLatestDraftsRequest()) syncDraftEditCache(drafts);
       return drafts;
     } catch (e) {
       console.error('Failed to load drafts:', e);
@@ -15840,7 +15842,6 @@ html[data-theme="light"] .theme-icon-moon {
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
         loadedDrafts = drafts;
-        syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
         lastLatestThreadMessages = msgs.slice();
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
@@ -16013,7 +16014,6 @@ html[data-theme="light"] .theme-icon-moon {
         ]);
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId, queuedSendLockState);
         loadedDrafts = drafts;
-        syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
           hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
         }
@@ -16215,7 +16215,6 @@ html[data-theme="light"] .theme-icon-moon {
       const drafts = await fetchDrafts(activeConvoId, threadToken);
       if (threadToken !== activeThreadToken) return;
       loadedDrafts = drafts;
-      syncDraftEditCache(loadedDrafts);
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
@@ -16323,7 +16322,12 @@ html[data-theme="light"] .theme-icon-moon {
       await loadMessages(activeConvoId, {poll: true});
     } catch (e) {
       btn.disabled = false;
-      showThreadFeedback(e.message || 'Failed to send draft', 'send');
+      // fetch throws a TypeError when no answer arrives, but the app may have the
+      // draft. Only v2 keys a send by the draft's ID, so only there is a repeat safe.
+      const message = state.v2Primary && e instanceof TypeError
+        ? "The connection was lost, so this draft may have been sent. It's safe to press Send again: it won't send twice."
+        : (e.message || 'Failed to send draft');
+      if (activeConvoId === sendConvoId) showThreadFeedback(message, 'send');
       reloadChangedRecipients(e, sendConvoId);
       console.error('Failed to send draft:', e);
     }
