@@ -14352,9 +14352,16 @@ html[data-theme="light"] .theme-icon-moon {
   function mergeMessages(existing, incoming, incomingIsFresher = true) {
     const byId = new Map();
     existing.forEach(m => byId.set(messageIDString(m), m));
-    // A phone change can leave the old text cached under the reused number.
-    // Evict only that cached row before adding the server's current page.
-    for (const m of incoming) {
+    incoming.forEach(m => {
+      const id = messageIDString(m);
+      const cached = byId.get(id);
+      if (!cached || incomingIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
+        byId.set(id, m);
+      }
+    });
+    // A phone change can leave the old text cached under the reused number. Drop only that
+    // row, from either list: a refresh that began before the change can bring it back.
+    for (const m of [...byId.values()]) {
       const id = messageIDString(m);
       if (!id.startsWith('saved:')) continue;
       const number = id.split(':')[1];
@@ -14363,13 +14370,6 @@ html[data-theme="light"] .theme-icon-moon {
         byId.delete(number);
       }
     }
-    incoming.forEach(m => {
-      const id = messageIDString(m);
-      const cached = byId.get(id);
-      if (!cached || incomingIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
-        byId.set(id, m);
-      }
-    });
     return sortMessagesChronologically(Array.from(byId.values()));
   }
 
@@ -17827,7 +17827,7 @@ html[data-theme="light"] .theme-icon-moon {
       $chatPane.scrollTop = $chatPane.scrollHeight;
     }
     refreshOpenComposePopoverBounds();
-    setTimeout(() => $scheduleCustomInput.focus(), 50);
+    $scheduleCustomInput.focus();
   }
   function restoreComposeFocus(targetBtn) {
     if (targetBtn && !targetBtn.disabled) {

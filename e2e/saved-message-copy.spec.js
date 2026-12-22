@@ -102,7 +102,7 @@ for (const mismatch of [
   });
 }
 
-test('an older page carrying saved:700 evicts the cached 700 with matching text and time', async ({ page }) => {
+async function expectOlderPageReplaces700(page, { duringRefresh = false } = {}) {
   const baseTS = 1_700_000_000_000;
   const oldBody = 'Old cached message replaced on older page';
   const savedID = 'saved:700:0123456789abcdef';
@@ -131,6 +131,20 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
   await page.waitForTimeout(400);
   await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
 
+  let answerDrafts;
+  if (duringRefresh) {
+    // This refresh reads the newest page while it still lists 700, then waits for the drafts.
+    const held = new Promise(resolve => { answerDrafts = resolve; });
+    await page.route(url => url.pathname === '/api/drafts', async route => {
+      await held;
+      await route.fallback();
+    });
+    latestMsgs[1] = { ...latestMsgs[1], Body: 'Changed by the refresh' };
+    const read = page.waitForResponse(res => isThreadMessages(new URL(res.url())));
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+    await read;
+  }
+
   await expect.poll(async () => {
     await area(page).evaluate(el => {
       el.dispatchEvent(new WheelEvent('wheel', { deltaY: -500 }));
@@ -140,8 +154,21 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
   }).toBeGreaterThanOrEqual(1);
 
   await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+  if (duringRefresh) {
+    await expect(area(page)).not.toContainText('Changed by the refresh');
+    answerDrafts();
+    await expect(area(page)).toContainText('Changed by the refresh');
+  }
   await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(0);
   await expect(area(page).locator('.msg').filter({ hasText: oldBody })).toHaveCount(1);
+}
+
+test('an older page carrying saved:700 evicts the cached 700 with matching text and time', async ({ page }) => {
+  await expectOlderPageReplaces700(page);
+});
+
+test('a refresh that began before the older page does not bring 700 back', async ({ page }) => {
+  await expectOlderPageReplaces700(page, { duringRefresh: true });
 });
 
 test('replying to a saved copy shows feedback, keeps reply preview closed, and sends without reply_to_id', async ({ page }) => {

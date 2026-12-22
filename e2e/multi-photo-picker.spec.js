@@ -247,6 +247,8 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   await page.locator('#compose-input').fill('Editable WA line');
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' })).toBeVisible();
+  // The page shows the message before it sends it.
+  await expect.poll(() => waTextSends).toBe(1);
   waTextSends = 0;
 
   await page.locator('#file-input').setInputFiles([
