@@ -218,6 +218,55 @@ func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
 	return counts, nil
 }
 
+// lastIncomingQuery finds the newest incoming message of each listed
+// conversation. It walks each one newest first through
+// messages_conversation_time_idx and gives up after 100 rows, so a chat you only
+// write to, such as your notes to yourself, isn't read whole.
+const lastIncomingQuery = `
+	SELECT c.value, (
+		SELECT MAX(occurred_at_ms)
+		FROM (
+			SELECT occurred_at_ms, direction
+			FROM messages
+			WHERE conversation_id = c.value
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT 100
+		)
+		WHERE direction = 'incoming'
+	)
+	FROM json_each(?) AS c
+`
+
+// LastIncomingTimes returns when each conversation's newest incoming message was
+// sent, in milliseconds. A conversation without one among its newest 100
+// messages is missing from the map.
+func (s *Store) LastIncomingTimes(conversationIDs []string) (map[string]int64, error) {
+	ids, err := json.Marshal(conversationIDs)
+	if err != nil {
+		return nil, fmt.Errorf("find last incoming messages: %w", err)
+	}
+	rows, err := s.db.QueryContext(context.Background(), lastIncomingQuery, string(ids))
+	if err != nil {
+		return nil, fmt.Errorf("find last incoming messages: %w", err)
+	}
+	defer rows.Close()
+	times := make(map[string]int64, len(conversationIDs))
+	for rows.Next() {
+		var conversationID string
+		var at sql.NullInt64
+		if err := rows.Scan(&conversationID, &at); err != nil {
+			return nil, fmt.Errorf("find last incoming messages: %w", err)
+		}
+		if at.Valid {
+			times[conversationID] = at.Int64
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("find last incoming messages: %w", err)
+	}
+	return times, nil
+}
+
 // AdvanceReadCursor records that a device read a conversation up to a message,
 // or up to a time if the cursor names none. It changes nothing unless that is
 // past the device's readPoint, so with no cursor stored, a read from before the

@@ -58,7 +58,7 @@ func (s *Source) GetConversation(id string) (*db.Conversation, error) {
 }
 
 // mapConversations converts conversations to the legacy DTO, with one query for
-// all their unread counts.
+// all their unread counts and one for the times of their last incoming messages.
 func (s *Source) mapConversations(action string, conversations ...sqlite.Conversation) ([]*db.Conversation, error) {
 	accounts, err := s.accountIndex()
 	if err != nil {
@@ -72,6 +72,10 @@ func (s *Source) mapConversations(action string, conversations ...sqlite.Convers
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", action, err)
 	}
+	lastIncoming, err := s.store.LastIncomingTimes(ids)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", action, err)
+	}
 	mapped := make([]*db.Conversation, 0, len(conversations))
 	for _, conversation := range conversations {
 		dto, err := s.mapConversation(conversation, accounts)
@@ -79,6 +83,7 @@ func (s *Source) mapConversations(action string, conversations ...sqlite.Convers
 			return nil, err
 		}
 		dto.UnreadCount = unread[conversation.ConversationID]
+		dto.LastIncomingTS = lastIncoming[conversation.ConversationID]
 		mapped = append(mapped, dto)
 	}
 	return mapped, nil

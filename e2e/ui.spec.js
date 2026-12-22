@@ -17431,6 +17431,29 @@ test.describe('a refused send', () => {
     await expect(message.locator('.msg-send-error')).toHaveCount(0);
   });
 
+  test('says nothing about a Retry once its chat was closed and opened again', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    const loads = [];
+    await page.route(conversationMessagesURLPredicate(chat), route => { loads.push(route); });
+    await page.route(isRetry, route => route.abort('failed'));
+
+    await message.locator('.msg-retry-send').click();
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    await openConversation(page, 'Sarah Chen');
+    const before = loads.splice(0);
+    await openConversation(page, 'Taylor Price');
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    for (const route of before) await route.abort('failed').catch(() => {});
+    await page.waitForTimeout(300);
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await page.unroute(conversationMessagesURLPredicate(chat));
+    for (const route of loads) await route.continue();
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+  });
+
   test('gives up on a Retry that gets no answer', async ({ page, request }) => {
     const { message } = await sendWithResult(page, request, 'signed_out');
     const retry = message.locator('.msg-retry-send');

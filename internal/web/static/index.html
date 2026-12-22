@@ -14966,14 +14966,14 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (activeConvoId !== convoId) return;
     const lastFetch = latestThreadFetchGeneration;
-    if (threadSearchMode === 'centered') {
-      await clearThreadSearch(); // the message is now at the end of the thread
-    } else {
-      await loadMessages(convoId, { poll: true, forceBottom: !failed });
-    }
+    const reloaded = threadSearchMode === 'centered'
+      ? clearThreadSearch() // the message is now at the end of the thread
+      : loadMessages(convoId, { poll: true, forceBottom: !failed });
+    const threadToken = activeThreadToken; // closing a search has already changed it
+    await reloaded;
     // Refused again within the same minute, it looks the same and keeps this button.
     button.disabled = false;
-    if (!failed || activeConvoId !== convoId) return;
+    if (!failed || activeThreadToken !== threadToken) return; // or the chat was opened again
     if (activeThreadCommittedGeneration <= lastFetch) { // the reload failed too
       showThreadFeedback("Couldn't check whether that was sent. Pressing Retry again won't send it twice.", 'send');
       return;

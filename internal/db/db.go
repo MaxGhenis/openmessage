@@ -63,6 +63,11 @@ type Conversation struct {
 	// back with one. V2 reads set it on Google chats only.
 	Recipients string `json:"recipients,omitempty"`
 
+	// LastIncomingTS is when the newest message from someone else was sent. V2
+	// reads leave it out when the chat's newest 100 messages have none. Not a
+	// legacy-store column.
+	LastIncomingTS int64 `json:"last_incoming_ts,omitempty"`
+
 	// V2 reads can identify non-phone peers whose canonical address looks
 	// like a phone number. This flag is only for in-memory protocol matching.
 	HasNonPhonePeer bool `json:"-"`

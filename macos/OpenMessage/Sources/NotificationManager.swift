@@ -15,16 +15,24 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     struct ConversationSummary: Decodable {
         let conversationID: String
-        let lastMessageTS: Int64
+        private let lastMessageTS: Int64
+        private let lastIncomingTS: Int64?
         let name: String?
         let notificationMode: String?
 
         enum CodingKeys: String, CodingKey {
             case conversationID = "ConversationID"
             case lastMessageTS = "LastMessageTS"
+            case lastIncomingTS = "last_incoming_ts"
             case name = "Name"
             case notificationMode = "notification_mode"
         }
+
+        /// The time to watch for new messages. Your own send raises the chat's
+        /// time, which would then hide a message written before yours that arrives
+        /// after it. The backend doesn't say when a message last came in on the
+        /// older store, or in a chat where nobody has written to you lately.
+        var newestTS: Int64 { lastIncomingTS ?? lastMessageTS }
 
         var isMuted: Bool { notificationMode == "muted" }
         var isMentionsOnly: Bool { notificationMode == "mentions" }
@@ -103,7 +111,6 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private var smsLatch: SilenceNotificationLatch
     private let smsLatchKey = "smsStoppedNotifiedEpisodes"
     private var lastSeenTimestamps: [String: Int64] = [:]
-    private var lateMessages = LateMessageMarks()
     private var seenMessageIDs = Set<String>()
     private var seenMessageOrder: [String] = []
     private var preferenceEnabled: Bool
@@ -115,10 +122,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private var alertedBrokenPlatforms = Set<String>()
 
     private let recentConversationLimit = 50
-    private let recentMessageLimit = 10
-    // The backend returns the oldest first, so a mention can come after many
-    // messages that don't notify.
-    private let mentionSearchLimit = 1000
+    // The backend returns the oldest first, so a new message can come after many
+    // that you sent or that don't notify.
+    private let messageLimit = 1000
     private let reconnectDelay: Duration = .seconds(2)
     private let healthCheckInterval: Duration = .seconds(300)
     private let seenMessageCap = 500
@@ -470,20 +476,13 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             let conversations = try await fetchRecentConversations()
             var askedForName = false
             for conversation in conversations {
-                if !notify || conversation.isMuted {
-                    lateMessages.forget(conversation.conversationID)
-                }
-                let previousTS = lateMessages.since(
-                    conversation.conversationID,
-                    chatTime: conversation.lastMessageTS,
-                    seen: lastSeenTimestamps[conversation.conversationID] ?? 0
-                )
+                let previousTS = lastSeenTimestamps[conversation.conversationID] ?? 0
                 if !notify || previousTS == 0 {
-                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
+                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.newestTS)
                     continue
                 }
-                guard conversation.lastMessageTS > previousTS else {
-                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
+                guard conversation.newestTS > previousTS else {
+                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.newestTS)
                     continue
                 }
 
@@ -494,7 +493,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                     }
                     await fetchAndNotify(conversation, since: previousTS)
                 }
-                lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
+                lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.newestTS)
             }
         } catch {
             logger.debug("Notification scan error: \(error)")
@@ -527,12 +526,11 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 pathComponents: ["api", "conversations", conversationID, "messages"],
                 queryItems: [
                     URLQueryItem(name: "after", value: String(since)),
-                    URLQueryItem(name: "limit", value: String(conversation.isMentionsOnly ? mentionSearchLimit : recentMessageLimit)),
+                    URLQueryItem(name: "limit", value: String(messageLimit)),
                 ]
             )
             let (data, _) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDirectory))
             let messages = try JSONDecoder().decode([MessageSummary].self, from: data)
-            lateMessages.read(conversationID, since: since, page: messages.map { (time: $0.timestampMS, isMine: $0.isFromMe) })
 
             let incoming = conversation.notifiable(messages, since: since, identityName: identityName)
                 .filter { rememberMessage(id: $0.messageID) }

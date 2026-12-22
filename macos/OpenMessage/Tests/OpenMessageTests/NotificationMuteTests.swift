@@ -17,6 +17,17 @@ final class NotificationMuteTests: XCTestCase {
         XCTAssertFalse(try isMuted(#"{"ConversationID":"c1","LastMessageTS":5}"#))
     }
 
+    func testYourOwnSendDoesNotHideAMessage() throws {
+        func newest(_ json: String) throws -> Int64 {
+            try JSONDecoder().decode(NotificationManager.ConversationSummary.self, from: Data(json.utf8)).newestTS
+        }
+        // They wrote at 10, you sent at 20, and then their message from 15 arrives.
+        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":10}"#), 10)
+        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":15}"#), 15)
+        // The older store doesn't say, and nor does a chat where nobody wrote to you.
+        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20}"#), 20)
+    }
+
     func testWhichMessagesNotify() throws {
         let messages = try JSONDecoder().decode([NotificationManager.MessageSummary].self, from: Data(#"""
         [{"MessageID":"old","TimestampMS":5,"IsFromMe":false,"Body":"hi Jamie"},
