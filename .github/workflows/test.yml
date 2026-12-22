@@ -143,7 +143,8 @@ jobs:
 
       - name: Verify runtime and Compose health check
         run: |
-          docker compose up --detach --no-build --wait --wait-timeout 90
+          # Compose checks its health once a minute, so this leaves time for three checks.
+          docker compose up --detach --no-build --wait --wait-timeout 200
           docker compose port openmessage 7007 | grep -Fx '127.0.0.1:7007'
           docker compose exec -T openmessage sh -es <<'SH'
           test "$(id -u):$(id -g)" = "100:101"
@@ -154,6 +155,7 @@ jobs:
           test -s /etc/ssl/certs/ca-certificates.crt
           test -s /usr/share/zoneinfo/America/New_York
           test "$(TZ=America/New_York date -d @0 +%z)" = "-0500"
+          wget -qO- http://127.0.0.1:7007/ | grep -Fq 'id="messages-area"'
           token="$(cat /data/control.token)"
           test -n "$token"
           response="$(wget -O- \
