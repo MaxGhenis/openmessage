@@ -3102,15 +3102,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		if err := store.MarkConversationRead(req.ConversationID); err != nil {
-			httpError(w, "mark read: "+err.Error(), 500)
+		if err := state.MarkConversationRead(req.ConversationID); err != nil {
+			conversationStateError(w, "mark read", err, 500)
 			return
 		}
 		// The legacy mirror is the legacy-primary dual-write seam, like the
-		// /api/v1 send split on V2Primary. A v2-primary UI sends v2
-		// conversation ids, which the mirror cannot resolve against the
-		// legacy store, and a legacy id for a thread the v2 store lacks
-		// would add a legacy-keyed conversation row to the primary store.
+		// /api/v1 send split on V2Primary. On v2-primary the line above wrote v2.
 		if opts.V2 != nil && !opts.V2Primary {
 			nowMS := time.Now().UnixMilli()
 			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {

@@ -419,6 +419,9 @@ type whatsappReceiptIngressEnvelope struct {
 	ReceiptType string   `json:"receipt_type"`
 	MessageIDs  []string `json:"message_ids"`
 	TimestampMS int64    `json:"timestamp_ms"`
+	// IsFromMe marks a receipt from another device of this account. With read
+	// receipts on, its type is a plain "read", the same as a contact's.
+	IsFromMe bool `json:"is_from_me,omitempty"`
 }
 
 type whatsappHistorySyncIngressEnvelope struct {
@@ -2883,6 +2886,7 @@ func (b *Bridge) captureReceiptIngress(evt *waevents.Receipt) {
 		ReceiptType: ingressReceiptType(evt.Type),
 		MessageIDs:  messageIDs,
 		TimestampMS: evt.Timestamp.UnixMilli(),
+		IsFromMe:    evt.IsFromMe,
 	})
 	if err != nil {
 		b.logIngressCaptureError("receipt", err)

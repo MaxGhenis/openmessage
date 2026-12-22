@@ -19,8 +19,6 @@ const primaryRegressionSpecs = new Set([
   // message's mentions_me flag, and v2 keeps none: its messages table has no
   // such column and ingest drops the flag.
   'supports mentions-only notifications from the conversation context menu',
-  // The v2 reads give every conversation an unread count of 0.
-  'shows unread counts on a conversation row and its favorite chip',
   // Draft display/deletion still use the legacy fixture successfully, but the
   // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
   'sends an AI draft from the thread banner',
@@ -1403,27 +1401,79 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
 
+async function markChatsRead(request) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  for (const { ConversationID, UnreadCount } of conversations) {
+    if (!UnreadCount) continue;
+    const response = await request.post('/api/mark-read', { data: { conversation_id: ConversationID } });
+    expect(response.status()).toBe(200);
+  }
+}
+
+// Adds a message to Marcus Johnson's chat just after its newest one: it is new
+// whatever times other tests used there, and the list keeps its order.
+async function receiveFromMarcus(page, request, body) {
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const [newest] = await (await request.get(`/api/conversations/${encodeURIComponent(id)}/messages?limit=1`)).json();
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv2',
+      body,
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: newest.TimestampMS + 1,
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+}
+
+async function storedUnreadCount(request, name) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  return conversations.find(conversation => conversation.Name === name).UnreadCount;
+}
+
+test('a message in another chat counts as unread until that chat is opened', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+
+  await receiveFromMarcus(page, request, `Unread check ${Date.now()}`);
+  await expect(row.locator('.convo-unread')).toHaveText('1');
+  await expect(page).toHaveTitle('(1) OpenMessage');
+
+  await row.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+
+  // Reload on another chat, so that the page doesn't open this one again.
+  await openConversation(page, 'Sarah Chen');
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+});
+
 test('shows unread counts on a conversation row and its favorite chip', async ({ page, request }) => {
   await resetChats(request, 'conv2');
   await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
   await page.reload();
 
   await openConversation(page, 'Sarah Chen');
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv2',
-      body: `Favorite badge check ${Date.now()}`,
-      sender_name: 'Marcus Johnson',
-      sender_number: '+12125550106',
-      timestamp_ms: 1738956601000,
-    },
-  });
+  await receiveFromMarcus(page, request, `Favorite badge check ${Date.now()}`);
 
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
   await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
   await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"] .favorite-unread')).toHaveText('1');
+  await markChatsRead(request);
 });
 
 test('archives a chat from its row menu and brings it back', async ({ page, request }) => {

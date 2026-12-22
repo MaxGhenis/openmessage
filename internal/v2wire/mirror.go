@@ -246,7 +246,7 @@ func mirrorConversationWithSnapshot(
 	}); err != nil {
 		return mirroredConversation{}, fmt.Errorf("mirror account %q: %w", accountID, err)
 	}
-	deviceID, err := ensureLocalDevice(v2, accountID, nowMS)
+	deviceID, err := EnsureLocalDevice(v2, accountID, nowMS)
 	if err != nil {
 		return mirroredConversation{}, err
 	}
@@ -1746,12 +1746,12 @@ func localDeviceID(accountID string) string {
 	return "local-primary:" + accountID
 }
 
-// ensureLocalDevice returns the ID of the account's local installation device,
+// EnsureLocalDevice returns the ID of the account's local installation device,
 // creating one only when the account has none. A migrated store already holds
 // the account's current local device under a derived ID, and
 // devices_current_local_uq rejects a second current one, so the mirror must
 // not assume localDeviceID.
-func ensureLocalDevice(v2 *sqlite.Store, accountID string, nowMS int64) (string, error) {
+func EnsureLocalDevice(v2 *sqlite.Store, accountID string, nowMS int64) (string, error) {
 	device, err := v2.EnsureLocalInstallationDevice(context.Background(), sqlite.Device{
 		DeviceID:    localDeviceID(accountID),
 		AccountID:   accountID,
