@@ -115,6 +115,29 @@ func (h *v2DraftHarness) assertDraft(t *testing.T, want bool) {
 	}
 }
 
+// blockDraftDelete makes deleting a draft fail until the test calls unblock.
+func (h *v2DraftHarness) blockDraftDelete(t *testing.T) (unblock func()) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", h.legacy.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := raw.Exec(`
+		CREATE TRIGGER keep_drafts BEFORE DELETE ON drafts
+		BEGIN
+			SELECT RAISE(ABORT, 'injected delete failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := raw.Exec(`DROP TRIGGER keep_drafts`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // assertQueued checks that the outbox holds these bodies, all for the draft's
 // thread, and nothing else.
 func (h *v2DraftHarness) assertQueued(t *testing.T, bodies ...string) []sqlite.PendingRow {
@@ -262,18 +285,7 @@ func TestV2PrimaryUnknownDraftAnswers404(t *testing.T) {
 
 func TestV2PrimaryDraftSendSucceedsWhenDeleteFails(t *testing.T) {
 	harness := newV2DraftHarness(t)
-	raw, err := sql.Open("sqlite", harness.legacy.Path())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.Exec(`
-		CREATE TRIGGER keep_drafts BEFORE DELETE ON drafts
-		BEGIN
-			SELECT RAISE(ABORT, 'injected delete failure');
-		END`); err != nil {
-		t.Fatal(err)
-	}
+	harness.blockDraftDelete(t)
 
 	// The message is on its way, so the answer is success. The draft is still
 	// there to press again, and its key keeps that to one message.
@@ -283,6 +295,62 @@ func TestV2PrimaryDraftSendSucceedsWhenDeleteFails(t *testing.T) {
 		harness.assertDraft(t, true)
 	}
 	assertDraftError(t, harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"sent, then edited"}`),
-		http.StatusConflict, "This draft was already sent with different text.")
+		http.StatusConflict, "This draft's first send had different text. Check the chat before sending it again.")
 	harness.assertQueued(t, "sent")
+}
+
+// The draft outlives its first send when the delete fails. If that send then
+// ends without going out, pressing Send again must not look like success.
+func TestV2PrimaryDraftStaysWhenItsFirstSendNeverWentOut(t *testing.T) {
+	ends := map[string]func(*testing.T, *v2DraftHarness, string){
+		"canceled": func(t *testing.T, harness *v2DraftHarness, outboxID string) {
+			response := harness.request(t, http.MethodPost, "/api/v1/outbox/"+outboxID+"/cancel", "", nil)
+			assertA3Status(t, response, http.StatusOK)
+		},
+		"rejected": func(t *testing.T, harness *v2DraftHarness, outboxID string) {
+			leases, err := harness.outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+				Owner: "test-worker", Limit: 1, Duration: time.Minute, Now: time.Now(),
+			})
+			if err != nil || len(leases) != 1 || leases[0].OutboxID != outboxID {
+				t.Fatalf("LeaseDue() = (%+v, %v), want %s", leases, err, outboxID)
+			}
+			if err := harness.outbox.Reject(context.Background(), outboxID, *leases[0].LeaseToken, "unsupported", "send_text", "refused"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for state, end := range ends {
+		t.Run(state, func(t *testing.T) {
+			harness := newV2DraftHarness(t)
+			payload := `{"draft_id":"` + v2DraftID + `","body":"never sent"}`
+			unblock := harness.blockDraftDelete(t)
+			assertA3Status(t, harness.sendDraft(t, payload), http.StatusOK)
+			outboxID := harness.assertQueued(t, "never sent")[0].OutboxID
+			end(t, harness, outboxID)
+			if got := harness.getDelivery(t, outboxID).State; string(got) != state {
+				t.Fatalf("first send is %q, want %q", got, state)
+			}
+			// Nothing but the server's own choice keeps the draft from here on.
+			unblock()
+
+			assertDraftError(t, harness.sendDraft(t, payload), http.StatusConflict,
+				"This draft's first send was canceled or failed. Copy its text into the message box to send it.")
+			harness.assertQueued(t)
+			harness.assertDraft(t, true)
+		})
+	}
+}
+
+func TestV2PrimaryDraftForDisplacedThreadSaysItCannotSend(t *testing.T) {
+	harness := newV2DraftHarness(t)
+	displaced, err := harness.v2.DisplaceConversationRemoteID("google-primary", "remote-"+v2DraftThread, time.Now().UnixMilli())
+	if err != nil || !displaced {
+		t.Fatalf("DisplaceConversationRemoteID() = (%t, %v), want true", displaced, err)
+	}
+
+	response := harness.sendDraft(t, `{"draft_id":"`+v2DraftID+`","body":"hello"}`)
+
+	assertDraftError(t, response, http.StatusConflict, "This conversation's thread now belongs to another chat, so it can't send.")
+	harness.assertQueued(t)
+	harness.assertDraft(t, true)
 }

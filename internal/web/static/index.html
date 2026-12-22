@@ -16283,7 +16283,10 @@ html[data-theme="light"] .theme-icon-moon {
     try {
       await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
       draftEdits.delete(String(draftId));
-      banner.remove();
+      // The view of a search result isn't fetched again, so drop the draft here.
+      loadedDrafts = loadedDrafts.filter(draft => String(draft.DraftID || '') !== String(draftId));
+      // Older messages that loaded during the send may have rebuilt the banner.
+      $messagesArea.querySelector(`.draft-banner[data-draft-id="${CSS.escape(draftId)}"]`)?.remove();
       await loadMessages(activeConvoId, {poll: true});
     } catch (e) {
       btn.disabled = false;

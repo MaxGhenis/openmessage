@@ -6357,6 +6357,52 @@ test('sends an AI draft from the thread banner', async ({ page }) => {
   await expect(page.locator('#messages-area')).toContainText(draftReply);
 });
 
+for (const when of ['after', 'during']) {
+  test(`a draft sent from a thread search result stays gone when older messages load ${when} the send`, async ({ page }) => {
+    const area = page.locator('#messages-area');
+    const older = 'Hey! Are you free for dinner tonight?';
+    const loadOlder = async () => {
+      await area.evaluate(el => {
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForFunction(() => !!window.__releaseThreadRead);
+      await page.evaluate(() => window.__releaseThreadRead());
+      await expect(area).toContainText(older);
+    };
+
+    await openConversation(page, 'Sarah Chen');
+    // Start the result's view at the match, so there are older messages to load.
+    await page.route('**/messages-around?**before=60**', async route => {
+      const response = await route.fetch();
+      const messages = await response.json();
+      const match = messages.findIndex(message => String(message.Body || '').includes('reservation'));
+      await route.fulfill({ response, json: messages.slice(match) });
+    });
+    // The jump itself can ask for them, so hold them until the test wants them.
+    await holdThreadRead(page, '/messages?before=');
+    await page.locator('#thread-search-input').fill('reservation');
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
+    await expect(area).not.toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
+
+    if (when === 'during') {
+      await page.route('**/api/drafts/send', async route => {
+        await loadOlder();
+        await route.continue();
+      });
+    }
+    await page.locator('.draft-text').fill(`Draft sent from search ${Date.now()}`);
+    await page.locator('.draft-send-btn').click();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+
+    if (when === 'after') await loadOlder();
+    await expect(area).toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+}
+
 test('discards an AI draft from the thread banner', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('.draft-banner')).toHaveCount(1);

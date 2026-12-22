@@ -216,6 +216,11 @@ func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body 
 		a.writeDraftError(w, err)
 		return "", false
 	}
+	if submission.State == messaging.OutboxCanceled || submission.State == messaging.OutboxRejected {
+		// An earlier press queued this send, and it ended without going out.
+		httpError(w, "This draft's first send was canceled or failed. Copy its text into the message box to send it.", http.StatusConflict)
+		return "", false
+	}
 	if err := a.legacy.DeleteDraft(draft.DraftID); err != nil {
 		// The message is queued, and its key stops a second one.
 		a.logger.Error().Err(err).Str("draft_id", draft.DraftID).Msg("Failed to delete a sent draft")
@@ -231,7 +236,9 @@ func (a *v1API) writeDraftError(w http.ResponseWriter, err error) {
 	message := "Couldn't send this draft. Try again."
 	switch {
 	case errors.Is(err, messaging.ErrIdempotencyConflict):
-		message = "This draft was already sent with different text."
+		message = "This draft's first send had different text. Check the chat before sending it again."
+	case errors.Is(err, sqlite.ErrDisplacedConversation):
+		message = "This conversation's thread now belongs to another chat, so it can't send."
 	case code == http.StatusConflict:
 		message = "This conversation changed. Open it again, then send the draft."
 	case code == http.StatusNotFound:
