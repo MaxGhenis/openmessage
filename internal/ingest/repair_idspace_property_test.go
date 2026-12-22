@@ -194,9 +194,9 @@ type repairDamageState struct {
 	Fences      map[string]int64
 	Attachments map[string]string // message -> state (ordinal 0)
 	Intents     map[string][2]string
-	Cursors     map[[2]string]string // (device, conversation) -> message, "" for none
-	Sends       map[string][3]string // outbox_id -> (local message, conversation, state)
-	Threads     map[string]bool      // conversation ids
+	Cursors     map[[2]string]repairCursorRow // (device, conversation) -> read position
+	Sends       map[string][3]string          // outbox_id -> (local message, conversation, state)
+	Threads     map[string]bool               // conversation ids
 }
 
 type repairReactionRow struct {
@@ -206,6 +206,12 @@ type repairReactionRow struct {
 
 type repairMessageRow struct {
 	ConversationID, Content string
+	OccurredAtMS            int64
+}
+
+type repairCursorRow struct {
+	MessageID string // "" for none
+	ReadAtMS  int64
 }
 
 func readRepairDamageState(t *testing.T, path string) repairDamageState {
@@ -218,7 +224,7 @@ func readRepairDamageState(t *testing.T, path string) repairDamageState {
 		Fences:      map[string]int64{},
 		Attachments: map[string]string{},
 		Intents:     map[string][2]string{},
-		Cursors:     map[[2]string]string{},
+		Cursors:     map[[2]string]repairCursorRow{},
 		Sends:       map[string][3]string{},
 		Threads:     map[string]bool{},
 	}
@@ -238,10 +244,10 @@ func readRepairDamageState(t *testing.T, path string) repairDamageState {
 		}
 	}
 	query(`SELECT message_id, conversation_id, direction || '|' || COALESCE(sender_identity_id, '') || '|' ||
-			occurred_at_ms || '|' || body FROM messages`, func(rows *sql.Rows) error {
+			occurred_at_ms || '|' || body, occurred_at_ms FROM messages`, func(rows *sql.Rows) error {
 		var id string
 		var row repairMessageRow
-		err := rows.Scan(&id, &row.ConversationID, &row.Content)
+		err := rows.Scan(&id, &row.ConversationID, &row.Content, &row.OccurredAtMS)
 		state.Messages[id] = row
 		return err
 	})
@@ -275,10 +281,11 @@ func readRepairDamageState(t *testing.T, path string) repairDamageState {
 		state.Intents[outboxID] = [2]string{target, conversation}
 		return err
 	})
-	query(`SELECT device_id, conversation_id, COALESCE(last_read_message_id, '') FROM read_cursors`, func(rows *sql.Rows) error {
-		var device, conversation, message string
-		err := rows.Scan(&device, &conversation, &message)
-		state.Cursors[[2]string{device, conversation}] = message
+	query(`SELECT device_id, conversation_id, COALESCE(last_read_message_id, ''), last_read_at_ms FROM read_cursors`, func(rows *sql.Rows) error {
+		var device, conversation string
+		var cursor repairCursorRow
+		err := rows.Scan(&device, &conversation, &cursor.MessageID, &cursor.ReadAtMS)
+		state.Cursors[[2]string{device, conversation}] = cursor
 		return err
 	})
 	query(`SELECT outbox_id, local_message_id, conversation_id, state FROM outbox WHERE local_message_id IS NOT NULL`, func(rows *sql.Rows) error {
@@ -429,7 +436,9 @@ func seedRepairDamage(t *testing.T, fixture repairMergeFixture, scenario repairD
 //     root's conversation; the largest fence stays;
 //   - attachments keep one row per root, downloaded if any in the group was;
 //   - every cursor naming a message survives, on root(that message), and a
-//     cursor naming none survives unless the repair dropped its thread;
+//     cursor naming none survives unless the repair dropped its thread; neither
+//     changes its time, except that a message moved into the cursor's
+//     conversation can advance it to that message's time, naming none;
 //   - an unfinished send's local message is neither deleted nor moved out of
 //     the send's conversation;
 //   - no conversation holds two copies of a window row's content, except a
@@ -597,20 +606,36 @@ func TestGoogleIDSpaceRepairInvariantsProperty(t *testing.T) {
 		if !reflect.DeepEqual(after.Attachments, wantAttachments) {
 			return fail("attachments\n got %v\nwant %v", after.Attachments, wantAttachments)
 		}
-		wantCursors := map[[2]string]string{}
-		for key, message := range before.Cursors {
-			if message == "" {
-				// A cursor naming no message goes with its thread when a
-				// repair drops the emptied thread.
-				if after.Threads[key[1]] {
-					wantCursors[key] = ""
-				} else {
-					coverage["empty cursor dropped with its thread"]++
-				}
+		movedInto := map[string]map[int64]bool{} // conversation -> times of the messages moved there
+		for _, step := range report.Steps {
+			if step.Op != "move" {
 				continue
 			}
-			wantCursors[key] = root(message)
-			if root(message) != message {
+			if movedInto[step.TargetConversationID] == nil {
+				movedInto[step.TargetConversationID] = map[int64]bool{}
+			}
+			movedInto[step.TargetConversationID][before.Messages[step.MessageID].OccurredAtMS] = true
+		}
+		wantCursors := map[[2]string]repairCursorRow{}
+		for key, cursor := range before.Cursors {
+			if cursor.MessageID == "" && !after.Threads[key[1]] {
+				// A cursor naming no message goes with its thread when a
+				// repair drops the emptied thread.
+				coverage["empty cursor dropped with its thread"]++
+				continue
+			}
+			if got := after.Cursors[key]; got.MessageID == "" && got.ReadAtMS > cursor.ReadAtMS && movedInto[key[1]][got.ReadAtMS] {
+				// A read message that moved here stays read.
+				coverage["cursor advanced to a moved message"]++
+				wantCursors[key] = got
+				continue
+			}
+			wantCursors[key] = cursor
+			if cursor.MessageID == "" {
+				continue
+			}
+			wantCursors[key] = repairCursorRow{MessageID: root(cursor.MessageID), ReadAtMS: cursor.ReadAtMS}
+			if root(cursor.MessageID) != cursor.MessageID {
 				coverage["cursor on a deleted duplicate"]++
 			}
 		}
@@ -764,7 +789,7 @@ func TestGoogleIDSpaceRepairInvariantsProperty(t *testing.T) {
 		"remote id taken: same content", "remote id taken: other content",
 		"intent changed conversation", "intent on a deleted duplicate", "reaction groups merged",
 		"reaction tombstoned below the largest fence", "reaction active at the largest fence",
-		"cursor on a deleted duplicate", "open send", "later repair delete", "reaction active after both repairs",
+		"cursor on a deleted duplicate", "cursor advanced to a moved message", "open send", "later repair delete", "reaction active after both repairs",
 	} {
 		if coverage[name] == 0 {
 			t.Errorf("generator never produced %q; coverage = %v", name, coverage)
