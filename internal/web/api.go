@@ -1493,7 +1493,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			publishConversations()
 			writeJSON(w, map[string]any{"tab_id": tabID, "name": strings.TrimSpace(req.Name)})
 		case http.MethodDelete:
-			if err := store.DeleteTab(tabID); err != nil {
+			if err := state.DeleteTab(tabID); err != nil {
 				httpError(w, "delete tab: "+err.Error(), 400)
 				return
 			}

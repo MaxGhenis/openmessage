@@ -142,6 +142,7 @@ type Conversation struct {
 	NotificationMode     NotificationMode
 	IsFavorite           bool
 	ArchivedAtMS         *int64 // the last message's time when archived; v2read says if it still is
+	TabID                string // the custom tab, "" for none
 	LastMessageAtMS      int64
 	MetadataJSON         string
 	CreatedAtMS          int64

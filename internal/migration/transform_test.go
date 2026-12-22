@@ -33,6 +33,7 @@ const (
 
 type migrationFixture struct {
 	sourcePath     string
+	customTabID    string
 	whatsAppRef    string
 	scheduledBytes []byte
 }
@@ -69,6 +70,7 @@ func TestTransformLegacyFixtureToMergedV2(t *testing.T) {
 	target := openReadOnlyTestDB(t, stagedStore)
 	assertMergedMessageSchema(t, target)
 	assertFixtureAccounts(t, target)
+	assertFixtureTabs(t, target, fixture.customTabID)
 	assertFixtureMessages(t, target)
 	assertFixtureAttachments(t, target, fixture.whatsAppRef)
 	assertSignalIdentitiesRemainSeparate(t, target)
@@ -122,8 +124,8 @@ func TestTransformReadsHotWALWithoutMutatingSourceFamily(t *testing.T) {
 	if !report.OK || !report.Validation.SourceUnchanged || !report.Source.Unchanged {
 		t.Fatalf("hot-WAL migration did not pass immutable-source validation: %+v", report.Validation)
 	}
-	if report.Dropped.Tabs != 2 {
-		t.Fatalf("tabs visible through WAL = %d, want 2 (checkpointed + hot-WAL rows)", report.Dropped.Tabs)
+	if report.LegacyTabs != 2 {
+		t.Fatalf("tabs visible through WAL = %d, want 2 (checkpointed + hot-WAL rows)", report.LegacyTabs)
 	}
 	if len(report.Source.Files) != 3 {
 		t.Fatalf("source family evidence has %d files, want database/WAL/SHM", len(report.Source.Files))
@@ -500,7 +502,7 @@ func buildMigrationFixture(t *testing.T, root string) migrationFixture {
 	mustNoError(t, store.Close())
 	closed = true
 	return migrationFixture{
-		sourcePath: sourcePath, whatsAppRef: whatsAppRef, scheduledBytes: scheduledBytes,
+		sourcePath: sourcePath, customTabID: tab.TabID, whatsAppRef: whatsAppRef, scheduledBytes: scheduledBytes,
 	}
 }
 
@@ -522,8 +524,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 17 || len(report.Target.MigrationChecksums) != 17 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 17 with 17 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 18 || len(report.Target.MigrationChecksums) != 18 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 18 with 18 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -573,10 +575,14 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 	wantDropped := DroppedDimensions{
 		TranscriptBearingMessages: 1,
 		ContactAvatars:            1, Drafts: 1, ContactMetaCRM: 1,
-		OutgoingSendKeys: 1, Tabs: 1,
+		OutgoingSendKeys: 1,
 	}
 	if !reflect.DeepEqual(report.Dropped, wantDropped) {
 		t.Errorf("dropped dimensions = %+v, want %+v", report.Dropped, wantDropped)
+	}
+	wantTabs := TableReconciliation{Legacy: 1, Reconciled: 1, ReconciliationRatio: 1, Disposition: "kept_in_legacy_store"}
+	if got := report.TableCounts["tabs"]; report.LegacyTabs != 1 || got != wantTabs {
+		t.Errorf("legacy tabs = %d, reconciled as %+v, want 1 and %+v", report.LegacyTabs, got, wantTabs)
 	}
 	if report.Reactions.MessagesWithReactions != 1 || report.Reactions.MessagesSeeded != 1 || report.Reactions.RowsSeeded != 1 {
 		t.Errorf("reaction report = %+v, want one bearing message and one seeded row", report.Reactions)
@@ -605,7 +611,7 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 	}
 	for _, required := range []string{
 		"legacy read state was lossy", "transcripts", "contact avatars",
-		"drafts", "IMPORTANT: 1 contact_meta CRM", "outgoing_send_keys", "custom tabs",
+		"drafts", "IMPORTANT: 1 contact_meta CRM", "outgoing_send_keys", "1 custom tabs stay in the legacy store",
 		"ambiguous in-flight scheduled sends",
 	} {
 		if !containsWarning(report.Warnings, required) {
@@ -691,6 +697,36 @@ func assertFixtureAccounts(t *testing.T, database *sql.DB) {
 	}
 	if got := mustQueryInt64(t, database, `SELECT COUNT(*) FROM people`); got != 1 {
 		t.Errorf("people count = %d, want only the one unified_contact", got)
+	}
+}
+
+func assertFixtureTabs(t *testing.T, database *sql.DB, customTabID string) {
+	t.Helper()
+
+	type filing struct {
+		tab      string
+		archived bool
+	}
+	rows, err := database.Query(`
+		SELECT remote_conversation_id, tab_id, archived_at_ms IS NOT NULL FROM conversations
+		WHERE tab_id <> '' OR archived_at_ms IS NOT NULL
+	`)
+	mustNoError(t, err)
+	defer rows.Close()
+	got := map[string]filing{}
+	for rows.Next() {
+		var remoteID string
+		var filed filing
+		mustNoError(t, rows.Scan(&remoteID, &filed.tab, &filed.archived))
+		got[remoteID] = filed
+	}
+	mustNoError(t, rows.Err())
+	want := map[string]filing{
+		"gchat:thread-alpha":  {archived: true},
+		"imessage:chat-alpha": {tab: customTabID},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("filed conversations = %+v, want %+v", got, want)
 	}
 }
 

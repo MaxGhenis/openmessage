@@ -743,6 +743,7 @@ const conversationColumns = `
 	notification_mode,
 	is_favorite,
 	archived_at_ms,
+	tab_id,
 	last_message_at_ms,
 	metadata_json,
 	created_at_ms,
@@ -759,11 +760,12 @@ const upsertConversationSQL = `
 			notification_mode,
 			is_favorite,
 			archived_at_ms,
+			tab_id,
 			last_message_at_ms,
 			metadata_json,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, remote_conversation_id) DO UPDATE SET
 			kind = excluded.kind,
 			title = excluded.title,
@@ -776,7 +778,7 @@ const upsertConversationSQL = `
 // UpsertConversation inserts a conversation or updates the row with the same
 // account and remote conversation ID. A natural-key conflict retains the
 // existing conversation ID and creation timestamp, and the notification mode,
-// favorite flag and archive state: the person sets those through the setters
+// favorite flag, archive state and tab: the person sets those through the setters
 // below, and a caller's copy of the row can be older than their last change.
 func (s *Store) UpsertConversation(conversation Conversation) error {
 	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
@@ -823,6 +825,7 @@ func (s *Store) execConversationUpsert(statement string, conversation Conversati
 		conversation.NotificationMode,
 		conversation.IsFavorite,
 		conversation.ArchivedAtMS,
+		conversation.TabID,
 		conversation.LastMessageAtMS,
 		conversation.MetadataJSON,
 		conversation.CreatedAtMS,
@@ -867,14 +870,33 @@ func (s *Store) SetConversationArchived(conversationID string, archived bool) er
 	return s.SetConversationsArchived([]string{conversationID}, archived)
 }
 
-// SetConversationsArchived archives the conversations or brings them back, all
-// or none. The archive time is the time of the last message, which readers
-// compare with later messages, and the time now only when there is none.
+// SetConversationsArchived archives the conversations or brings them back to
+// Recent, all or none. Either way they leave their custom tab. The archive time
+// is the time of the last message, which readers compare with later messages,
+// and the time now only when there is none.
 func (s *Store) SetConversationsArchived(conversationIDs []string, archived bool) error {
 	if !archived {
-		return s.updateConversations("archived_at_ms = ?", nil, conversationIDs...)
+		return s.SetConversationsTab(conversationIDs, "")
 	}
-	return s.updateConversations("archived_at_ms = COALESCE(NULLIF(last_message_at_ms, 0), ?)", time.Now().UnixMilli(), conversationIDs...)
+	return s.updateConversations("tab_id = '', archived_at_ms = COALESCE(NULLIF(last_message_at_ms, 0), ?)", time.Now().UnixMilli(), conversationIDs...)
+}
+
+// SetConversationsTab files the conversations under a custom tab, or puts them
+// in Recent when tabID is empty, all or none. Archived ones leave Archive.
+func (s *Store) SetConversationsTab(conversationIDs []string, tabID string) error {
+	return s.updateConversations("tab_id = ?, archived_at_ms = NULL", tabID, conversationIDs...)
+}
+
+// ClearConversationsTab puts every conversation in a custom tab back in Recent.
+func (s *Store) ClearConversationsTab(tabID string) error {
+	_, err := s.db.ExecContext(context.Background(),
+		"UPDATE conversations SET tab_id = '', updated_at_ms = MAX(updated_at_ms, ?) WHERE tab_id = ?",
+		time.Now().UnixMilli(), tabID,
+	)
+	if err != nil {
+		return fmt.Errorf("clear conversations tab %q: %w", tabID, err)
+	}
+	return nil
 }
 
 // updateConversations makes the assignment, which has one placeholder, for
@@ -1097,6 +1119,7 @@ func scanConversation(row rowScanner) (Conversation, error) {
 		&conversation.NotificationMode,
 		&conversation.IsFavorite,
 		&conversation.ArchivedAtMS,
+		&conversation.TabID,
 		&conversation.LastMessageAtMS,
 		&conversation.MetadataJSON,
 		&conversation.CreatedAtMS,

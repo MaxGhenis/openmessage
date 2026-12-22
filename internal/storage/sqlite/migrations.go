@@ -88,6 +88,9 @@ var migration0016SQL string
 //go:embed migrations/0017_message_mentions.sql
 var migration0017SQL string
 
+//go:embed migrations/0018_conversation_tabs.sql
+var migration0018SQL string
+
 var embeddedMigrations = []migration{
 	newMigration(1, "storage_shell", migration0001SQL, newStorageShellArguments),
 	newMigration(2, "identity_graph", migration0002SQL, nil),
@@ -106,6 +109,7 @@ var embeddedMigrations = []migration{
 	newMigration(15, "start_read", migration0015SQL, nil),
 	newMigration(16, "conversation_favorites", migration0016SQL, nil),
 	newMigration(17, "message_mentions", migration0017SQL, nil),
+	newMigration(18, "conversation_tabs", migration0018SQL, nil),
 }
 
 func newMigration(

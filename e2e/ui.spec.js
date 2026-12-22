@@ -105,8 +105,10 @@ async function installFakeNotifications(page) {
 }
 
 // Puts chats where the fixtures start them: not a favorite, notifying, in
-// Recent. Every test shares the server, so the chats go back after the test too.
+// Recent. Every test shares the server, so the chats go back after the test too,
+// and the tabs it made go away.
 const changedChats = new Set();
+const madeTabs = new Set();
 
 async function resetChats(request, ...ids) {
   for (const id of ids) {
@@ -125,6 +127,11 @@ async function resetChats(request, ...ids) {
 test.afterEach(async ({ request }) => {
   await resetChats(request, ...changedChats);
   changedChats.clear();
+  for (const id of madeTabs) {
+    const response = await request.delete(`/api/tabs/${id}`);
+    expect(response.status(), `delete tab ${id}`).toBe(200);
+  }
+  madeTabs.clear();
 });
 
 test.beforeEach(async ({ page, request }, testInfo) => {
@@ -1526,6 +1533,86 @@ test('a new message brings an archived chat back to Recent', async ({ page, requ
     },
   });
   await expect(row).toContainText(inbound);
+});
+
+test('a chat filed under a new tab stays there until the tab is deleted', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const menuItem = label => page.locator('#context-menu .context-menu-item').getByText(label, { exact: true });
+  const recent = page.locator('#sidebar-tabs .sidebar-tab[data-tab=""]');
+  const recentCount = async () => Number(await recent.locator('.sidebar-tab-count').textContent());
+  await expect(row).toBeVisible();
+  const before = await recentCount();
+
+  const answer = page.waitForResponse(res => new URL(res.url()).pathname === '/api/tabs' && res.request().method() === 'POST');
+  await page.locator('#sidebar-tab-add').click();
+  await page.locator('.sidebar-tab-input').fill('Work');
+  await page.locator('.sidebar-tab-input').press('Enter');
+  const { tab_id: tabID } = await (await answer).json();
+  madeTabs.add(tabID);
+  const work = page.locator(`#sidebar-tabs .sidebar-tab[data-tab="${tabID}"]`);
+  await expect(work).toHaveClass(/active/);
+  await expect(rows).toHaveCount(0);
+
+  await recent.click();
+  await row.click({ button: 'right' });
+  await menuItem('Move to: Work').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Work.');
+  await expect(row).toHaveCount(0);
+
+  // A reload drops what the page itself remembers of the move.
+  await page.reload();
+  await expect(work.locator('.sidebar-tab-count')).toHaveText('1');
+  await expect(rows.first()).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(await recentCount()).toBe(before - 1);
+  await work.click();
+  await expect(row).toBeVisible();
+  await expect(rows).toHaveCount(1);
+
+  page.once('dialog', dialog => dialog.accept());
+  await work.click({ button: 'right' });
+  await menuItem('Delete tab').click();
+  await expect(work).toHaveCount(0);
+  await expect(row).toBeVisible();
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(work).toHaveCount(0);
+  expect(await recentCount()).toBe(before);
+});
+
+test('a chat whose tab is gone is in Recent once the page knows the tabs', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const { tab_id: tabID } = await (await request.post('/api/tabs', { data: { name: 'Work' } })).json();
+  madeTabs.add(tabID);
+  const moved = await request.post('/api/conversations/conv2/tab', { data: { tab: tabID } });
+  expect(moved.status()).toBe(200);
+  // The page is told of no tabs, so the chat's tab is one that doesn't exist.
+  const isTabs = url => url.pathname === '/api/tabs';
+  await page.route(isTabs, route => route.fulfill({ json: [] }));
+  const tabs = await holdRequests(page, isTabs);
+  await page.reload();
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const count = page.locator('#sidebar-tabs .sidebar-tab[data-tab=""] .sidebar-tab-count');
+  await expect(rows.first()).toBeVisible();
+  // Only the tabs' answer may draw the list again, not a later list.
+  const lists = await holdRequests(page, url => url.pathname === '/api/conversations');
+  await expect(row).toHaveCount(0);
+  const before = Number(await count.textContent());
+
+  await tabs.release();
+  await expect(row).toBeVisible();
+  await expect(count).toHaveText(String(before + 1));
+  await row.click({ button: 'right' });
+  const items = page.locator('#context-menu .context-menu-item');
+  await expect(items.getByText('Archive', { exact: true })).toBeVisible();
+  await expect(items.getByText('Move to Recent', { exact: true })).toHaveCount(0);
+  await lists.release();
 });
 
 // Holds the matching requests until release(), so a test can look at the page

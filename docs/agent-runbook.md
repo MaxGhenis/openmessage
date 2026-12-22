@@ -517,20 +517,28 @@ v2-primary daemon:
     The stdio client in "MCP config" below writes no such row: it submits
     through the app's outbox API, and the app itself (`serve --web`) serves no
     MCP.
-- **Favorites, notification modes and Archive are v2-only on v2-primary.** The
-  favorite, notification-mode, tab and move handlers (`v2ConversationState` in
-  `internal/web/conversation_state.go`) write v2 and leave the legacy row
-  alone. They take a v2 or an older remote ID, answer 404 for an unknown one,
-  and a bulk move changes every chat or none. v2 stores Archive but no custom
-  tabs, so a move into a custom tab answers 409, although `/api/tabs` still
-  creates them. Archiving stores the time of the chat's last message in
-  `archived_at_ms`, and an incoming message later than that brings the chat
-  back. Nothing clears the column then: the v2 reads work it out (`archived` in
-  `internal/v2read/map.go`). A muted or mentions-only chat stays in Archive.
-  Changing the mode leaves a chat where it is, so that setter also updates
-  `archived_at_ms`.
+- **Favorites, notification modes, Archive and a chat's custom tab are v2-only
+  on v2-primary.** The favorite, notification-mode, tab and move handlers
+  (`v2ConversationState` in `internal/web/conversation_state.go`) write v2 and
+  leave the legacy row alone. They take a v2 or an older remote ID, answer 404
+  for an unknown one, and a bulk move changes every chat or none.
+  - Archiving stores the time of the chat's last message in `archived_at_ms`,
+    and an incoming message later than that brings the chat back. Nothing clears
+    the column then: the v2 reads work it out (`archived` in
+    `internal/v2read/map.go`). A muted or mentions-only chat stays in Archive.
+    Changing the mode leaves a chat where it is, so that setter also updates
+    `archived_at_ms`.
+  - `tab_id` holds the chat's custom tab. Archiving clears it, and filing a chat
+    under a tab clears `archived_at_ms`. The names and order of the tabs stay in
+    legacy. Deleting a tab first puts its chats back in Recent in v2 and then
+    removes it from legacy. The page shows a chat whose tab is gone in Recent
+    (`conversationTabOf`).
+  - Nothing copies chats filed on legacy-primary into v2 at start-up, since after
+    a phone swap the legacy row can belong to another chat. Only `openmessage
+    migrate` carries their tabs over.
+
   The server's own macOS notifications follow v2's mode. Only the setters in
-  `internal/storage/sqlite/repositories.go` change these three columns on an
+  `internal/storage/sqlite/repositories.go` change these four columns on an
   existing row: `UpsertConversation` sets them when it inserts and keeps them
   when it updates, since ingest writes back a row it read earlier.
 - **v2 stores whether a message mentions you, in `messages.mentions_me`.** Live

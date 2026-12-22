@@ -291,6 +291,7 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 	updatedConversation.NotificationMode = NotificationModeMentions
 	updatedConversation.IsFavorite = true
 	updatedConversation.ArchivedAtMS = &updatedConversation.UpdatedAtMS
+	updatedConversation.TabID = "tab-work"
 	updatedConversation.LastMessageAtMS = repositoryTestTimeMS + 200
 	updatedConversation.CreatedAtMS += 50
 	updatedConversation.UpdatedAtMS += 100
@@ -305,6 +306,7 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 	updatedConversation.NotificationMode = conversation.NotificationMode
 	updatedConversation.IsFavorite = false
 	updatedConversation.ArchivedAtMS = nil
+	updatedConversation.TabID = ""
 	gotConversation, err := store.GetConversation(conversation.ConversationID)
 	mustRepositoryRead(t, "GetConversation", err)
 	assertRepositoryEqual(t, "deduplicated conversation", gotConversation, updatedConversation)
@@ -326,7 +328,7 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 }
 
 // Two chats, so a setter that writes more than the chat it was given shows.
-func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
+func TestConversationStateSettersChangeOnlyTheChatsNamed(t *testing.T) {
 	store := openRepositoryTestStore(t)
 	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(repositoryTestAccount("account-a")))
 	const pastMS = int64(1_700_000_000_000) // the setters stamp the real clock
@@ -399,6 +401,25 @@ func TestConversationStateSettersWriteOneColumnOfTheChatsNamed(t *testing.T) {
 	mustRepositoryWrite(t, "bulk restore", store.SetConversationsArchived([]string{"first", "second"}, false))
 	first.ArchivedAtMS, second.ArchivedAtMS = nil, nil
 	check("bulk restore")
+
+	mustRepositoryWrite(t, "bulk file", store.SetConversationsTab([]string{"first", "second"}, "tab-work"))
+	first.TabID, second.TabID = "tab-work", "tab-work"
+	check("bulk file")
+	mustRepositoryWrite(t, "archive a filed chat", store.SetConversationArchived("first", true))
+	first.TabID, first.ArchivedAtMS = "", &archivedMS
+	check("archive a filed chat")
+	mustRepositoryWrite(t, "file an archived chat", store.SetConversationsTab([]string{"first"}, "tab-work"))
+	first.TabID, first.ArchivedAtMS = "tab-work", nil
+	check("file an archived chat")
+	if err := store.SetConversationsTab([]string{"first", "gone"}, "tab-home"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("file first and an unknown chat: error = %v, want ErrNotFound", err)
+	}
+	check("refused bulk file")
+	mustRepositoryWrite(t, "file second elsewhere", store.SetConversationsTab([]string{"second"}, "tab-home"))
+	second.TabID = "tab-home"
+	mustRepositoryWrite(t, "clear a tab", store.ClearConversationsTab("tab-work"))
+	first.TabID = ""
+	check("clear a tab")
 	mustRepositoryWrite(t, "unmute", store.SetConversationNotificationMode("first", NotificationModeAll))
 	mustRepositoryWrite(t, "unfavorite", store.SetConversationFavorite("second", false))
 	first.NotificationMode, second.IsFavorite = NotificationModeAll, false

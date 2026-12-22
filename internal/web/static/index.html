@@ -7275,6 +7275,7 @@ html[data-theme="light"] .theme-icon-moon {
   let activeConversation = null;
   let currentPlatformFilter = 'all';
   let customTabs = [];          // [{tab_id, name, position, created_at}]
+  let customTabsLoaded = false;
   let currentTab = '';          // '' = Recent (inbox), 'archive', or a custom tab id
   const TAB_ARCHIVE = 'archive';
   let selectionMode = false;
@@ -9923,9 +9924,12 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // ─── Tabs (Recent / Archive / custom folders) ───
+  // A chat whose tab no longer exists is in Recent. Until the tabs are loaded,
+  // any tab may exist.
   function conversationTabOf(convo) {
     if (!convo) return '';
-    return String(convo.Tab || convo.tab || '').trim();
+    const tab = String(convo.Tab || convo.tab || '').trim();
+    return tab === TAB_ARCHIVE || tabById(tab) || !customTabsLoaded ? tab : '';
   }
 
   function filterConversationsByTab(convos) {
@@ -10009,10 +10013,12 @@ html[data-theme="light"] .theme-icon-moon {
       console.error('Failed to load tabs:', err);
       customTabs = [];
     }
+    customTabsLoaded = true;
     if (currentTab && currentTab !== TAB_ARCHIVE && !tabById(currentTab)) {
       currentTab = '';
     }
-    renderTabs();
+    if (allConversations.length) redrawConversationList();
+    else renderTabs();
   }
 
   function startCreateTab() {
