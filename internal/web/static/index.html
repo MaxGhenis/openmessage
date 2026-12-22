@@ -21120,18 +21120,22 @@ html[data-theme="light"] .theme-icon-moon {
           }
           if (action === 'remove-queued-send') {
             // The page can hear that Google refused a message before it has read the server's row.
+            const threadToken = activeThreadToken;
             await loadMessages(activeConvoId, { poll: true });
             const lockState = await queryLiveQueuedSendLockState();
             const item = findQueuedSend(message.MessageID);
-            if (!queuedSendCanBeRemoved(item)) return;
+            // Once another chat is open, that read counts for nothing.
+            if (threadToken !== activeThreadToken || !queuedSendCanBeRemoved(item)) return;
             // Another tab may be sending it. Only storage says so.
             const stored = storedQueuedSends().find(candidate => candidate.id === item.id);
             if (stored && stored.status === 'sending' && storedSendingQueuedSendIsLive(stored, lockState) !== false) {
               showThreadFeedback('Another tab is sending this message.', 'send');
               return;
             }
+            const removed = removeQueuedSend(item.id);
+            // By now storage has let go of it, so a tab that opens after this doesn't load it.
             removedQueuedSends?.postMessage(item.id);
-            await removeQueuedSend(item.id);
+            await removed;
             return;
           }
           if (action === 'reply-message') {

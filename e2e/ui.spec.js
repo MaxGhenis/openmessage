@@ -6217,6 +6217,27 @@ test('Remove waits for a refusal the page has not read yet', async ({ page }) =>
   expect(await queuedSendCount(page)).toBe(1);
 });
 
+test('Remove stops when you open another chat before its read is back', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  await openMessageMenu(messageBubble(page, 'tmp_mine'));
+  rows.push(row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }));
+  let answer;
+  const held = new Promise(resolve => { answer = resolve; });
+  await page.route(url => url.pathname.endsWith('/messages'), async route => {
+    await held;
+    await route.fallback();
+  });
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await openConversation(page, 'Sarah Chen');
+  const read = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/messages'));
+  answer();
+  await read;
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  await openConversation(page, 'David Kim');
+  await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
 test('Remove leaves a message that another tab is sending', async ({ page }) => {
   await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Retried elsewhere' });
   const queued = messageBubble(page, 'tmp_mine');
@@ -6250,15 +6271,31 @@ for (const [age, timestamp] of [['a new', Date.now()], ['a day-old', Date.now() 
     await openConversation(other, 'David Kim');
     await expect(messageBubble(other, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
 
-    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    // A status answer makes the page ask the browser again, so the browser has to say it too.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      window.dispatchEvent(new Event('offline'));
+    });
     await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
     await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveCount(0);
+    // What a tab that opens just after the others are told would load.
+    await other.evaluate(() => {
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function(id) {
+        window.__storedWhenTold ??= localStorage.getItem('openmessage.pendingSends.v1');
+        return post.call(this, id);
+      };
+    });
     await openMessageMenu(messageBubble(other, 'tmp_mine'));
     await other.locator('#context-menu').getByText('Remove failed message').click();
     await expect(messageBubble(other, 'tmp_mine')).toHaveCount(0);
     await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+    expect(await other.evaluate(() => window.__storedWhenTold)).not.toContain('tmp_mine');
 
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await page.evaluate(() => {
+      delete navigator.onLine;
+      window.dispatchEvent(new Event('online'));
+    });
     await page.waitForTimeout(500);
     expect(sends).toBe(0);
     expect(await queuedSendCount(page)).toBe(0);
