@@ -5100,6 +5100,8 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     const reason = req.failure()?.errorText || 'failed';
     // A reload cancels any blob that is still loading, such as a video in the thread.
     if (leavingPage && reason === 'net::ERR_ABORTED') return;
+    // The page first opens the latest chat, which can hold a PDF. Headless Chromium can't show one.
+    if (req.resourceType() === 'document') return;
     if (req.url().startsWith('blob:')) blobFailures.push(`${req.url()}: ${reason}`);
   });
   page.on('console', msg => {
@@ -17832,6 +17834,53 @@ test.describe('a refused send', () => {
     await expect(message).toHaveCount(1);
     await page.waitForTimeout(300);
     expect(await page.locator('#thread-feedback').textContent()).toBe('');
+  });
+
+  test("says it can't tell when the answer to Retry and the reload are both lost", async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    await page.route(conversationMessagesURLPredicate(chat), route => route.abort('failed'));
+    await page.route(isRetry, async route => {
+      await route.fetch();
+      await route.abort('failed');
+    });
+
+    await message.locator('.msg-retry-send').click();
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't check whether that was sent. Pressing Retry again won't send it twice.");
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.reload();
+    await expect(message).toHaveCount(1);
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+  });
+
+  test('says nothing about a Retry once its chat was closed and opened again', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    const loads = [];
+    const isLoad = conversationMessagesURLPredicate(chat);
+    await page.route(isRetry, async route => {
+      // From here on, so that the first load held is the one after the Retry.
+      await page.route(isLoad, load => { loads.push(load); });
+      await route.abort('failed');
+    });
+
+    await message.locator('.msg-retry-send').click();
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    await openConversation(page, 'Sarah Chen');
+    const before = loads.splice(0);
+    await openConversation(page, 'Taylor Price');
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    for (const route of before) await route.abort('failed').catch(() => {});
+    await page.waitForTimeout(300);
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await page.unroute(isLoad);
+    for (const route of loads) await route.continue();
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
   });
 
   test('gives up on a Retry that gets no answer', async ({ page, request }) => {

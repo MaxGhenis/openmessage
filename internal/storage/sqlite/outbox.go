@@ -947,6 +947,12 @@ func (r *OutboxRepository) enqueue(
 		if err := r.insertOutgoingMessage(ctx, tx, item, *message, nowMS); err != nil {
 			return OutboxItem{}, "", err
 		}
+		// A send scheduled for later doesn't move its chat when it's written.
+		if scheduledForMS <= message.OccurredAtMS {
+			if err := raiseConversationRecency(ctx, tx, item.ConversationID, message.OccurredAtMS); err != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
+			}
+		}
 	}
 	if disposition == EnqueueInserted && carriers.attachment != nil {
 		if err := r.insertOutboxAttachment(ctx, tx, item.OutboxID, *carriers.attachment, nowMS); err != nil {
@@ -2580,11 +2586,11 @@ func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBloc
 
 // RetryRejected puts a refused text or media send back in the queue, due now,
 // under the same row, message and transport request ID, so however often it is
-// asked for, one refusal gives one new attempt. The message moves to now, as
-// if it had just been written. class and code are the refusal the caller
-// judged safe to retry; the row must still hold them. A Google send is stored
-// with its stricter target, so the dispatcher and the phone's own list are
-// held to the same people as the check here.
+// asked for, one refusal gives one new attempt. The message and its chat move
+// to now, as if it had just been written. class and code are the refusal the
+// caller judged safe to retry; the row must still hold them. A Google send is
+// stored with its stricter target, so the dispatcher and the phone's own list
+// are held to the same people as the check here.
 func (r *OutboxRepository) RetryRejected(
 	ctx context.Context,
 	outboxID, class, code string,
@@ -2627,14 +2633,19 @@ func (r *OutboxRepository) RetryRejected(
 	if err != nil {
 		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
 	}
-	// commitSendStateChange undoes this when the row above didn't change.
-	if _, err := tx.ExecContext(ctx, `
+	// commitSendStateChange undoes both moves when the row above didn't change.
+	var conversationID string
+	if err := tx.QueryRowContext(ctx, `
 		UPDATE messages
 		SET occurred_at_ms = ?,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = (SELECT local_message_id FROM outbox WHERE outbox_id = ?)
-	`, nowMS, nowMS, outboxID); err != nil {
+		RETURNING conversation_id
+	`, nowMS, nowMS, outboxID).Scan(&conversationID); err != nil {
 		return fmt.Errorf("retry rejected outbox item %q: move its message to now: %w", outboxID, err)
+	}
+	if err := raiseConversationRecency(ctx, tx, conversationID, nowMS); err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
 	}
 	return r.commitSendStateChange(ctx, tx, "retry rejected", outboxID, nowMS, result)
 }

@@ -770,7 +770,7 @@ const upsertConversationSQL = `
 			kind = excluded.kind,
 			title = excluded.title,
 			remote_revision = excluded.remote_revision,
-			last_message_at_ms = excluded.last_message_at_ms,
+			last_message_at_ms = MAX(conversations.last_message_at_ms, excluded.last_message_at_ms),
 			metadata_json = excluded.metadata_json,
 			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
 	`
@@ -780,6 +780,8 @@ const upsertConversationSQL = `
 // existing conversation ID and creation timestamp, and the notification mode,
 // favorite flag, archive state and tab: the person sets those through the setters
 // below, and a caller's copy of the row can be older than their last change.
+// The last message time never goes down: a send can raise it after the caller
+// read the row.
 func (s *Store) UpsertConversation(conversation Conversation) error {
 	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
 		return err
