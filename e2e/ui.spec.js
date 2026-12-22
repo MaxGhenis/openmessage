@@ -10565,6 +10565,25 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.setViewportSize({ width: 1280, height: 720 });
   await openConversation(page, 'Sarah Chen');
 
+  await page.evaluate(() => {
+    const t0 = performance.now(); const log = window.__fs = [];
+    const box = el => { const r = el?.getBoundingClientRect?.(); return r ? [r.left, r.top, r.width, r.height].map(Math.round).join(',') : ''; };
+    const say = text => { log.push(Math.round(performance.now() - t0) + ' ' + text); if (log.length > 400) log.shift(); };
+    const name = el => (el?.tagName || String(el)) + '.' + String(el?.className || '').slice(0, 40);
+    for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'blur']) {
+      window.addEventListener(type, e => say(`${type} trusted=${e.isTrusted} at ${e.clientX},${e.clientY} on ${name(e.target)} box ${box(e.target)}`), true);
+    }
+    new MutationObserver(list => {
+      for (const m of list) for (const [k, nodes] of [['removed', m.removedNodes], ['added', m.addedNodes]]) for (const n of nodes) {
+        if (n.nodeType !== 1) continue;
+        const v = n.matches('video') ? n : n.querySelector('video');
+        if (v || n.matches('.msg-image-fullscreen')) say(`${k} ${name(n)} video ${box(v)}`);
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+    const f = window.fetch; window.fetch = (...args) => { const u = String(args[0]?.url || args[0]); if (/messages|outbox|react/.test(u)) say('fetch ' + u.slice(0, 90)); return f(...args); };
+    setInterval(() => { const v = [...document.querySelectorAll('#messages-area video')].at(-1); const now = box(v); if (now !== window.__box) { say(`video box ${window.__box} -> ${now}`); window.__box = now; } }, 5);
+  });
+
   // Wait for both photos to load from the server so Previous has a confirmed neighbor.
   const inlineImg = page.locator('#messages-area .msg.sent:not(:has(.status-sending, .status-failed))')
     .locator('.msg-media img[src^="/api/media/"]').last();
@@ -10759,7 +10778,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await inlineVideo.click({
     position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
   });
-  await expect(overlay).toBeVisible();
+  await expect(overlay).toBeVisible().catch(async error => {
+    console.log('\nFSDIAG click 1\n' + (await page.evaluate(() => window.__fs.slice(-60).join('\n'))).replace(/^/gm, 'FSDIAG ') + '\n');
+    throw error;
+  });
   await page.keyboard.press('Space');
   expect(await inlineVideo.evaluate(el => el.paused)).toBe(true);
 
@@ -10921,7 +10943,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await inlineVideo.click({
     position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
   });
-  await expect(overlay).toBeVisible();
+  await expect(overlay).toBeVisible().catch(async error => {
+    console.log('\nFSDIAG click 2\n' + (await page.evaluate(() => window.__fs.slice(-60).join('\n'))).replace(/^/gm, 'FSDIAG ') + '\n');
+    throw error;
+  });
   await page.keyboard.press('Escape');
   await expect(overlay).toHaveCount(0);
 
@@ -10986,7 +11011,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await inlineVideo.click({
     position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
   });
-  await expect(overlay).toBeVisible();
+  await expect(overlay).toBeVisible().catch(async error => {
+    console.log('\nFSDIAG click 3\n' + (await page.evaluate(() => window.__fs.slice(-60).join('\n'))).replace(/^/gm, 'FSDIAG ') + '\n');
+    throw error;
+  });
   await page.keyboard.press('Escape');
   await expect(overlay).toHaveCount(0);
 
