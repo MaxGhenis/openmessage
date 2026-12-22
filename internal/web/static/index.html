@@ -12923,6 +12923,13 @@ html[data-theme="light"] .theme-icon-moon {
     return item;
   }
 
+  // Another tab can hold the same message, and would still send it or offer Retry.
+  const removedQueuedSends = typeof BroadcastChannel === 'function' ? new BroadcastChannel('openmessage.removedSends') : null;
+  removedQueuedSends?.addEventListener('message', event => {
+    const item = findQueuedSend(event.data);
+    if (item && item.status !== 'sending') removeQueuedSend(item.id);
+  });
+
   async function removeQueuedSend(id, { preserveVisible = false, acceptedMessageID = '' } = {}) {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
@@ -21112,17 +21119,18 @@ html[data-theme="light"] .theme-icon-moon {
             return;
           }
           if (action === 'remove-queued-send') {
+            // The page can hear that Google refused a message before it has read the server's row.
+            await loadMessages(activeConvoId, { poll: true });
             const lockState = await queryLiveQueuedSendLockState();
             const item = findQueuedSend(message.MessageID);
             if (!queuedSendCanBeRemoved(item)) return;
-            // Another tab may have retried it since. Only storage says so.
+            // Another tab may be sending it. Only storage says so.
             const stored = storedQueuedSends().find(candidate => candidate.id === item.id);
-            const waiting = stored && normalizeQueuedSend(stored)?.status === 'pending';
-            const sending = stored && stored.status === 'sending' && storedSendingQueuedSendIsLive(stored, lockState) !== false;
-            if (waiting || sending) {
+            if (stored && stored.status === 'sending' && storedSendingQueuedSendIsLive(stored, lockState) !== false) {
               showThreadFeedback('Another tab is sending this message.', 'send');
               return;
             }
+            removedQueuedSends?.postMessage(item.id);
             await removeQueuedSend(item.id);
             return;
           }

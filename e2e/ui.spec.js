@@ -6201,25 +6201,68 @@ test('a refused message that the server keeps has no Remove', async ({ page }) =
   await expect(menu).not.toContainText('Remove failed message');
 });
 
-for (const [what, status] of [['is sending', 'sending'], ['will send', 'pending']]) {
-  test(`Remove leaves a message that another tab ${what}`, async ({ page }) => {
-    await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Retried elsewhere' });
-    const queued = messageBubble(page, 'tmp_mine');
-    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
-    // What another tab's Retry leaves: the stored status, and the lock it holds while it sends.
-    await page.evaluate(status => new Promise(locked => {
-      const [item] = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'));
-      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{ ...item, status, sending_at: Date.now() }]));
-      navigator.locks.request(`openmessage.pendingSend:${item.id}`, { mode: 'shared' }, () => {
-        locked();
-        return new Promise(() => {});
-      });
-    }), status);
-    await openMessageMenu(queued);
-    await page.locator('#context-menu').getByText('Remove failed message').click();
-    await expect(page.locator('#thread-feedback')).toContainText('Another tab is sending this message.');
-    await expect(queued).toHaveCount(1);
-    expect(await queuedSendCount(page)).toBe(1);
+test('Remove waits for a refusal the page has not read yet', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await openMessageMenu(queued);
+  rows.push(
+    row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }),
+    row({ id: 'e2e-read', body: 'Read', timestampMS: Date.now() + 1000 }),
+  );
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(messageBubble(page, 'e2e-read')).toHaveCount(1);
+  await openMessageMenu(queued);
+  await expect(page.locator('#context-menu')).toContainText('Retry send');
+  await expect(page.locator('#context-menu')).not.toContainText('Remove failed message');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+test('Remove leaves a message that another tab is sending', async ({ page }) => {
+  await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Retried elsewhere' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+  // What another tab's Retry leaves: the stored status, and the lock it holds while it sends.
+  await page.evaluate(() => new Promise(locked => {
+    const [item] = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'));
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{ ...item, status: 'sending', sending_at: Date.now() }]));
+    navigator.locks.request(`openmessage.pendingSend:${item.id}`, { mode: 'shared' }, () => {
+      locked();
+      return new Promise(() => {});
+    });
+  }));
+  await openMessageMenu(queued);
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Another tab is sending this message.');
+  await expect(queued).toHaveCount(1);
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+for (const [age, timestamp] of [['a new', Date.now()], ['a day-old', Date.now() - 25 * 60 * 60 * 1000]]) {
+  test(`Remove also stops ${age} message that waits in another tab`, async ({ page, context }) => {
+    let sends = 0;
+    await context.route(/\/api\/(send|v1\/outbox\/messages)$/, route => {
+      sends += 1;
+      return route.fulfill({ status: 500, json: { error: 'not expected' } });
+    });
+    await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind', timestamp_ms: timestamp });
+    const other = await context.newPage();
+    await other.goto('/');
+    await openConversation(other, 'David Kim');
+    await expect(messageBubble(other, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
+    await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveCount(0);
+    await openMessageMenu(messageBubble(other, 'tmp_mine'));
+    await other.locator('#context-menu').getByText('Remove failed message').click();
+    await expect(messageBubble(other, 'tmp_mine')).toHaveCount(0);
+    await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await page.waitForTimeout(500);
+    expect(sends).toBe(0);
+    expect(await queuedSendCount(page)).toBe(0);
+    await other.close();
   });
 }
 
