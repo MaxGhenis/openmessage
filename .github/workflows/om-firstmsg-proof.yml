@@ -1,0 +1,46 @@
+name: The first message tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: Mac notifications
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests pass
+        run: swift test --package-path macos/OpenMessage
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          file=macos/OpenMessage/Sources/ChatTimes.swift
+          broken() {
+            name=$1; from=$2; to=$3; run=$4
+            cp "$file" /tmp/kept
+            FROM="$from" TO="$to" perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if swift test --package-path macos/OpenMessage --filter "ChatTimesTests/$run" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif ! grep -q 'XCTAssert' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep 'XCTAssert' out.txt | head -4
+            fi
+            cp /tmp/kept "$file"
+          }
+          known=testAKnownChatIsReadFromWhereItWasLeft
+          broken 'a new chat counts from the start' 'readTo[chat] ?? startedAt' 'readTo[chat] ?? .max' testTheFirstMessageOfANewChatIsNew
+          broken 'an old chat that shows up is not new' 'readTo[chat] ?? startedAt' 'readTo[chat] ?? 0' testAnOldChatThatComesIntoTheListIsNotNew
+          broken 'only something newer counts' 'newest > since ? since : nil' 'since' $known
+          broken 'a known chat counts from where it was left' 'readTo[chat] ?? startedAt' 'startedAt' $known
+          broken 'a read never goes back' 'max(readTo[chat] ?? 0, newest)' 'newest' $known
+          broken 'nothing is new before the start' 'startedAt = Int64.max' 'startedAt: Int64 = 0' testNothingIsNewBeforeTheStart
+          broken 'an old chat is remembered' 'read(chat, to: min(time, startedAt))' '' testALateMessageInAnOldChatIsNewOnceTheChatHasShownUp
+          broken 'only the first time it shows up' 'if readTo[chat] == nil { read(chat, to: min(time, startedAt)) }' 'readTo[chat] = min(time, startedAt)' testALateMessageInAnOldChatIsNewOnceTheChatHasShownUp
+          broken 'your own message is not taken as read' 'min(time, startedAt)' 'time' testYourOwnMessageInANewChatHidesNoReply
+          broken 'an empty chat stays unseen' 'if newest > 0 { readTo[chat] = max(readTo[chat] ?? 0, newest) }' 'readTo[chat] = max(readTo[chat] ?? 0, newest)' testOldMessagesThatComeIntoAnEmptyChatAreNotNew
+          broken 'another start moves the time' 'startedAt = now' 'if startedAt == .max { startedAt = now }' testAnotherStartCountsForChatsNotSeenYet
+          exit $bad
