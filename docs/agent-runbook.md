@@ -64,6 +64,34 @@ inclusive to end of day), and `limit` (default 50, max 500).
 Outgoing message rows carry a `Status`: `OUTGOING_SENDING` → `OUTGOING_SENT`/
 `OUTGOING_DELIVERED`, or `OUTGOING_FAILED:<STATUS>` when a send is rejected.
 
+**A send that failed (v2-primary).** A `rejected` or `canceled` send's message
+has `Status: failed` and `send_error`: why, in words written for the person,
+picked from the account's platform and the row's `error_class` and
+`error_code` (`bridge.DescribeSendFailure`). The stored `error_detail` can hold
+raw transport errors and is never shown. The message also has `retry_outbox_id`,
+and the page a Retry button, only when all of these hold:
+
+- the refusal is one of: signed out before the send (`reauth_required`,
+  `unpaired` or `upgrade_required`, on `send_text` or `send_media`), a Google
+  chat the phone kept leaving unanswered (`unsupported`), or a WhatsApp file
+  that needs ffmpeg (`misconfigured`);
+- its message is still there and wasn't sent again as a new one, and its
+  conversation isn't displaced;
+- on Google, the conversation holds exactly the people the send was stored
+  with (`OutboxRepository.RetryBlocked`).
+
+Retry is `POST /api/v1/outbox/<id>/retry`. It puts the same row back in the
+queue, with the same message, file, reply and request ID, and moves the message
+to now. A second press, from any window, finds the row no longer `rejected`
+(409, unless it is waiting as `not_dispatched`, which it makes due), so one
+refusal never gives two messages. An `uncertain` send is
+never called failed and gets no Retry. Neither does a failed message migrated
+from the older store, which has no outbox row and so no `send_error`.
+
+A Google sign-in error (401) from the send call itself leaves the row
+`uncertain`, because the message may have gone out. Before, it was `rejected`;
+such old rows say the message may have been sent, and get no Retry.
+
 ### Message JSON field names — the epoch-0 trap
 
 The legacy message DTO marshals **Go field names**, not snake_case, for its core
@@ -3238,7 +3266,8 @@ ID (Google's TmpID) depends on how far that send has got
   due, sends the message first. Retrying the send early
   (`POST /api/v1/outbox/<send id>/retry`) or canceling it makes the reactions
   held for it due 1 ms later, in the same transaction
-  (`OutboxRepository.Cancel`, `RetryNotDispatched`): they follow a retried
+  (`OutboxRepository.Cancel`, `RetryNotDispatched`, `RetryRejected`): they
+  follow a retried
   send at once, and a canceled send's reactions are rejected (next bullet).
   A cancel or retry that lands while the dispatcher is holding a reaction
   for that send (the reaction is `dispatching`, so the wake passes it by) is
@@ -3251,7 +3280,8 @@ ID (Google's TmpID) depends on how far that send has got
   reaction; WhatsApp addressed it to an ID no WhatsApp message has (above);
   Signal refused it before signal-cli, every 5 s.
 - **Never sent** (`canceled`, or `rejected` by the platform). The platform
-  never got the message and never will, so the dispatcher rejects the
+  never got the message and won't unless someone retries a refused send, which
+  doesn't bring its reactions back, so the dispatcher rejects the
   reaction before the transport call: `rejected`, `error_class:
   unsupported`, `error_code: reaction_target_never_sent`, and `/api/react`
   answers 502 "the message it reacts to was never sent". Before, it went to

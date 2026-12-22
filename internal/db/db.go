@@ -107,6 +107,12 @@ type Message struct {
 	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
 	SentAtMS int64 `json:"sent_at_ms,omitempty"`
 
+	// SendError is why this account's message was not sent, in words for a
+	// person. RetryOutboxID is the send to retry, given only when that is safe
+	// and could work. Set by v2 reads only; not legacy-store columns.
+	SendError     string `json:"send_error,omitempty"`
+	RetryOutboxID string `json:"retry_outbox_id,omitempty"`
+
 	// IdempotencyKey is the key of the send this message certainly came from,
 	// from outgoing_send_keys on legacy reads and the outbox on v2 reads, so
 	// clients can reconcile in-flight or timed-out sends. Populated at read

@@ -17307,3 +17307,111 @@ test.describe('a chat whose people change', () => {
     await expect.poll(() => storedBodies(page)).toContain(outbound);
   });
 });
+
+test.describe('a refused send', () => {
+  const signedOut = 'Not sent. The app was signed out of Signal. Reconnect it, then retry.';
+  const isRetry = url => /^\/api\/v1\/outbox\/[^/]+\/retry$/.test(url.pathname);
+  const bubble = (page, text) => page.locator('#messages-area .msg').filter({ hasText: text });
+
+  async function sendWithResult(page, request, result) {
+    const text = `Sent with ${result} ${Date.now()}`;
+    await openConversation(page, 'Taylor Price');
+    const armed = await request.post('/_e2e/bridges/signal-primary/next-result', { data: { next_result: result } });
+    expect(armed.ok()).toBe(true);
+    await page.locator('#compose-input').fill(text);
+    await page.locator('#send-btn').click();
+    return { text, message: bubble(page, text) };
+  }
+
+  test('says why, and Retry sends the same message now', async ({ page, request }) => {
+    const { text, message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    await expect(message).not.toContainText('scripted');
+
+    const later = `Written later ${Date.now()}`;
+    await page.locator('#compose-input').fill(later);
+    await page.locator('#send-btn').click();
+    await expect(page.locator('#messages-area .msg').last()).toContainText(later);
+
+    await page.reload();
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    let requests = 0;
+    await page.route(isRetry, route => { requests += 1; return route.continue(); });
+    await message.locator('.msg-retry-send').dblclick();
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg').last()).toContainText(text);
+    await expect(message).toHaveCount(1);
+    expect(requests).toBe(1);
+  });
+
+  test('says nothing wrong when another window already retried it', async ({ page, request }) => {
+    const { text, message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const other = await page.context().newPage();
+    await other.goto('/');
+    await openConversation(other, 'Taylor Price');
+    const otherMessage = bubble(other, text);
+    await expect(otherMessage.locator('.msg-retry-send')).toBeVisible();
+
+    // The other window hasn't heard about the first Retry yet.
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    const held = await holdRequests(other, conversationMessagesURLPredicate(chat));
+    try {
+      await message.locator('.msg-retry-send').click();
+      await expect(message.locator('.msg-send-error')).toHaveCount(0);
+      const answer = other.waitForResponse(response => isRetry(new URL(response.url())));
+      await otherMessage.locator('.msg-retry-send').click();
+      expect((await answer).status()).toBe(409);
+    } finally {
+      await held.release();
+    }
+    await expect(otherMessage.locator('.msg-send-error')).toHaveCount(0);
+    await expect(otherMessage).toHaveCount(1);
+    await other.waitForTimeout(300);
+    expect(await other.locator('#thread-feedback').textContent()).toBe('');
+    await other.close();
+  });
+
+  test('believes the reloaded message when the answer to Retry is lost', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    let reach = false;
+    await page.route(isRetry, async route => {
+      if (reach) await route.fetch();
+      await route.abort('failed');
+    });
+
+    await message.locator('.msg-retry-send').click();
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't retry this message.");
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+
+    reach = true;
+    await message.locator('.msg-retry-send').click();
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+    await expect(message).toHaveCount(1);
+    await page.waitForTimeout(300);
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+  });
+
+  test('gives up on a Retry that gets no answer', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    const retry = message.locator('.msg-retry-send');
+    await expect(retry).toBeVisible();
+    await page.clock.install();
+    await page.route(isRetry, () => {});
+    const asked = page.waitForRequest(sent => isRetry(new URL(sent.url())));
+    await retry.click();
+    await asked;
+    await expect(retry).toBeDisabled();
+
+    await page.clock.fastForward(15_000);
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't retry this message.");
+    await expect(retry).toBeEnabled();
+  });
+
+  test('offers no Retry when it could reach other people', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'other_people');
+    await expect(message.locator('.msg-send-error')).toContainText("couldn't confirm this chat still has the same people");
+    await expect(message.locator('.msg-retry-send')).toHaveCount(0);
+  });
+});

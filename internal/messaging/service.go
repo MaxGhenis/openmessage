@@ -810,6 +810,38 @@ func (s *MessageService) RetryNotDispatched(
 	return s.Get(ctx, outboxID)
 }
 
+// Retry makes one stored intent go out again under its own row and transport
+// request ID, so however often it is asked for, there is only one message. A
+// waiting one is made due now. A refused one goes back in the queue only when
+// its failure is one that is safe to retry (bridge.DescribeSendFailure) and
+// nothing about its message or chat blocks it (sqlite.RetryBlock).
+func (s *MessageService) Retry(ctx context.Context, outboxID string) (Delivery, error) {
+	item, err := s.outbox.FindByID(ctx, outboxID)
+	if err != nil {
+		return Delivery{}, fmt.Errorf("retry delivery: %w", err)
+	}
+	if item.State != sqlite.OutboxRejected {
+		return s.RetryNotDispatched(ctx, outboxID)
+	}
+	account, err := s.store.GetAccount(item.AccountID)
+	if err != nil {
+		return Delivery{}, fmt.Errorf("retry delivery: read account: %w", err)
+	}
+	class, code := stringValue(item.ErrorClass), stringValue(item.ErrorCode)
+	if _, retry := bridge.DescribeSendFailure(account.BridgeKey, class, code, stringValue(item.ErrorDetail)); !retry {
+		return Delivery{}, fmt.Errorf("%w: cannot retry outbox item %q refused for %s/%s", ErrInvalidState, outboxID, class, code)
+	}
+	if err := s.outbox.RetryRejected(ctx, outboxID, class, code); err != nil {
+		if errors.Is(err, sqlite.ErrInvalidOutboxState) {
+			return Delivery{}, fmt.Errorf("%w: %w", ErrInvalidState, err)
+		}
+		return Delivery{}, fmt.Errorf("retry delivery: %w", err)
+	}
+	s.signalChange()
+	s.signalWake()
+	return s.Get(ctx, outboxID)
+}
+
 // SendAgain creates a new text or media intent from the durable payload of an
 // uncertain or rejected predecessor. The predecessor remains unchanged. A late
 // echo may confirm the predecessor between the state read and the enqueue;
@@ -903,6 +935,7 @@ func (s *MessageService) SendAgain(
 		TransportRequestID:  newRequestID,
 		ScheduledFor:        now,
 		SendAgainOfOutboxID: item.OutboxID,
+		SendAgainOfRejected: item.State == sqlite.OutboxRejected,
 		ExpectedTarget:      expectedTarget,
 	}
 	newMessage := sqlite.Message{
@@ -1440,7 +1473,7 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 }
 
 func mapEnqueueError(op string, err error) error {
-	if errors.Is(err, sqlite.ErrDisplacedConversation) {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) || errors.Is(err, sqlite.ErrInvalidOutboxState) {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
