@@ -106,24 +106,27 @@ test('700 and saved:700 both show when the server sends both, even with the same
   const ts = 1_700_000_000_000;
   const savedID = 'saved:700:0123456789abcdef';
   const messages = [
-    makeSMSMessage(savedID, 'Same words', ts),
     makeSMSMessage('700', 'Same words', ts),
     makeSMSMessage('701', 'Companion message', ts + 60_000),
   ];
   const thread = { latest: () => messages };
   await openSarahThread(page, thread);
-  await expect(area(page).locator('.msg').filter({ hasText: 'Same words' })).toHaveCount(2);
 
-  messages.push(makeSMSMessage('702', 'After a refresh', ts + 120_000));
-  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
-  await expect(area(page)).toContainText('After a refresh');
-  await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
-  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
+  // The first refresh brings the saved copy too, and the next one finds both on the page.
+  messages.unshift(makeSMSMessage(savedID, 'Same words', ts));
+  for (const [id, body] of [['702', 'After a refresh'], ['703', 'After another refresh']]) {
+    messages.push(makeSMSMessage(id, body, ts + Number(id) * 1_000));
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+    await expect(area(page).locator(`.msg[data-msg-id="${id}"]`)).toHaveCount(1);
+    await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+    await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
+  }
 });
 
-async function expectOlderPageReplaces700(page, { duringRefresh = false } = {}) {
+async function expectOlderPageReplaces700(page, { duringRefresh = false, reused = false } = {}) {
   const baseTS = 1_700_000_000_000;
   const oldBody = 'Old cached message replaced on older page';
+  const newBody = 'New message with the old number';
   const savedID = 'saved:700:0123456789abcdef';
   const latestMsgs = [
     makeSMSMessage('700', oldBody, baseTS + 20 * 60_000),
@@ -141,6 +144,7 @@ async function expectOlderPageReplaces700(page, { duringRefresh = false } = {}) 
       latestMsgs.shift();
       return [
         makeSMSMessage('older-1', 'Earlier history message before 700', baseTS + 10 * 60_000),
+        ...(reused ? [makeSMSMessage('700', newBody, baseTS + 15 * 60_000)] : []),
         makeSMSMessage(savedID, oldBody, baseTS + 20 * 60_000),
       ];
     },
@@ -178,7 +182,8 @@ async function expectOlderPageReplaces700(page, { duringRefresh = false } = {}) 
     answerDrafts();
     await expect(area(page)).toContainText('Changed by the refresh');
   }
-  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(0);
+  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(reused ? 1 : 0);
+  await expect(area(page).locator('.msg').filter({ hasText: newBody })).toHaveCount(reused ? 1 : 0);
   await expect(area(page).locator('.msg').filter({ hasText: oldBody })).toHaveCount(1);
 }
 
@@ -188,6 +193,10 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
 
 test('a refresh that began before the older page does not bring 700 back', async ({ page }) => {
   await expectOlderPageReplaces700(page, { duringRefresh: true });
+});
+
+test('a refresh that began before the older page does not replace the message that took the number', async ({ page }) => {
+  await expectOlderPageReplaces700(page, { duringRefresh: true, reused: true });
 });
 
 test('replying to a saved copy shows feedback, keeps reply preview closed, and sends without reply_to_id', async ({ page }) => {
