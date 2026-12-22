@@ -2845,7 +2845,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
+  // In a pane under 352px, min(320px, calc(100cqw - 32px)) shrinks the reaction panel to fit inside it while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
@@ -3226,12 +3226,11 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
-  const target = page.locator('#messages-area .msg.received').last();
+// Opens the quick reaction bar of the message that is the target now, even if
+// others arrive after it.
+async function openReactionBar(page, target) {
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-  const answered = page.waitForResponse(response =>
-    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
@@ -3244,10 +3243,98 @@ async function reactToLastReceivedMessage(page) {
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  return { messageID, message, picker, panel: message.locator('.emoji-full-panel') };
+}
+
+async function reactToLastReceivedMessage(page) {
+  const { message, picker } = await openReactionBar(page, page.locator('#messages-area .msg.received').last());
+  const answered = page.waitForResponse(response =>
+    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
+  const emoji = (await picker.locator('button').first().textContent()).trim();
+  await picker.locator('button').first().click();
   return { message, emoji, response: await answered };
 }
+
+// Measures against the area's content, not the screen: focus in the search box can
+// scroll the area sideways, and a panel that runs past the edge then looks inside.
+async function expectInsideMessagesArea(locator) {
+  const space = await locator.evaluate(el => {
+    const area = document.getElementById('messages-area');
+    const start = area.getBoundingClientRect().left - area.scrollLeft;
+    const box = el.getBoundingClientRect();
+    return { left: box.left - start, right: start + area.clientWidth - box.right };
+  });
+  expect(space.left).toBeGreaterThanOrEqual(0);
+  expect(space.right).toBeGreaterThanOrEqual(0);
+}
+
+for (const width of [360, 300]) {
+  for (const [kind, thread, body] of [
+    ['a sent message', 'Paged Thread', 'Paged message 150'],
+    ['a received message', 'Paged Thread', 'Paged message 149'],
+    ['a group message', 'Strategy Lab', 'recent logistics outage'],
+  ]) {
+    test(`fits the reaction bar and the full panel beside ${kind} at ${width}px`, async ({ page }) => {
+      await openConversation(page, thread);
+      await page.setViewportSize({ width, height: 780 });
+      const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: body }));
+      const more = picker.getByRole('button', { name: 'More reactions' });
+
+      await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+      await expectInsideMessagesArea(picker);
+      await expectInsideMessagesArea(more);
+      await more.click();
+      await expect(panel).toHaveClass(/\bshow\b/);
+      await expectInsideMessagesArea(panel);
+    });
+  }
+}
+
+test('offers every quick reaction a phone hides in the full panel and sends the one chosen', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/react', async route => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { success: true, state: 'confirmed' } });
+  });
+  await openConversation(page, 'Paged Thread');
+  await page.setViewportSize({ width: 360, height: 780 });
+  const { messageID, picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  const hidden = await picker.locator('button[data-emoji]').evaluateAll(buttons =>
+    buttons.filter(button => getComputedStyle(button).display === 'none').map(button => button.dataset.emoji));
+  expect(hidden.length).toBeGreaterThan(0);
+
+  await picker.locator('.emoji-plus').click();
+  const offered = await panel.locator('.emoji-grid button').evaluateAll(buttons => buttons.map(button => button.dataset.emoji));
+  expect(offered).toEqual(expect.arrayContaining(hidden));
+
+  await panel.locator('.emoji-search input').fill('flame');
+  await panel.locator('.emoji-grid button[data-emoji="🔥"]').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ message_id: messageID, emoji: '🔥', action: 'add' });
+});
+
+test('shows all twelve quick reactions in a wide pane with a mouse', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openConversation(page, 'Paged Thread');
+  const { picker } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(12);
+});
+
+test.describe('quick reactions on a wide touch screen', () => {
+  test.use({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true });
+
+  test('shows six and a "+" of about 36px', async ({ page }) => {
+    await openConversation(page, 'Paged Thread');
+    // Too wide for the narrow-pane rule, so only the touch rule can hide the rest.
+    expect(await page.locator('#chat-pane').evaluate(el => el.clientWidth)).toBeGreaterThan(580);
+    const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+    await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('width', '36px');
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('height', '36px');
+    await picker.locator('.emoji-plus').tap();
+    await expect(panel).toHaveClass(/\bshow\b/);
+  });
+});
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
