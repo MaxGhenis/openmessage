@@ -435,8 +435,10 @@ func TestGoogleFrameDedupeAndContentHash(t *testing.T) {
 		t.Fatalf("changed same-ID frames share dedupe key %q", changed.DedupeKey)
 	}
 	harness.appendRecord(t, changed)
+	// If the worker started late, its first queued item can drain the changed
+	// frame before it takes the replay, which is then stale instead of projected.
 	harness.waitFor(t, "changed frame append", func(snapshot CounterSnapshot) bool {
-		return snapshot.Appended == 2 && snapshot.Projected >= 3
+		return snapshot.Appended == 2 && snapshot.Projected+snapshot.StaleReplays >= 3
 	})
 	if got := harness.countInboxRows(t); got != 2 {
 		t.Fatalf("inbox rows after changed same-ID frame = %d, want two", got)
