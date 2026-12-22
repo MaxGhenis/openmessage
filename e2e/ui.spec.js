@@ -6639,14 +6639,17 @@ test('Contacts shows the person picked last, even when an earlier answer comes l
   await expect(page.locator('.cd-name')).toHaveText('Rachel Green');
 });
 
-test('Contacts leaves room for the list on a short, narrow screen', async ({ page }) => {
-  await page.setViewportSize({ width: 480, height: 320 });
-  await page.locator('#contacts-btn').click();
-  await expect(contactRow(page, 'Rachel Green')).toBeVisible();
-  expect((await page.locator('#contacts-list').boundingBox()).height).toBeGreaterThan(100);
-  await contactRow(page, 'Rachel Green').click();
-  await page.locator('#cd-open-convo').scrollIntoViewIfNeeded();
-  await expect(page.locator('#cd-open-convo')).toBeInViewport({ ratio: 1 });
+test.describe('short, narrow screen', () => {
+  test.use({ viewport: { width: 480, height: 320 } });
+
+  test('Contacts leaves room for the list', async ({ page }) => {
+    await page.locator('#contacts-btn').click();
+    await expect(contactRow(page, 'Rachel Green')).toBeVisible();
+    expect((await page.locator('#contacts-list').boundingBox()).height).toBeGreaterThan(100);
+    await contactRow(page, 'Rachel Green').click();
+    await page.locator('#cd-open-convo').scrollIntoViewIfNeeded();
+    await expect(page.locator('#cd-open-convo')).toBeInViewport({ ratio: 1 });
+  });
 });
 
 test('says Contacts could not open a chat after the person is loaded again', async ({ page }) => {
