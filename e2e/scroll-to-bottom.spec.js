@@ -175,6 +175,76 @@ test('a thread at its end stays there while a message of several lines is typed'
   await expectAtLatest(page, 60);
 });
 
+// The list gives Sarah Chen's chat the count unread.now until the page marks it
+// read as far as its newest message, number unread.newest.
+async function countUnread(page, unread) {
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    await route.fulfill({
+      response,
+      json: conversations.map(chat => (chat.Name === 'Sarah Chen' ? { ...chat, UnreadCount: unread.now } : chat)),
+    });
+  });
+  await page.route('**/api/mark-read', route => {
+    const upToMS = route.request().postDataJSON().up_to_ms;
+    unread.asked.push(upToMS);
+    if (upToMS >= timeOf(unread.newest)) unread.now = 0;
+    return route.fulfill({ json: { status: 'ok' } });
+  });
+}
+
+const timeOf = n => makeMessages(n, n)[0].TimestampMS;
+const activeBadge = page => page.locator('#conversation-list .convo-item.active .convo-unread');
+
+test('a message that arrives while older ones are read stays unread until the thread shows it', async ({ page, request }) => {
+  let olderReads = 0;
+  const thread = {
+    latest: () => makeMessages(101, 200),
+    older: () => { olderReads += 1; return makeMessages(1, 100); },
+  };
+  const unread = { now: 0, newest: 200, asked: [] };
+  await countUnread(page, unread);
+  await openThread(page, thread);
+  await scrollTo(page, 0);
+  await expect.poll(() => olderReads).toBeGreaterThan(0);
+  await expect(area(page).locator('[data-msg-id="jump-90"]').first()).toBeAttached();
+  await scrollTo(page, 1500);
+
+  thread.latest = () => makeMessages(102, 201);
+  unread.now = 1;
+  unread.newest = 201;
+  await refreshFromAnotherChat(page, request);
+  await expect(activeBadge(page)).toHaveText('1');
+  await expect(area(page).locator('[data-msg-id="jump-201"]')).toHaveCount(0);
+  expect(unread.asked).toEqual([]);
+
+  await button(page).click();
+  await expectAtLatest(page, 201);
+  await expect(activeBadge(page)).toHaveCount(0);
+  expect(unread.asked).toEqual([timeOf(201)]);
+});
+
+test('scrolling down to a new message marks it read', async ({ page, request }) => {
+  const thread = { latest: () => makeMessages(1, 60) };
+  const unread = { now: 0, newest: 60, asked: [] };
+  await countUnread(page, unread);
+  await openThread(page, thread);
+  await scrollTo(page, 300);
+  thread.latest = () => makeMessages(1, 61);
+  unread.now = 1;
+  unread.newest = 61;
+  await refreshFromAnotherChat(page, request);
+  await expect(activeBadge(page)).toHaveText('1');
+  await scrollTo(page, 400);
+  await page.waitForTimeout(300);
+  expect(unread.asked).toEqual([]);
+
+  await scrollTo(page, await scrollEnd(page));
+  await expect(activeBadge(page)).toHaveCount(0);
+  expect(unread.asked).toEqual([timeOf(61)]);
+});
+
 test('the button covers neither the thread nor the typed text', async ({ page }) => {
   await openThread(page, { latest: () => makeMessages(1, 60) });
   for (const [width, height] of [[1280, 800], [1000, 700], [768, 900], [390, 844], [320, 640], [844, 390]]) {

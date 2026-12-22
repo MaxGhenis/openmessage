@@ -366,11 +366,8 @@ func (s *Store) DeleteConversation(id string) error {
 	return tx.Commit()
 }
 
-// MarkConversationRead clears a conversation's unread count, unless it has a
-// message newer than upToMS.
-func (s *Store) MarkConversationRead(id string, upToMS int64) error {
-	_, err := s.db.Exec(`UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?
-		AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ? AND timestamp_ms > ?)`, id, id, upToMS)
+func (s *Store) MarkConversationRead(id string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?`, id)
 	return err
 }
 

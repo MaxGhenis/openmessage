@@ -13888,30 +13888,55 @@ html[data-theme="light"] .theme-icon-moon {
       });
   }
 
-  // The time markOpenConversationRead last sent for the open chat: null before the
-  // first time, and -1 when the chat was opened without a count.
-  let markedReadUpToMS = null;
+  // What the page has marked read in the open chat since it was selected.
+  let openChatMark = { busy: false, upToMS: null, openedUnread: false };
 
-  // Marks the open chat read up to the newest message in front of the person: the
-  // window is looked at, and the thread shows its latest page. The list can count
-  // a message before the thread has it, so the server gets the time shown here.
+  // Marks the open chat read up to the newest message it shows, while someone is
+  // looking at the end of the thread. The list can count a message before the
+  // thread has it, so the server gets the time shown here, and the count stays
+  // until the server has answered.
   function markOpenConversationRead() {
-    if (!(activeConversation?.UnreadCount > 0) || !notificationShouldSuppress(activeConvoId)) return;
+    if (state.v2Primary !== true || !(activeConversation?.UnreadCount > 0) || !notificationShouldSuppress(activeConvoId)) return;
     if (!activeThreadHasCommitted || threadSearchMode === 'centered') return;
-    // In the older store a count can come before its message, so only the count
-    // that the chat was opened with is cleared there.
-    if (state.v2Primary === false && markedReadUpToMS !== null) return;
+    if (!(threadShouldFollowBottom || isThreadNearBottom()) || lastRenderedWindowEnd < loadedMessages.length) return;
+    const mark = openChatMark;
+    const conversationID = activeConvoId;
     const upToMS = loadedMessages.findLast(message => !message._pendingSend)?.TimestampMS || 0;
-    if (upToMS === markedReadUpToMS) return;
-    markedReadUpToMS = upToMS;
-    applyConversationPatch(activeConvoId, { UnreadCount: 0 });
-    redrawConversationList();
-    updateChatHeaderPlatform();
+    if (mark.busy || upToMS === mark.upToMS) return;
+    mark.busy = true;
     fetch(API + '/api/mark-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: activeConvoId, up_to_ms: upToMS }),
-    }).catch(() => null).then(response => { if (!response?.ok) markedReadUpToMS = null; });
+      body: JSON.stringify({ conversation_id: conversationID, up_to_ms: upToMS }),
+    }).catch(() => null).then(response => {
+      if (!response?.ok) {
+        setTimeout(() => {
+          mark.busy = false;
+          markOpenConversationRead();
+        }, 5000);
+        return;
+      }
+      mark.busy = false;
+      mark.upToMS = upToMS;
+      applyConversationPatch(conversationID, { UnreadCount: 0 });
+      redrawConversationList();
+      updateChatHeaderPlatform();
+      // A newer message may have been counted in the meantime.
+      scheduleConversationsRefresh();
+    });
+  }
+
+  // In the older store a count can come before its message, so only the count
+  // that the chat was opened with is cleared there, once.
+  function clearOlderStoreCount() {
+    if (state.v2Primary !== false || !openChatMark.openedUnread) return;
+    openChatMark.openedUnread = false;
+    applyConversationPatch(activeConvoId, { UnreadCount: 0 });
+    fetch(API + '/api/mark-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: activeConvoId }),
+    }).catch(() => {});
   }
 
   // ─── Select Conversation ───
@@ -13936,7 +13961,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
-    markedReadUpToMS = convo.UnreadCount > 0 ? null : -1;
+    openChatMark = { busy: false, upToMS: null, openedUnread: convo.UnreadCount > 0 };
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
     if (!fromPopState) {
@@ -13950,6 +13975,7 @@ html[data-theme="light"] .theme-icon-moon {
       syncConversationURL(convo.ConversationID, { push });
     }
 
+    clearOlderStoreCount();
     syncSidebarSelectionState();
     if (!$searchInput.value.trim()) {
       renderConversations(allConversations);
@@ -16254,6 +16280,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
     syncScrollToLatestButton();
     scheduleVisibleReadReceiptCheck(100);
+    markOpenConversationRead();
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -16264,6 +16291,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (threadDistanceFromBottom() < 120 && lastRenderedWindowEnd < loadedMessages.length) {
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
+      markOpenConversationRead();
     }
   });
 
@@ -20519,7 +20547,11 @@ html[data-theme="light"] .theme-icon-moon {
       const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
-        if (v2PrimaryChanged) syncOutboxMode();
+        if (v2PrimaryChanged) {
+          syncOutboxMode();
+          clearOlderStoreCount();
+          redrawConversationList();
+        }
         refreshActiveThreadForStatusChange();
       }
     } catch {

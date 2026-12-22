@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -378,56 +377,6 @@ func TestMarkReadBestEffortWritesV2Cursor(t *testing.T) {
 	}
 	if cursor.LastReadAtMS <= 0 || cursor.UpdatedAtMS <= 0 {
 		t.Fatalf("cursor timestamps = %+v, want positive", cursor)
-	}
-}
-
-// The older store and its v2 mirror follow the time the page has shown. The
-// chat's newest message is at 1_700_000_002_000.
-func TestMarkReadOnLegacyPrimaryStopsAtTheTimeShown(t *testing.T) {
-	const newestMS = 1_700_000_002_000
-	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = v2Store.Close() })
-	ts := newV1RecorderHarness(t, APIOptions{V2: &V2Options{V2Store: v2Store}})
-	if err := ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "google-thread-1", Name: "Alice", SourcePlatform: "sms", UnreadCount: 3,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ts.store.UpsertMessage(&db.Message{
-		MessageID: "m-1", ConversationID: "google-thread-1", Body: "hello", TimestampMS: newestMS, SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	startMS := time.Now().UnixMilli()
-	for _, step := range []struct {
-		upToMS int64
-		unread int
-	}{{0, 3}, {newestMS - 1, 3}, {newestMS, 0}, {math.MaxInt64, 0}} {
-		code, answer := postJSONTo(t, ts.handler, "/api/mark-read", fmt.Sprintf(`{"conversation_id":"google-thread-1","up_to_ms":%d}`, step.upToMS))
-		if code != http.StatusOK {
-			t.Fatalf("answer = %d %v, want 200", code, answer)
-		}
-		if conversation, err := ts.store.GetConversation("google-thread-1"); err != nil || conversation.UnreadCount != step.unread {
-			t.Fatalf("read up to %d: %+v, %v; want %d unread", step.upToMS, conversation, err, step.unread)
-		}
-		cursor, err := v2Store.GetReadCursor("local-primary:google-primary", "google-thread-1")
-		switch step.upToMS {
-		case 0:
-			if !errors.Is(err, sqlite.ErrNotFound) {
-				t.Fatalf("cursor with no message shown = %+v, %v; want none", cursor, err)
-			}
-		case math.MaxInt64:
-			if err != nil || cursor.LastReadAtMS < startMS || cursor.LastReadAtMS > time.Now().UnixMilli() {
-				t.Fatalf("cursor for a time to come = %+v, %v; want the time of the request", cursor, err)
-			}
-		default:
-			if err != nil || cursor.LastReadAtMS != step.upToMS {
-				t.Fatalf("cursor = %+v, %v; want %d", cursor, err, step.upToMS)
-			}
-		}
 	}
 }
 

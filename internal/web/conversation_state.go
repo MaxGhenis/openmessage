@@ -17,7 +17,6 @@ type conversationState interface {
 	SetConversationFavorite(id string, favorite bool) error
 	SetConversationTab(id, tab string) error
 	SetConversationsTab(ids []string, tab string) error
-	MarkConversationRead(id string, upToMS int64) error
 }
 
 var errCustomTabInV2 = errors.New("Custom tabs aren't available with this message store yet. You can still use Archive.")
@@ -69,6 +68,8 @@ func (s v2ConversationState) SetConversationsTab(ids []string, tab string) error
 	return s.v2.V2Store.SetConversationsArchived(ids, tab == db.TabArchive)
 }
 
+// MarkConversationRead marks nothing newer than upToMS. The older store only
+// clears a whole count, so this isn't part of conversationState.
 func (s v2ConversationState) MarkConversationRead(id string, upToMS int64) error {
 	ids, err := s.resolve(id)
 	if err != nil {

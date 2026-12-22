@@ -1595,7 +1595,7 @@ test('a message that only the list counts stays unread until the open chat shows
   await receiveFromMarcus(page, request, late);
   await answered;
   expect(await storedUnreadCount(request, 'Marcus Johnson')).toBe(1);
-  // The page takes the count away when it asks. The list brings it back, and the page doesn't ask again.
+  // The answer takes the count away. The list brings it back, and the page doesn't ask again.
   const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
   await expect(badge).toHaveText('1');
   expect(asked).toEqual([{ conversation_id: id, up_to_ms: shown.TimestampMS }]);
@@ -1629,6 +1629,92 @@ test('with the older store, only the count that a chat was opened with is cleare
   await openConversation(page, 'Sarah Chen');
   await openConversation(page, 'Marcus Johnson');
   await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+});
+
+// Holds back the page's first answer about which store it uses. The function it
+// returns then says that it is the older one.
+async function holdOlderStoreStatus(page) {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/status', async route => {
+    await released;
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), v2_primary: false } });
+  });
+  return release;
+}
+
+const sentMarkReads = page => {
+  const sent = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/mark-read') sent.push(request.postDataJSON());
+  });
+  return sent;
+};
+
+test('a count waits until the page knows that the older store is in use', async ({ page, request }) => {
+  await markChatsRead(request);
+  await openConversation(page, 'Sarah Chen');
+  await receiveFromMarcus(page, request, `Before the page starts ${Date.now()}`);
+  const useOlderStore = await holdOlderStoreStatus(page);
+  await page.reload();
+  const sent = sentMarkReads(page);
+  await openConversation(page, 'Marcus Johnson');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  await expect(badge).toHaveText('1');
+  expect(sent).toEqual([]);
+
+  useOlderStore();
+  await expect(badge).toHaveCount(0);
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+  expect(sent).toEqual([{ conversation_id: id }]);
+});
+
+test('a count that comes before the page knows its store stays in a chat opened without one', async ({ page, request }) => {
+  await markChatsRead(request);
+  await openConversation(page, 'Sarah Chen');
+  const useOlderStore = await holdOlderStoreStatus(page);
+  await page.reload();
+  const sent = sentMarkReads(page);
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  const late = `Before the store is known ${Date.now()}`;
+  await receiveFromMarcus(page, request, late);
+  await expect(page.locator('#messages-area')).toContainText(late);
+  const badge = page.locator('#conversation-list .convo-item.active .convo-unread');
+  await expect(badge).toHaveText('1');
+
+  const known = page.waitForResponse('**/api/status');
+  useOlderStore();
+  await known;
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 500)));
+  await expect(badge).toHaveText('1');
+  expect(sent).toEqual([]);
+  await markChatsRead(request);
+});
+
+test('a chat keeps its count when marking it read fails, and the page asks again', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await receiveFromMarcus(page, request, `Fails at first ${Date.now()}`);
+  const badge = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).locator('.convo-unread');
+  await expect(badge).toHaveText('1');
+  let failures = 0;
+  await page.route('**/api/mark-read', route => {
+    if (failures) return route.fallback();
+    failures += 1;
+    return route.fulfill({ status: 500, json: { error: 'busy' } });
+  });
+  const failed = page.waitForResponse('**/api/mark-read');
+  await openConversation(page, 'Marcus Johnson');
+  expect((await failed).status()).toBe(500);
+  await expect(badge).toHaveText('1');
+  await expect(badge).toHaveCount(0, { timeout: 10_000 });
+  expect(failures).toBe(1);
   await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
 });
 
