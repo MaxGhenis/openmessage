@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -672,6 +673,152 @@ func TestBridgeLeaveGroupSuppressesLaterStubRecreation(t *testing.T) {
 
 	if _, err := store.GetConversation(conversationID); err == nil {
 		t.Fatal("expected tombstoned group to stay deleted after later group-info update")
+	}
+}
+
+// newLeaveGroupBridge is a bridge with one group in its legacy store, with a
+// message and a draft. WhatsApp lets the account leave.
+func newLeaveGroupBridge(t *testing.T) (*Bridge, watypes.JID, watypes.JID) {
+	t.Helper()
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
+	groupJID := watypes.NewJID("120363019999999999", watypes.GroupServer)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConversationID(groupJID),
+		Name:           "Pottery Class",
+		IsGroup:        true,
+		LastMessageTS:  1000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:m1",
+		ConversationID: waConversationID(groupJID),
+		Body:           "The kiln is free on Thursday",
+		TimestampMS:    1000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	if err := store.UpsertDraft(&db.Draft{
+		DraftID: "draft-1", ConversationID: waConversationID(groupJID), Body: "I'll take it", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatalf("seed draft: %v", err)
+	}
+	originalLeaveGroup := leaveGroup
+	originalIsConnected := clientIsConnected
+	t.Cleanup(func() {
+		leaveGroup = originalLeaveGroup
+		clientIsConnected = originalIsConnected
+		_ = store.Close()
+	})
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
+	leaveGroup = func(*whatsmeow.Client, context.Context, watypes.JID) error { return nil }
+	return &Bridge{
+		store:     store,
+		connected: true,
+		client:    &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID, PushName: "OpenMessage"}},
+		logger:    zerolog.Nop(),
+	}, groupJID, ownJID
+}
+
+// WhatsApp reports every leave in an event, one made on another device too.
+func TestLeavingAGroupKeepsItsLegacyChatOnlyWhenV2Serves(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		here, event bool
+	}{
+		{"here", true, false},
+		{"here, then the event", true, true},
+		{"on another device", false, true},
+	} {
+		for keep, rows := range map[bool]int{false: 0, true: 1} {
+			t.Run(fmt.Sprintf("%s, keep %v", test.name, keep), func(t *testing.T) {
+				bridge, groupJID, ownJID := newLeaveGroupBridge(t)
+				bridge.KeepLeftGroups = keep
+				id := waConversationID(groupJID)
+				var left, changed []string
+				leaveGroup = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) error {
+					left = append(left, jid.String())
+					return nil
+				}
+				bridge.callbacks.OnMessagesChange = func(id string) { changed = append(changed, id) }
+				bridge.callbacks.OnConversationsChange = func() { changed = append(changed, "list") }
+
+				if test.here {
+					if err := bridge.LeaveGroup(id); err != nil {
+						t.Fatalf("LeaveGroup(): %v", err)
+					}
+				}
+				if test.event {
+					bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Leave: []watypes.JID{ownJID}})
+				}
+
+				if got := len(left) == 1 && left[0] == groupJID.String(); got != test.here {
+					t.Fatalf("asked WhatsApp to leave %q, want the group once: %v", left, test.here)
+				}
+				if !bridge.shouldSuppressLeftGroup(id) {
+					t.Fatal("the group isn't marked as left")
+				}
+				if len(changed) != 2 || changed[0] != id || changed[1] != "list" {
+					t.Fatalf("changes = %q, want the chat, then the list", changed)
+				}
+				chats, chatErr := bridge.store.ListConversations(10)
+				messages, messageErr := bridge.store.GetMessagesByConversation(id, 10)
+				drafts, draftErr := bridge.store.ListDrafts(id)
+				if err := errors.Join(chatErr, messageErr, draftErr); err != nil {
+					t.Fatal(err)
+				}
+				if len(chats) != rows || len(messages) != rows || len(drafts) != rows {
+					t.Fatalf("legacy store has %d chats, %d messages and %d drafts, want %d of each", len(chats), len(messages), len(drafts), rows)
+				}
+			})
+		}
+	}
+}
+
+// OnIncomingMessage is what brings a chat back from Archive.
+func TestLeftGroupReportsNoIncomingMessageUntilTheAccountIsAddedBack(t *testing.T) {
+	bridge, groupJID, ownJID := newLeaveGroupBridge(t)
+	var incoming []string
+	bridge.callbacks.OnIncomingMessage = func(msg *db.Message) { incoming = append(incoming, msg.Body) }
+	receive := func(body string) {
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat:    groupJID,
+					Sender:  watypes.NewJID("15551234567", watypes.DefaultUserServer),
+					IsGroup: true,
+				},
+				ID:        strings.ReplaceAll(body, " ", "-"),
+				PushName:  "Noah",
+				Timestamp: time.Now(),
+			},
+			Message: &waE2E.Message{Conversation: strPtr(body)},
+		})
+	}
+
+	if err := bridge.LeaveGroup(waConversationID(groupJID)); err != nil {
+		t.Fatalf("LeaveGroup(): %v", err)
+	}
+	// The bridge looks up a group it doesn't know only while it is connected.
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return false }
+
+	receive("sent as you left")
+	bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Leave: []watypes.JID{ownJID}})
+	receive("sent after you left")
+	if len(incoming) != 0 {
+		t.Fatalf("incoming = %q, want nothing from a group the account left", incoming)
+	}
+
+	bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Join: []watypes.JID{ownJID}})
+	receive("welcome back")
+	if len(incoming) != 1 || incoming[0] != "welcome back" {
+		t.Fatalf("incoming = %q, want the message after being added back", incoming)
 	}
 }
 

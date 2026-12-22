@@ -11399,10 +11399,12 @@ html[data-theme="light"] .theme-icon-moon {
   async function leaveWhatsAppGroup(convo = activeConversation) {
     if (!isLeaveableWhatsAppGroup(convo)) return;
     const groupName = String(convo.Name || 'this group').trim() || 'this group';
-    const confirmed = window.confirm(`Leave ${groupName} on WhatsApp and remove it from OpenMessage on this Mac?`);
+    const confirmed = window.confirm(state.v2Primary
+      ? `Leave ${groupName} on WhatsApp? The chat moves to Archive.`
+      : `Leave ${groupName} on WhatsApp and remove it from OpenMessage on this Mac?`);
     if (!confirmed) return;
 
-    await postJSON('/api/whatsapp/leave-group', {
+    const { archived } = await postJSON('/api/whatsapp/leave-group', {
       conversation_id: convo.ConversationID,
     });
 
@@ -11414,7 +11416,10 @@ html[data-theme="light"] .theme-icon-moon {
     if ($searchInput.value.trim()) {
       await renderConversationListPreservingSearch();
     }
-    showThreadFeedback('Left WhatsApp group.', 'request', 'info');
+    let done = 'Left WhatsApp group.';
+    if (archived === true) done = 'Left the group. The chat is in Archive.';
+    if (archived === false) done = "Left the group, but couldn't move the chat to Archive.";
+    showThreadFeedback(done, 'request', 'info');
   }
 
   async function copyTextToClipboard(text) {
