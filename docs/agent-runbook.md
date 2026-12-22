@@ -1672,7 +1672,10 @@ Consequences worth knowing:
   10-08, many of them 6-hourly repeats of one unchanged count. The first
   surfaced three Google conversation snapshots quarantined over
   duplicated self-participants (fixed by deduping in `refreshConversation`,
-  PR #160). The recent ones have no diagnosed cause.
+  PR #160). One cause that remains: a live conversation snapshot that lists
+  anyone without a usable number, even an extra copy of the account itself, is
+  quarantined whole, so the thread misses that update of its title, kind and
+  members. A later snapshot with every number corrects it.
 
 ### health.txt: what the last run saw
 
@@ -1888,12 +1891,27 @@ No line at all proves nothing either way: the picture may have come with its
 original, from the backlog, more than 24 hours late or without the ID that a
 request needs. Test with one new picture at a time, and wait a minute.
 
-To reproduce a quarantine offline, copy `v2/store.sqlite3` with its `-wal` and
-`-shm` files, take the account's frames from the window before the alert, and
-feed them through a worker built with that codec's real decoder. Model it on
+To reproduce a quarantine offline, copy the store with sqlite3's `.backup`,
+which is safe while the app runs and includes what is still in the `-wal` file:
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite3" ".backup '/tmp/v2-copy.sqlite3'"
+```
+
+Take the account's frames from the window before the alert and feed them
+through a worker built with that codec's real decoder. Model it on
 `newGoogleEchoHarness` in `internal/ingest/google_echo_e2e_test.go`; the
 harness in `worker_paths_test.go` uses a fake decoder. The frames that fail
 are the quarantined ones. No ready-made replay test exists.
+
+**Don't replay quarantined frames into the live store.** No command does it, and
+clearing `processed_at_ms` in the `inbox` table makes the worker apply them at
+its next start. An old conversation snapshot then overwrites the thread's title
+and members with what was true when it arrived. One from before a phone swap or
+restore can also move a live thread's phone ID to another thread
+(`googleConversationEventTarget`), so new messages land in the wrong thread or
+start a new one. Wait for the thread's next live snapshot instead, then run a
+window backfill from just before the gap for the messages history skipped.
 
 ### Parking the launchd watchdog
 
