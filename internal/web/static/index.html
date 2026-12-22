@@ -246,11 +246,12 @@ html, body {
 .cd-due-pill.overdue { background: rgba(229, 72, 77, 0.16); color: #ff6b6b; }
 .cd-due-pill.ok { background: rgba(60, 200, 120, 0.14); color: #36c47a; }
 .cd-error { margin-top: 10px; color: var(--bad-text); font-size: 13px; }
-/* Side by side, a phone leaves the person no width, so they go under the list. */
+/* Side by side, a phone leaves the person no width, so they go under the list.
+   On a short screen the two scroll together. */
 @media (max-width: 520px) {
-  .contacts-overlay { flex-direction: column; }
-  .contacts-pane-left { flex: 0 0 50%; width: auto; min-height: 0; }
-  .contacts-pane-right { padding: 20px; }
+  .contacts-overlay { flex-direction: column; overflow-y: auto; }
+  .contacts-pane-left { flex: 0 0 max(50%, 300px); width: auto; min-height: 0; }
+  .contacts-pane-right { flex: 1 0 50%; padding: 20px; }
 }
 
 .wa-overlay {
@@ -20153,12 +20154,10 @@ html[data-theme="light"] .theme-icon-moon {
     $contactsDetailEmpty.style.display = 'none';
     $contactsDetailBody.hidden = false;
     $contactsDetailBody.innerHTML = `<div style="color:var(--text-muted);font-size:13px">Loading…</div>`;
-    try {
-      const p = await fetchJSON(`/api/people/${encodeURIComponent(key)}`);
-      renderPersonDetail(p);
-    } catch (err) {
-      $contactsDetailBody.innerHTML = `<div style="color:var(--text-muted)">Failed to load contact.</div>`;
-    }
+    const p = await fetchJSON(`/api/people/${encodeURIComponent(key)}`).catch(() => null);
+    if (key !== contactsCurrentKey) return; // someone else was picked meanwhile
+    if (p) renderPersonDetail(p);
+    else $contactsDetailBody.innerHTML = `<div style="color:var(--text-muted)">Failed to load contact.</div>`;
   }
 
   function renderPersonDetail(p) {

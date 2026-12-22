@@ -6618,6 +6618,37 @@ test('Contacts opens the newest chat that exists and stops at any other error', 
   await expect(contacts).toBeHidden();
 });
 
+test('Contacts shows the person picked last, even when an earlier answer comes later', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname.startsWith('/api/people/'), async route => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.locator('#contacts-btn').click();
+  const late = page.waitForRequest(request => new URL(request.url()).pathname.startsWith('/api/people/'));
+  await contactRow(page, 'Sarah Chen').click();
+  const lateRequest = await late;
+  await contactRow(page, 'Rachel Green').click();
+  await expect(page.locator('.cd-name')).toHaveText('Rachel Green');
+
+  release();
+  await (await lateRequest.response()).finished();
+  await page.waitForTimeout(200);
+  await expect(page.locator('.cd-name')).toHaveText('Rachel Green');
+});
+
+test('Contacts leaves room for the list on a short, narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 320 });
+  await page.locator('#contacts-btn').click();
+  await expect(contactRow(page, 'Rachel Green')).toBeVisible();
+  expect((await page.locator('#contacts-list').boundingBox()).height).toBeGreaterThan(100);
+  await contactRow(page, 'Rachel Green').click();
+  await page.locator('#cd-open-convo').scrollIntoViewIfNeeded();
+  await expect(page.locator('#cd-open-convo')).toBeInViewport({ ratio: 1 });
+});
+
 test('says Contacts could not open a chat after the person is loaded again', async ({ page }) => {
   await openConversation(page, 'Marcus Johnson');
   await page.route(isChatLookup, route => route.fulfill({ status: 500, json: { error: 'database is locked' } }));
