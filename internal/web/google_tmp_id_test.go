@@ -78,6 +78,9 @@ func newMockGoogleWebClientWithHook(
 	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
 		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
 			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/upload") {
+					return mockGoogleUpload(req)
+				}
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
 					return nil, err

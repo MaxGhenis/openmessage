@@ -388,7 +388,6 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	}
 	request.ReplyTo = replyTo
 	closeLease = false
-	calledAtMS := s.clock.Now().UnixMilli()
 	result, sendErr := callTransport(s, ctx, item, textOperation, s.transportTimeout,
 		func(callCtx context.Context) (bridge.SendResult, error) {
 			defer dispatchLease.Close()
@@ -397,9 +396,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		err := s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
-		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
-		return err
+		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -412,7 +409,6 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		); err != nil {
 			return fmt.Errorf("dispatch outbox item %q: record invalid transport result: %w", item.OutboxID, err)
 		}
-		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
 		s.signalChange()
 		return nil
 	}
@@ -692,21 +688,19 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 				}
 			}
 		}
-		return s.recordSendErrorWithMediaSentAt(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs, imageSentAtMS.Load())
+		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
-		if err := s.outbox.MarkUncertainWithMediaSentAt(
+		if err := s.outbox.MarkUncertain(
 			mutationCtx,
 			item.OutboxID,
 			*item.LeaseToken,
 			"unknown",
 			"missing_remote_message_id",
 			"transport returned success without a remote message ID",
-			imageSentAtMS.Load(),
 		); err != nil {
 			return fmt.Errorf("dispatch outbox item %q: record invalid transport result: %w", item.OutboxID, err)
 		}
-		s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, nil)
 		s.signalChange()
 		return nil
 	}
@@ -1329,11 +1323,7 @@ func (s *MessageService) pairStoredMediaEchoes(
 	if s.skipStoredEchoRecheck {
 		return
 	}
-	sentAtMS := calledAtMS
-	if imageSentAtMS != nil {
-		sentAtMS = imageSentAtMS.Load()
-	}
-	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, sentAtMS); err == nil && paired > 0 {
+	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, imageSentAtMS.Load()); err == nil && paired > 0 {
 		s.signalChange()
 	}
 }
@@ -1520,18 +1510,6 @@ func (s *MessageService) recordSendError(
 	expectedKind sqlite.ConversationKind,
 	expectedPeerIDs []string,
 ) error {
-	return s.recordSendErrorWithMediaSentAt(ctx, item, sendErr, defaultCode, expectedKind, expectedPeerIDs, 0)
-}
-
-func (s *MessageService) recordSendErrorWithMediaSentAt(
-	ctx context.Context,
-	item sqlite.OutboxItem,
-	sendErr error,
-	defaultCode string,
-	expectedKind sqlite.ConversationKind,
-	expectedPeerIDs []string,
-	mediaSentAtMS int64,
-) error {
 	opErr, classified := asOpError(sendErr)
 	class := "unknown"
 	code := defaultCode
@@ -1550,7 +1528,7 @@ func (s *MessageService) recordSendErrorWithMediaSentAt(
 		// An explicitly ambiguous result can never be converted into a safe or
 		// terminal outcome based only on its failure class.
 		if opErr.Dispatch == bridge.DispatchUncertain {
-			return s.markSendUncertainWithMediaSentAt(ctx, item, class, code, sendErr, mediaSentAtMS)
+			return s.markSendUncertain(ctx, item, class, code, sendErr)
 		}
 
 		if terminalFailure(opErr.Class) {
@@ -1607,7 +1585,7 @@ func (s *MessageService) recordSendErrorWithMediaSentAt(
 	if contextError(sendErr) {
 		code = "timeout"
 	}
-	return s.markSendUncertainWithMediaSentAt(ctx, item, class, code, sendErr, mediaSentAtMS)
+	return s.markSendUncertain(ctx, item, class, code, sendErr)
 }
 
 func (s *MessageService) markSendUncertain(
@@ -1616,24 +1594,13 @@ func (s *MessageService) markSendUncertain(
 	class, code string,
 	sendErr error,
 ) error {
-	return s.markSendUncertainWithMediaSentAt(ctx, item, class, code, sendErr, 0)
-}
-
-func (s *MessageService) markSendUncertainWithMediaSentAt(
-	ctx context.Context,
-	item sqlite.OutboxItem,
-	class, code string,
-	sendErr error,
-	mediaSentAtMS int64,
-) error {
-	if err := s.outbox.MarkUncertainWithMediaSentAt(
+	if err := s.outbox.MarkUncertain(
 		ctx,
 		item.OutboxID,
 		*item.LeaseToken,
 		class,
 		code,
 		sendErr.Error(),
-		mediaSentAtMS,
 	); err != nil {
 		return fmt.Errorf("mark outbox item %q uncertain: %w", item.OutboxID, err)
 	}

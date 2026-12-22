@@ -510,27 +510,33 @@ func TestAttachMessageIdempotencyKeysRequiresGoogleDeliveryEvidence(t *testing.T
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	msgs := []*Message{
-		{MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_SENT", SourcePlatform: "sms"},
+	// The send needs a delivery report, and the message must be stored as
+	// delivered. Neither is enough alone.
+	keyFor := func(status string) string {
+		t.Helper()
+		msgs := []*Message{
+			{MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: status, SourcePlatform: "sms"},
+		}
+		if err := store.AttachMessageIdempotencyKeys(msgs); err != nil {
+			t.Fatal(err)
+		}
+		return msgs[0].IdempotencyKey
 	}
-	if err := store.AttachMessageIdempotencyKeys(msgs); err != nil {
-		t.Fatal(err)
-	}
-	if msgs[0].IdempotencyKey != "" {
-		t.Fatalf("OUTGOING_SENT without delivery_status attached IdempotencyKey = %q, want empty", msgs[0].IdempotencyKey)
+	for _, status := range []string{"OUTGOING_SENT", "OUTGOING_DELIVERED"} {
+		if got := keyFor(status); got != "" {
+			t.Fatalf("%s message of a send without a delivery report has IdempotencyKey %q, want none", status, got)
+		}
 	}
 
-	// Once positive delivery evidence arrives, IdempotencyKey is attached.
 	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
 		MessageID: "canon-ev-sent", ConversationID: "conv-ev", Body: "unconfirmed", IsFromMe: true, TimestampMS: 1000, Status: "OUTGOING_DELIVERED", SourcePlatform: "sms",
 	}, "wire-ev-sent", true); err != nil {
 		t.Fatalf("reconcile delivered: %v", err)
 	}
-	msgs[0].Status = "OUTGOING_DELIVERED"
-	if err := store.AttachMessageIdempotencyKeys(msgs); err != nil {
-		t.Fatal(err)
+	if got := keyFor("OUTGOING_SENT"); got != "" {
+		t.Fatalf("OUTGOING_SENT message of a delivered send has IdempotencyKey %q, want none", got)
 	}
-	if msgs[0].IdempotencyKey != "tmp_ev_sent" {
-		t.Fatalf("OUTGOING_DELIVERED attached IdempotencyKey = %q, want tmp_ev_sent", msgs[0].IdempotencyKey)
+	if got := keyFor("OUTGOING_DELIVERED"); got != "tmp_ev_sent" {
+		t.Fatalf("OUTGOING_DELIVERED message of a delivered send has IdempotencyKey %q, want tmp_ev_sent", got)
 	}
 }

@@ -707,7 +707,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderNumber     string `json:"sender_number"`
 			TimestampMS      int64  `json:"timestamp_ms"`
 			Status           string `json:"status"`
-			IdempotencyKey   string `json:"idempotency_key"`
 			HistorySync      bool   `json:"history_sync"`
 			MediaMime          string `json:"media_mime"`
 			MediaBase64        string `json:"media_base64"`
@@ -729,47 +728,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
-		}
-		msg.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
-		if msg.IdempotencyKey != "" && msg.IsFromMe {
-			if claimed, _, claimErr := store.ClaimOutgoingSendKey(msg.IdempotencyKey, req.ConversationID); claimErr != nil {
-				http.Error(w, claimErr.Error(), http.StatusInternalServerError)
-				return
-			} else if claimed {
-				keyStatus := db.OutgoingSendStatusSent
-				if bridge.IsFailedSendStatus(msg.Status) {
-					keyStatus = db.OutgoingSendStatusFailed
-				}
-				plat := strings.TrimSpace(msg.SourcePlatform)
-				if plat == "" || plat == "sms" {
-					wireID := "e2e-wire-" + msg.IdempotencyKey
-					if _, aliasErr := store.ReserveGoogleTmpAliasForSendKey(wireID, msg.IdempotencyKey, msg.IdempotencyKey, req.ConversationID); aliasErr != nil {
-						http.Error(w, aliasErr.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, wireID, msg.MessageID, keyStatus); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if _, err := store.StoreGoogleMessageAndReconcile(msg, wireID, true); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-				} else {
-					if err := store.BindOutgoingSendKeyWireID(msg.IdempotencyKey, msg.MessageID); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, msg.MessageID, msg.MessageID, keyStatus); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.RecordOutgoingDeliveryEvidence(msg.MessageID, msg.MessageID, msg.Status); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-				}
-			}
 		}
 		var v2Attachment *sqlite.MessageAttachment
 		if strings.TrimSpace(req.MediaMime) != "" {
@@ -833,7 +791,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if strings.EqualFold(strings.TrimSpace(req.Status), "read") {
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
-		events.PublishMessages(v2ConversationID)
+		// The daemon's transports publish the legacy ID too (cmd/serve.go).
+		events.PublishMessages(req.ConversationID)
 		events.PublishConversations()
 		signalE2EChange()
 		writeJSON(w, map[string]any{
@@ -1100,6 +1059,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	mux.Handle("/", withPrimaryFixtureProjection(
 		withSyntheticReadReceipts(base, &syntheticReadReceipts),
 		store,
+		v2read.New(v2Store),
 	))
 
 	server := &e2eServer{handler: mux, v2Store: v2Store, adapters: adapters}
@@ -1147,7 +1107,8 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 // v2-primary read boundary. Production remains authoritative for message and
 // conversation state; this adapter only translates IDs for legacy draft
 // fixtures and restores metadata intentionally absent from the clean schema.
-func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Handler {
+// A chat's favorite, notification mode and tab always come from the v2 reads.
+func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/drafts" {
 			clone := r.Clone(r.Context())
@@ -1179,7 +1140,11 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Hand
 			if err == nil {
 				rows = rows[:0]
 				for _, conversation := range matches {
-					rows = append(rows, fixtureConversationMap(conversation))
+					row := fixtureConversationMap(conversation)
+					if stored, err := reads.GetConversation(v2ConversationIDForLegacy(legacy, conversation.ConversationID)); err == nil {
+						row["is_favorite"], row["notification_mode"], row["tab"] = stored.IsFavorite, stored.NotificationMode, stored.Tab
+					}
+					rows = append(rows, row)
 				}
 			}
 		}
@@ -1210,7 +1175,7 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
 		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
-		"DisplayProtocol": conversation.DisplayProtocol, "IsFavorite": conversation.IsFavorite,
+		"DisplayProtocol": conversation.DisplayProtocol,
 	}
 }
 
@@ -1284,11 +1249,6 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 	if attachment != nil {
 		attachments = append(attachments, *attachment)
 	}
-	var legacySendStatus *string
-	if msg.IsFromMe && strings.TrimSpace(msg.Status) != "" {
-		rawStatus := strings.TrimSpace(msg.Status)
-		legacySendStatus = &rawStatus
-	}
 	if err := repository.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
 		MessageID:        messageID,
 		ConversationID:   conversationID,
@@ -1297,7 +1257,6 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		SenderIdentityID: senderIdentityID,
 		Direction:        direction,
 		Body:             msg.Body,
-		LegacySendStatus: legacySendStatus,
 		State:            sqlite.MessageStateActive,
 		OccurredAtMS:     msg.TimestampMS,
 	}, Attachments: attachments}); err != nil {
@@ -1310,37 +1269,6 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		}
 		if markErr := attRepo.MarkDownloaded(context.Background(), messageID, attachment.Ordinal, *attachment.BlobHash, *attachment.SizeBytes, attachment.MIME); markErr != nil {
 			return "", "", fmt.Errorf("mark synthetic attachment downloaded: %w", markErr)
-		}
-	}
-	if msg.IdempotencyKey != "" && msg.IsFromMe {
-		outboxRepo, outboxErr := sqlite.NewOutboxRepository(v2Store, time.Now)
-		if outboxErr != nil {
-			return "", "", fmt.Errorf("create outbox repository: %w", outboxErr)
-		}
-		kind := sqlite.OutboxKindText
-		op := "send_text"
-		if attachment != nil {
-			kind = sqlite.OutboxKindMedia
-			op = "send_media"
-		}
-		outboxState := sqlite.OutboxConfirmed
-		if bridge.IsFailedSendStatus(msg.Status) {
-			outboxState = sqlite.OutboxRejected
-		} else if bridge.IsSendingSendStatus(msg.Status) {
-			outboxState = sqlite.OutboxQueued
-		}
-		if err := outboxRepo.SeedOutboxOutcome(context.Background(), sqlite.NewOutboxItem{
-			OutboxID:           "e2e-outbox-" + messageID,
-			AccountID:          accountID,
-			ConversationID:     conversationID,
-			Kind:               kind,
-			IdempotencyKey:     msg.IdempotencyKey,
-			PayloadHash:        syntheticPayloadHash(msg, attachment),
-			Operation:          op,
-			LocalMessageID:     messageID,
-			TransportRequestID: "e2e-req-" + msg.IdempotencyKey,
-		}, outboxState, remoteMessageID, msg.TimestampMS); err != nil {
-			return "", "", err
 		}
 	}
 	if msg.TimestampMS > conversation.LastMessageAtMS {
@@ -1663,15 +1591,6 @@ func setConversationPlatform(store *db.Store, conversationID, platform string) e
 		}
 	}
 	return nil
-}
-
-func syntheticPayloadHash(msg *db.Message, attachment *sqlite.MessageAttachment) string {
-	if attachment == nil {
-		if hash, err := messaging.TextPayloadHash(msg.Body, msg.ReplyToID); err == nil && hash != "" {
-			return hash
-		}
-	}
-	return "e2e-" + msg.IdempotencyKey
 }
 
 func pagedMessageTimestamp(i int) int64 {

@@ -13,16 +13,22 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         let permission: String
     }
 
-    private struct ConversationSummary: Decodable {
+    struct ConversationSummary: Decodable {
         let conversationID: String
         let lastMessageTS: Int64
         let name: String?
+        let notificationMode: String?
 
         enum CodingKeys: String, CodingKey {
             case conversationID = "ConversationID"
             case lastMessageTS = "LastMessageTS"
             case name = "Name"
+            case notificationMode = "notification_mode"
         }
+
+        /// A chat set to mentions only still notifies for every message: the v2
+        /// store doesn't record mentions, so filtering would hide them all.
+        var isMuted: Bool { notificationMode == "muted" }
     }
 
     private struct MessageSummary: Decodable {
@@ -433,7 +439,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                     continue
                 }
 
-                await fetchAndNotify(conversationID: conversation.conversationID, name: conversation.name ?? "OpenMessage", since: previousTS)
+                if !conversation.isMuted {
+                    await fetchAndNotify(conversationID: conversation.conversationID, name: conversation.name ?? "OpenMessage", since: previousTS)
+                }
                 lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
             }
         } catch {

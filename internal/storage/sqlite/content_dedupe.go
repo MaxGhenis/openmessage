@@ -23,7 +23,6 @@ const messageContentDuplicateQuery = `
 	  AND body = ?
 	  AND sender_identity_id IS ?
 	  AND remote_message_id <> ?
-	  AND remote_message_id NOT LIKE '__displaced__:%'
 	  AND NOT EXISTS (
 	      SELECT 1 FROM outbox AS o
 	      WHERE o.local_message_id = messages.message_id

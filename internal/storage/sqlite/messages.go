@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -315,7 +314,6 @@ const (
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
-		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		  AND (occurred_at_ms, message_id) < (?, ?)
 		ORDER BY occurred_at_ms DESC, message_id DESC
 		LIMIT ?
@@ -324,7 +322,6 @@ const (
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
-		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		  AND (occurred_at_ms, message_id) > (?, ?)
 		ORDER BY occurred_at_ms ASC, message_id ASC
 		LIMIT ?
@@ -347,7 +344,6 @@ func (r *MessageRepository) ListMessagesByConversation(
 		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE conversation_id = ?
-		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
 		ORDER BY occurred_at_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -356,9 +352,7 @@ func (r *MessageRepository) ListMessagesByConversation(
 		query = `
 			SELECT ` + messageColumns + `
 			FROM messages
-			WHERE conversation_id = ?
-			  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
-			  AND occurred_at_ms < ?
+			WHERE conversation_id = ? AND occurred_at_ms < ?
 			ORDER BY occurred_at_ms DESC, message_id DESC
 			LIMIT ?
 		`
@@ -394,9 +388,7 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ?
-		  AND remote_message_id NOT LIKE '` + DisplacedRemoteIDPrefix + `%'
-		  AND occurred_at_ms > ?
+		WHERE conversation_id = ? AND occurred_at_ms > ?
 		ORDER BY occurred_at_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -414,6 +406,25 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 		return nil, fmt.Errorf("list messages after cursor for conversation %q: %w", conversationID, err)
 	}
 	return messages, nil
+}
+
+// incomingAfterQuery reads one range of messages_conversation_time_idx, up to
+// the first incoming message in it.
+const incomingAfterQuery = `
+	SELECT EXISTS (
+		SELECT 1 FROM messages
+		WHERE conversation_id = ? AND occurred_at_ms > ? AND direction = 'incoming'
+	)
+`
+
+// HasIncomingAfter reports whether the conversation has an incoming message
+// later than afterMS.
+func (r *MessageRepository) HasIncomingAfter(ctx context.Context, conversationID string, afterMS int64) (bool, error) {
+	var found bool
+	if err := r.store.db.QueryRowContext(ctx, incomingAfterQuery, conversationID, afterMS).Scan(&found); err != nil {
+		return false, fmt.Errorf("look for incoming messages in conversation %q: %w", conversationID, err)
+	}
+	return found, nil
 }
 
 // ListMessagesAroundMessage returns the anchor and its neighboring messages in
@@ -630,14 +641,6 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	if err != nil {
 		return false, err
 	}
-	evidenceTS := int64(0)
-	if nullableTrimmedString(message.LegacySendStatus) != nil {
-		if message.UpdatedAtMS > 0 {
-			evidenceTS = message.UpdatedAtMS
-		} else if message.OccurredAtMS > 0 {
-			evidenceTS = message.OccurredAtMS
-		}
-	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -649,12 +652,11 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
-			legacy_send_status_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -666,7 +668,6 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
-		evidenceTS,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -680,32 +681,6 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		return false, fmt.Errorf("insert historical message %q: read rows affected: %w", message.MessageID, err)
 	}
 	if affected == 0 {
-		if incomingStatus := nullableTrimmedString(message.LegacySendStatus); incomingStatus != nil {
-			histMerged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.legacy_send_status_at_ms", "inc.incoming_ts")
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE messages
-				SET legacy_send_status = `+histMerged+`,
-					legacy_send_status_at_ms = CASE
-						WHEN (`+histMerged+`) IS NOT messages.legacy_send_status AND (`+histMerged+`) IS inc.incoming_status THEN inc.incoming_ts
-						WHEN (`+histMerged+`) IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms THEN inc.incoming_ts
-						ELSE messages.legacy_send_status_at_ms
-					END,
-					updated_at_ms = MAX(updated_at_ms, ?)
-				FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts) AS inc
-				WHERE messages.account_id = ?
-				  AND messages.conversation_id = ?
-				  AND messages.remote_message_id = ?
-				  AND (
-					messages.legacy_send_status IS NOT (`+histMerged+`)
-					OR (messages.legacy_send_status IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms)
-				  )
-			`, nowMS, *incomingStatus, evidenceTS, message.AccountID, message.ConversationID, message.RemoteMessageID); err != nil {
-				return false, fmt.Errorf("insert historical message %q: preserve legacy send status: %w", message.MessageID, err)
-			}
-			if err := tx.Commit(); err != nil {
-				return false, fmt.Errorf("insert historical message %q: commit legacy send status: %w", message.MessageID, err)
-			}
-		}
 		return false, nil
 	}
 	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
@@ -813,40 +788,7 @@ func (r *MessageRepository) ProjectMessage(
 		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
 			return err
 		}
-		after, afterErr := scanMessage(tx.QueryRowContext(ctx, `
-			SELECT `+messageColumns+`
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`,
-			message.AccountID,
-			message.ConversationID,
-			message.RemoteMessageID,
-		))
-		contentMatch := existing.Body == message.Body && optionalStringEqual(existing.ReplyToRemoteID, message.ReplyToRemoteID)
-		if naturalKeyExists {
-			var displacedRaw sql.NullString
-			if dErr := tx.QueryRowContext(ctx, `
-				SELECT displaced_echo_json FROM outbox
-				WHERE local_message_id = ? AND heuristic_echo = 1 AND displaced_echo_json IS NOT NULL
-				LIMIT 1
-			`, existing.MessageID).Scan(&displacedRaw); dErr == nil && displacedRaw.Valid && displacedRaw.String != "" {
-				var disp DisplacedEchoSnapshot
-				if json.Unmarshal([]byte(displacedRaw.String), &disp) == nil {
-					if disp.ParkedMessageID != "" {
-						if parked, pErr := scanMessage(tx.QueryRowContext(ctx, `
-							SELECT `+messageColumns+` FROM messages WHERE message_id = ?
-						`, disp.ParkedMessageID)); pErr == nil {
-							contentMatch = parked.Body == message.Body && optionalStringEqual(parked.ReplyToRemoteID, message.ReplyToRemoteID)
-						}
-					} else if disp.RemoteMessageID == message.RemoteMessageID {
-						contentMatch = disp.Body == message.Body && optionalStringEqual(disp.ReplyToRemoteID, message.ReplyToRemoteID)
-					}
-				}
-			}
-		}
-		if afterErr != nil || !naturalKeyExists || !sameProjectedMessage(existing, after) || !contentMatch {
+		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
 			return fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,
@@ -929,15 +871,6 @@ func (r *MessageRepository) upsertMessage(
 	// Edited rows must not revert when a delayed or redelivered original frame
 	// arrives with state='active'. (Deleted-row live re-delivery semantics are
 	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
-	incomingTS := message.UpdatedAtMS
-	if incomingTS < nowMS {
-		incomingTS = nowMS
-	}
-	evidenceTS := int64(0)
-	if message.LegacySendStatus != nil && strings.TrimSpace(*message.LegacySendStatus) != "" && message.UpdatedAtMS > 0 {
-		evidenceTS = message.UpdatedAtMS
-	}
-	mergedStatus := legacySendStatusMergeSQL("messages.legacy_send_status", "excluded.legacy_send_status", "messages.legacy_send_status_at_ms", "excluded.legacy_send_status_at_ms")
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -949,36 +882,17 @@ func (r *MessageRepository) upsertMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
-			legacy_send_status_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
-			sender_identity_id = CASE
-				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
-				THEN messages.sender_identity_id
-				ELSE excluded.sender_identity_id
-			END,
+			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
-			body = CASE
-				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
-				 AND messages.body <> ''
-				THEN messages.body
-				ELSE excluded.body
-			END,
-			reply_to_remote_id = CASE
-				WHEN EXISTS (SELECT 1 FROM outbox AS o WHERE o.local_message_id = messages.message_id AND o.heuristic_echo = 1)
-				THEN messages.reply_to_remote_id
-				ELSE excluded.reply_to_remote_id
-			END,
-			legacy_send_status = `+mergedStatus+`,
-			legacy_send_status_at_ms = CASE
-				WHEN (`+mergedStatus+`) IS NOT messages.legacy_send_status AND (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL THEN excluded.legacy_send_status_at_ms
-				WHEN (`+mergedStatus+`) IS excluded.legacy_send_status AND excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms > messages.legacy_send_status_at_ms THEN excluded.legacy_send_status_at_ms
-				ELSE messages.legacy_send_status_at_ms
-			END,
+			body = excluded.body,
+			reply_to_remote_id = excluded.reply_to_remote_id,
+			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -989,7 +903,6 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
-			OR (excluded.legacy_send_status IS NOT NULL AND excluded.legacy_send_status_at_ms > messages.legacy_send_status_at_ms)
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -1003,11 +916,10 @@ func (r *MessageRepository) upsertMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
-		evidenceTS,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
-		incomingTS,
+		nowMS,
 	); err != nil {
 		return r.mapMessageWriteError(ctx, tx, message, err)
 	}
@@ -1027,7 +939,7 @@ func (r *MessageRepository) upsertMessage(
 // never comes, the message shows them. Other platforms' frames overwrite the
 // message as before.
 func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
-	if message.Direction != MessageDirectionOutgoing || (strings.TrimSpace(message.Body) != "" && message.ReplyToRemoteID != nil) {
+	if message.Direction != MessageDirectionOutgoing || strings.TrimSpace(message.Body) != "" {
 		return nil
 	}
 	var (
@@ -1037,14 +949,15 @@ func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
 	err := tx.QueryRowContext(ctx, `
 		SELECT m.body, m.reply_to_remote_id
 		FROM messages AS m
+		JOIN accounts AS a ON a.account_id = m.account_id
 		WHERE m.account_id = ?
 		  AND m.conversation_id = ?
 		  AND m.remote_message_id = ?
 		  AND m.direction = 'outgoing'
-		  AND (m.body <> '' OR m.reply_to_remote_id IS NOT NULL)
+		  AND a.bridge_key = 'google_messages'
 		  AND EXISTS (
 		      SELECT 1 FROM outbox AS o
-		      WHERE o.local_message_id = m.message_id
+		      WHERE o.local_message_id = m.message_id AND o.kind = 'media'
 		  )
 	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(&body, &replyTo)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1053,9 +966,7 @@ func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
 	if err != nil {
 		return fmt.Errorf("read the caption of sent message %q: %w", message.RemoteMessageID, err)
 	}
-	if strings.TrimSpace(message.Body) == "" && body != "" {
-		message.Body = body
-	}
+	message.Body = body
 	if message.ReplyToRemoteID == nil && replyTo.Valid {
 		message.ReplyToRemoteID = &replyTo.String
 	}
@@ -1350,102 +1261,4 @@ func invalidMessageError(specific error, format string, args ...any) error {
 		specific,
 		detail,
 	)
-}
-
-func sqlIsDeliveredStatus(col string) string {
-	return `UPPER(TRIM(` + col + `)) IN ('OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_DISPLAYED', 'DELIVERED', 'READ', 'OUTGOING_READ')`
-}
-
-func sqlIsReadStatus(col string) string {
-	return `UPPER(TRIM(` + col + `)) IN ('OUTGOING_DISPLAYED', 'OUTGOING_READ', 'READ')`
-}
-
-func sqlIsFailedStatus(col string) string {
-	return `(UPPER(` + col + `) LIKE '%FAILED%' OR UPPER(` + col + `) LIKE '%ERROR%' OR UPPER(` + col + `) LIKE '%CANCELED%')`
-}
-
-func sqlIsRetryStatus(col string) string {
-	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (UPPER(` + col + `) LIKE '%AWAITING_RETRY%' OR UPPER(` + col + `) LIKE '%RESENDING%' OR UPPER(` + col + `) LIKE '%NOT_DELIVERED_YET%'))`
-}
-
-func sqlIsSendingStatus(col string) string {
-	return `(NOT ` + sqlIsFailedStatus(col) + ` AND (
-		UPPER(` + col + `) LIKE '%SENDING%'
-		OR UPPER(` + col + `) LIKE '%PENDING%'
-		OR UPPER(` + col + `) LIKE '%QUEUED%'
-		OR UPPER(` + col + `) LIKE '%YET_TO_SEND%'
-		OR UPPER(` + col + `) LIKE '%RESENDING%'
-		OR UPPER(` + col + `) LIKE '%AWAITING_RETRY%'
-		OR UPPER(` + col + `) LIKE '%VALIDATING%'
-		OR UPPER(` + col + `) LIKE '%SEND_AFTER_PROCESSING%'
-		OR UPPER(` + col + `) LIKE '%NOT_DELIVERED%'
-	))`
-}
-
-// legacySendStatusMergeSQL returns a SQL CASE expression that merges an
-// incoming legacy_send_status onto an existing one monotonically:
-//   - Positive delivery statuses never regress to failed/sending/sent/unknown.
-//   - Read/displayed > delivered > complete within positive delivery statuses.
-//   - Failed statuses can transition to retry (AWAITING_RETRY/RESENDING/NOT_DELIVERED_YET)
-//     or delivered, but not to unconfirmed sent/sending/unknown.
-//   - Unconfirmed sent/unknown cannot regress to delayed non-retry sending.
-//   - Older non-delivered timestamps never overwrite newer non-delivered evidence.
-func legacySendStatusMergeSQL(existingCol, incomingCol, existingTSCol, incomingTSCol string) string {
-	olderNonDeliveredGuard := ""
-	if existingTSCol != "" && incomingTSCol != "" {
-		olderNonDeliveredGuard = `
-		WHEN NOT ` + sqlIsDeliveredStatus(incomingCol) + ` AND ` + incomingTSCol + ` > 0 AND ` + existingTSCol + ` > 0 AND ` + incomingTSCol + ` < ` + existingTSCol + ` THEN ` + existingCol
-	}
-	return `CASE
-		WHEN ` + incomingCol + ` IS NULL OR TRIM(` + incomingCol + `) = '' THEN ` + existingCol + `
-		WHEN ` + existingCol + ` IS NULL OR TRIM(` + existingCol + `) = '' THEN ` + incomingCol + `
-		WHEN ` + sqlIsDeliveredStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` THEN ` + existingCol + `
-		WHEN ` + sqlIsReadStatus(existingCol) + ` AND NOT ` + sqlIsReadStatus(incomingCol) + ` THEN ` + existingCol + `
-		WHEN UPPER(TRIM(` + existingCol + `)) IN ('OUTGOING_DELIVERED', 'DELIVERED') AND UPPER(TRIM(` + incomingCol + `)) = 'OUTGOING_COMPLETE' THEN ` + existingCol + olderNonDeliveredGuard + `
-		WHEN ` + sqlIsFailedStatus(existingCol) + ` AND NOT ` + sqlIsDeliveredStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` AND NOT ` + sqlIsFailedStatus(incomingCol) + ` THEN ` + existingCol + `
-		WHEN NOT ` + sqlIsSendingStatus(existingCol) + ` AND NOT ` + sqlIsFailedStatus(existingCol) + ` AND ` + sqlIsSendingStatus(incomingCol) + ` AND NOT ` + sqlIsRetryStatus(incomingCol) + ` THEN ` + existingCol + `
-		ELSE ` + incomingCol + `
-	END`
-}
-
-// PreserveHistoricalSendStatus monotonically enriches legacy_send_status on an
-// existing historical message row (scoped to its primary key) without modifying
-// body, edits, or deletion state.
-func (r *MessageRepository) PreserveHistoricalSendStatus(
-	ctx context.Context,
-	messageID, status string,
-	evidenceAtMS int64,
-) error {
-	trimmed := strings.TrimSpace(status)
-	if trimmed == "" || strings.TrimSpace(messageID) == "" {
-		return nil
-	}
-	nowMS, err := r.nowMS("preserve historical send status")
-	if err != nil {
-		return err
-	}
-	hasEvidenceTime := evidenceAtMS > 0
-	insertAtMS := evidenceAtMS
-	if insertAtMS <= 0 {
-		insertAtMS = nowMS
-	}
-	merged := legacySendStatusMergeSQL("messages.legacy_send_status", "inc.incoming_status", "messages.legacy_send_status_at_ms", "inc.incoming_ts")
-	_, err = r.store.db.ExecContext(ctx, `
-		UPDATE messages
-		SET legacy_send_status = `+merged+`,
-			legacy_send_status_at_ms = CASE
-				WHEN (`+merged+`) IS NOT messages.legacy_send_status AND (`+merged+`) IS inc.incoming_status THEN inc.insert_ts
-				WHEN (`+merged+`) IS inc.incoming_status AND inc.has_evidence_ts = 1 AND inc.incoming_ts > messages.legacy_send_status_at_ms THEN inc.incoming_ts
-				ELSE messages.legacy_send_status_at_ms
-			END,
-			updated_at_ms = MAX(updated_at_ms, ?)
-		FROM (SELECT CAST(? AS TEXT) AS incoming_status, CAST(? AS INTEGER) AS incoming_ts, CAST(? AS INTEGER) AS insert_ts, CAST(? AS INTEGER) AS has_evidence_ts) AS inc
-		WHERE messages.message_id = ?
-		  AND messages.direction = 'outgoing'
-		  AND (
-			messages.legacy_send_status IS NOT (`+merged+`)
-			OR (inc.has_evidence_ts = 1 AND (`+merged+`) IS inc.incoming_status AND inc.incoming_ts > messages.legacy_send_status_at_ms)
-		  )
-	`, nowMS, trimmed, evidenceAtMS, insertAtMS, boolToInt(hasEvidenceTime), messageID)
-	return err
 }

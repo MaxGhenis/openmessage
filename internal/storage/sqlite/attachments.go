@@ -151,11 +151,6 @@ func (r *AttachmentRepository) ListUnreferencedBlobHashes(
 				SELECT blob_hash FROM outbox_attachments
 				UNION
 				SELECT blob_hash FROM message_attachments WHERE blob_hash IS NOT NULL
-				UNION
-				SELECT json_extract(att.value, '$.blob_hash')
-				FROM outbox, json_each(outbox.displaced_echo_json, '$.attachments') AS att
-				WHERE outbox.displaced_echo_json IS NOT NULL
-				  AND json_extract(att.value, '$.blob_hash') IS NOT NULL
 			)
 			SELECT blob_hash
 			FROM referenced

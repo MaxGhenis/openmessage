@@ -107,43 +107,6 @@ func TestWorkerOnlyFirstMessageRoutesEchoAndAdditionalMessagesImport(t *testing.
 	i01AssertNoPending(t, harness.messages)
 }
 
-func TestWorkerPassesFailedAndSendingStatusToObserveTransportEcho(t *testing.T) {
-	recorder := &i01EchoRecorder{}
-	decoder := i01DecoderFunc(func(
-		_ context.Context,
-		record bridge.RawIngressRecord,
-	) ([]bridge.Event, error) {
-		switch string(record.Payload) {
-		case "failed":
-			failed := i01OutgoingMessageEvents("remote-failed", "failed photo", "req-failed")[0]
-			failed.Message.Status = "OUTGOING_FAILED_GENERIC"
-			return []bridge.Event{failed}, nil
-		case "sending":
-			sending := i01OutgoingMessageEvents("remote-sending", "sending photo", "req-sending")[0]
-			sending.Message.Status = "OUTGOING_SENDING"
-			return []bridge.Event{sending}, nil
-		default:
-			return nil, nil
-		}
-	})
-	harness := i01NewHarness(t, decoder, recorder)
-	i01StartWorker(t, harness.worker)
-
-	i01MustAppend(t, harness.sink, i01IngressRecord("status:failed", []byte("failed")))
-	i01MustAppend(t, harness.sink, i01IngressRecord("status:sending", []byte("sending")))
-	i01WaitFor(t, "failed/sending status projection", func() bool {
-		_, errFailed := i01GetMessage(harness.messages, "remote-failed")
-		_, errSending := i01GetMessage(harness.messages, "remote-sending")
-		return errFailed == nil && errSending == nil
-	})
-	calls := recorder.snapshot()
-	if len(calls) != 2 ||
-		calls[0].TransportRequestID != "req-failed" || calls[0].Status != "OUTGOING_FAILED_GENERIC" ||
-		calls[1].TransportRequestID != "req-sending" || calls[1].Status != "OUTGOING_SENDING" {
-		t.Fatalf("ObserveTransportEcho calls = %+v, want failed and sending statuses forwarded for correlate-only", calls)
-	}
-}
-
 func TestWorkerQuarantinesUnknownCodecAndProcessesNoEventFrame(t *testing.T) {
 	decoder := i01DecoderFunc(func(
 		_ context.Context,
@@ -300,9 +263,8 @@ func TestWorkerConversationSnapshotAndIdentityNaturalKeysPreserveLocalRows(t *te
 		remoteConversationID,
 		"Local title",
 	)
-	conversation.NotificationMode = sqlite.NotificationModeMuted
-	if err := harness.store.UpsertConversation(conversation); err != nil {
-		t.Fatalf("UpsertConversation(local preferences): %v", err)
+	if err := harness.store.SetConversationNotificationMode(conversationID, sqlite.NotificationModeMuted); err != nil {
+		t.Fatalf("SetConversationNotificationMode(): %v", err)
 	}
 	if err := harness.store.UpsertIdentity(sqlite.Identity{
 		IdentityID:     identityID,

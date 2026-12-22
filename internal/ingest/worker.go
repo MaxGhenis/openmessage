@@ -795,28 +795,6 @@ func (w *Worker) applyEvents(
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
 				}
-				if projection.Message.Direction == sqlite.MessageDirectionOutgoing &&
-					bridge.ClassifySendEvidence(event.Message.Status) == bridge.SendEvidenceDelivered {
-					if observer, ok := w.echoes.(interface {
-						ConfirmBoundUncertainEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
-					}); ok && strings.TrimSpace(projection.Message.RemoteMessageID) != "" {
-						if _, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
-							AccountID:            accountID,
-							RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID),
-							RemoteMessageID:      strings.TrimSpace(projection.Message.RemoteMessageID),
-							SeenAt:               w.echoSeenAt(record.ReceivedAt),
-							OccurredAt:           event.Message.OccurredAt,
-							Status:               event.Message.Status,
-						}); err != nil {
-							w.counters.account(accountID).echoErrors.Add(1)
-							w.logger.Warn().
-								Str("account_id", accountID).
-								Str("remote_message_id", strings.TrimSpace(projection.Message.RemoteMessageID)).
-								Err(err).
-								Msg("ingest: post-projection bound uncertain confirm failed")
-						}
-					}
-				}
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
 			} else {
@@ -1602,59 +1580,11 @@ func (w *Worker) historyMessage(
 	if message, ok := progress.insertedMessage(key); ok {
 		return message, true, nil
 	}
-	existingMessageID, exists, err := w.historyMessageExists(ctx, accountID, platform, event)
+	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
 	if err != nil {
 		return sqlite.Message{}, false, err
 	}
 	if exists {
-		if sqlite.MessageDirection(strings.TrimSpace(event.Direction)) == sqlite.MessageDirectionOutgoing &&
-			strings.TrimSpace(event.Status) != "" {
-			if err := w.messages.PreserveHistoricalSendStatus(ctx, existingMessageID, event.Status, event.OccurredAt.UnixMilli()); err != nil {
-				return sqlite.Message{}, false, err
-			}
-			if bridge.ClassifySendEvidence(event.Status) == bridge.SendEvidenceDelivered &&
-				strings.TrimSpace(event.RemoteMessageID) != "" {
-				if observer, ok := w.echoes.(interface {
-					ConfirmBoundUncertainEcho(context.Context, messaging.UncorrelatedEcho) (messaging.EchoOutcome, error)
-				}); ok {
-					if clientReqID := strings.TrimSpace(event.ClientRequestID); clientReqID != "" {
-						if _, err := w.echoes.ObserveTransportEcho(ctx, messaging.TransportEcho{
-							AccountID:          accountID,
-							TransportRequestID: clientReqID,
-							RemoteMessageID:    strings.TrimSpace(event.RemoteMessageID),
-							Status:             event.Status,
-						}); err != nil {
-							w.counters.account(accountID).echoErrors.Add(1)
-							w.logger.Warn().
-								Str("account_id", accountID).
-								Str("client_request_id", clientReqID).
-								Str("remote_message_id", strings.TrimSpace(event.RemoteMessageID)).
-								Err(err).
-								Msg("ingest: tagged historical echo failed")
-						}
-					} else {
-						outcome, err := observer.ConfirmBoundUncertainEcho(ctx, messaging.UncorrelatedEcho{
-							AccountID:            accountID,
-							RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
-							RemoteMessageID:      strings.TrimSpace(event.RemoteMessageID),
-							SeenAt:               w.now(),
-							OccurredAt:           event.OccurredAt,
-							Status:               event.Status,
-						})
-						if err != nil {
-							w.counters.account(accountID).echoErrors.Add(1)
-							w.logger.Warn().
-								Str("account_id", accountID).
-								Str("remote_message_id", strings.TrimSpace(event.RemoteMessageID)).
-								Err(err).
-								Msg("ingest: bound uncertain historical confirm failed")
-						} else if outcome == messaging.EchoNotFound || outcome == messaging.EchoNoop {
-							w.observeUncorrelatedEcho(ctx, accountID, platform, event, strings.TrimSpace(event.RemoteMessageID), time.Time{})
-						}
-					}
-				}
-			}
-		}
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1740,31 +1670,31 @@ func (w *Worker) historyMessageExists(
 	accountID string,
 	platform bridge.Platform,
 	event bridge.MessageEvent,
-) (string, bool, error) {
+) (bool, error) {
 	remoteMessageID := strings.TrimSpace(event.RemoteMessageID)
 	remoteConversationID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if remoteMessageID == "" || strings.TrimSpace(remoteConversationID) == "" {
-		return "", false, nil
+		return false, nil
 	}
 	derivedID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
 	if _, err := w.messages.GetMessage(ctx, derivedID); err == nil {
-		return derivedID, true, nil
+		return true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", false, err
+		return false, err
 	}
 	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return "", false, nil
+		return false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return false, err
 	}
-	if existing, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
-		return existing.MessageID, true, nil
+	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
+		return true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return "", false, err
+		return false, err
 	}
-	return "", false, nil
+	return false, nil
 }
 
 func (w *Worker) resolveIdentity(
@@ -2053,29 +1983,15 @@ func (w *Worker) observeUncorrelatedEcho(
 	if media {
 		mime = event.Attachments[0].MIME
 	}
-	var attachments []messaging.EchoAttachment
-	for i, att := range event.Attachments {
-		attachments = append(attachments, messaging.EchoAttachment{
-			RemoteID:  att.RemoteID,
-			RemoteRef: att.RemoteRef,
-			Filename:  att.Filename,
-			MIME:      att.MIME,
-			SizeBytes: att.Size,
-			Ordinal:   i,
-		})
-	}
 	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
 		Body:                 event.Body,
-		ReplyToRemoteID:      strings.TrimSpace(event.ReplyToRemoteID),
 		Media:                media,
 		MIME:                 mime,
-		Attachments:          attachments,
 		SeenAt:               w.echoSeenAt(receivedAt),
 		OccurredAt:           event.OccurredAt,
-		Status:               event.Status,
 	})
 	switch {
 	case err != nil:
@@ -2114,9 +2030,6 @@ func (w *Worker) messageProjection(
 			return nil
 		}
 		if strings.TrimSpace(event.ClientRequestID) == "" {
-			if bridge.IsSendingSendStatus(event.Status) {
-				return nil
-			}
 			w.observeUncorrelatedEcho(ctx, accountID, platform, event, remoteMessageID, receivedAt)
 			return nil
 		}
@@ -2127,7 +2040,6 @@ func (w *Worker) messageProjection(
 			AccountID:          accountID,
 			TransportRequestID: event.ClientRequestID,
 			RemoteMessageID:    remoteMessageID,
-			Status:             event.Status,
 		})
 		switch {
 		case err != nil:
@@ -2298,15 +2210,6 @@ func (w *Worker) messageProjection(
 		})
 	}
 
-	var legacySendStatus *string
-	if status := strings.TrimSpace(event.Status); status != "" {
-		legacySendStatus = &status
-	}
-
-	var evidenceTS int64
-	if direction == sqlite.MessageDirectionOutgoing && legacySendStatus != nil && !event.OccurredAt.IsZero() {
-		evidenceTS = event.OccurredAt.UnixMilli()
-	}
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
@@ -2318,10 +2221,8 @@ func (w *Worker) messageProjection(
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
-			LegacySendStatus: legacySendStatus,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
-			UpdatedAtMS:      evidenceTS,
 		},
 		Attachments: attachments,
 	}, nil, nil

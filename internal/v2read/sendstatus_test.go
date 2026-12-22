@@ -94,8 +94,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 
 	// queued → sending
 	enqueue(t, "queued-msg")
-	if got := statusFor(t, "queued-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey != "key-queued-msg" {
-		t.Fatalf("queued DTO = %+v, want Status=sending IdempotencyKey=key-queued-msg", got)
+	if got := statusFor(t, "queued-msg").Status; got != db.OutgoingSendStatusSending {
+		t.Fatalf("queued status = %q, want sending", got)
 	}
 
 	// confirmed → sent
@@ -117,40 +117,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Confirm(): %v", err)
 	}
-	if got := statusFor(t, "confirmed-msg"); got.Status != db.OutgoingSendStatusSent || got.IdempotencyKey != "key-confirmed-msg" {
-		t.Fatalf("confirmed DTO = %+v, want Status=sent IdempotencyKey=key-confirmed-msg", got)
-	}
-
-	// confirmed outbox + OUTGOING_FAILED* legacy_send_status → failed with suppressed IdempotencyKey
-	enqueue(t, "confirmed-then-failed-msg")
-	cfl := lease(t, "confirmed-then-failed-msg")
-	if err := outbox.MarkTransportCalled(ctx, sqlite.Attempt{
-		OutboxID:   "outbox-confirmed-then-failed-msg",
-		LeaseToken: *cfl.LeaseToken,
-	}); err != nil {
-		t.Fatalf("MarkTransportCalled(confirmed-then-failed): %v", err)
-	}
-	if err := outbox.Confirm(ctx, sqlite.Confirmation{
-		OutboxID:       "outbox-confirmed-then-failed-msg",
-		LeaseToken:     *cfl.LeaseToken,
-		ResultRemoteID: "permanent-confirmed-then-failed",
-	}); err != nil {
-		t.Fatalf("Confirm(confirmed-then-failed): %v", err)
-	}
-	failedStatus := "OUTGOING_FAILED_GENERIC"
-	importSourceMessage(t, messages, sqlite.Message{
-		MessageID:        "confirmed-then-failed-msg",
-		ConversationID:   "conv",
-		AccountID:        "acct",
-		RemoteMessageID:  "permanent-confirmed-then-failed",
-		Direction:        sqlite.MessageDirectionOutgoing,
-		Body:             "body-confirmed-then-failed-msg",
-		LegacySendStatus: &failedStatus,
-		State:            sqlite.MessageStateActive,
-		OccurredAtMS:     sourceTestTimeMS,
-	})
-	if got := statusFor(t, "confirmed-then-failed-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
-		t.Fatalf("confirmed+failed DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
+	if got := statusFor(t, "confirmed-msg").Status; got != db.OutgoingSendStatusSent {
+		t.Fatalf("confirmed status = %q, want sent", got)
 	}
 
 	// store_failed → sent, repaired SourceID from result_remote_id, and later SentAtMS
@@ -174,8 +142,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("MarkStoreFailed(): %v", err)
 	}
 	sfMsg := statusFor(t, "storefailed-msg")
-	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS || sfMsg.IdempotencyKey != "key-storefailed-msg" {
-		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d IdempotencyKey=key-storefailed-msg", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
+	if sfMsg.Status != db.OutgoingSendStatusSent || sfMsg.SourceID != "permanent-storefailed" || sfMsg.SentAtMS != sfUpdatedMS {
+		t.Fatalf("store_failed DTO = %+v, want Status=%q SourceID=%q SentAtMS=%d", sfMsg, db.OutgoingSendStatusSent, "permanent-storefailed", sfUpdatedMS)
 	}
 
 	// rejected → failed
@@ -184,17 +152,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.Reject(ctx, "outbox-rejected-msg", *rl.LeaseToken, "unsupported", "no_route", "nope"); err != nil {
 		t.Fatalf("Reject(): %v", err)
 	}
-	if got := statusFor(t, "rejected-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
-		t.Fatalf("rejected DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
-	}
-
-	// canceled → failed
-	enqueue(t, "canceled-msg")
-	if err := outbox.Cancel(ctx, "outbox-canceled-msg"); err != nil {
-		t.Fatalf("Cancel(): %v", err)
-	}
-	if got := statusFor(t, "canceled-msg"); got.Status != db.OutgoingSendStatusFailed || got.IdempotencyKey != "" {
-		t.Fatalf("canceled DTO = %+v, want Status=failed IdempotencyKey=\"\"", got)
+	if got := statusFor(t, "rejected-msg").Status; got != db.OutgoingSendStatusFailed {
+		t.Fatalf("rejected status = %q, want failed", got)
 	}
 
 	// uncertain → sending (never failed: an ambiguous send is not a failure)
@@ -209,8 +168,8 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if err := outbox.MarkUncertain(ctx, "outbox-uncertain-msg", *ul.LeaseToken, "transient", "timeout", "unknown"); err != nil {
 		t.Fatalf("MarkUncertain(): %v", err)
 	}
-	if got := statusFor(t, "uncertain-msg"); got.Status != db.OutgoingSendStatusSending || got.IdempotencyKey != "key-uncertain-msg" {
-		t.Fatalf("uncertain DTO = %+v, want Status=sending IdempotencyKey=key-uncertain-msg", got)
+	if got := statusFor(t, "uncertain-msg").Status; got != db.OutgoingSendStatusSending {
+		t.Fatalf("uncertain status = %q, want sending (never failed)", got)
 	}
 
 	// A received message (no outbox row) carries no status.

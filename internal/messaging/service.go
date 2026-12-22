@@ -885,22 +885,6 @@ func (s *MessageService) SendAgain(
 		)
 	}
 
-	resendBody := message.Body
-	resendReplyTo := message.ReplyToRemoteID
-	if payload, capHeur, hasPayload, pErr := s.outbox.GetResendPayloadWithProvenance(ctx, item.OutboxID); pErr != nil {
-		return Submission{}, mapEnqueueError("send again: read prior resend payload", pErr)
-	} else if hasPayload {
-		resendBody = payload.Body
-		resendReplyTo = payload.ReplyToRemoteID
-		if item.Kind == sqlite.OutboxKindMedia && capHeur && item.PayloadHash != "" {
-			if att, aErr := s.outbox.GetOutboxAttachment(ctx, item.OutboxID); aErr == nil {
-				if reconstructedHash, hErr := mediaPayloadHash(att.BlobHash, att.SizeBytes, att.MIME, att.Filename, resendBody, stringValue(resendReplyTo)); hErr == nil && reconstructedHash != item.PayloadHash {
-					return Submission{}, fmt.Errorf("%w: migrated caption payload for outbox item %q failed intent hash validation", ErrInvalidState, item.OutboxID)
-				}
-			}
-		}
-	}
-
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
 	if err != nil {
 		return Submission{}, err
@@ -924,19 +908,19 @@ func (s *MessageService) SendAgain(
 		AccountID:       item.AccountID,
 		RemoteMessageID: newRequestID,
 		Direction:       sqlite.MessageDirectionOutgoing,
-		Body:            resendBody,
-		ReplyToRemoteID: resendReplyTo,
+		Body:            message.Body,
+		ReplyToRemoteID: message.ReplyToRemoteID,
 		State:           sqlite.MessageStateActive,
 		OccurredAtMS:    now.UnixMilli(),
 	}
-	replyToRemoteID := stringValue(resendReplyTo)
+	replyToRemoteID := stringValue(message.ReplyToRemoteID)
 
 	var resent sqlite.OutboxItem
 	var disposition sqlite.EnqueueDisposition
 	switch item.Kind {
 	case sqlite.OutboxKindText:
 		newItem.Operation = textOperation
-		newItem.PayloadHash, err = textPayloadHash(resendBody, replyToRemoteID)
+		newItem.PayloadHash, err = textPayloadHash(message.Body, replyToRemoteID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send again: hash text payload: %w", err)
 		}
@@ -952,7 +936,7 @@ func (s *MessageService) SendAgain(
 			attachment.SizeBytes,
 			attachment.MIME,
 			attachment.Filename,
-			resendBody,
+			message.Body,
 			replyToRemoteID,
 		)
 		if err != nil {
@@ -1010,25 +994,13 @@ func (s *MessageService) ObserveTransportEcho(
 		}
 	}
 
-	evidence := bridge.ClassifySendEvidence(echo.Status)
 	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
-		CorrelateOnly:      bridge.IsNonEditableSendStatus(echo.Status),
-		Evidence:           evidence,
-		FromEcho:           true,
 	}
 	reconcile := s.outbox.ReconcileConfirm
 	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
-		switch evidence {
-		case bridge.SendEvidenceDelivered:
-			req.CorrelateOnly = false
-		case bridge.SendEvidenceFailed:
-			req.CorrelateOnly = true
-		default:
-			return sqlite.ReconcileOutcomeNoop, nil
-		}
 		req.TransportRequestID = parent
 		reconcile = s.outbox.ReconcileCaptionEcho
 	}
@@ -1060,44 +1032,15 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 	if ctx == nil {
 		return "", fmt.Errorf("observe uncorrelated echo: context is nil")
 	}
-	attTS := echo.OccurredAt.UnixMilli()
-	if attTS <= 0 {
-		attTS = echo.SeenAt.UnixMilli()
-	}
-	if attTS <= 0 {
-		attTS = 1
-	}
-	var attachments []sqlite.DisplacedAttachmentSnapshot
-	for _, a := range echo.Attachments {
-		ref := a.RemoteRef
-		if ref == nil {
-			ref = []byte{}
-		}
-		sizeBytes := a.SizeBytes
-		attachments = append(attachments, sqlite.DisplacedAttachmentSnapshot{
-			Ordinal:     a.Ordinal,
-			RemoteID:    a.RemoteID,
-			Filename:    a.Filename,
-			MIME:        a.MIME,
-			State:       "pending",
-			RemoteRef:   ref,
-			SizeBytes:   &sizeBytes,
-			CreatedAtMS: attTS,
-			UpdatedAtMS: attTS,
-		})
-	}
 	outcome, err := s.outbox.ReconcileUncorrelatedEcho(ctx, sqlite.UncorrelatedEchoRequest{
 		AccountID:            echo.AccountID,
 		RemoteConversationID: echo.RemoteConversationID,
 		RemoteMessageID:      echo.RemoteMessageID,
 		Body:                 echo.Body,
-		ReplyToRemoteID:      echo.ReplyToRemoteID,
 		Media:                echo.Media,
 		MIME:                 echo.MIME,
-		Attachments:          attachments,
 		SeenAtMS:             echo.SeenAt.UnixMilli(),
 		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
-		Status:               echo.Status,
 	})
 	if err != nil {
 		return "", fmt.Errorf("observe uncorrelated echo: %w", err)
@@ -1110,37 +1053,6 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		return outcome, nil
 	default:
 		return "", fmt.Errorf("observe uncorrelated echo: unexpected reconcile outcome %q", outcome)
-	}
-}
-
-// ConfirmBoundUncertainEcho promotes an already-bound uncertain outbox row to
-// confirmed when positive delivery evidence arrives for its bound remote ID.
-func (s *MessageService) ConfirmBoundUncertainEcho(
-	ctx context.Context,
-	echo UncorrelatedEcho,
-) (EchoOutcome, error) {
-	if ctx == nil {
-		return "", fmt.Errorf("confirm bound uncertain echo: context is nil")
-	}
-	outcome, err := s.outbox.ConfirmBoundUncertain(ctx, sqlite.UncorrelatedEchoRequest{
-		AccountID:            echo.AccountID,
-		RemoteConversationID: echo.RemoteConversationID,
-		RemoteMessageID:      echo.RemoteMessageID,
-		SeenAtMS:             echo.SeenAt.UnixMilli(),
-		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
-		Status:               echo.Status,
-	})
-	if err != nil {
-		return "", fmt.Errorf("confirm bound uncertain echo: %w", err)
-	}
-	switch outcome {
-	case sqlite.ReconcileOutcomeNotFound, sqlite.ReconcileOutcomeNoop:
-		return outcome, nil
-	case sqlite.ReconcileOutcomeReconciled, sqlite.ReconcileOutcomeEnriched:
-		s.signalChange()
-		return outcome, nil
-	default:
-		return "", fmt.Errorf("confirm bound uncertain echo: unexpected reconcile outcome %q", outcome)
 	}
 }
 
@@ -1375,11 +1287,6 @@ func validateMarkReadCommand(cmd MarkReadCommand) error {
 	return nil
 }
 
-// TextPayloadHash returns the canonical idempotency payload hash for a text send.
-func TextPayloadHash(body, replyToMessageID string) (string, error) {
-	return textPayloadHash(body, replyToMessageID)
-}
-
 func textPayloadHash(body, replyToMessageID string) (string, error) {
 	payload, err := json.Marshal(struct {
 		Body             string `json:"body"`
@@ -1530,7 +1437,7 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 }
 
 func mapEnqueueError(op string, err error) error {
-	if errors.Is(err, sqlite.ErrDisplacedConversation) || errors.Is(err, sqlite.ErrInvalidOutboxState) {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
