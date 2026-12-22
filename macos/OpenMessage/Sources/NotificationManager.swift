@@ -103,6 +103,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private var smsLatch: SilenceNotificationLatch
     private let smsLatchKey = "smsStoppedNotifiedEpisodes"
     private var lastSeenTimestamps: [String: Int64] = [:]
+    private var lateMessages = LateMessageMarks()
     private var seenMessageIDs = Set<String>()
     private var seenMessageOrder: [String] = []
     private var preferenceEnabled: Bool
@@ -469,7 +470,14 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             let conversations = try await fetchRecentConversations()
             var askedForName = false
             for conversation in conversations {
-                let previousTS = lastSeenTimestamps[conversation.conversationID] ?? 0
+                if !notify || conversation.isMuted {
+                    lateMessages.forget(conversation.conversationID)
+                }
+                let previousTS = lateMessages.since(
+                    conversation.conversationID,
+                    chatTime: conversation.lastMessageTS,
+                    seen: lastSeenTimestamps[conversation.conversationID] ?? 0
+                )
                 if !notify || previousTS == 0 {
                     lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
                     continue
@@ -524,6 +532,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             )
             let (data, _) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDirectory))
             let messages = try JSONDecoder().decode([MessageSummary].self, from: data)
+            lateMessages.read(conversationID, since: since, page: messages.map { (time: $0.timestampMS, isMine: $0.isFromMe) })
 
             let incoming = conversation.notifiable(messages, since: since, identityName: identityName)
                 .filter { rememberMessage(id: $0.messageID) }
