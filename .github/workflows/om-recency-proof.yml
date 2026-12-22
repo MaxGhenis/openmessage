@@ -1,0 +1,127 @@
+name: The chat order tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/messaging ./internal/ingest ./internal/storage/... ./internal/v2read ./internal/v2wire ./internal/web ./cmd/...
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'a refused send' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          go~./internal/messaging~TestASentMessageMovesItsChatToTheTop~internal/storage/sqlite/outbox.go~s/raiseConversationRecency(ctx, tx, item\.ConversationID, message\.OccurredAtMS)/raiseConversationRecency(ctx, tx, item.ConversationID, 1)/
+          go~./internal/messaging~TestWritingAScheduledMessageLeavesItsChatInPlace~internal/storage/sqlite/outbox.go~s/if scheduledForMS <= message\.OccurredAtMS {/if scheduledForMS > 0 {/
+          go~./internal/messaging~TestRepeatingASendWithItsKeyLeavesItsChatInPlace~internal/storage/sqlite/outbox.go~s/if err := validateExistingOutgoingPair(ctx, tx, row); err != nil {/_ = raiseConversationRecency(ctx, tx, item.ConversationID, message.OccurredAtMS); if err := validateExistingOutgoingPair(ctx, tx, row); err != nil {/
+          go~./internal/storage/sqlite~TestRetryRejectedQueuesTheSameSendOnce~internal/storage/sqlite/outbox.go~s/raiseConversationRecency(ctx, tx, conversationID, nowMS)/raiseConversationRecency(ctx, tx, conversationID, 1)/
+          go~./internal/storage/sqlite~TestUpsertConversationKeepsATimeRaisedSinceTheRowWasRead~internal/storage/sqlite/repositories.go~s/last_message_at_ms = MAX(conversations\.last_message_at_ms, excluded\.last_message_at_ms)/last_message_at_ms = excluded.last_message_at_ms/
+          go~./internal/storage/sqlite~TestBumpConversationRecencyIsMonotoneAndMissingRowIsNoOp~internal/storage/sqlite/ingest_support.go~s/MAX(COALESCE(last_message_at_ms, 0), ?)/?/
+          go~./internal/v2read~TestTheListSaysWhenAMessageLastCameIn~internal/storage/sqlite/read_cursors.go~s/^[[:space:]]*WHERE direction = 'incoming'$//
+          go~./internal/v2read~TestTheListSaysWhenAMessageLastCameIn~internal/storage/sqlite/read_cursors.go~/SELECT occurred_at_ms, direction/,/LIMIT 100/s/LIMIT 100//
+          go~./internal/v2read~TestTheListSaysWhenAMessageLastCameIn~internal/v2read/conversations.go~s/= lastIncoming\[conversation\.ConversationID\]/= 0 * lastIncoming[conversation.ConversationID]/
+          go~./internal/v2read~TestTheListSaysWhenAMessageLastCameIn~internal/db/db.go~s/json:"last_incoming_ts,omitempty"/json:"last_incoming,omitempty"/
+          go~./internal/v2read~TestTheListSaysWhenAMessageLastCameIn~internal/v2read/conversations.go~s/dto\.LastIncomingTS = &at/if at > 0 { dto.LastIncomingTS = \&at }/
+          web~e2e/ui.spec.js~says nothing about a Retry once its chat was closed and opened again~internal/web/static/index.html~s/if (!failed || activeThreadToken !== threadToken) return;/if (!failed || activeConvoId !== convoId) return;/
+          web~e2e/ui.spec.js~the answer to Retry and the reload are both lost~internal/web/static/index.html~s/if (activeThreadCommittedGeneration <= lastFetch) {/if (false) {/
+          web~e2e/ui.spec.js~believes the reloaded message when the answer to Retry is lost~internal/web/static/index.html~s/if (activeThreadCommittedGeneration <= lastFetch) {/if (true) {/
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
+  mac:
+    name: Mac notifications
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests pass
+        run: swift test --package-path macos/OpenMessage
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          file=macos/OpenMessage/Sources/NotificationManager.swift
+          broken() {
+            name=$1; from=$2; to=$3; run=$4
+            cp "$file" /tmp/kept
+            FROM="$from" TO="$to" perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if swift test --package-path macos/OpenMessage --filter "NotificationMuteTests/$run" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif ! grep -q 'XCTAssert' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep 'XCTAssert' out.txt | head -4
+            fi
+            cp /tmp/kept "$file"
+          }
+          own=testYourOwnSendDoesNotHideAMessage
+          broken 'your own send does not count' 'lastIncomingTS ?? lastMessageTS' 'max(lastIncomingTS ?? 0, lastMessageTS)' $own
+          broken 'without that time the chat has its own' 'lastIncomingTS ?? lastMessageTS' 'lastIncomingTS ?? 0' $own
+          broken 'your own send keeps the old time' 'previous == 0 && newestTS == 0' 'newestTS == 0' $own
+          broken 'a chat first seen starts at its own time' 'previous == 0 && newestTS == 0' 'false' $own
+          broken 'the app reads the name the backend writes' '"last_incoming_ts"' '"LastIncomingTS"' $own
+          exit $bad
