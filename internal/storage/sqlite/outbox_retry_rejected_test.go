@@ -130,15 +130,20 @@ func TestARefusedSendIsNotRetriedOnceItsMessageOrPeopleChanged(t *testing.T) {
 		}
 	}
 	for _, test := range []struct {
-		name      string
-		bridgeKey string
-		target    *ExpectedTarget
-		change    func(refusedSend)
-		want      RetryBlock
+		name        string
+		bridgeKey   string
+		target      *ExpectedTarget
+		startsEmpty bool // nobody is on record when the message is written
+		change      func(refusedSend)
+		want        RetryBlock
 	}{
 		{name: "same people", bridgeKey: "google_messages", target: private("identity-b")},
 		{name: "another platform needs no people", bridgeKey: "signal_cli"},
-		{name: "nobody named", bridgeKey: "google_messages", target: private(), want: RetryBlockedRecipients},
+		{name: "nobody named", bridgeKey: "google_messages", target: private(), startsEmpty: true, want: RetryBlockedRecipients},
+		{
+			name: "nobody named and somebody since", bridgeKey: "google_messages", target: private(), startsEmpty: true,
+			change: func(r refusedSend) { r.setPeople("identity-b") }, want: RetryBlockedRecipients,
+		},
 		{name: "no target stored", bridgeKey: "google_messages", want: RetryBlockedRecipients},
 		{
 			name: "someone else", bridgeKey: "google_messages", target: private("identity-b"),
@@ -184,7 +189,11 @@ func TestARefusedSendIsNotRetriedOnceItsMessageOrPeopleChanged(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			r := newRefusedSend(t, test.bridgeKey, test.target, "identity-b")
+			people := []string{"identity-b"}
+			if test.startsEmpty {
+				people = nil
+			}
+			r := newRefusedSend(t, test.bridgeKey, test.target, people...)
 			if test.change != nil {
 				test.change(r)
 			}
