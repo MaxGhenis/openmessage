@@ -81,8 +81,9 @@ type ConversationRef struct {
 	Kind string
 	// Peers are the stored conversation's active participants other than
 	// this account, and Self are this account's own identities, each as Kind
-	// and Canonical (v2keys.IdentityKey). A ref without Kind or Peers asserts
-	// nothing about the remote conversation's roster.
+	// and Canonical (v2keys.IdentityKey). A ref without Kind asserts nothing
+	// about the remote conversation's roster. One with Kind and no Peers has
+	// nobody on record, so the remote conversation must not name someone.
 	Peers []IdentityRef
 	Self  []IdentityRef
 	// ExactPeers requires the remote conversation's peer set to equal Peers

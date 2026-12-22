@@ -66,8 +66,8 @@ type ExpectedTarget struct {
 }
 
 // NamesPeople reports whether the target says who the intent is for. One for a
-// private chat whose person wasn't known holds only its kind, so it must not
-// pass for a check of the people.
+// private chat with nobody on record names nobody, and is refused once the chat
+// has somebody.
 func (t *ExpectedTarget) NamesPeople() bool {
 	return t != nil && len(t.PeerIdentityIDs) > 0
 }
@@ -116,6 +116,9 @@ func expectedTargetMatchesCurrent(
 		return false
 	}
 	effectivePeers := filterPeerIDMapExcluding(currentPeers, target.SelfIdentityIDs)
+	if !target.NamesPeople() && currentKind == ConversationKindDirect && len(effectivePeers) > 0 {
+		return false
+	}
 	expectedPeerIDs := filterExpectedPeerIDs(target.PeerIdentityIDs, learnedSelfIDs)
 	if len(target.PeerIdentityIDs) > 0 && len(expectedPeerIDs) == 0 {
 		return false
@@ -775,36 +778,22 @@ func (r *OutboxRepository) enqueue(
 					ErrConversationIdentityConflict,
 				)
 			}
-			if len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
-				currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
-				if peerErr != nil {
-					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
-				}
-				learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
-				if selfErr != nil {
-					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
-				}
-				expectedPeerIDs := filterExpectedPeerIDs(item.ExpectedTarget.PeerIdentityIDs, learnedSelfIDs)
-				rosterMatches := len(expectedPeerIDs) > 0
-				if rosterMatches {
-					if item.ExpectedTarget.ExactPeers {
-						rosterMatches = peerIDSetExactMatch(expectedPeerIDs, currentPeers)
-					} else {
-						expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
-						for _, id := range expectedPeerIDs {
-							expectedPeers[id] = struct{}{}
-						}
-						rosterMatches = !googleRosterInvalidatesPendingSends(actualKind, expectedPeers, currentPeers)
-					}
-				}
-				if !rosterMatches {
-					return OutboxItem{}, "", fmt.Errorf(
-						"enqueue outbox item %q: conversation %q peer roster changed before send again: %w",
-						item.OutboxID,
-						item.ConversationID,
-						ErrConversationIdentityConflict,
-					)
-				}
+			currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
+			if peerErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+			}
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
+			if selfErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
+			}
+			// The chat may have moved to another number, which is refreshed below.
+			if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, item.ExpectedTarget.RemoteConversationID, currentPeers, learnedSelfIDs) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q peer roster changed before send again: %w",
+					item.OutboxID,
+					item.ConversationID,
+					ErrConversationIdentityConflict,
+				)
 			}
 			if actualRemoteID != item.ExpectedTarget.RemoteConversationID {
 				refreshed := *item.ExpectedTarget
@@ -837,7 +826,7 @@ func (r *OutboxRepository) enqueue(
 					ErrConversationIdentityConflict,
 				)
 			}
-			if item.ExpectedTarget != nil && len(item.ExpectedTarget.PeerIdentityIDs) > 0 {
+			if item.ExpectedTarget != nil {
 				currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
 				if peerErr != nil {
 					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)

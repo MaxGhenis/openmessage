@@ -401,11 +401,12 @@ has no stored peer that the send check could compare with the phone, or when
 another conversation took its thread number (a `displaced:` remote ID, which
 the outbox refuses). The route then carries `not_sendable_because`.
 `send_to_conversation` and `send_media_to_conversation` refuse those
-conversations too. The dispatcher also rejects derived Google conversations
-whose peer roster is missing at dispatch (`google_missing_peer_roster`) and
-rejects queued Google sends if the peer roster is cleared or replaced before
-transport is called (`google_roster_changed`); non-derived legacy-keyed Google
-threads still follow the adapter's roster check (issue #464).
+conversations too. The dispatcher also rejects queued Google sends if the peer
+roster is cleared or replaced before transport is called, or if a private chat
+that had nobody on record when the message was written now has somebody
+(`google_roster_changed`). A Google conversation with no stored peer follows the
+adapter's roster check, whatever its ID (issue #464). Rows from older versions
+can still carry `google_missing_peer_roster`.
 
 Three more cutover artifacts worth knowing:
 
@@ -442,7 +443,12 @@ om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
   the legacy thread under the routed account with an exact byte-for-byte
   matching remote ID and no displaced, rebound, or shadowing row, the mirror
   adopts that v2 conversation ID without altering its metadata, and the
-  visibility projector maps confirmed sends back into the legacy thread. Unsafe
+  visibility projector maps confirmed sends back into the legacy thread. When
+  no v2 conversation owns a Google thread, the mirror creates one under the
+  legacy ID and, while it has nobody, copies the people in the legacy
+  `participants` who have a usable address, all or none, so the send check below
+  can compare them with the phone. It also stores the numbers marked as yours
+  there as the account's own. Unsafe
   or ambiguous cases still fail with `ErrConversationIdentityConflict` (HTTP
   409 on `/api/v1/outbox`; logged on `/api/mark-read`) and leave existing rows
   untouched: another account or post-migration platform change, a displaced or
@@ -661,12 +667,15 @@ member; legacy-adopted Google sends carry `ExactPeers: true`, which requires an
 exact, nonempty, fully keyable peer-set match on the phone even for groups
 (empty, self-only, or partially unkeyable phone rosters are refused, and adopted
 media sends revalidate the phone roster again after `UploadMedia` before
-dispatching the payload). For ordinary (non-`ExactPeers`) sends, a non-derived
-thread with no stored roster, or a phone answer naming only this account, proves
-nothing and sends; a derived Google thread with no stored roster is rejected
-pre-call at dispatch (`google_missing_peer_roster`), and clearing or replacing a
-Google thread's peer roster while a send is queued rejects the queued intent
-(`google_roster_changed`). On a contradiction:
+dispatching the payload). For ordinary (non-`ExactPeers`) sends to a thread with
+stored peers, a phone answer naming only this account proves nothing and sends.
+With no stored peer, a direct thread is refused when the phone names someone
+else with a usable address, and a group when it names anyone else, so a chat with
+yourself or with someone who has no address still sends. After such a refusal,
+send from the phone: the app learns who the chat is with from their next message
+or from a live update of the thread, and can then send to them. Clearing or
+replacing a Google thread's peer roster while a send is queued rejects the queued
+intent (`google_roster_changed`). On a contradiction:
 
 - for pre-send contradictions (before text, reaction, or media payload dispatch),
   the outbox row ends `rejected`, with `error_class: recipient_mismatch` and

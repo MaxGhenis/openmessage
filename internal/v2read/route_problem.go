@@ -16,10 +16,10 @@ const legacyParticipantPrefix = "legacy-participant:"
 //
 // A displaced conversation lost its platform thread to another conversation,
 // and the outbox refuses it. Before a Google send, the dispatcher compares the
-// conversation's active peers with the people on the phone's thread, but with
-// no stored peer it can only compare the kinds (ingest.CheckSendTarget).
-// A phone change re-numbers Google threads (issue #177), so a send to such a
-// conversation can reach whoever holds its thread number now.
+// conversation's active peers with the people on the phone's thread, and with
+// no stored peer it refuses once the phone names someone (ingest.CheckSendTarget).
+// A phone change re-numbers Google threads (issue #177), so such a
+// conversation's thread number can be someone else's now.
 //
 // The outbox trims the conversation ID it takes, so this trims it too.
 func (s *Source) ConversationRouteProblem(conversationID string) (string, error) {

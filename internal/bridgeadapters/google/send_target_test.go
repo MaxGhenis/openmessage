@@ -3,6 +3,7 @@ package google
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	gmproto "go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -235,8 +237,9 @@ func TestSendMediaChecksAnyChatAgainAfterUpload(t *testing.T) {
 		{"private chat is with someone else", private, phoneThread(false, targetVic), phoneThread(false, targetLee), 2, true},
 		{"private chat stays the same", private, phoneThread(false, targetVic), phoneThread(false, targetVic), 2, false},
 		{"group gains a member", group, phoneThread(true, targetVic, targetCarol), phoneThread(true, targetVic, targetCarol, targetLee), 2, false},
-		{"private chat with nobody stored becomes a group", unknown, phoneThread(false, targetVic), phoneThread(true, targetVic, targetLee), 2, true},
-		{"private chat with nobody stored stays private", unknown, phoneThread(false, targetVic), phoneThread(false, targetVic), 2, false},
+		{"private chat with nobody stored becomes a group", unknown, phoneThread(false), phoneThread(true, targetVic, targetLee), 2, true},
+		{"private chat with nobody stored is with someone", unknown, phoneThread(false), phoneThread(false, targetVic), 2, true},
+		{"private chat with nobody stored stays the same", unknown, phoneThread(false), phoneThread(false), 2, false},
 		{"no kind stored to compare", bridge.ConversationRef{RemoteID: "remote-conversation"}, phoneThread(false, targetVic), phoneThread(true, targetVic, targetLee), 1, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -436,6 +439,196 @@ func TestDispatchRefusesAStaleGoogleBindingEndToEnd(t *testing.T) {
 	}
 	if f.text.sendCalls != 1 {
 		t.Fatalf("SendMessage called %d times, want 1", f.text.sendCalls)
+	}
+}
+
+// receive stores a message from the chat.
+func (f *reactionDispatchFixture) receive(chatID, messageID string) {
+	f.t.Helper()
+	messages, err := sqlite.NewMessageRepository(f.store, f.clock.Now)
+	if err != nil {
+		f.t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	if _, err := messages.AppendInbox(f.ctx, sqlite.InboxRecord{
+		InboxID: messageID, AccountID: reactionDispatchAccountID, Generation: 1,
+		DedupeKey: messageID, Codec: "test", CodecVersion: 1, Payload: []byte("test"),
+	}); err != nil {
+		f.t.Fatalf("AppendInbox(): %v", err)
+	}
+	if err := messages.ProjectMessage(f.ctx, sqlite.MessageProjection{
+		InboxID: messageID,
+		Message: sqlite.Message{
+			MessageID: messageID, ConversationID: chatID, AccountID: reactionDispatchAccountID, RemoteMessageID: "remote-" + messageID,
+			Direction: sqlite.MessageDirectionIncoming, Body: "hello", State: sqlite.MessageStateActive,
+			OccurredAtMS: f.clock.Now().UnixMilli() - 60_000,
+		},
+	}); err != nil {
+		f.t.Fatalf("ProjectMessage(): %v", err)
+	}
+}
+
+// With nobody on record, the phone's answer decides: yourself, or someone the
+// phone gives no address for, can be sent to, and nobody else can.
+func TestDispatchToAChatWithNobodyOnRecord(t *testing.T) {
+	const remoteID = "nobody-on-record"
+	for _, test := range []struct {
+		name  string
+		kind  sqlite.ConversationKind
+		phone *gmproto.Conversation
+		sends bool
+	}{
+		{"yourself", sqlite.ConversationKindDirect, phoneThread(false), true},
+		{"someone without an address", sqlite.ConversationKindDirect, phoneThread(false, ""), true},
+		{"a stranger", sqlite.ConversationKindDirect, phoneThread(false, targetVic), false},
+		{"a group", sqlite.ConversationKindGroup, phoneThread(true, targetVic, targetLee), false},
+	} {
+		// Chats from the older store have other IDs than the ones ingest derives.
+		for _, chatID := range []string{v2keys.DeriveID("conversation", reactionDispatchAccountID, remoteID), "older-chat"} {
+			for _, kind := range []string{"text", "media", "reaction"} {
+				t.Run(test.name+"/"+chatID+"/"+kind, func(t *testing.T) {
+					f := newReactionDispatchFixture(t)
+					nowMS := f.clock.Now().UnixMilli()
+					selfID := v2keys.DeriveID("identity", reactionDispatchAccountID, "e164\x1f"+targetSelf)
+					if err := f.store.UpsertIdentity(sqlite.Identity{
+						IdentityID: selfID, AccountID: reactionDispatchAccountID, Kind: "e164", CanonicalValue: targetSelf,
+						RawValue: targetSelf, IsSelf: true, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+					}); err != nil {
+						t.Fatalf("UpsertIdentity(): %v", err)
+					}
+					if err := f.store.UpsertConversation(sqlite.Conversation{
+						ConversationID: chatID, AccountID: reactionDispatchAccountID, RemoteConversationID: remoteID,
+						Kind: test.kind, Title: "thread", NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+						CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+					}); err != nil {
+						t.Fatalf("UpsertConversation(): %v", err)
+					}
+					if err := f.store.ReplaceConversationParticipants(chatID, []sqlite.ConversationParticipant{
+						{AccountID: reactionDispatchAccountID, ConversationID: chatID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+					}); err != nil {
+						t.Fatalf("ReplaceConversationParticipants(): %v", err)
+					}
+					media := &fakeMediaSendClient{
+						uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+						conversationResult: test.phone,
+						sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+					}
+					installMediaSendClient(t, f.adapter.host.GetClient(), media)
+					f.text.conversationResult, f.reaction.conversationResult = test.phone, test.phone
+					f.reaction.sendResult = &gmproto.SendReactionResponse{Success: true}
+					blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+					if err != nil {
+						t.Fatalf("blob.New(): %v", err)
+					}
+					registry := reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: f.adapter}
+					if f.service, err = messaging.NewMessageService(f.store, registry, blobs, f.clock, messaging.CryptoIDSource{}); err != nil {
+						t.Fatalf("NewMessageService(): %v", err)
+					}
+
+					common := messaging.CommonCommand{AccountID: reactionDispatchAccountID, ConversationID: chatID, IdempotencyKey: "key"}
+					var submission messaging.Submission
+					switch kind {
+					case "text":
+						submission, err = f.service.SendText(f.ctx, messaging.SendTextCommand{CommonCommand: common, Body: "hello"})
+					case "media":
+						submission, err = f.service.SendMedia(f.ctx, messaging.SendMediaCommand{
+							CommonCommand: common, Content: strings.NewReader("data"), Filename: "photo.png", MIME: "image/png",
+						})
+					case "reaction":
+						f.receive(chatID, "to-react-to")
+						submission, err = f.service.SendReaction(f.ctx, messaging.SendReactionCommand{
+							CommonCommand: common, TargetMessageID: "to-react-to", Emoji: "👍",
+						})
+					}
+					if err != nil {
+						t.Fatalf("submit: %v", err)
+					}
+					f.dispatch(1)
+
+					delivery := f.delivery(submission.OutboxID)
+					sent := f.text.sendCalls + len(media.sent) + f.reaction.sendCalls
+					if test.sends {
+						if delivery.State != messaging.OutboxConfirmed || sent != 1 {
+							t.Fatalf("delivery = %+v with %d sends, want confirmed with 1", delivery, sent)
+						}
+						return
+					}
+					if delivery.State != messaging.OutboxRejected || delivery.ErrorClass != string(bridge.FailureRecipientMismatch) ||
+						sent != 0 || media.uploadCalls != 0 {
+						t.Fatalf("delivery = %+v with %d sends and %d uploads, want rejected recipient_mismatch with none", delivery, sent, media.uploadCalls)
+					}
+					// Later the chat may have somebody, and nobody chose to send this to them.
+					if _, err := f.service.SendAgain(f.ctx, submission.OutboxID, "again"); !errors.Is(err, messaging.ErrInvalidState) {
+						t.Fatalf("SendAgain() = %v, want ErrInvalidState", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// While the older store still serves the app, v2 learns who a chat is with only
+// from that store.
+func TestDispatchFromTheOlderStoreChecksItsPeople(t *testing.T) {
+	const (
+		chatID = "older-store-chat"
+		me     = `{"name":"Me","number":"` + targetSelf + `","is_me":true}`
+		vic    = `{"name":"Vic","number":"` + targetVic + `"}`
+		lee    = `{"name":"Lee","number":"` + targetLee + `"}`
+	)
+	for _, test := range []struct {
+		name   string
+		people string
+		phone  *gmproto.Conversation
+		sends  bool
+	}{
+		{"the same person", me + "," + vic, phoneThread(false, targetVic), true},
+		{"someone else", me + "," + vic, phoneThread(false, targetLee), false},
+		{"the same group", me + "," + vic + "," + lee, phoneThread(true, targetVic, targetLee), true},
+		{"yourself", me, phoneThread(false), true},
+		// The phone can list your own number again without saying it's yours.
+		{"yourself, listed twice", me, phoneThread(false, targetSelf), true},
+		{"the same person and yourself, listed twice", me + "," + vic, phoneThread(false, targetVic, targetSelf), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newReactionDispatchFixture(t)
+			f.text.conversationResult = test.phone
+			legacy, err := db.New(":memory:")
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			t.Cleanup(func() { _ = legacy.Close() })
+			save := func(people string) {
+				t.Helper()
+				if err := legacy.UpsertConversation(&db.Conversation{
+					ConversationID: chatID, Name: "Chat", IsGroup: test.phone.GetIsGroupChat(), Participants: people, SourcePlatform: "sms",
+				}); err != nil {
+					t.Fatalf("UpsertConversation(): %v", err)
+				}
+			}
+			// The chat was already copied without its people.
+			save(`[]`)
+			if _, _, err := v2wire.MirrorConversation(legacy, f.store, chatID); err != nil {
+				t.Fatalf("MirrorConversation(): %v", err)
+			}
+			save(`[` + test.people + `]`)
+
+			submission, err := v2wire.SubmitText(f.ctx, v2wire.Deps{
+				Legacy: legacy, V2: f.store, Service: f.service,
+				Registry: reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: f.adapter},
+			}, v2wire.TextInput{ConversationID: chatID, Body: "hello", IdempotencyKey: "key"})
+			if err != nil {
+				t.Fatalf("SubmitText(): %v", err)
+			}
+			f.dispatch(1)
+
+			want, wantSent := messaging.OutboxRejected, 0
+			if test.sends {
+				want, wantSent = messaging.OutboxConfirmed, 1
+			}
+			if delivery := f.delivery(submission.OutboxID); delivery.State != want || f.text.sendCalls != wantSent {
+				t.Fatalf("delivery = %+v with %d sends, want %s with %d", delivery, f.text.sendCalls, want, wantSent)
+			}
+		})
 	}
 }
 
