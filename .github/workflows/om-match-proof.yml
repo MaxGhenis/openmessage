@@ -1,0 +1,53 @@
+name: The send match tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/storage/sqlite ./internal/v2read ./internal/web ./internal/migration
+      - name: The changed tests pass five times
+        run: go test ./internal/v2read -run 'SendKey|SendsKey|MessageKey|GoogleMessageKey|MessageRead|MessageCarries' -count=5 && go test ./internal/storage/sqlite -run ReconciliationSource -count=5
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          go~./internal/v2read~TestGoogleMessageKeyDependsOnReconciliationSource/uncertain~internal/storage/sqlite/outbox.go~s/OR ? <> transport_request_id THEN ?$/OR ? <> transport_request_id THEN NULLIF(?, 'content_fallback')/
+          go~./internal/v2read~TestGoogleMessageKeyDependsOnReconciliationSource/uncertain~internal/storage/sqlite/outbox.go~s/^\tcase OutboxUncertain, OutboxStoreFailed:$/\tcase OutboxStoreFailed:/
+          go~./internal/v2read~TestGoogleMessageKeyDependsOnReconciliationSource/captioned~internal/storage/sqlite/uncorrelated_echo.go~s/^\t\t\treconciliation_source = ?,$/\t\t\treconciliation_source = NULLIF(?, 'content_fallback'),/
+          go~./internal/v2read~TestGoogleMessageKeyDependsOnReconciliationSource/captioned~internal/storage/sqlite/uncorrelated_echo.go~/^func (r \*OutboxRepository) bindUncertainMediaTx/,/^}/s/^\t\tSET result_remote_id = ?,$/\t\tSET state = 'confirmed', result_remote_id = ?,/
+          go~./internal/v2read~TestMessageNeverCarriesAnotherSendsKeyProperty/google_messages~internal/storage/sqlite/outbox.go~s/^\tcase OutboxUncertain, OutboxStoreFailed:$/\tcase OutboxUncertain:/
+          go~./internal/v2read~TestMessageKeyOfASendWithoutAReconciliationSource~internal/v2read/map.go~s/^\t\tif dto\.SourcePlatform == "whatsapp" || dto\.SourcePlatform == "signal" ||$/\t\tif (dto.SourcePlatform == "whatsapp" || dto.SourcePlatform == "signal") \&\& send.exactReconciled ||/
+          go~./internal/storage/sqlite~TestOutboxReconciliationSourceMigrationKeepsExistingSends~internal/storage/sqlite/migrations/0019_outbox_reconciliation_source.sql~s/ADD COLUMN reconciliation_source TEXT$/ADD COLUMN reconciliation_source TEXT DEFAULT 'exact'/
+          go~./internal/storage/sqlite~TestOutboxReconciliationSourceMigrationKeepsExistingSends~internal/storage/sqlite/migrations/0019_outbox_reconciliation_source.sql~s/IN ('exact', 'content_fallback')/IN ('exact', 'content_fallback', 'guess')/
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
