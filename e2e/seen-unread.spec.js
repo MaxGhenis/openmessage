@@ -134,6 +134,15 @@ async function expectStaysUnread(page, request, chat, count = 1) {
   await expect(unread(page, chat)).toHaveText(String(count));
 }
 
+// The cover lies over the message from near its top to near its end.
+async function expectCoveredBy(page, id, cover) {
+  await expect.poll(() => message(page, id).evaluate((el, selector) => {
+    const r = el.getBoundingClientRect();
+    return [0.3, 0.6, 0.9].every(share =>
+      !!document.elementFromPoint(r.left + r.width / 2, r.top + r.height * share)?.closest(selector));
+  }, cover)).toBe(true);
+}
+
 test.beforeEach(async ({ page, request }) => {
   await resetServer(request);
   await page.goto('/');
@@ -232,12 +241,7 @@ for (const [what, close] of [
     await expect(page.locator('#context-menu')).toBeVisible();
     const { id } = await receive(request, lisa);
     await expect(message(page, id)).toBeInViewport();
-    // The menu covers the message from near its top to near its end.
-    await expect.poll(() => message(page, id).evaluate(el => {
-      const r = el.getBoundingClientRect();
-      return [0.3, 0.6, 0.9].every(share =>
-        document.elementFromPoint(r.left + r.width / 2, r.top + r.height * share)?.closest('#context-menu'));
-    })).toBe(true);
+    await expectCoveredBy(page, id, '#context-menu');
     await expectStaysUnread(page, request, lisa);
     await close(page);
     await expect(page.locator('#context-menu')).toBeHidden();
@@ -311,11 +315,13 @@ test('a message under the search results is marked read when you empty the searc
   await receive(request, lisa, { body });
   await openChat(page, lisa);
   await expectCleared(page, request, lisa);
-  // As if there were enough results to fill the window.
-  await page.addStyleTag({ content: '#thread-search-results { position: fixed !important; inset: 0 !important; max-height: none !important; z-index: 99999 !important; }' });
+  // As if there were enough results to cover the thread.
+  await page.addStyleTag({ content: '#thread-search-results { width: 2000px !important; height: 2000px !important; max-height: none !important; }' });
   await page.locator('#thread-search-input').fill(body);
   await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
-  await receive(request, lisa);
+  const { id } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectCoveredBy(page, id, '#thread-search-results');
   await expectStaysUnread(page, request, lisa);
   await page.locator('#thread-search-input').press('ControlOrMeta+a');
   await page.locator('#thread-search-input').press('Backspace');
@@ -364,16 +370,18 @@ test('a message that a steady scroll passes is marked read', async ({ page, requ
   await expectCleared(page, request, lisa);
   const releaseList = await holdList(page);
   await setFocus(page, false);
-  const { id } = await receive(request, lisa);
+  const { id } = await receive(request, lisa, { body: tall });
   await expect(message(page, id)).toBeInViewport();
   await page.waitForTimeout(400);
   // The scroll never pauses while the message is in view. Focus comes back without its event.
-  await page.locator('#messages-area').evaluate(async el => {
+  await message(page, id).evaluate(async el => {
+    const area = el.closest('#messages-area');
+    const view = area.getBoundingClientRect();
+    const step = (view.bottom + 50 - el.getBoundingClientRect().top) / 40;
     delete document.hasFocus;
-    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
-    const step = el.clientHeight * 1.3 / 40;
+    area.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
     for (let i = 0; i < 40; i++) {
-      el.scrollTop -= step;
+      area.scrollTop -= step;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   });
