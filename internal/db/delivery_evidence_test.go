@@ -747,6 +747,29 @@ func TestDeliveryEvidenceCase5UntaggedFramesAndReusedID(t *testing.T) {
 	if provMsgs[0].IdempotencyKey != "" {
 		t.Fatalf("provisional match leaked IdempotencyKey = %q, want empty", provMsgs[0].IdempotencyKey)
 	}
+	// Nor once the send is known to be delivered: which message it became is
+	// still a guess, until an echo names the send.
+	if err := store.RecordOutgoingDeliveryEvidence("wire-c5-prov", "", "OUTGOING_DELIVERED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AttachMessageIdempotencyKeys(provMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if provMsgs[0].IdempotencyKey != "" {
+		t.Fatalf("provisional match of a delivered send leaked IdempotencyKey = %q, want empty", provMsgs[0].IdempotencyKey)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-c5-prov", ConversationID: "c5", Body: "dup body", IsFromMe: true,
+		Status: "OUTGOING_DELIVERED", TimestampMS: 1500, SourcePlatform: "sms",
+	}, "wire-c5-prov", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AttachMessageIdempotencyKeys(provMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if provMsgs[0].IdempotencyKey != "tmp_c5_prov" {
+		t.Fatalf("IdempotencyKey after the exact echo = %q, want tmp_c5_prov", provMsgs[0].IdempotencyKey)
+	}
 
 	// 5b. Untagged status update on an active exact-aliased message updates delivery_status.
 	if _, _, err := store.ClaimOutgoingSendKey("tmp_c5_exact", "c5"); err != nil {

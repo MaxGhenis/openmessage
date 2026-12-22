@@ -258,19 +258,14 @@ func TestMessageNeverCarriesAnotherSendsKeyProperty(t *testing.T) {
 	for _, bridgeKey := range []string{"google_messages", "whatsmeow", "signal_cli"} {
 		t.Run(bridgeKey, func(t *testing.T) {
 			google := bridgeKey == "google_messages"
-			// Signal answers with its own message ID. WhatsApp uses our request
-			// ID, as Google does until an echo names the real ID.
+			echoID := func(id string) string { return "remote-" + id }
+			// WhatsApp and Signal answer with the message's own ID. Google answers
+			// with our request ID, until an echo names the real one.
 			answerID := func(id string) string {
-				if bridgeKey == "signal_cli" {
-					return "remote-" + id
-				}
-				return "req-" + id
-			}
-			echoID := func(id string) string {
 				if google {
-					return "remote-" + id
+					return "req-" + id
 				}
-				return answerID(id)
+				return echoID(id)
 			}
 			keysSeen := 0
 			property := func(seed int64) bool {
