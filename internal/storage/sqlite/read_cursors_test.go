@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -40,23 +41,48 @@ func TestReadCursorUpsertIsMonotone(t *testing.T) {
 	}
 	assertReadCursor(t, store, first)
 
+	// At one time, the later message ID wins: "message-equal" sorts before
+	// "message-first", which sorts before "message-forward".
 	equal := backward
 	equal.LastReadAtMS = 100
 	equal.UpdatedAtMS = 3_000
 	if err := store.UpsertReadCursor(equal); err != nil {
 		t.Fatalf("UpsertReadCursor(equal): %v", err)
 	}
-	assertReadCursor(t, store, equal)
+	assertReadCursor(t, store, first)
 
 	forwardID := "message-forward"
 	forward := equal
 	forward.LastReadMessageID = &forwardID
-	forward.LastReadAtMS = 101
 	forward.UpdatedAtMS = 4_000
 	if err := store.UpsertReadCursor(forward); err != nil {
 		t.Fatalf("UpsertReadCursor(forward): %v", err)
 	}
 	assertReadCursor(t, store, forward)
+
+	later := equal
+	later.LastReadAtMS = 101
+	later.UpdatedAtMS = 5_000
+	if err := store.UpsertReadCursor(later); err != nil {
+		t.Fatalf("UpsertReadCursor(later): %v", err)
+	}
+	assertReadCursor(t, store, later)
+
+	// A cursor with no message covers its whole millisecond.
+	whole := later
+	whole.LastReadMessageID = nil
+	whole.UpdatedAtMS = 6_000
+	if err := store.UpsertReadCursor(whole); err != nil {
+		t.Fatalf("UpsertReadCursor(whole): %v", err)
+	}
+	assertReadCursor(t, store, whole)
+	named := later
+	named.LastReadMessageID = &forwardID
+	named.UpdatedAtMS = 7_000
+	if err := store.UpsertReadCursor(named); err != nil {
+		t.Fatalf("UpsertReadCursor(named): %v", err)
+	}
+	assertReadCursor(t, store, whole)
 }
 
 func TestReadCursorAllowsNullMessageAtZero(t *testing.T) {
@@ -195,7 +221,7 @@ func TestMarkConversationReadCoversItsWholeMillisecond(t *testing.T) {
 	receipt := func(atMS int64) {
 		t.Helper()
 		id := "message-2"
-		mustRepositoryWrite(t, "UpsertReadCursor", store.UpsertReadCursor(ReadCursor{
+		mustRepositoryWrite(t, "AdvanceReadCursor", store.AdvanceReadCursor(context.Background(), ReadCursor{
 			AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a",
 			LastReadMessageID: &id, LastReadAtMS: atMS, UpdatedAtMS: 2,
 		}))

@@ -351,6 +351,20 @@ func (d *GoogleDecoder) Decode(
 	}
 }
 
+// selfReadEvent says that the person read a conversation, on any device, up to
+// and including a time.
+func selfReadEvent(remoteConversationID string, readAt time.Time) bridge.Event {
+	return bridge.Event{
+		Kind: bridge.EventReceipt,
+		Receipt: &bridge.ReceiptEvent{
+			RemoteConversationID: remoteConversationID,
+			Actor:                bridge.IdentityRef{IsSelf: true},
+			Status:               "read",
+			OccurredAt:           readAt,
+		},
+	}
+}
+
 func (d *GoogleDecoder) decodeMessage(
 	accountID string,
 	message *gmproto.Message,

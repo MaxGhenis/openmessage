@@ -22,10 +22,10 @@ type ReadCursor struct {
 	UpdatedAtMS       int64
 }
 
-// UpsertReadCursor advances a cursor monotonically by read time. An older
-// write succeeds without changing the stored cursor. An equal time replaces the
-// message position and update timestamp, except that a named message doesn't
-// replace a cursor without one, which covers the whole millisecond.
+// UpsertReadCursor stores a cursor, and never moves a stored one back: an older
+// or equal write succeeds and changes nothing. At one time, message IDs decide,
+// in the order UnreadCounts reads them, and a cursor with no message comes last,
+// since it covers the whole millisecond.
 func (s *Store) UpsertReadCursor(cursor ReadCursor) error {
 	if err := upsertReadCursor(
 		context.Background(),
@@ -81,9 +81,8 @@ func upsertReadCursor(
 			last_read_message_id = excluded.last_read_message_id,
 			last_read_at_ms      = excluded.last_read_at_ms,
 			updated_at_ms        = excluded.updated_at_ms
-		WHERE excluded.last_read_at_ms > read_cursors.last_read_at_ms
-		   OR (excluded.last_read_at_ms = read_cursors.last_read_at_ms
-		       AND (read_cursors.last_read_message_id IS NOT NULL OR excluded.last_read_message_id IS NULL))
+		WHERE (excluded.last_read_at_ms + (excluded.last_read_message_id IS NULL), COALESCE(excluded.last_read_message_id, ''))
+		    > (read_cursors.last_read_at_ms + (read_cursors.last_read_message_id IS NULL), COALESCE(read_cursors.last_read_message_id, ''))
 	`,
 		cursor.AccountID,
 		cursor.DeviceID,
@@ -144,17 +143,24 @@ const localDeviceOfConversation = `(
 	LIMIT 1
 )`
 
+// readPoint is how far device d has read a conversation, given its cursor r. A
+// message is read if its time and ID come no later. A cursor with no message ID
+// covers its whole millisecond. With no cursor, reading starts when the device
+// was created, or when this store was if that is later: the copy from legacy
+// dates its devices to the oldest legacy message.
+const readPoint = `(
+	COALESCE(r.last_read_at_ms, MAX(d.created_at_ms, (SELECT created_at_ms FROM store_metadata)))
+	    + (r.last_read_message_id IS NULL),
+	COALESCE(r.last_read_message_id, '')
+)`
+
 // unreadCountsQuery counts the unread messages of each listed conversation: the
-// incoming, undeleted ones newer than both the local device's cursor and the
+// incoming, undeleted ones newer than both the local device's readPoint and the
 // newest message sent from this account. It walks each conversation newest first
-// through messages_conversation_time_idx and stops at the cursor or after 100
+// through messages_conversation_time_idx and stops at the readPoint or after 100
 // rows of any state, so deleted rows among those 100 make the count lower. A
-// sent message ends the count even when it was deleted.
-//
-// A cursor with no message ID covers its whole millisecond. With no cursor,
-// reading starts when the device was created, or when this store was if that is
-// later: the copy from legacy dates its devices to the oldest legacy message.
-// A conversation whose account has no local device gets no row.
+// sent message ends the count even when it was deleted. A conversation whose
+// account has no local device gets no row.
 const unreadCountsQuery = `
 	SELECT c.conversation_id, (
 		SELECT COUNT(*)
@@ -164,11 +170,7 @@ const unreadCountsQuery = `
 			           OVER (ORDER BY m.occurred_at_ms DESC, m.message_id DESC) AS sent
 			FROM messages AS m
 			WHERE m.conversation_id = c.conversation_id
-			  AND (m.occurred_at_ms, m.message_id) > (
-			      COALESCE(r.last_read_at_ms, MAX(d.created_at_ms, (SELECT created_at_ms FROM store_metadata)))
-			          + (r.last_read_message_id IS NULL),
-			      COALESCE(r.last_read_message_id, '')
-			  )
+			  AND (m.occurred_at_ms, m.message_id) > ` + readPoint + `
 			ORDER BY m.occurred_at_ms DESC, m.message_id DESC
 			LIMIT 100
 		)
@@ -208,35 +210,68 @@ func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
 	return counts, nil
 }
 
-// MarkConversationRead moves the local device's cursor to the time of the newest
-// message in the conversation, never back. It names no message, since a message
-// that a cursor names can't be repaired into another conversation. It writes
-// nothing for a conversation that has no messages or whose account has no local
-// device.
-func (s *Store) MarkConversationRead(conversationID string) error {
-	_, err := s.db.Exec(`
+// AdvanceReadCursor records that a device read a conversation up to a message,
+// or up to a time if the cursor names none. It changes nothing unless that is
+// past the device's readPoint, so with no cursor stored, a read from before the
+// device was created leaves the messages between the two out of the count.
+func (s *Store) AdvanceReadCursor(ctx context.Context, cursor ReadCursor) error {
+	return advanceReadCursor(ctx, s.db, cursor)
+}
+
+func advanceReadCursor(ctx context.Context, execer readCursorExecer, cursor ReadCursor) error {
+	_, err := execer.ExecContext(ctx, `
 		INSERT INTO read_cursors (
 			account_id, device_id, conversation_id,
 			last_read_message_id, last_read_at_ms, updated_at_ms
 		)
-		SELECT c.account_id, d.device_id, c.conversation_id, NULL, m.occurred_at_ms, ?
-		FROM conversations AS c
-		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
-		JOIN messages AS m ON m.message_id = (
-			SELECT message_id FROM messages
-			WHERE conversation_id = c.conversation_id
-			ORDER BY occurred_at_ms DESC, message_id DESC
-			LIMIT 1
-		)
-		WHERE c.conversation_id = ?
+		SELECT :account_id, d.device_id, :conversation_id, :message_id, :read_at_ms, :now_ms
+		FROM devices AS d
+		LEFT JOIN read_cursors AS r
+		  ON r.device_id = d.device_id AND r.conversation_id = :conversation_id
+		WHERE d.device_id = :device_id
+		  AND (:read_at_ms + (:message_id IS NULL), COALESCE(:message_id, '')) > `+readPoint+`
 		ON CONFLICT(device_id, conversation_id) DO UPDATE SET
 			last_read_message_id = excluded.last_read_message_id,
 			last_read_at_ms      = excluded.last_read_at_ms,
 			updated_at_ms        = excluded.updated_at_ms
-		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
-	`, time.Now().UnixMilli(), conversationID)
+	`,
+		sql.Named("account_id", cursor.AccountID),
+		sql.Named("conversation_id", cursor.ConversationID),
+		sql.Named("message_id", cursor.LastReadMessageID),
+		sql.Named("read_at_ms", cursor.LastReadAtMS),
+		sql.Named("now_ms", cursor.UpdatedAtMS),
+		sql.Named("device_id", cursor.DeviceID),
+	)
 	if err != nil {
-		return fmt.Errorf("mark conversation %q read: %w", conversationID, mapConstraintError(err))
+		return fmt.Errorf(
+			"advance read cursor for device %q and conversation %q: %w",
+			cursor.DeviceID, cursor.ConversationID, mapConstraintError(err),
+		)
 	}
 	return nil
+}
+
+// MarkConversationRead advances the local device's cursor to the time of the
+// newest message in the conversation. It names no message, since a message that
+// a cursor names can't be repaired into another conversation. It writes nothing
+// for a conversation that has no messages or whose account has no local device.
+func (s *Store) MarkConversationRead(conversationID string) error {
+	ctx := context.Background()
+	cursor := ReadCursor{ConversationID: conversationID, UpdatedAtMS: time.Now().UnixMilli()}
+	err := s.db.QueryRowContext(ctx, `
+		SELECT c.account_id, d.device_id, m.occurred_at_ms
+		FROM conversations AS c
+		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
+		JOIN messages AS m ON m.conversation_id = c.conversation_id
+		WHERE c.conversation_id = ?
+		ORDER BY m.occurred_at_ms DESC
+		LIMIT 1
+	`, conversationID).Scan(&cursor.AccountID, &cursor.DeviceID, &cursor.LastReadAtMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("mark conversation %q read: %w", conversationID, err)
+	}
+	return s.AdvanceReadCursor(ctx, cursor)
 }

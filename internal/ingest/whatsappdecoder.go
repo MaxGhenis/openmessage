@@ -580,39 +580,8 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			}
 		}
 		events = append(events, convMessages...)
-		// The phone says how many of the newest incoming messages it has not read.
-		// Their times are whole seconds, so this stops just before the oldest of
-		// those: one that was read in the same second then counts as unread too.
-		var incoming []time.Time
-		for _, event := range convMessages {
-			if event.Message.Direction == "incoming" {
-				incoming = append(incoming, event.Message.OccurredAt)
-			}
-		}
-		sort.Slice(incoming, func(i, j int) bool { return incoming[i].After(incoming[j]) })
-		if unread := int(conversation.GetUnreadCount()); conversation.UnreadCount != nil && len(incoming) > 0 && unread <= len(incoming) {
-			readAt := incoming[0]
-			if unread > 0 {
-				readAt = incoming[unread-1].Add(-time.Millisecond)
-			}
-			events = append(events, selfReadEvent(whatsAppRemoteConversationID(chatJID), readAt))
-		}
 	}
 	return events, nil
-}
-
-// selfReadEvent says that the person read a conversation, on any device, up to
-// and including a time.
-func selfReadEvent(remoteConversationID string, readAt time.Time) bridge.Event {
-	return bridge.Event{
-		Kind: bridge.EventReceipt,
-		Receipt: &bridge.ReceiptEvent{
-			RemoteConversationID: remoteConversationID,
-			Actor:                bridge.IdentityRef{IsSelf: true},
-			Status:               "read",
-			OccurredAt:           readAt,
-		},
-	}
 }
 
 func whatsAppAttachments(message *waE2E.Message) ([]bridge.Attachment, error) {

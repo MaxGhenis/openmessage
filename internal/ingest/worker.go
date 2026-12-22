@@ -1022,9 +1022,9 @@ func (w *Worker) applyEvents(
 			w.counters.account(accountID).receiptsSelf.Add(1)
 			changed = true
 		} else {
-			// The conversation or local device is not known yet. That is an
-			// ordering gap, not a defect: drop the cursor advance benignly
-			// rather than quarantining a valid frame.
+			// The conversation, the local device or every message it names is
+			// not known yet. That is an ordering gap, not a defect: drop the
+			// cursor advance benignly rather than quarantining a valid frame.
 			w.counters.account(accountID).receiptsDropped.Add(1)
 		}
 	}
@@ -2276,36 +2276,40 @@ func (w *Worker) advanceReadCursor(
 		return false, err
 	}
 
-	var lastReadMessageID *string
-	for index := len(event.RemoteMessageIDs) - 1; index >= 0; index-- {
-		remoteID := strings.TrimSpace(event.RemoteMessageIDs[index])
-		if remoteID == "" {
-			continue
-		}
-		message, getErr := w.messages.GetMessageByRemote(
-			ctx,
-			accountID,
-			conversation.ConversationID,
-			remoteID,
-		)
-		if errors.Is(getErr, sqlite.ErrNotFound) {
-			break
-		}
-		if getErr != nil {
-			return false, getErr
-		}
-		lastReadMessageID = &message.MessageID
-		break
-	}
 	readAtMS := event.OccurredAt.UnixMilli()
 	if readAtMS <= 0 {
 		return false, fmt.Errorf("receipt occurrence time is not positive")
+	}
+	// A receipt that names messages reads as far as the newest one stored here,
+	// not up to its own time: a message that came in between may be unread.
+	var newest *sqlite.Message
+	for _, remoteID := range event.RemoteMessageIDs {
+		if remoteID = strings.TrimSpace(remoteID); remoteID == "" {
+			continue
+		}
+		message, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if newest == nil || message.OccurredAtMS > newest.OccurredAtMS ||
+			(message.OccurredAtMS == newest.OccurredAtMS && message.MessageID > newest.MessageID) {
+			newest = &message
+		}
+	}
+	var lastReadMessageID *string
+	if newest != nil {
+		readAtMS, lastReadMessageID = newest.OccurredAtMS, &newest.MessageID
+	} else if len(event.RemoteMessageIDs) > 0 {
+		return false, nil
 	}
 	updatedAtMS, err := w.nowMS()
 	if err != nil {
 		return false, err
 	}
-	if err := w.store.UpsertReadCursor(sqlite.ReadCursor{
+	if err := w.store.AdvanceReadCursor(ctx, sqlite.ReadCursor{
 		AccountID:         accountID,
 		DeviceID:          device.DeviceID,
 		ConversationID:    conversation.ConversationID,
