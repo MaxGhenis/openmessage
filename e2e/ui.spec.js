@@ -12,7 +12,6 @@ const primaryRegressionSpecs = new Set([
   // These controls submit v2 conversation IDs to handlers whose mutation
   // dependencies are still the legacy store, so the primary read model cannot
   // observe (and in several cases cannot resolve) the mutation.
-  'lets you leave a WhatsApp group from the thread header',
   'starts a new WhatsApp chat with a number from the platform picker',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
@@ -544,11 +543,11 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#sidebar-source-filters')).toContainText('Signal');
   // One duplicate WhatsApp direct chat coalesces into a multi-route row in
   // the primary lane, so the WhatsApp chip counts one fewer thread.
-  await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /WhatsApp 7/i })).toBeVisible();
 
-  await page.getByRole('button', { name: /WhatsApp 6/i }).click();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
 
-  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(6);
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(7);
   await expect(page.locator('#conversation-list')).toContainText('Weekend Hiking Group');
   await expect(page.locator('#conversation-list')).toContainText('Lisa Rodriguez');
   await expect(page.locator('#conversation-list')).toContainText('Jordan Rivera');
@@ -790,18 +789,72 @@ test('lets you scroll the platforms screen when pairing cards expand', async ({ 
     .toBeGreaterThan(30);
 });
 
-test('lets you leave a WhatsApp group from the thread header', async ({ page }) => {
-  page.on('dialog', (dialog) => dialog.accept());
-
-  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
-  await openConversation(page, 'Weekend Hiking Group');
-
+// Opens the one fixture group with a WhatsApp ID. The page asks before it
+// leaves; the result collects what it asked.
+async function openLeavableGroup(page) {
+  const questions = [];
+  page.on('dialog', (dialog) => {
+    questions.push(dialog.message());
+    dialog.accept();
+  });
+  // The outbox button shows once the page knows which store serves it.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Pottery Class');
   await expect(page.locator('#chat-header-leave-group-btn')).toBeVisible();
+  return questions;
+}
+
+test('lets you leave a WhatsApp group from the thread header', async ({ page, request }) => {
+  await resetChats(request, await conversationIDNamed(page, 'Pottery Class'));
+  await page.reload();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
+  const questions = await openLeavableGroup(page);
+
   await page.locator('#chat-header-leave-group-btn').click();
 
-  await expect(page.locator('#thread-feedback')).toContainText('Left WhatsApp group.');
-  await expect(page.locator('#conversation-list')).not.toContainText('Weekend Hiking Group');
+  await expect(page.locator('#thread-feedback')).toHaveText('Left the group. The chat is in Archive.');
+  expect(questions).toEqual(['Leave Pottery Class on WhatsApp? The chat moves to Archive.']);
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
   await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+
+  // A reload drops what the page itself remembers.
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-item').first()).toBeVisible();
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
+  await page.locator('#sidebar-tabs .sidebar-tab[data-tab="archive"]').click();
+  await openConversation(page, 'Pottery Class');
+  await expect(page.locator('#messages-area')).toContainText('The kiln is free on Thursday');
+});
+
+test('asks nothing about leaving a group until the page knows where the chat will go', async ({ page }) => {
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  let asked = false;
+  page.on('dialog', (dialog) => {
+    asked = true;
+    dialog.dismiss();
+  });
+  await openConversation(page, 'Pottery Class');
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('OpenMessage is still starting up. Try again in a moment.');
+  expect(asked).toBe(false);
+});
+
+test('says what went wrong when you leave a WhatsApp group', async ({ page }) => {
+  const answers = [
+    { status: 502, json: { error: 'leave WhatsApp group: info query timed out' } },
+    { json: { success: true, archived: false } },
+  ];
+  await page.route('**/api/whatsapp/leave-group', route => route.fulfill(answers.shift()));
+  await openLeavableGroup(page);
+  const feedback = page.locator('#thread-feedback');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText('leave WhatsApp group: info query timed out');
+  await expect(page.locator('#chat-header-name')).toHaveText('Pottery Class');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
 });
 
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
@@ -1106,8 +1159,6 @@ test('opens contact details from the thread header name', async ({ page }) => {
 });
 
 test('shows the group member count and member list from the header', async ({ page }) => {
-  // Weekend Plans rather than Weekend Hiking Group: the leave-group test
-  // earlier in this file removes the hiking group from the shared server.
   await openConversation(page, 'Weekend Plans');
 
   await expect(page.locator('#chat-header-status')).toHaveText('2 members');
@@ -3016,7 +3067,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
+  // In a pane under 352px, min(320px, calc(100cqw - 32px)) shrinks the reaction panel to fit inside it while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
@@ -3397,12 +3448,11 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
-  const target = page.locator('#messages-area .msg.received').last();
+// Opens the quick reaction bar of the message that is the target now, even if
+// others arrive after it.
+async function openReactionBar(page, target) {
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-  const answered = page.waitForResponse(response =>
-    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
@@ -3415,10 +3465,98 @@ async function reactToLastReceivedMessage(page) {
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  return { messageID, message, picker, panel: message.locator('.emoji-full-panel') };
+}
+
+async function reactToLastReceivedMessage(page) {
+  const { message, picker } = await openReactionBar(page, page.locator('#messages-area .msg.received').last());
+  const answered = page.waitForResponse(response =>
+    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
+  const emoji = (await picker.locator('button').first().textContent()).trim();
+  await picker.locator('button').first().click();
   return { message, emoji, response: await answered };
 }
+
+// Measures against the area's content, not the screen: focus in the search box can
+// scroll the area sideways, and a panel that runs past the edge then looks inside.
+async function expectInsideMessagesArea(locator) {
+  const space = await locator.evaluate(el => {
+    const area = document.getElementById('messages-area');
+    const start = area.getBoundingClientRect().left - area.scrollLeft;
+    const box = el.getBoundingClientRect();
+    return { left: box.left - start, right: start + area.clientWidth - box.right };
+  });
+  expect(space.left).toBeGreaterThanOrEqual(0);
+  expect(space.right).toBeGreaterThanOrEqual(0);
+}
+
+for (const width of [360, 300]) {
+  for (const [kind, thread, body] of [
+    ['a sent message', 'Paged Thread', 'Paged message 150'],
+    ['a received message', 'Paged Thread', 'Paged message 149'],
+    ['a group message', 'Strategy Lab', 'recent logistics outage'],
+  ]) {
+    test(`fits the reaction bar and the full panel beside ${kind} at ${width}px`, async ({ page }) => {
+      await openConversation(page, thread);
+      await page.setViewportSize({ width, height: 780 });
+      const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: body }));
+      const more = picker.getByRole('button', { name: 'More reactions' });
+
+      await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+      await expectInsideMessagesArea(picker);
+      await expectInsideMessagesArea(more);
+      await more.click();
+      await expect(panel).toHaveClass(/\bshow\b/);
+      await expectInsideMessagesArea(panel);
+    });
+  }
+}
+
+test('offers every quick reaction a phone hides in the full panel and sends the one chosen', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/react', async route => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { success: true, state: 'confirmed' } });
+  });
+  await openConversation(page, 'Paged Thread');
+  await page.setViewportSize({ width: 360, height: 780 });
+  const { messageID, picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  const hidden = await picker.locator('button[data-emoji]').evaluateAll(buttons =>
+    buttons.filter(button => getComputedStyle(button).display === 'none').map(button => button.dataset.emoji));
+  expect(hidden.length).toBeGreaterThan(0);
+
+  await picker.locator('.emoji-plus').click();
+  const offered = await panel.locator('.emoji-grid button').evaluateAll(buttons => buttons.map(button => button.dataset.emoji));
+  expect(offered).toEqual(expect.arrayContaining(hidden));
+
+  await panel.locator('.emoji-search input').fill('flame');
+  await panel.locator('.emoji-grid button[data-emoji="🔥"]').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ message_id: messageID, emoji: '🔥', action: 'add' });
+});
+
+test('shows all twelve quick reactions in a wide pane with a mouse', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openConversation(page, 'Paged Thread');
+  const { picker } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(12);
+});
+
+test.describe('quick reactions on a wide touch screen', () => {
+  test.use({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true });
+
+  test('shows six and a "+" of about 36px', async ({ page }) => {
+    await openConversation(page, 'Paged Thread');
+    // Too wide for the narrow-pane rule, so only the touch rule can hide the rest.
+    expect(await page.locator('#chat-pane').evaluate(el => el.clientWidth)).toBeGreaterThan(580);
+    const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+    await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('width', '36px');
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('height', '36px');
+    await picker.locator('.emoji-plus').tap();
+    await expect(panel).toHaveClass(/\bshow\b/);
+  });
+});
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');

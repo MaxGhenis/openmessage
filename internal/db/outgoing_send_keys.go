@@ -392,10 +392,7 @@ func attachGoogleIdempotencyKeysQuery(placeholders string) string {
 			AND a.match_kind = ?
 			AND k.wire_id != ''
 			AND NOT (k.idempotency_key GLOB 'internal/*')
-			AND (
-				k.delivery_status = ?
-				OR (k.status IN (?, ?) AND k.delivery_status NOT IN (?, ?))
-			)
+			AND k.delivery_status = ?
 	`
 }
 
@@ -455,6 +452,9 @@ func attachMessageIdempotencyKeysExec(exec sqlExecer, msgs []*Message) error {
 		}
 		plat := strings.TrimSpace(m.SourcePlatform)
 		if plat == "" || plat == "sms" {
+			if bridge.ClassifySendEvidence(m.Status) != bridge.SendEvidenceDelivered {
+				continue
+			}
 			if _, seen := googleByID[id]; !seen {
 				googleIDs = append(googleIDs, id)
 			}
@@ -486,7 +486,6 @@ func attachMessageIdempotencyKeysExec(exec sqlExecer, msgs []*Message) error {
 			fullArgs := append(append([]any{}, args...),
 				tmpMatchExact,
 				OutgoingSendDeliveryDelivered,
-				OutgoingSendStatusSent, OutgoingSendStatusLocalStoreFailed, OutgoingSendDeliveryFailed, OutgoingSendDeliveryRetrying,
 			)
 			rows, err := exec.Query(query, fullArgs...)
 			if err != nil {
