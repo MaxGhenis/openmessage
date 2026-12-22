@@ -62,7 +62,7 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 			{at: 3 * m, target: 2 * m, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)},
 			{at: 2 * m, body: "first try", quote: quoteOf(0, chainTaylor)}}, "theirs"},
 		{"an edited reply that never arrived, sent seconds after the message it quotes", nil, []chainStep{theirs,
-			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, ""},
+			{at: m, target: 5_000, body: "reply", kind: "edit", quote: quoteOf(0, chainTaylor)}}, "theirs"},
 		{"theirs, named only by author", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "author": chainTaylor})}, "theirs"},
 		{"theirs, named only by number", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorNumber": chainTaylor})}, "theirs"},
 		{"theirs, named only by account ID", nil, []chainStep{theirs, reply(map[string]any{"id": chainStart, "authorUuid": taylorACI})}, "theirs"},
@@ -127,7 +127,8 @@ func TestSignalReplyLinksToTheMessageItQuotes(t *testing.T) {
 
 // Two of my sends can have the same text, and a phone send is matched to a
 // stored one by its text. The one it finds keeps its own link, or stays without
-// one, also when an edit of the phone send came first and was stored by itself.
+// one, also when an edit of the phone send came first. The edit then stays by
+// itself: the one found by its text can be another send.
 func TestSignalSendMatchedByTextKeepsItsReplyLink(t *testing.T) {
 	const thread = "signal:" + chainTaylor
 	first := "signal:" + signalIncomingSourceID(thread, chainTaylor, chainStart, "")
@@ -168,8 +169,14 @@ func TestSignalSendMatchedByTextKeepsItsReplyLink(t *testing.T) {
 				if err != nil || m == nil {
 					t.Fatalf("my message sent at %d is gone: %v", at, err)
 				}
-				if m.ReplyToID != link || m.Edited != tc.editFirst {
-					t.Errorf("my message sent at %d = %+v, want the link %q and edited %v", at, m, link, tc.editFirst)
+				if m.ReplyToID != link || m.Edited {
+					t.Errorf("my message sent at %d = %+v, want the link %q and no edit", at, m, link)
+				}
+			}
+			if tc.editFirst {
+				m, err := b.store.GetMessageByID("signal:" + signalMissingEditSourceID(thread, chainMe, chainStart+60_000))
+				if err != nil || m == nil || m.ReplyToID != first || !m.Edited {
+					t.Errorf("the edit = %+v, %v; want it by itself, with the link %q", m, err, first)
 				}
 			}
 		})

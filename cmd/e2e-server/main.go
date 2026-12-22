@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -715,7 +713,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderNumber     string `json:"sender_number"`
 			TimestampMS      int64  `json:"timestamp_ms"`
 			Status           string `json:"status"`
-			IdempotencyKey   string `json:"idempotency_key"`
 			HistorySync      bool   `json:"history_sync"`
 			MediaMime          string `json:"media_mime"`
 			MediaBase64        string `json:"media_base64"`
@@ -737,47 +734,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
-		}
-		msg.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
-		if msg.IdempotencyKey != "" && msg.IsFromMe {
-			if claimed, _, claimErr := store.ClaimOutgoingSendKey(msg.IdempotencyKey, req.ConversationID); claimErr != nil {
-				http.Error(w, claimErr.Error(), http.StatusInternalServerError)
-				return
-			} else if claimed {
-				keyStatus := db.OutgoingSendStatusSent
-				if bridge.IsFailedSendStatus(msg.Status) {
-					keyStatus = db.OutgoingSendStatusFailed
-				}
-				plat := strings.TrimSpace(msg.SourcePlatform)
-				if plat == "" || plat == "sms" {
-					wireID := "e2e-wire-" + msg.IdempotencyKey
-					if _, aliasErr := store.ReserveGoogleTmpAliasForSendKey(wireID, msg.IdempotencyKey, msg.IdempotencyKey, req.ConversationID); aliasErr != nil {
-						http.Error(w, aliasErr.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, wireID, msg.MessageID, keyStatus); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if _, err := store.StoreGoogleMessageAndReconcile(msg, wireID, true); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-				} else {
-					if err := store.BindOutgoingSendKeyWireID(msg.IdempotencyKey, msg.MessageID); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.CompleteOutgoingSendKeyForWire(msg.IdempotencyKey, msg.MessageID, msg.MessageID, keyStatus); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-					if err := store.RecordOutgoingDeliveryEvidence(msg.MessageID, msg.MessageID, msg.Status); err != nil {
-						http.Error(w, err.Error(), http.StatusInternalServerError)
-						return
-					}
-				}
-			}
 		}
 		var v2Attachment *sqlite.MessageAttachment
 		if strings.TrimSpace(req.MediaMime) != "" {
@@ -1328,209 +1284,27 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 	if attachment != nil {
 		attachments = append(attachments, *attachment)
 	}
-	var legacySendStatus *string
-	if msg.IsFromMe && strings.TrimSpace(msg.Status) != "" {
-		rawStatus := strings.TrimSpace(msg.Status)
-		legacySendStatus = &rawStatus
+	if err := repository.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
+		MessageID:        messageID,
+		ConversationID:   conversationID,
+		AccountID:        accountID,
+		RemoteMessageID:  remoteMessageID,
+		SenderIdentityID: senderIdentityID,
+		Direction:        direction,
+		Body:             msg.Body,
+		MentionsMe:       msg.MentionsMe,
+		State:            sqlite.MessageStateActive,
+		OccurredAtMS:     msg.TimestampMS,
+	}, Attachments: attachments}); err != nil {
+		return "", "", fmt.Errorf("import synthetic v2 message: %w", err)
 	}
-	if msg.IdempotencyKey != "" && msg.IsFromMe {
-		clock := func() time.Time { return time.UnixMilli(msg.TimestampMS) }
-		outboxRepo, outboxErr := sqlite.NewOutboxRepository(v2Store, clock)
-		if outboxErr != nil {
-			return "", "", fmt.Errorf("create outbox repository: %w", outboxErr)
+	if attachment != nil && attachment.State == "downloaded" && attachment.BlobHash != nil && attachment.SizeBytes != nil {
+		attRepo, attErr := sqlite.NewMessageAttachmentRepository(v2Store, time.Now)
+		if attErr != nil {
+			return "", "", fmt.Errorf("create attachment repository: %w", attErr)
 		}
-		existingOutbox, findErr := outboxRepo.FindByIdempotencyKey(context.Background(), accountID, msg.IdempotencyKey)
-		if findErr == nil {
-			if err := repository.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
-				MessageID:        messageID,
-				ConversationID:   conversationID,
-				AccountID:        accountID,
-				RemoteMessageID:  remoteMessageID,
-				SenderIdentityID: senderIdentityID,
-				Direction:        direction,
-				Body:             msg.Body,
-				MentionsMe:       msg.MentionsMe,
-				LegacySendStatus: legacySendStatus,
-				State:            sqlite.MessageStateActive,
-				OccurredAtMS:     msg.TimestampMS,
-			}, Attachments: attachments}); err != nil {
-				return "", "", fmt.Errorf("import synthetic v2 message: %w", err)
-			}
-			if existingOutbox.State == sqlite.OutboxQueued && !bridge.IsSendingSendStatus(msg.Status) {
-				leases, leaseErr := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
-					Owner:    "e2e-seed",
-					Now:      clock(),
-					Duration: 30 * time.Second,
-					Limit:    10,
-				})
-				if leaseErr != nil {
-					return "", "", fmt.Errorf("lease existing synthetic outbox: %w", leaseErr)
-				}
-				for _, l := range leases {
-					if l.OutboxID == existingOutbox.OutboxID && l.LeaseToken != nil {
-						if callErr := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
-							OutboxID:     existingOutbox.OutboxID,
-							LeaseToken:   *l.LeaseToken,
-							AttemptToken: "e2e-req-" + msg.IdempotencyKey,
-							StartedAt:    clock(),
-						}); callErr != nil {
-							return "", "", fmt.Errorf("mark existing synthetic transport called: %w", callErr)
-						}
-						if bridge.IsFailedSendStatus(msg.Status) {
-							if rejErr := outboxRepo.Reject(context.Background(), existingOutbox.OutboxID, *l.LeaseToken, "permanent", "e2e_failed", "synthetic failure"); rejErr != nil {
-								return "", "", fmt.Errorf("reject existing synthetic outbox: %w", rejErr)
-							}
-						} else {
-							if confErr := outboxRepo.Confirm(context.Background(), sqlite.Confirmation{
-								OutboxID:       existingOutbox.OutboxID,
-								LeaseToken:     *l.LeaseToken,
-								ResultRemoteID: remoteMessageID,
-							}); confErr != nil {
-								return "", "", fmt.Errorf("confirm existing synthetic outbox: %w", confErr)
-							}
-						}
-						break
-					}
-				}
-			}
-			if msg.TimestampMS > conversation.LastMessageAtMS {
-				if err := v2Store.BumpConversationRecency(conversationID, msg.TimestampMS); err != nil {
-					return "", "", err
-				}
-			}
-			return conversationID, messageID, nil
-		}
-		v2Msg := sqlite.Message{
-			MessageID:        messageID,
-			ConversationID:   conversationID,
-			AccountID:        accountID,
-			RemoteMessageID:  remoteMessageID,
-			SenderIdentityID: senderIdentityID,
-			Direction:        direction,
-			Body:             msg.Body,
-			MentionsMe:       msg.MentionsMe,
-			LegacySendStatus: legacySendStatus,
-			State:            sqlite.MessageStateActive,
-			OccurredAtMS:     msg.TimestampMS,
-		}
-		payloadHash := "e2e-" + msg.IdempotencyKey
-		if attachment == nil {
-			if payload, err := json.Marshal(struct {
-				Body             string `json:"body"`
-				ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
-			}{Body: msg.Body, ReplyToMessageID: msg.ReplyToID}); err == nil {
-				sum := sha256.Sum256(payload)
-				payloadHash = hex.EncodeToString(sum[:])
-			}
-		}
-		outboxID := "e2e-outbox-" + messageID
-		item := sqlite.NewOutboxItem{
-			OutboxID:           outboxID,
-			AccountID:          accountID,
-			ConversationID:     conversationID,
-			Kind:               sqlite.OutboxKindText,
-			IdempotencyKey:     msg.IdempotencyKey,
-			PayloadHash:        payloadHash,
-			Operation:          "send_text",
-			LocalMessageID:     messageID,
-			TransportRequestID: "e2e-req-" + msg.IdempotencyKey,
-			ScheduledForMS:     msg.TimestampMS,
-		}
-		var enqItem sqlite.OutboxItem
-		var enqErr error
-		if attachment != nil {
-			item.Kind = sqlite.OutboxKindMedia
-			item.Operation = "send_media"
-			outboxAtt := sqlite.OutboxAttachment{
-				OutboxID:  outboxID,
-				Filename:  attachment.Filename,
-				MIME:      attachment.MIME,
-				SizeBytes: 0,
-				BlobHash:  "",
-			}
-			if attachment.SizeBytes != nil {
-				outboxAtt.SizeBytes = *attachment.SizeBytes
-			}
-			if attachment.BlobHash != nil {
-				outboxAtt.BlobHash = *attachment.BlobHash
-			}
-			enqItem, _, enqErr = outboxRepo.EnqueueOutgoingMediaMessage(context.Background(), item, v2Msg, outboxAtt)
-			if enqErr != nil {
-				return "", "", fmt.Errorf("enqueue synthetic media outbox: %w", enqErr)
-			}
-		} else {
-			enqItem, _, enqErr = outboxRepo.EnqueueOutgoingMessage(context.Background(), item, v2Msg)
-			if enqErr != nil {
-				return "", "", fmt.Errorf("enqueue synthetic text outbox: %w", enqErr)
-			}
-		}
-		outboxID = enqItem.OutboxID
-		if !bridge.IsSendingSendStatus(msg.Status) {
-			leases, leaseErr := outboxRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
-				Owner:    "e2e-seed",
-				Now:      clock(),
-				Duration: 30 * time.Second,
-				Limit:    10,
-			})
-			if leaseErr != nil {
-				return "", "", fmt.Errorf("lease synthetic outbox: %w", leaseErr)
-			}
-			var leaseToken string
-			for _, l := range leases {
-				if l.OutboxID == outboxID && l.LeaseToken != nil {
-					leaseToken = *l.LeaseToken
-					break
-				}
-			}
-			if leaseToken == "" {
-				return "", "", fmt.Errorf("synthetic outbox %s was not leased", outboxID)
-			}
-			if callErr := outboxRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
-				OutboxID:     outboxID,
-				LeaseToken:   leaseToken,
-				AttemptToken: "e2e-req-" + msg.IdempotencyKey,
-				StartedAt:    clock(),
-			}); callErr != nil {
-				return "", "", fmt.Errorf("mark synthetic transport called: %w", callErr)
-			}
-			if bridge.IsFailedSendStatus(msg.Status) {
-				if rejErr := outboxRepo.Reject(context.Background(), outboxID, leaseToken, "permanent", "e2e_failed", "synthetic failure"); rejErr != nil {
-					return "", "", fmt.Errorf("reject synthetic outbox: %w", rejErr)
-				}
-			} else {
-				if confErr := outboxRepo.Confirm(context.Background(), sqlite.Confirmation{
-					OutboxID:       outboxID,
-					LeaseToken:     leaseToken,
-					ResultRemoteID: remoteMessageID,
-				}); confErr != nil {
-					return "", "", fmt.Errorf("confirm synthetic outbox: %w", confErr)
-				}
-			}
-		}
-	} else {
-		if err := repository.ImportMessage(context.Background(), sqlite.MessageProjection{Message: sqlite.Message{
-			MessageID:        messageID,
-			ConversationID:   conversationID,
-			AccountID:        accountID,
-			RemoteMessageID:  remoteMessageID,
-			SenderIdentityID: senderIdentityID,
-			Direction:        direction,
-			Body:             msg.Body,
-			MentionsMe:       msg.MentionsMe,
-			LegacySendStatus: legacySendStatus,
-			State:            sqlite.MessageStateActive,
-			OccurredAtMS:     msg.TimestampMS,
-		}, Attachments: attachments}); err != nil {
-			return "", "", fmt.Errorf("import synthetic v2 message: %w", err)
-		}
-		if attachment != nil && attachment.State == "downloaded" && attachment.BlobHash != nil && attachment.SizeBytes != nil {
-			attRepo, attErr := sqlite.NewMessageAttachmentRepository(v2Store, time.Now)
-			if attErr != nil {
-				return "", "", fmt.Errorf("create attachment repository: %w", attErr)
-			}
-			if markErr := attRepo.MarkDownloaded(context.Background(), messageID, attachment.Ordinal, *attachment.BlobHash, *attachment.SizeBytes, attachment.MIME); markErr != nil {
-				return "", "", fmt.Errorf("mark synthetic attachment downloaded: %w", markErr)
-			}
+		if markErr := attRepo.MarkDownloaded(context.Background(), messageID, attachment.Ordinal, *attachment.BlobHash, *attachment.SizeBytes, attachment.MIME); markErr != nil {
+			return "", "", fmt.Errorf("mark synthetic attachment downloaded: %w", markErr)
 		}
 	}
 	if msg.TimestampMS > conversation.LastMessageAtMS {

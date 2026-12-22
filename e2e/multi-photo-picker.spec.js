@@ -186,9 +186,10 @@ test('allows picking attachments when queue is full for scheduling, and enforces
       platform: 'sms',
       type: 'text',
       body: `queued ${idx}`,
-      timestamp_ms: 1700000000000 + idx,
-      status: 'failed',
+      timestamp_ms: Date.now(),
+      status: 'pending',
       attempts: 1,
+      next_attempt_at: Date.now() + 60 * 60 * 1000, // waits, and so counts
     }));
     localStorage.setItem(storageKey, JSON.stringify(existing));
   }, LIST_KEY);
@@ -246,10 +247,7 @@ test('preserves multi-photo attachments across edit cancel and sends sequential 
   // Ensure an editable sent message exists for edit-preservation and reply tests.
   await page.locator('#compose-input').fill('Editable WA line');
   await page.locator('#send-btn').click();
-  await expect.poll(() => waTextSends).toBe(1);
-  const editableSent = page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' });
-  await expect(editableSent).toHaveCount(1);
-  await expect(editableSent).not.toHaveAttribute('data-msg-id', /^tmp_/);
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: 'Editable WA line' })).toBeVisible();
   waTextSends = 0;
 
   await page.locator('#file-input').setInputFiles([

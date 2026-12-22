@@ -4290,21 +4290,55 @@ test('Retry sends a message that waits for a reconnect, from the button, the sho
 
 test('Retry while offline sends the waiting message once the page is back online', async ({ page }) => {
   const { bubble, sends } = await queueWaitingText(page, [sentOnRetry]);
+  const banner = page.locator('#connection-banner');
   // Alone, going offline and back on the same Google connection sends nothing.
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForTimeout(500);
   expect(sends).toHaveLength(1);
 
+  await expect(banner).toBeHidden();
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('No internet connection');
   await bubble.locator('.msg-retry-send').click();
   await expect(page.locator('#thread-feedback')).toContainText('It will send when you are back online.');
   await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
   expect(sends).toHaveLength(1);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(banner).toBeHidden();
   await expect.poll(() => sends.length).toBe(2);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect(sendOf(sends[1])).toEqual(sendOf(sends[0]));
+});
+
+test('a GIF search that times out does not hold messages', async ({ page }) => {
+  const outbound = `After a slow GIF search ${Date.now()}`;
+  const sends = [];
+  await serveLegacySends(page);
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 502,
+    json: { error: 'search GIFs: context deadline exceeded (Client.Timeout exceeded while awaiting headers)' },
+  }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON().message);
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'e2e-after-gif-timeout' } });
+  });
+  await page.reload();
+  await openConversation(page, 'David Kim');
+
+  // The panel shows the network message, so the page read the error as one.
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-status')).toContainText('No internet connection');
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sends).toEqual([outbound]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sends).toEqual([outbound]);
 });
 
 for (const [change, answer, buttonText] of [
@@ -5934,7 +5968,6 @@ test('an interrupted photo or GIF names the send it repeats', async ({ page }) =
 test('prunes a stale failed queued bubble when the retry is already sent', async ({ page, request }) => {
   const outbound = `Recovered retry ${Date.now()}`;
   const now = Date.now();
-  const staleID = `tmp_stale_${now}`;
 
   await request.post('/_e2e/messages', {
     data: {
@@ -5945,7 +5978,6 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       sender_number: '+15551234567',
       timestamp_ms: now,
       status: 'OUTGOING_DELIVERED',
-      idempotency_key: staleID,
     },
   });
   const sarahConversationID = await page.evaluate(async () => {
@@ -5953,9 +5985,9 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
     const conversations = await response.json();
     return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
   });
-  await page.evaluate(({ body, timestamp, conversationID, id }) => {
+  await page.evaluate(({ body, timestamp, conversationID }) => {
     localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
-      id,
+      id: `tmp_stale_${timestamp}`,
       conversation_id: conversationID,
       platform: 'sms',
       type: 'text',
@@ -5964,7 +5996,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
       status: 'failed',
       last_error: 'local persistence failed',
     }]));
-  }, { body: outbound, timestamp: now, conversationID: sarahConversationID, id: staleID });
+  }, { body: outbound, timestamp: now, conversationID: sarahConversationID });
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
@@ -5976,6 +6008,374 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
   await expect
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
     .toBe(0);
+});
+
+const messageBubble = (page, id) => page.locator(`#messages-area .msg[data-msg-id="${id}"]`);
+
+// Opens David Kim's chat with `items` in the page's queue. The returned show()
+// adds rows to every later read of the chat, and waits until the page has them.
+async function openDavidWithQueue(page, ...items) {
+  const conversationID = await conversationIDNamed(page, 'David Kim');
+  const rows = [];
+  const row = fields => ({
+    ...syntheticOutgoingMessage({ conversationID, timestampMS: Date.now(), status: 'OUTGOING_DELIVERED', ...fields }),
+    ...fields.extra,
+  });
+  await interceptConversationMessages(page, conversationID, async ({ route }) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    return { response, payload, messages: [...rows, ...(Array.isArray(payload) ? payload : payload.messages)] };
+  });
+  await page.evaluate(queue => localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(queue)), items.map(item => ({
+    conversation_id: conversationID, platform: 'sms', type: 'text', status: 'failed', timestamp_ms: Date.now() - 60_000, ...item,
+  })));
+  await page.reload();
+  await openConversation(page, 'David Kim');
+  const show = async (...added) => {
+    const marker = `e2e-marker-${rows.length}`;
+    rows.push(...added.map(row), row({ id: marker, timestampMS: Date.now() + 1000, body: `Marker ${rows.length}` }));
+    await refreshOpenThread(page);
+    await expect(messageBubble(page, marker)).toHaveCount(1);
+    return marker;
+  };
+  return { rows, row, show };
+}
+
+test('a refused text keeps its Retry, also after a reload', async ({ page }) => {
+  const text = `Refused ${Date.now()}`;
+  const refusedAt = Date.now() - 30_000;
+  const asked = [];
+  await serveLegacySends(page);
+  const { rows, row, show } = await openDavidWithQueue(page);
+  // The server keeps a refused first try under the key it was sent with, asks
+  // before it repeats that key, and stores the repeat under another ID.
+  await page.route('**/api/send', route => {
+    const { idempotency_key: key, send_again: again = 0 } = route.request().postDataJSON();
+    asked.push([key, again]);
+    if (asked.length === 1) {
+      rows.push(row({ id: key, status: 'OUTGOING_FAILED:FAILURE_2', body: text }));
+      return route.fulfill({ status: 502, json: { error: 'send failed (Google Messages returned FAILURE_2).' } });
+    }
+    if (!again) return route.fulfill({ status: 409, json: { success: false, status: 'FAILED', interrupted_at: refusedAt, error: 'The last try failed.' } });
+    rows.push(row({ id: 'tmp_om_again', status: 'OUTGOING_SENDING', body: text }));
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'tmp_om_again' } });
+  });
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: text });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+
+  const marker = await show();
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  expect(await queuedSendCount(page)).toBe(1);
+
+  await page.reload();
+  await openConversation(page, 'David Kim');
+  await expect(messageBubble(page, marker)).toHaveCount(1);
+  await expect(bubble).toHaveCount(1);
+  await bubble.locator('.msg-retry-send').click();
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Send again (may duplicate)');
+  await bubble.locator('.msg-retry-send').click();
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  const key = asked[0][0];
+  expect(asked).toEqual([[key, 0], [key, 0], [key, refusedAt]]);
+  // The server's own record of the refused try stays beside the message that went.
+  await expect(messageBubble(page, 'tmp_om_again').locator('.msg-status.status-sending')).toHaveCount(1);
+  await expect(messageBubble(page, key).locator('.msg-status.status-failed')).toHaveCount(1);
+  await expect(bubble).toHaveCount(2);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+// The page was reloaded in mid-send, so it loaded its copy as failed.
+test('a text Google is still sending clears the copy with the same ID', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'On its way', status: 'sending' });
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: 'On its way' });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await show({ id: 'tmp_mine', body: 'On its way', status: 'OUTGOING_SENDING' });
+  await expect(bubble.locator('.msg-status.status-sending')).toHaveCount(1);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble).toHaveCount(1);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+});
+
+// Each row has the words of the failed message, or is a photo like it, and is newer.
+for (const [beside, fields, item] of [
+  ['a delivered message with another key', { extra: { idempotency_key: 'tmp_first' } }],
+  ['the same words still being sent', { id: 'tmp_first', status: 'OUTGOING_SENDING' }],
+  ['the same words the phone waits to retry', { status: 'OUTGOING_AWAITING_RETRY' }],
+  ['a WhatsApp message that failed later', { status: 'failed', platform: 'whatsapp' }, { platform: 'whatsapp' }],
+  ['a refused message with its own Retry', { status: 'failed', extra: { send_error: 'Not sent.', retry_outbox_id: 'e2e-outbox' } }],
+  ['another photo without a key', { body: '', mediaID: 'e2e-photo', mimeType: 'image/png' }, { type: 'media', body: '', file_name: 'mine.png', mime_type: 'image/png' }],
+]) {
+  test(`a failed message keeps its Retry beside ${beside}`, async ({ page }) => {
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_second', body: 'Same words', ...item });
+    const queued = messageBubble(page, 'tmp_second');
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    const other = { id: 'e2e-first', body: 'Same words', ...fields };
+    await show(other);
+    await expect(messageBubble(page, other.id)).toHaveCount(1);
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    expect(await queuedSendCount(page)).toBe(1);
+  });
+}
+
+for (const [what, item, fields] of [
+  ['photo', { type: 'media', status: 'sending', file_name: 'mine.png', mime_type: 'image/png' }, { mediaID: 'e2e-photo', mimeType: 'image/png' }],
+  ['GIF', { type: 'gif', gif_url: 'https://media.klipy.com/fake/mine.gif' }, { mediaID: 'e2e-gif', mimeType: 'image/gif' }],
+  ['reply whose original has another ID', { body: 'My reply', reply_to_id: 'e2e-original' }, { body: 'My reply', extra: { ReplyToID: 'e2e-original-remote' } }],
+  ['text stamped with an earlier time', { body: 'On time' }, { body: 'On time', timestampMS: Date.now() - 120_000 }],
+]) {
+  test(`its key clears a failed copy of a sent ${what}`, async ({ page }) => {
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', ...item });
+    await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+    await show({ id: 'e2e-sent', ...fields, extra: { idempotency_key: 'tmp_mine', ...fields.extra } });
+    await expect(messageBubble(page, 'e2e-sent')).toHaveCount(1);
+    await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg-retry-send')).toHaveCount(0);
+    await expect.poll(() => queuedSendCount(page)).toBe(0);
+  });
+}
+
+// The answer to the first send was lost, so the page kept its copy. The server
+// has the message, so it repeats nothing for the copy's Retry.
+test('a message the server refused can still be retried after its queued copy goes', async ({ page }) => {
+  const { rows, show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused by the server' });
+  const refused = messageBubble(page, 'e2e-refused');
+  let retried = 0;
+  await page.route('**/api/v1/outbox/messages', route => route.fulfill({
+    json: { outbox_id: 'e2e-outbox', local_message_id: 'e2e-refused', state: 'rejected', deduplicated: true },
+  }));
+  await page.route('**/api/v1/outbox/e2e-outbox/retry', route => {
+    retried += 1;
+    Object.assign(rows.find(row => row.MessageID === 'e2e-refused'), { Status: 'sent', send_error: '', retry_outbox_id: '' });
+    return route.fulfill({ json: {} });
+  });
+  await show({ id: 'e2e-refused', body: 'Refused by the server', status: 'failed', extra: { send_error: 'Not sent.', retry_outbox_id: 'e2e-outbox' } });
+  await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
+  await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  await refused.locator('.msg-retry-send').click();
+  await expect(refused.locator('.msg-status.status-sent')).toHaveCount(1);
+  await expect(refused.locator('.msg-retry-send')).toHaveCount(0);
+  expect(retried).toBe(1);
+});
+
+test('failed messages do not count towards the queue limit', async ({ page }) => {
+  const text = `Past the failed ones ${Date.now()}`;
+  const sends = [];
+  await serveLegacySends(page);
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON().message);
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'e2e-past-the-failed' } });
+  });
+  await openDavidWithQueue(page, ...Array.from({ length: 50 }, (_, i) => ({
+    id: `tmp_failed_${i}`, conversation_id: `seed-conversation-${i}`, body: `Failed ${i}`,
+  })));
+  expect(await queuedSendCount(page)).toBe(50);
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sends).toEqual([text]);
+  await expect.poll(() => queuedSendCount(page)).toBe(50);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+});
+
+test('a text the phone waits to retry shows as sending', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page);
+  await show({ id: 'e2e-awaiting', body: 'No signal', status: 'OUTGOING_AWAITING_RETRY' });
+  await expect(messageBubble(page, 'e2e-awaiting').locator('.msg-status')).toHaveClass(/status-sending/);
+});
+
+const openMessageMenu = message => message.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+
+for (const [what, item] of [
+  ['failed', {}],
+  ['was interrupted', { status: 'sending' }],
+  ['expired', { status: 'pending', timestamp_ms: Date.now() - 25 * 60 * 60 * 1000 }],
+]) {
+  test(`a message that ${what} can be removed from its menu and stays gone`, async ({ page }) => {
+    let sends = 0;
+    await page.route(/\/api\/(send|v1\/outbox\/messages)$/, route => {
+      sends += 1;
+      return route.fulfill({ status: 500, json: { error: 'not expected' } });
+    });
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind', ...item });
+    const marker = await show();
+    const queued = messageBubble(page, 'tmp_mine');
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    await openMessageMenu(queued);
+    await page.locator('#context-menu').getByText('Remove failed message').click();
+    await expect(queued).toHaveCount(0);
+    expect(await queuedSendCount(page)).toBe(0);
+
+    await page.reload();
+    await openConversation(page, 'David Kim');
+    await expect(messageBubble(page, marker)).toHaveCount(1);
+    await expect(queued).toHaveCount(0);
+    expect(sends).toBe(0);
+  });
+}
+
+// Remove can't delete the server's own row, which would come back with no Retry.
+test('a refused message that the server keeps has no Remove', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  const queued = messageBubble(page, 'tmp_mine');
+  const menu = page.locator('#context-menu');
+  // This menu opens before the server's row arrives.
+  await openMessageMenu(queued);
+  await expect(menu).toContainText('Remove failed message');
+  await show({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' });
+  await menu.getByText('Remove failed message').click();
+  await expect(menu).toBeHidden();
+  expect(await queuedSendCount(page)).toBe(1);
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+
+  await openMessageMenu(queued);
+  await expect(menu).toContainText('Retry send');
+  await expect(menu).not.toContainText('Remove failed message');
+});
+
+test('Remove waits for a refusal the page has not read yet', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await openMessageMenu(queued);
+  rows.push(
+    row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }),
+    row({ id: 'e2e-read', body: 'Read', timestampMS: Date.now() + 1000 }),
+  );
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(messageBubble(page, 'e2e-read')).toHaveCount(1);
+  await openMessageMenu(queued);
+  await expect(page.locator('#context-menu')).toContainText('Retry send');
+  await expect(page.locator('#context-menu')).not.toContainText('Remove failed message');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+test('Remove stops when you open another chat before its read is back', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  await openMessageMenu(messageBubble(page, 'tmp_mine'));
+  rows.push(row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }));
+  let answer;
+  const held = new Promise(resolve => { answer = resolve; });
+  await page.route(url => url.pathname.endsWith('/messages'), async route => {
+    await held;
+    await route.fallback();
+  });
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await openConversation(page, 'Sarah Chen');
+  const read = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/messages'));
+  answer();
+  await read;
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  await openConversation(page, 'David Kim');
+  await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+test('Remove leaves a message that another tab is sending', async ({ page }) => {
+  await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Retried elsewhere' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+  // What another tab's Retry leaves: the stored status, and the lock it holds while it sends.
+  await page.evaluate(() => new Promise(locked => {
+    const [item] = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'));
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{ ...item, status: 'sending', sending_at: Date.now() }]));
+    navigator.locks.request(`openmessage.pendingSend:${item.id}`, { mode: 'shared' }, () => {
+      locked();
+      return new Promise(() => {});
+    });
+  }));
+  await openMessageMenu(queued);
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Another tab is sending this message.');
+  await expect(queued).toHaveCount(1);
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+for (const [age, timestamp] of [['a new', Date.now()], ['a day-old', Date.now() - 25 * 60 * 60 * 1000]]) {
+  test(`Remove also stops ${age} message that waits in another tab`, async ({ page, context }) => {
+    let sends = 0;
+    await context.route(/\/api\/(send|v1\/outbox\/messages)$/, route => {
+      sends += 1;
+      return route.fulfill({ status: 500, json: { error: 'not expected' } });
+    });
+    await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind', timestamp_ms: timestamp });
+    const other = await context.newPage();
+    await other.goto('/');
+    await openConversation(other, 'David Kim');
+    await expect(messageBubble(other, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+
+    // A status answer makes the page ask the browser again, so the browser has to say it too.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
+    await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveCount(0);
+    // What a tab that opens just after the others are told would load.
+    await other.evaluate(() => {
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function(id) {
+        window.__storedWhenTold ??= localStorage.getItem('openmessage.pendingSends.v1');
+        return post.call(this, id);
+      };
+    });
+    await openMessageMenu(messageBubble(other, 'tmp_mine'));
+    await other.locator('#context-menu').getByText('Remove failed message').click();
+    await expect(messageBubble(other, 'tmp_mine')).toHaveCount(0);
+    await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+    expect(await other.evaluate(() => window.__storedWhenTold)).not.toContain('tmp_mine');
+
+    await page.evaluate(() => {
+      delete navigator.onLine;
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForTimeout(500);
+    expect(sends).toBe(0);
+    expect(await queuedSendCount(page)).toBe(0);
+    await other.close();
+  });
+}
+
+test('removing an older failed message keeps the place in the thread', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind' });
+  await show(
+    { id: 'e2e-above', body: 'Above', timestampMS: Date.now() - 120_000 },
+    { id: 'e2e-below', body: 'Below' },
+  );
+  await page.addStyleTag({ content: '.msg[data-msg-id="e2e-above"], .msg[data-msg-id="e2e-below"] { min-height: 1600px }' });
+  const area = page.locator('#messages-area');
+  // Scroll up as a person would, for longer than the thread ignores scrolling after it follows the bottom.
+  await area.evaluate(async el => {
+    const until = performance.now() + 500;
+    while (performance.now() < until) {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -300 }));
+      el.querySelector('.msg[data-msg-id="tmp_mine"]').scrollIntoView({ block: 'center' });
+      el.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  });
+  const place = () => area.evaluate(el => ({ top: el.scrollTop, fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight }));
+  const queued = messageBubble(page, 'tmp_mine');
+  await openMessageMenu(queued);
+  const before = await place();
+  expect(before.top).toBeGreaterThan(500);
+  expect(before.fromBottom).toBeGreaterThan(500);
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(queued).toHaveCount(0);
+  expect(Math.abs((await place()).top - before.top)).toBeLessThanOrEqual(2);
+});
+
+test('a message waiting for a reconnect has no Remove in its menu', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => route.fulfill(sessionExpired));
+  await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Still waiting', status: 'pending' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(queued.locator('.msg-status.status-sending')).toHaveCount(1);
+  await openMessageMenu(queued);
+  await expect(page.locator('#context-menu')).toContainText('Retry send');
+  await expect(page.locator('#context-menu')).not.toContainText('Remove failed message');
 });
 
 test('refreshes the active thread from SSE invalidations', async ({ page, request }) => {
@@ -15483,44 +15883,6 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
   await expect(page.locator(`#messages-area .msg[data-msg-id="${otherID}"]`)).toHaveCount(1);
 });
 
-test('prunes projected V2 lowercase sending row when reconciled on latest refresh', async ({ page, request }) => {
-  const sendingID = 'derived-v2-sending-row';
-  let phase = 'before_delivery';
-  await page.route('/api/conversations/*/messages*', async route => {
-    const response = await route.fetch();
-    const payload = await response.json();
-    const list = Array.isArray(payload) ? payload : [];
-    const now = Date.now();
-    const extra = phase === 'before_delivery'
-      ? [{
-          MessageID: sendingID,
-          ConversationID: list[0]?.ConversationID || 'conv1',
-          Body: 'v2 sending echo',
-          IsFromMe: true,
-          TimestampMS: now,
-          Status: 'sending',
-          SourcePlatform: 'sms',
-        }]
-      : [{
-          MessageID: 'canon-v2-delivered-row',
-          ConversationID: list[0]?.ConversationID || 'conv1',
-          Body: 'v2 sending echo',
-          IsFromMe: true,
-          TimestampMS: now,
-          Status: 'sent',
-          SourcePlatform: 'sms',
-        }];
-    await route.fulfill({ response, json: [...extra, ...list] });
-  });
-  await page.goto('/');
-  await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${sendingID}"]`)).toHaveCount(1);
-  phase = 'after_delivery';
-  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
-  await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-delivered-row"]')).toHaveCount(1);
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${sendingID}"]`)).toHaveCount(0);
-});
-
 test('keeps confirmed non-tmp OUTGOING_SENT message when shifted below newest 100', async ({ page, request }) => {
   const sentID = 'canon-r3-outgoing-sent-1';
   let phase = 'initial';
@@ -17477,108 +17839,4 @@ test.describe('a refused send', () => {
     await expect(message.locator('.msg-send-error')).toContainText("couldn't confirm this chat still has the same people");
     await expect(message.locator('.msg-retry-send')).toHaveCount(0);
   });
-});
-
-test('keeps older confirmed messages and preserves scroll position when a confirmed copy is dropped', async ({ page, request }) => {
-  await openConversation(page, 'Paged Thread');
-  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
-  const olderTarget = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' });
-  const anchorMsg = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 045' });
-
-  // Scroll up to load the older 50 messages (001..050), which are older than the latest 100-message page.
-  await page.evaluate(() => {
-    const area = document.querySelector('#messages-area');
-    area.scrollTop = 0;
-    area.dispatchEvent(new Event('scroll'));
-  });
-  await expect(olderTarget).toBeVisible();
-  await expect(anchorMsg).toBeVisible();
-
-  // Queue a failed copy directly above Paged message 045 so it sits at the top
-  // of the viewport when scrolled there (requiring preferConfirmed to anchor on 045).
-  const anchorTS = await anchorMsg.evaluate(el => Number(el._renderedMessage?.TimestampMS || 0));
-  expect(anchorTS).toBeGreaterThan(0);
-  const aboveTS = anchorTS - 1000;
-  const droppedID = `tmp_scroll_drop_${Date.now()}`;
-  const droppedText = `Scroll anchor drop ${Date.now()}`;
-  const pagedConvoID = await page.evaluate(async () => {
-    const response = await fetch('/api/conversations?limit=200');
-    const conversations = await response.json();
-    return conversations.find(c => c.Name === 'Paged Thread').ConversationID;
-  });
-  await page.evaluate(({ id, body, ts, convoID }) => {
-    const list = [{
-      id,
-      conversation_id: convoID,
-      platform: 'sms',
-      type: 'text',
-      body,
-      timestamp_ms: ts,
-      status: 'failed',
-      last_error: 'transient',
-    }];
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(list));
-  }, { id: droppedID, body: droppedText, ts: aboveTS, convoID: pagedConvoID });
-  await page.reload();
-  await openConversation(page, 'Paged Thread');
-  const droppedBubble = page.locator('#messages-area .msg').filter({ hasText: droppedText });
-  await expect(droppedBubble).toHaveCount(1);
-  await expect(page.locator('#messages-area .msg')).toHaveCount(101);
-  await page.evaluate(() => {
-    const area = document.querySelector('#messages-area');
-    area.scrollTop = 0;
-    area.dispatchEvent(new Event('scroll'));
-  });
-  await expect(olderTarget).toBeVisible();
-
-  // Position viewport so droppedBubble is the first visible row at the top, with Paged message 045 directly below it.
-  await droppedBubble.evaluate(el => el.scrollIntoView({ block: 'start' }));
-  await page.waitForTimeout(100);
-  const before = await page.evaluate(() => {
-    const area = document.querySelector('#messages-area');
-    const anchor = Array.from(area.querySelectorAll('.msg')).find(el => el.textContent.includes('Paged message 045'));
-    return {
-      scrollTop: area.scrollTop,
-      anchorTop: anchor.getBoundingClientRect().top - area.getBoundingClientRect().top,
-    };
-  });
-  expect(before.scrollTop).toBeGreaterThan(0);
-
-  // Confirm the failed send on the latest page; the poll drops the failed copy
-  // while keeping older confirmed messages (Paged message 040) and preserving scroll.
-  // Paged Thread is an sms conversation (where v2read omits idempotency_key), so
-  // attach the confirmed idempotency_key on the polled response to exercise the drop.
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(pagedConvoID)}/messages\\?`), async route => {
-    const response = await route.fetch();
-    const msgs = await response.json();
-    const patched = msgs.map(m => m.Body === droppedText
-      ? { ...m, Status: 'OUTGOING_DELIVERED', idempotency_key: droppedID }
-      : m);
-    await route.fulfill({ response, json: patched });
-  });
-  await request.post('/_e2e/messages', {
-    data: {
-      body: droppedText,
-      conversation_id: 'conv-paged',
-      is_from_me: true,
-      sender_name: 'Me',
-      sender_number: '+15551234567',
-      timestamp_ms: Date.now(),
-      status: 'OUTGOING_DELIVERED',
-      idempotency_key: droppedID,
-    },
-  });
-
-  await expect(droppedBubble.locator('.msg-retry-send')).toHaveCount(0);
-  await expect(olderTarget).toHaveCount(1);
-  const after = await page.evaluate(() => {
-    const area = document.querySelector('#messages-area');
-    const anchor = Array.from(area.querySelectorAll('.msg')).find(el => el.textContent.includes('Paged message 045'));
-    return {
-      scrollTop: area.scrollTop,
-      anchorTop: anchor.getBoundingClientRect().top - area.getBoundingClientRect().top,
-    };
-  });
-  expect(Math.abs(after.anchorTop - before.anchorTop)).toBeLessThanOrEqual(10);
-  expect(Math.abs(after.scrollTop - before.scrollTop)).toBeGreaterThan(40);
 });

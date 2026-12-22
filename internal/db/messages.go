@@ -110,10 +110,12 @@ func shouldTrackIngestSeq(m *Message) bool {
 }
 
 // upsertMessageAndIndexTx stores m and brings the search index in line with
-// the body that ends up stored.
+// the body that ends up stored. A Signal message takes the edit that waits for it.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
-	_, err := s.upsertMessageAndIndexCoreTx(tx, m, 0, false)
-	return err
+	if _, err := s.upsertMessageAndIndexCoreTx(tx, m, 0, false); err != nil || m.SourcePlatform != "signal" {
+		return err
+	}
+	return s.foldSignalStandInTx(tx, m.MessageID, signalSentMS(m))
 }
 
 func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngestSeq int64) (messageUpsertState, error) {

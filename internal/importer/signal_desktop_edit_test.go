@@ -70,8 +70,8 @@ func TestSignalDesktopImportSyncsEdits(t *testing.T) {
 	if got.Body != "desktop edit 2" || got.Edited {
 		t.Fatalf("after desktop edit: body=%q edited=%v, want 'desktop edit 2', unedited", got.Body, got.Edited)
 	}
-	// Desktop's edit times are not kept: a live edit that names one finds its
-	// message as on main, so an import can't steer a live edit to another row.
+	// Desktop's edit times are not kept: a live edit that names one is stored by
+	// itself, so an import can't steer a live edit to another row.
 	for _, at := range []int64{sentAt, edit1, edit2} {
 		if matches, err := store.SignalMessagesEditedAt(conversationID, at); err != nil || len(matches) != 0 {
 			t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want none", at, matches, err)
@@ -100,7 +100,7 @@ func TestSignalDesktopImportSyncsEdits(t *testing.T) {
 		Edited:         true,
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
-	}, edit3, true); err != nil {
+	}, edit3); err != nil {
 		t.Fatal(err)
 	}
 	res3, err := inc.ImportFromDB(store)

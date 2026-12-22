@@ -333,6 +333,60 @@ If you launch OpenMessage from the macOS app, launchd, systemd, or another super
 - GIF and link-preview proxies validate remote URLs, cap downloads, and keep provider fetches inside the local backend
 - Auth tokens auto-refresh and persist to `session.json`; expired Google cookies can be refreshed by an optional script or surfaced as a guided re-pair flow
 
+## Running as a headless server (Docker)
+
+Each release after v0.2.9 publishes an image for `linux/amd64` and `linux/arm64`
+at `ghcr.io/maxghenis/openmessage`, tagged with that version. There is no `latest`
+tag, so pick a version listed under Packages on the repository page.
+
+To run the published image, from the root of this repository:
+
+```bash
+export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:vX.Y.Z   # a release tag
+docker compose pull
+docker compose up -d --no-build
+```
+
+You can also set `OPENMESSAGE_IMAGE` in Compose's `.env` file. To build the image
+from your checkout instead, leave it unset and run `docker compose up -d --build`.
+
+To pair your Google Account, paste the cookies when prompted, confirm the emoji on
+your phone, and restart to load the new session:
+
+```bash
+docker compose exec -e OPENMESSAGES_HOST=127.0.0.1 openmessage openmessage pair --google
+docker compose restart openmessage
+```
+
+The server inside the container listens on `0.0.0.0`, but its API and MCP
+endpoints (`/api/` and `/mcp`) answer only requests addressed to a loopback host
+such as `127.0.0.1`. The pairing command calls the API at `OPENMESSAGES_HOST`, so
+it needs that address.
+
+To pair again later, run `docker compose stop`, then
+`docker compose run --rm openmessage pair --google` with fresh cookies, then
+`docker compose up -d`.
+
+**Connecting.** The image serves the web UI and the HTTP MCP endpoints. Every API
+and MCP request needs the [control token](#the-control-token):
+
+- **Web UI:** open the most recent single-use `/auth/bootstrap` link from
+  `docker compose logs openmessage` (each start prints a new one), or paste the
+  token into the login page.
+- **MCP:** connect to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`) and send
+  `Authorization: Bearer <token>`. To read the token, run
+  `docker compose exec openmessage cat /data/control.token`.
+- **From another machine:** use an SSH tunnel. Compose publishes the port only on
+  `127.0.0.1`; don't expose it to your network.
+
+**Data.** Messages and sessions are in the `/data` volume, which survives updates.
+If you mount a host directory there instead, it must be owned by user `100`,
+because the server sets its mode to `0700` at startup.
+
+The image includes `ffmpeg` for WhatsApp GIFs. It doesn't include `signal-cli`,
+the Node.js runtime that the Signal Desktop import needs, or a browser profile for
+the cookie refresh.
+
 ## Development
 
 ```bash
