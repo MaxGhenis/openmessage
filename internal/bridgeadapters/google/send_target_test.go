@@ -217,6 +217,56 @@ func TestSendMediaRechecksExactPeersAfterUploadAndRefusesMembershipSwap(t *testi
 	})
 }
 
+// Every file is checked again after its upload, not only one that needs the
+// exact same people. The usual rule applies: a private chat must still be with
+// the same person, and a group must keep someone it had.
+func TestSendMediaChecksAnyChatAgainAfterUpload(t *testing.T) {
+	const targetCarol = "+15550100003"
+	private, group := storedThreadRef("direct", targetVic), storedThreadRef("group", targetVic, targetCarol)
+	for _, test := range []struct {
+		name          string
+		ref           bridge.ConversationRef
+		before, after *gmproto.Conversation
+		wantLookups   int
+		wantRefused   bool
+	}{
+		{"private chat becomes a group", private, phoneThread(false, targetVic), phoneThread(true, targetVic, targetLee), 2, true},
+		{"private chat is with someone else", private, phoneThread(false, targetVic), phoneThread(false, targetLee), 2, true},
+		{"private chat stays the same", private, phoneThread(false, targetVic), phoneThread(false, targetVic), 2, false},
+		{"group gains a member", group, phoneThread(true, targetVic, targetCarol), phoneThread(true, targetVic, targetCarol, targetLee), 2, false},
+		{"nobody stored to compare", bridge.ConversationRef{RemoteID: "remote-conversation", Kind: "direct"}, phoneThread(false, targetVic), phoneThread(false, targetVic), 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &fakeMediaSendClient{
+				uploadResult:       &gmproto.MediaContent{MediaID: "uploaded"},
+				conversationResult: test.before,
+				sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+			}
+			fake.onUpload = func() { fake.conversationResult = test.after }
+			_, err := newMediaSendTestAdapter(t, fake).SendMedia(context.Background(), bridge.MediaRequest{
+				AccountID:    "google-primary",
+				Conversation: test.ref,
+				Reader:       bytes.NewBufferString("data"),
+				Size:         4,
+				Filename:     "photo.png",
+				MIME:         "image/png",
+				RequestID:    "request-id",
+			})
+			wantSent := 1
+			if test.wantRefused {
+				wantSent = 0
+				requireMovedThreadRefusal(t, requireMediaOpError(t, err), "send_media")
+			} else if err != nil {
+				t.Fatalf("SendMedia() error = %v", err)
+			}
+			if fake.uploadCalls != 1 || fake.getConversationCalls != test.wantLookups || len(fake.sent) != wantSent {
+				t.Fatalf("calls = (upload=%d, lookup=%d, send=%d), want (1, %d, %d)",
+					fake.uploadCalls, fake.getConversationCalls, len(fake.sent), test.wantLookups, wantSent)
+			}
+		})
+	}
+}
+
 func TestSendReactionRefusesAThreadThatNowNamesOtherPeople(t *testing.T) {
 	fake := &fakeReactionSendClient{
 		conversationResult: phoneThread(true, targetLee),
@@ -813,8 +863,8 @@ func TestNativeSubmitV2GooglePreservesOrdinaryGroupOverlapAndSelfOnlyPolicy(t *t
 			t.Fatalf("native overlap send %q = (%+v, %v), want confirmed", id, d, err)
 		}
 	}
-	if fakeMedia.getConversationCalls != 1 {
-		t.Fatalf("native media GetConversation calls = %d, want 1 (ExactPeers=false)", fakeMedia.getConversationCalls)
+	if fakeMedia.getConversationCalls != 2 {
+		t.Fatalf("native media GetConversation calls = %d, want 2 (before and after the upload)", fakeMedia.getConversationCalls)
 	}
 
 	// 2. Self-only phone response: native text + media still succeed under ordinary policy.
