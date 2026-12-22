@@ -20205,17 +20205,20 @@ html[data-theme="light"] .theme-icon-moon {
     const ids = (p && p.conversation_ids) || [];
     if (!ids.length) return;
     closeContacts();
-    let convo = null;
-    for (const id of ids) { // ids are most-recent-first
-      convo = allConversations.find(c => c.ConversationID === id);
-      if (convo) break;
+    let convo = ids.map(conversationByID).find(Boolean); // ids are most-recent-first
+    if (!convo) {
+      // The list leaves out older chats, and on a v2-primary server these are
+      // the legacy IDs. The server finds the chat either way.
+      for (const id of ids) {
+        convo = await fetchJSON(`/api/conversations/${encodeURIComponent(id)}`).catch(() => null);
+        if (convo) break;
+      }
     }
     if (!convo) {
-      // Not in the loaded set yet — reload conversations, then try again.
-      await loadConversations();
-      convo = allConversations.find(c => ids.includes(c.ConversationID)) || null;
+      showThreadFeedback("Couldn't open this conversation.");
+      return;
     }
-    if (convo) await revealAndSelectConversation(convo);
+    await revealAndSelectConversation(convo);
   }
 
   function wirePersonDetail(p) {

@@ -6399,6 +6399,26 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('.sidebar')).toBeVisible();
 });
 
+test("opens a person's chat from Contacts, even one the list leaves out", async ({ page }) => {
+  const openFromContacts = async (name) => {
+    await page.locator('#contacts-btn').click();
+    await page.locator('#contacts-list .contact-row-name').getByText(name, { exact: true }).click();
+    await page.locator('#cd-open-convo').click();
+    await expect(page.locator('#contacts-overlay')).not.toHaveClass(/show/);
+    await expect(page.locator('#chat-header-name')).toHaveText(name);
+  };
+  await openFromContacts('Sarah Chen');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+
+  const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+  await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+    json: chats.filter(chat => chat.Name !== 'Rachel Green'),
+  }));
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
+  await openFromContacts('Rachel Green');
+});
+
 test.describe('narrow viewport', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
