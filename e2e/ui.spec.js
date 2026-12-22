@@ -7621,6 +7621,17 @@ async function triggerConversationMessagesSSE(request, legacyConversationID, sen
   expect(response.ok()).toBeTruthy();
 }
 
+// Earlier tests fill Sarah Chen's chat, and a thread loads only the newest 100
+// messages, so a test that needs one there adds its own.
+async function addSarahMessage(request) {
+  const body = `Just for this test ${Date.now()}`;
+  const response = await request.post('/_e2e/messages', {
+    data: { conversation_id: 'conv1', body, sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+  });
+  expect(response.ok()).toBe(true);
+  return body;
+}
+
 function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '', platform = 'sms' }) {
   const message = {
     MessageID: id,
@@ -14348,9 +14359,10 @@ const tinyMP4 = Buffer.from(
   'base64',
 );
 
-test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page }) => {
+test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page, request }) => {
+  const body = await addSarahMessage(request);
   await openConversation(page, 'Sarah Chen');
-  const textMsg = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+  const textMsg = page.locator('#messages-area .msg').filter({ hasText: body });
   // Earlier specs leave photos at the end of this thread. One that finishes
   // loading after the hover takes the thread back to the bottom, away from the
   // pointer, so hover again until the message keeps it.
@@ -15363,13 +15375,14 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
 
   await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(1);
+  const otherID = await page.locator(`#messages-area .msg[data-msg-id]:not([data-msg-id="${bareID}"])`).last().getAttribute('data-msg-id');
 
   phase = 'after_repair';
   await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
 
   await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-e2e-replaced"]')).toHaveCount(1);
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(0);
-  await expect(page.locator('#messages-area')).toContainText('Hey! Are you free for dinner tonight?');
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${otherID}"]`)).toHaveCount(1);
 });
 
 test('keeps confirmed non-tmp OUTGOING_SENT message when shifted below newest 100', async ({ page, request }) => {
@@ -17082,8 +17095,9 @@ test.describe('a chat whose people change', () => {
   test('refuses a forward to a chat that became a group, and waits for its new name', async ({ page, request }) => {
     const group = `Now a group ${Date.now()}`;
     const targets = page.locator('#forward-list .forward-target');
+    const body = await addSarahMessage(request);
     await openConversation(page, 'Sarah Chen');
-    const message = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+    const message = page.locator('#messages-area .msg').filter({ hasText: body });
     // Photos that earlier tests left in this thread can load after the hover and move it
     // away from the pointer, so hover again until the button takes the click.
     await expect(async () => {
