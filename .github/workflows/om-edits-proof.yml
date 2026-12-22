@@ -1,0 +1,61 @@
+name: The Signal edit tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Edits proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go vet ./internal/db ./internal/signallive ./internal/importer && go test ./internal/db ./internal/signallive ./internal/importer ./internal/v2wire ./internal/web ./cmd/... -count=1
+      - name: How long the many-orders test takes with the race detector
+        run: go test -race ./internal/signallive -run InAnyOrder -v -count=1 | grep -E "^(---|ok|FAIL|PASS)"
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          broken() {
+            name=$1; file=$2; script=$3; pkg=$4; run=$5
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test "$pkg" -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'an edit joins the one that waits for it' internal/db/signal_edits.go 's~return s.foldSignalStandInTx(tx, messageID, editedMS)~return nil~' ./internal/signallive TestSignalEditsEndTheSameInAnyOrder
+          broken 'a message takes its waiting edit' internal/db/messages.go 's~return s.foldSignalStandInTx(tx, m.MessageID, signalSentMS(m))~return nil~' ./internal/db TestSignalMessageTakesItsWaitingEdit
+          broken 'by Signal'"'"'s time, not the stored one' internal/db/messages.go 's~signalSentMS(m))~m.TimestampMS)~' ./internal/db TestSignalMessageTakesItsWaitingEdit
+          broken 'a confirm time is not a name' internal/db/signal_edits.go 's~signalSentMS(m) == edit.TimestampMS \&\& ~~' ./internal/db TestSignalEditIgnoresTheTimeASendWasConfirmed
+          broken 'my send is found by its ID' internal/db/signal_edits.go 's~if m != nil \&\& m.ConversationID == edit.ConversationID~if false \&\& m.ConversationID == edit.ConversationID~' ./internal/signallive TestSignalEditsEndTheSameInAnyOrder
+          broken 'two unnamed senders match' internal/db/signal_edits.go 's~return (edit.IsFromMe || !m.IsFromMe) \&\& ~return (edit.IsFromMe || !m.IsFromMe) \&\& edit.SenderNumber != "" \&\& ~' ./internal/signallive TestSignalGroupEditWithoutASender
+          broken 'an older edit keeps the newer text' internal/db/signal_edits.go 's~if editedMS <= 0 || len(times) == 0 || times\[0\] <= editedMS {~if len(times) >= 0 {~' ./internal/signallive TestSignalEditsEndTheSameInAnyOrder
+          broken 'the later of the two texts wins' internal/db/signal_edits.go 's~if len(times) == 0 || (len(standInTimes) > 0 \&\& standInTimes\[0\] >= times\[0\]) {~if len(times) >= 0 {~' ./internal/db TestSignalWaitingEditWithoutATime
+          broken 'the waiting edit brings its times' internal/db/signal_edits.go 's~formatSignalEditTimes(append(times, standInTimes...))~formatSignalEditTimes(times)~' ./internal/signallive TestSignalEditsEndTheSameInAnyOrder
+          broken 'links follow' internal/db/signal_edits.go 's~if err := migrateMessageReferencesTx(tx, standIn.MessageID, messageID); err != nil {~if err := error(nil); err != nil {~' ./internal/db TestSignalMessageTakesItsWaitingEdit
+          broken 'both keep their reactions' internal/db/signal_edits.go 's~if message.Reactions, err = addSignalReactions(message.Reactions, standIn.Reactions); err != nil~if err != nil~' ./internal/db TestSignalWaitingEditKeepsItsReactions
+          broken 'the later reaction time stays' internal/db/signal_edits.go 's~signal_reaction_server_ts = MAX(~signal_reaction_server_ts = MIN(~' ./internal/db TestSignalWaitingEditKeepsItsReactions
+          broken 'all or nothing' internal/db/signal_edits.go 's~_, err = s.deleteMessages(tx, `message_id = ?`, standIn.MessageID)~_, _ = s.deleteMessages(tx, `message_id = ?`, standIn.MessageID)~' ./internal/db TestSignalMessageAndItsWaitingEditMoveTogether
+          broken 'the alert shows the edit'"'"'s text' internal/signallive/client.go 's~\t\tmsg = stored~\t\t_ = stored~' ./internal/signallive TestSignalEarlyEditDecidesTheMentionFlag
+          broken 'the edit'"'"'s mention stays' internal/signallive/client.go 's~msg.MentionsMe = existingMsg.MentionsMe // the edited text.s, like the text~_ = existingMsg~' ./internal/signallive TestSignalEditsEndTheSameInAnyOrder
+          broken 'an import takes its waiting edit' internal/db/signal_dedupe.go 's~ AND message_id NOT LIKE .*$~~' ./internal/importer TestSignalDesktopReplyLinksToTheMessageItQuotes
+          broken 'phone copy finds an edited import by chat and exact time' internal/signallive/client.go 's~imported.Edited {~false {~' ./internal/signallive TestSignalPhoneCopyOfAnEditedImport
+          broken 'an import not marked edited is not matched by time alone' internal/signallive/client.go 's~imported.Edited {~true {~' ./internal/signallive TestMatchLocalOutgoingMessageWarnsOnDedupMiss
+          broken 'the page is not told before the edit time is stored' internal/signallive/client.go 's~NotEditableErr:        ErrEditNotEditable,~& OnMessagesChange: b.callbacks.OnMessagesChange,~' ./internal/signallive TestSignalEditFromOpenMessageTellsThePageOnceTheTextIsFinal
+          broken 'the page is told after a local edit' internal/signallive/client.go 's~b.callbacks.OnMessagesChange(edited.ConversationID)~~' ./internal/signallive TestSignalEditFromOpenMessageTellsThePageOnceTheTextIsFinal
+          broken 'the edit returns the stored message' internal/signallive/client.go 's~edited = stored~_ = stored~' ./internal/signallive TestSignalEditFromOpenMessageTellsThePageOnceTheTextIsFinal
+          broken 'the page is told even if the edit time is not stored' internal/signallive/client.go 's~Msg("Failed to store the time of a Signal edit")~&; return edited, nil~' ./internal/signallive TestSignalEditFromOpenMessageSucceedsWithoutItsTime
+          exit $bad
