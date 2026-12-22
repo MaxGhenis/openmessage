@@ -1,0 +1,45 @@
+name: The kind check tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Kind proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go test ./internal/bridgeadapters/... ./internal/ingest ./internal/messaging ./internal/v2read ./internal/v2wire ./internal/web ./cmd/... -count=1
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          broken() {
+            name=$1; file=$2; script=$3; pkg=$4; run=$5
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test "$pkg" -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          adapter=internal/bridgeadapters/google/send.go
+          check=internal/ingest/send_target.go
+          moved='s/^\tif ref.Kind == "" {$/\tif ref.Kind == "" || len(storedPeers) == 0 {/'
+          broken 'the kinds are compared with nobody stored' $check "$moved" ./internal/ingest 'TestCheckSendTargetCases/no_stored_peers,_a_group'
+          broken 'the oracle notices too' $check "$moved" ./internal/ingest 'TestCheckSendTargetPropertiesHold'
+          broken 'the adapter refuses it' $check "$moved" ./internal/bridgeadapters/google 'TestSendMediaChecksAnyChatAgainAfterUpload/private_chat_with_nobody_stored_becomes_a_group'
+          broken 'a file is checked again with nobody stored' $adapter 's/recheckAfterUpload := .*/recheckAfterUpload := req.Conversation.Kind != "" \&\& len(req.Conversation.Peers) > 0/' ./internal/bridgeadapters/google 'TestSendMediaChecksAnyChatAgainAfterUpload/private_chat_with_nobody_stored_becomes_a_group'
+          broken 'nothing to compare means one lookup' $adapter 's/recheckAfterUpload := .*/recheckAfterUpload := true/' ./internal/bridgeadapters/google 'TestSendMediaChecksAnyChatAgainAfterUpload/no_kind_stored'
+          exit $bad
