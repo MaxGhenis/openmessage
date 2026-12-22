@@ -122,7 +122,9 @@ async function resetChats(request, ...ids) {
   }
 }
 
-test.afterEach(async ({ request }) => {
+test.afterEach(async ({ page, request }) => {
+  // A stubbed request can still be waiting for the server when a test ends.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
   await resetChats(request, ...changedChats);
   changedChats.clear();
 });

@@ -118,6 +118,8 @@ test('an older page carrying saved:700 evicts the cached 700 with matching text 
     older: () => {
       olderReads += 1;
       if (olderReads > 1) return [];
+      // The saved copy replaces 700, so the newest page must not list it again.
+      latestMsgs.shift();
       return [
         makeSMSMessage('older-1', 'Earlier history message before 700', baseTS + 10 * 60_000),
         makeSMSMessage(savedID, oldBody, baseTS + 20 * 60_000),
