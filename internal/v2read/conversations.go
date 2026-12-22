@@ -83,7 +83,8 @@ func (s *Source) mapConversations(action string, conversations ...sqlite.Convers
 			return nil, err
 		}
 		dto.UnreadCount = unread[conversation.ConversationID]
-		dto.LastIncomingTS = lastIncoming[conversation.ConversationID]
+		at := lastIncoming[conversation.ConversationID]
+		dto.LastIncomingTS = &at
 		mapped = append(mapped, dto)
 	}
 	return mapped, nil

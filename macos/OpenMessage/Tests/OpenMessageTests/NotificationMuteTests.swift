@@ -18,14 +18,25 @@ final class NotificationMuteTests: XCTestCase {
     }
 
     func testYourOwnSendDoesNotHideAMessage() throws {
-        func newest(_ json: String) throws -> Int64 {
-            try JSONDecoder().decode(NotificationManager.ConversationSummary.self, from: Data(json.utf8)).newestTS
+        func chat(_ json: String) throws -> NotificationManager.ConversationSummary {
+            try JSONDecoder().decode(NotificationManager.ConversationSummary.self, from: Data(json.utf8))
         }
         // They wrote at 10, you sent at 20, and then their message from 15 arrives.
-        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":10}"#), 10)
-        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":15}"#), 15)
-        // The older store doesn't say, and nor does a chat where nobody wrote to you.
-        XCTAssertEqual(try newest(#"{"ConversationID":"c1","LastMessageTS":20}"#), 20)
+        let answered = try chat(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":10}"#)
+        XCTAssertEqual(answered.newestTS, 10)
+        XCTAssertEqual(answered.seenTS(after: 10), 10)
+        let late = try chat(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":15}"#)
+        XCTAssertEqual(late.newestTS, 15)
+        XCTAssertEqual(late.seenTS(after: 10), 15)
+        // Nobody has written to you, and you send at 20. The first reply is from 15.
+        let onlyYou = try chat(#"{"ConversationID":"c1","LastMessageTS":20,"last_incoming_ts":0}"#)
+        XCTAssertEqual(onlyYou.newestTS, 0)
+        XCTAssertEqual(onlyYou.seenTS(after: 10), 10)
+        XCTAssertEqual(onlyYou.seenTS(after: 0), 20)
+        // The older store doesn't say when a message came in.
+        let older = try chat(#"{"ConversationID":"c1","LastMessageTS":20}"#)
+        XCTAssertEqual(older.newestTS, 20)
+        XCTAssertEqual(older.seenTS(after: 10), 20)
     }
 
     func testWhichMessagesNotify() throws {

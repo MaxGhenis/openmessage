@@ -17436,8 +17436,12 @@ test.describe('a refused send', () => {
     await expect(message.locator('.msg-retry-send')).toBeVisible();
     const chat = await conversationIDNamed(page, 'Taylor Price');
     const loads = [];
-    await page.route(conversationMessagesURLPredicate(chat), route => { loads.push(route); });
-    await page.route(isRetry, route => route.abort('failed'));
+    const isLoad = conversationMessagesURLPredicate(chat);
+    await page.route(isRetry, async route => {
+      // From here on, so that the first load held is the one after the Retry.
+      await page.route(isLoad, load => { loads.push(load); });
+      await route.abort('failed');
+    });
 
     await message.locator('.msg-retry-send').click();
     await expect.poll(() => loads.length).toBeGreaterThan(0);
@@ -17449,7 +17453,7 @@ test.describe('a refused send', () => {
     await page.waitForTimeout(300);
     expect(await page.locator('#thread-feedback').textContent()).toBe('');
 
-    await page.unroute(conversationMessagesURLPredicate(chat));
+    await page.unroute(isLoad);
     for (const route of loads) await route.continue();
     await expect(message.locator('.msg-retry-send')).toBeEnabled();
   });

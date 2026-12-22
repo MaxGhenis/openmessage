@@ -10,8 +10,9 @@ import (
 )
 
 // The Mac app notifies when this time goes up, so your own send must not move
-// it, and a message that arrives after a later send must. The app reads the
-// JSON name.
+// it, and a message that arrives after a later send must. A 0 tells it that
+// nobody has written lately, and a missing time that the store can't say. The
+// app reads the JSON name.
 func TestTheListSaysWhenAMessageLastCameIn(t *testing.T) {
 	store, messages, source := openSourceTestStore(t)
 	seedSourceAccount(t, store, "account", "signal_cli")
@@ -50,14 +51,17 @@ func TestTheListSaysWhenAMessageLastCameIn(t *testing.T) {
 		var chats []struct {
 			ConversationID string
 			LastMessageTS  int64
-			LastIncomingTS int64 `json:"last_incoming_ts"`
+			LastIncomingTS *int64 `json:"last_incoming_ts"`
 		}
 		if err := json.Unmarshal(data, &chats); err != nil {
 			t.Fatal(err)
 		}
 		got := map[string]string{}
 		for _, chat := range chats {
-			got[chat.ConversationID] = fmt.Sprintf("%d, in %d", chat.LastMessageTS, chat.LastIncomingTS)
+			if chat.LastIncomingTS == nil {
+				t.Fatalf("%s: %q has no last_incoming_ts", step, chat.ConversationID)
+			}
+			got[chat.ConversationID] = fmt.Sprintf("%d, in %d", chat.LastMessageTS, *chat.LastIncomingTS)
 		}
 		if !maps.Equal(got, want) {
 			t.Fatalf("%s: chat times = %v, want %v", step, got, want)
