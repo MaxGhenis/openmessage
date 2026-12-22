@@ -12620,7 +12620,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function storePendingSendFile(id, file) {
-    if (!id || !file) return false;
+    if (!id || !file) return;
     pendingSendFiles.set(id, file);
     rememberPendingSendObjectURL(id, file);
     try {
@@ -12628,12 +12628,9 @@ html[data-theme="light"] .theme-icon-moon {
       const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
-      unsavedPendingSendFiles.delete(id);
-      return true;
     } catch (err) {
       unsavedPendingSendFiles.add(id);
       console.warn('Pending attachment will retry only while this page stays open:', err);
-      return false;
     }
   }
 
@@ -13045,28 +13042,21 @@ html[data-theme="light"] .theme-icon-moon {
       && platformReadyForQueuedSend(item.platform);
   }
 
-  function queuedSendCanFlush(item) {
-    return queuedSendIsReady(item) && !queuedSendBlockedByEarlierItem(item);
+  // A message that is tried again on a timer keeps its place: later ones in its
+  // chat wait until it is sent or fails, about two minutes of waiting at most.
+  // Nothing waits for one that needs a reconnect, which may never come. An
+  // attachment that couldn't be saved doesn't wait, since a reload would lose it.
+  function queuedSendWaitsForEarlierRetry(item) {
+    if (unsavedPendingSendFiles.has(item.id)) return false;
+    const earlier = pendingSendQueue.slice(0, pendingSendQueue.indexOf(item));
+    return earlier.some(candidate => candidate.conversation_id === item.conversation_id
+      && candidate.status === 'pending'
+      && candidate.next_attempt_at > 0
+      && !queuedSendBlockedByEarlierItem(candidate));
   }
 
-  // Sending starts with the oldest entry of a conversation that hasn't been
-  // sent or failed, so a retry never lets a newer message go first.
-  // Exceptions (sent right away, as on main):
-  // - a text message matching the head queued text in the same conversation
-  // - an attachment whose bytes were not saved to browser storage
-  function queuedSendIsNextInConversation(item) {
-    if (!item) return false;
-    if (item.type === 'media' && unsavedPendingSendFiles.has(item.id)) {
-      return true;
-    }
-    const firstBlocker = pendingSendQueue.find(
-      candidate => candidate.conversation_id === item.conversation_id && candidate.status !== 'failed'
-    );
-    if (!firstBlocker || item === firstBlocker) return true;
-    return item.type === 'text'
-      && firstBlocker.type === 'text'
-      && !!String(item.body || '').trim()
-      && String(firstBlocker.body || '').trim() === String(item.body || '').trim();
+  function queuedSendCanFlush(item) {
+    return queuedSendIsReady(item) && !queuedSendBlockedByEarlierItem(item) && !queuedSendWaitsForEarlierRetry(item);
   }
 
   function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
@@ -13253,12 +13243,12 @@ html[data-theme="light"] .theme-icon-moon {
     const attemptedIDs = new Set();
     try {
       while (true) {
-        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendIsNextInConversation(candidate) && queuedSendCanFlush(candidate));
+        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
         if (!item) break;
         attemptedIDs.add(item.id);
         await withQueuedSendLock(item.id, async () => {
           const liveItem = findQueuedSend(item.id);
-          if (!liveItem || !queuedSendIsNextInConversation(liveItem) || !queuedSendCanFlush(liveItem)) return;
+          if (!liveItem || !queuedSendCanFlush(liveItem)) return;
           const googleGenerationAtSend = googleConnectionGeneration();
           updateQueuedSend(liveItem.id, { status: 'sending', sending_at: Date.now(), last_error: '' });
           try {
@@ -13330,7 +13320,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     }
-    if (pendingSendQueue.some(item => queuedSendIsNextInConversation(item) && queuedSendCanFlush(item))) {
+    if (pendingSendQueue.some(queuedSendCanFlush)) {
       scheduleQueuedSendFlush(0);
     } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
       const nextAttempt = Math.min(...pendingSendQueue
@@ -13381,8 +13371,8 @@ html[data-theme="light"] .theme-icon-moon {
       showThreadFeedback('Waiting for an earlier item in this send to finish.', 'send');
       return;
     }
-    if (!queuedSendIsNextInConversation(updated)) {
-      showThreadFeedback('Message queued behind an earlier message in this conversation.', 'send');
+    if (queuedSendWaitsForEarlierRetry(updated)) {
+      showThreadFeedback('Waiting for an earlier message in this chat to finish.', 'send');
       return;
     }
     showThreadFeedback('Retrying message...', 'send', 'info');

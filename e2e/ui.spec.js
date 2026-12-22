@@ -4363,126 +4363,6 @@ for (const [change, answer, buttonText] of [
   });
 }
 
-test('holds a newer text behind a waiting message in the same conversation without blocking other conversations', async ({ page }) => {
-  const stamp = Date.now();
-  const first = `FIFO first ${stamp}`;
-  const second = `FIFO second ${stamp}`;
-  const elsewhere = `FIFO other ${stamp}`;
-  const accepted = [];
-  let failFirst = true;
-
-  await page.route('**/api/v1/outbox/messages', route => {
-    const payload = route.request().postDataJSON();
-    if (failFirst && payload.body === first) {
-      return route.fulfill({
-        status: 504,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'upstream gateway busy' }),
-      });
-    }
-    accepted.push(payload.body);
-    const id = `e2e-${payload.idempotency_key}`;
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: `outbox-${id}`, local_message_id: id, state: 'queued', deduplicated: false }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  await page.locator('#compose-input').fill(first);
-  await page.locator('#send-btn').click();
-  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]')[0]?.attempts || 0)).toBe(1);
-
-  await page.locator('#compose-input').fill(second);
-  await page.locator('#send-btn').click();
-  await openConversation(page, 'Marcus Johnson');
-  await page.locator('#compose-input').fill(elsewhere);
-  await page.locator('#send-btn').click();
-  await expect.poll(() => accepted).toEqual([elsewhere]);
-
-  failFirst = false;
-  await expect.poll(() => accepted, { timeout: 10_000 }).toEqual([elsewhere, first, second]);
-  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(0);
-});
-
-test('does not hold a text behind an earlier queued one in the same chat with the same text', async ({ page }) => {
-  const stamp = Date.now();
-  const sameText = `Same text ${stamp}`;
-  const differentText = `Different text ${stamp}`;
-  const accepted = [];
-  let failFirst = true;
-  let firstKey = '';
-
-  await page.route('**/api/v1/outbox/messages', route => {
-    const payload = route.request().postDataJSON();
-    if (!firstKey) firstKey = payload.idempotency_key;
-    if (failFirst && payload.idempotency_key === firstKey) {
-      return route.fulfill({
-        status: 502,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'Google Messages is offline. Check your internet connection, then try again.' }),
-      });
-    }
-    accepted.push(payload.body);
-    const id = `e2e-${payload.idempotency_key}`;
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ outbox_id: `outbox-${id}`, local_message_id: id, state: 'queued', deduplicated: false }),
-    });
-  });
-
-  await openConversation(page, 'Sarah Chen');
-  await page.locator('#compose-input').fill(sameText);
-  await page.locator('#send-btn').click();
-  const firstBubble = page.locator('#messages-area .msg').filter({ hasText: sameText }).first();
-  await expect(firstBubble.locator('.msg-retry-send')).toBeVisible();
-
-  // An identical text in the same chat is not held behind the waiting one.
-  await page.locator('#compose-input').fill(sameText);
-  await page.locator('#send-btn').click();
-  await expect.poll(() => accepted).toEqual([sameText]);
-
-  // A different text still waits behind the earlier queued message, and a
-  // second copy of that different text does not jump ahead of the head blocker.
-  await page.locator('#compose-input').fill(differentText);
-  await page.locator('#send-btn').click();
-  await page.locator('#compose-input').fill(differentText);
-  await page.locator('#send-btn').click();
-  await page.waitForTimeout(300);
-  expect(accepted).toEqual([sameText]);
-
-  failFirst = false;
-  await firstBubble.locator('.msg-retry-send').click();
-  await expect.poll(() => accepted, { timeout: 10_000 }).toEqual([sameText, sameText, differentText, differentText]);
-  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(0);
-});
-
-test('says that a retried text waits behind an earlier one', async ({ page }) => {
-  const stamp = Date.now();
-  const second = `Retried behind ${stamp}`;
-  let requests = 0;
-  await page.route('**/api/v1/outbox/messages', route => {
-    requests += 1;
-    return route.continue();
-  });
-  await page.evaluate(({ stamp, second, conversationID }) => {
-    const entry = { conversation_id: conversationID, platform: 'sms', type: 'text' };
-    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
-      { ...entry, id: `tmp_first_${stamp}`, body: `Waiting first ${stamp}`, timestamp_ms: stamp - 5000, status: 'pending', attempts: 1, next_attempt_at: stamp + 60_000 },
-      { ...entry, id: `tmp_second_${stamp}`, body: second, timestamp_ms: stamp - 4000, status: 'failed', attempts: 1, last_error: 'Failed to send message' },
-    ]));
-  }, { stamp, second, conversationID: await conversationIDNamed(page, 'Sarah Chen') });
-  await page.reload();
-  await openConversation(page, 'Sarah Chen');
-
-  await page.locator('#messages-area .msg').filter({ hasText: second }).locator('.msg-retry-send').click();
-  await expect(page.locator('#thread-feedback')).toContainText('Message queued behind an earlier message in this conversation.');
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(item => item.status))).toEqual(['pending', 'pending']);
-  expect(requests).toBe(0);
-});
-
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
   let sendRequests = 0;
@@ -6279,6 +6159,98 @@ test('a message the server refused can still be retried after its queued copy go
   await expect(refused.locator('.msg-status.status-sent')).toHaveCount(1);
   await expect(refused.locator('.msg-retry-send')).toHaveCount(0);
   expect(retried).toBe(1);
+});
+
+// Answers each text sent in the newer store. answer(body) returns an error to
+// send back, or nothing to accept it. Returns the texts asked for and accepted.
+async function serveOutbox(page, answer) {
+  const asked = [];
+  const accepted = [];
+  await page.route('**/api/v1/outbox/messages', route => {
+    const { body, idempotency_key: key } = route.request().postDataJSON();
+    asked.push(body);
+    const error = answer(body);
+    if (error) return route.fulfill({ status: error.status, json: { error: error.text } });
+    accepted.push(body);
+    return route.fulfill({ json: { outbox_id: `outbox-${key}`, local_message_id: `e2e-${key}`, state: 'queued', deduplicated: false } });
+  });
+  return { asked, accepted };
+}
+
+const busy = { status: 504, text: 'upstream gateway busy' }; // tried again on a timer
+const offline = { status: 502, text: 'Google Messages is offline. Check your internet connection, then try again.' }; // waits for a reconnect
+
+async function sendText(page, text) {
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+}
+
+test('a later text waits for an earlier one that is tried again, and other chats do not', async ({ page }) => {
+  const [first, second, elsewhere] = ['first', 'second', 'elsewhere'].map(name => `In order ${name} ${Date.now()}`);
+  let failFirst = true;
+  const { asked, accepted } = await serveOutbox(page, body => failFirst && body === first && busy);
+
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, first);
+  await expect.poll(() => asked).toContain(first);
+  await sendText(page, second);
+  await openConversation(page, 'Marcus Johnson');
+  await sendText(page, elsewhere);
+  await expect.poll(() => accepted).toEqual([elsewhere]);
+
+  failFirst = false;
+  await expect.poll(() => accepted, { timeout: 20_000 }).toEqual([elsewhere, first, second]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+});
+
+test('a text that waits for a reconnect holds no later one back', async ({ page }) => {
+  const [first, second] = ['first', 'second'].map(name => `Reconnect ${name} ${Date.now()}`);
+  let failFirst = true;
+  const { accepted } = await serveOutbox(page, body => failFirst && body === first && offline);
+
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, first);
+  const retry = page.locator('#messages-area .msg').filter({ hasText: first }).locator('.msg-retry-send');
+  await expect(retry).toBeVisible();
+  await sendText(page, second);
+  await expect.poll(() => accepted).toEqual([second]);
+
+  failFirst = false;
+  await retry.click();
+  await expect.poll(() => accepted).toEqual([second, first]);
+});
+
+test('a later text goes once the earlier one has failed for good', async ({ page }) => {
+  const { asked, accepted } = await serveOutbox(page, body => body === 'Last try' && busy);
+  await openDavidWithQueue(page,
+    // The page closed during its second try, so it's failed after a reload.
+    { id: 'tmp_interrupted', body: 'Interrupted', status: 'sending', attempts: 1, next_attempt_at: Date.now() + 60_000 },
+    { id: 'tmp_last_try', body: 'Last try', status: 'pending', attempts: 6, next_attempt_at: Date.now() + 4000 },
+    { id: 'tmp_after_it', body: 'After it', status: 'pending' });
+  await expect.poll(() => accepted, { timeout: 15_000 }).toEqual(['After it']);
+  expect(asked).toEqual(['Last try', 'After it']);
+  await expect(messageBubble(page, 'tmp_last_try').locator('.msg-retry-send')).toBeVisible();
+});
+
+test('a part that waits for the first part of its send holds no later text back', async ({ page }) => {
+  const { asked, accepted } = await serveOutbox(page, body => body === 'Part one' && offline);
+  await openDavidWithQueue(page,
+    { id: 'tmp_part_one', body: 'Part one', batch_id: 'batch_e2e', batch_index: 0 },
+    { id: 'tmp_part_two', body: 'Part two', batch_id: 'batch_e2e', batch_index: 1, status: 'pending', attempts: 1, next_attempt_at: Date.now() + 60_000 });
+  await messageBubble(page, 'tmp_part_one').locator('.msg-retry-send').click();
+  await expect.poll(() => asked).toEqual(['Part one']);
+  await sendText(page, 'After both');
+  await expect.poll(() => accepted).toEqual(['After both']);
+});
+
+test('Retry says that a text waits for an earlier one', async ({ page }) => {
+  const { asked } = await serveOutbox(page, () => null);
+  await openDavidWithQueue(page,
+    { id: 'tmp_first', body: 'Waiting first', status: 'pending', attempts: 1, next_attempt_at: Date.now() + 60_000 },
+    { id: 'tmp_second', body: 'Retried behind it' });
+  await messageBubble(page, 'tmp_second').locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('Waiting for an earlier message in this chat to finish.');
+  expect(asked).toEqual([]);
 });
 
 test('failed messages do not count towards the queue limit', async ({ page }) => {
