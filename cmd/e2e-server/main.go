@@ -791,7 +791,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if strings.EqualFold(strings.TrimSpace(req.Status), "read") {
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
-		events.PublishMessages(v2ConversationID)
+		// The daemon's transports publish the legacy ID too (cmd/serve.go).
+		events.PublishMessages(req.ConversationID)
 		events.PublishConversations()
 		signalE2EChange()
 		writeJSON(w, map[string]any{
@@ -1058,6 +1059,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	mux.Handle("/", withPrimaryFixtureProjection(
 		withSyntheticReadReceipts(base, &syntheticReadReceipts),
 		store,
+		v2read.New(v2Store),
 	))
 
 	server := &e2eServer{handler: mux, v2Store: v2Store, adapters: adapters}
@@ -1105,7 +1107,8 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 // v2-primary read boundary. Production remains authoritative for message and
 // conversation state; this adapter only translates IDs for legacy draft
 // fixtures and restores metadata intentionally absent from the clean schema.
-func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Handler {
+// A chat's favorite, notification mode and tab always come from the v2 reads.
+func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/drafts" {
 			clone := r.Clone(r.Context())
@@ -1137,7 +1140,11 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Hand
 			if err == nil {
 				rows = rows[:0]
 				for _, conversation := range matches {
-					rows = append(rows, fixtureConversationMap(conversation))
+					row := fixtureConversationMap(conversation)
+					if stored, err := reads.GetConversation(v2ConversationIDForLegacy(legacy, conversation.ConversationID)); err == nil {
+						row["is_favorite"], row["notification_mode"], row["tab"] = stored.IsFavorite, stored.NotificationMode, stored.Tab
+					}
+					rows = append(rows, row)
 				}
 			}
 		}
@@ -1168,7 +1175,7 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
 		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
-		"DisplayProtocol": conversation.DisplayProtocol, "IsFavorite": conversation.IsFavorite,
+		"DisplayProtocol": conversation.DisplayProtocol,
 	}
 }
 
