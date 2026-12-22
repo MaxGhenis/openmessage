@@ -1,0 +1,332 @@
+package v2wire
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/rand"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/quick"
+	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
+)
+
+// googleChat is who a Google chat is with, as the phone last said. The
+// account's own number is in every chat besides these people.
+type googleChat struct {
+	id     string
+	title  string
+	group  bool
+	people []string
+}
+
+// googleChatFixture is a v2 store holding Google chats a test can change.
+type googleChatFixture struct {
+	t        *testing.T
+	store    *sqlite.Store
+	messages *sqlite.MessageRepository
+	outbox   *sqlite.OutboxRepository
+	blobRoot string
+	deps     NativeDeps
+}
+
+func newGoogleChatFixture(t *testing.T) *googleChatFixture {
+	t.Helper()
+	f := &googleChatFixture{t: t, store: openV2TestStore(t), blobRoot: filepath.Join(t.TempDir(), "blobs")}
+	blobs, err := blob.New(f.blobRoot)
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	if f.messages, err = sqlite.NewMessageRepository(f.store, time.Now); err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	if f.outbox, err = sqlite.NewOutboxRepository(f.store, time.Now); err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	if err := f.store.UpsertAccount(sqlite.Account{
+		AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true, MediaSend: true, Reactions: true},
+	}}
+	f.deps = NativeDeps{V2: f.store, Service: newSubmitTestService(t, f.store, registry, blobs), Registry: registry}
+	return f
+}
+
+// save makes the store say what chat says.
+func (f *googleChatFixture) save(chat googleChat) {
+	f.t.Helper()
+	kind := sqlite.ConversationKindDirect
+	if chat.group {
+		kind = sqlite.ConversationKindGroup
+	}
+	if err := f.store.UpsertConversation(sqlite.Conversation{
+		ConversationID: chat.id, AccountID: googleAccountID, RemoteConversationID: "remote-" + chat.id,
+		Kind: kind, Title: chat.title, NotificationMode: sqlite.NotificationModeAll,
+		MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		f.t.Fatalf("UpsertConversation(%q): %v", chat.id, err)
+	}
+	const self = "+15550009999"
+	var participants []sqlite.ConversationParticipant
+	for _, address := range append([]string{self}, chat.people...) {
+		key, err := v2keys.IdentityKey(googleAccountID, "sms", address)
+		if err != nil {
+			f.t.Fatalf("IdentityKey(%q): %v", address, err)
+		}
+		if err := f.store.UpsertIdentity(sqlite.Identity{
+			IdentityID: "identity-" + address, AccountID: googleAccountID, Kind: sqlite.IdentityKind(key.Kind),
+			CanonicalValue: key.Canonical, RawValue: address, DisplayName: "Person " + address,
+			IsSelf: address == self, MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+		}); err != nil {
+			f.t.Fatalf("UpsertIdentity(%q): %v", address, err)
+		}
+		participants = append(participants, sqlite.ConversationParticipant{
+			IdentityID: "identity-" + address, Role: sqlite.ParticipantRoleMember, IsActive: true,
+		})
+	}
+	if err := f.store.ReplaceConversationParticipants(chat.id, participants); err != nil {
+		f.t.Fatalf("ReplaceConversationParticipants(%q): %v", chat.id, err)
+	}
+}
+
+// receive stores a message from the chat.
+func (f *googleChatFixture) receive(chatID, messageID string) {
+	f.t.Helper()
+	projectV2TestMessage(f.t, f.store, sqlite.Message{
+		MessageID: messageID, ConversationID: chatID, AccountID: googleAccountID,
+		RemoteMessageID: "remote-" + messageID, Direction: sqlite.MessageDirectionIncoming,
+		Body: "hello", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_000_000,
+	})
+}
+
+// recipients is the value a client is shown with the chat.
+func (f *googleChatFixture) recipients(chatID string) string {
+	f.t.Helper()
+	conversation, err := v2read.New(f.store).GetConversation(chatID)
+	if err != nil {
+		f.t.Fatalf("GetConversation(%q): %v", chatID, err)
+	}
+	return conversation.Recipients
+}
+
+var submissionKinds = []string{"text", "media", "reaction"}
+
+// submit sends to the chat, or reacts to its message "message-<chat ID>".
+func (f *googleChatFixture) submit(kind, chatID, key, expected string) (messaging.Submission, error) {
+	switch kind {
+	case "text":
+		return SubmitTextV2(context.Background(), f.deps, TextInput{
+			ConversationID: chatID, Body: "text " + key, IdempotencyKey: key, ExpectedRecipients: expected,
+		})
+	case "media":
+		return SubmitMediaV2(context.Background(), f.deps, MediaInput{
+			ConversationID: chatID, Content: strings.NewReader("file " + key), Filename: "photo.jpg", MIME: "image/jpeg",
+			IdempotencyKey: key, ExpectedRecipients: expected,
+		})
+	default:
+		return SubmitReactionV2(context.Background(), f.deps, ReactionInput{
+			MessageID: "message-" + chatID, Emoji: "👍", IdempotencyKey: key, ExpectedRecipients: expected,
+		})
+	}
+}
+
+// stored counts the chat's pending outbox rows and messages, and every stored file.
+func (f *googleChatFixture) stored(chatID string) [3]int {
+	f.t.Helper()
+	rows, err := f.outbox.ListPending(context.Background(), sqlite.ListPendingParams{ConversationID: chatID, Limit: 1_000})
+	if err != nil {
+		f.t.Fatalf("ListPending(): %v", err)
+	}
+	messages, err := f.messages.ListMessagesByConversation(context.Background(), chatID, 0, "", 1_000)
+	if err != nil {
+		f.t.Fatalf("ListMessagesByConversation(): %v", err)
+	}
+	files := 0
+	if err := filepath.WalkDir(f.blobRoot, func(_ string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			files++
+		}
+		return err
+	}); err != nil {
+		f.t.Fatalf("WalkDir(): %v", err)
+	}
+	return [3]int{len(rows), len(messages), files}
+}
+
+// Google can turn a private chat into a group while a client still shows the
+// private one (#380).
+func TestSubmitV2RefusesOnceAPrivateChatBecomesAGroup(t *testing.T) {
+	for _, kind := range submissionKinds {
+		t.Run(kind, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			chat := googleChat{id: "chat", title: "Alice", people: []string{"+15550001111"}}
+			f.save(chat)
+			f.receive(chat.id, "message-chat")
+			shown := f.recipients(chat.id)
+			first, err := f.submit(kind, chat.id, "before", shown)
+			if err != nil {
+				t.Fatalf("submit to the chat shown: %v", err)
+			}
+
+			chat.title, chat.group, chat.people = "Climbers", true, append(chat.people, "+15550002222")
+			f.save(chat)
+			before := f.stored(chat.id)
+			if _, err := f.submit(kind, chat.id, "after", shown); !errors.Is(err, ErrRecipientsChanged) {
+				t.Fatalf("submit with the private chat's value = %v, want ErrRecipientsChanged", err)
+			}
+			if after := f.stored(chat.id); after != before {
+				t.Fatalf("a refused submission left rows, messages, files = %v, want %v", after, before)
+			}
+
+			repeat, err := f.submit(kind, chat.id, "before", shown)
+			if err != nil || !repeat.Deduplicated || repeat.OutboxID != first.OutboxID {
+				t.Fatalf("repeat of a stored submission = %+v, %v; want %q again", repeat, err, first.OutboxID)
+			}
+			for key, expected := range map[string]string{"no-value": "", "group-value": f.recipients(chat.id)} {
+				if _, err := f.submit(kind, chat.id, key, expected); err != nil {
+					t.Errorf("submit with %s %q: %v", key, expected, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSubmitV2ReachesChatsWithoutAPhoneNumber(t *testing.T) {
+	f := newGoogleChatFixture(t)
+	for id, people := range map[string][]string{
+		"short-code": {"22000"},
+		"email":      {"alice@example.com"},
+		"yourself":   nil,
+	} {
+		f.save(googleChat{id: id, people: people})
+		f.receive(id, "message-"+id)
+		value := f.recipients(id)
+		if named := value != "direct"; value == "" || named != (len(people) > 0) {
+			t.Errorf("%s: value %q for people %v", id, value, people)
+		}
+		for _, kind := range submissionKinds {
+			if _, err := f.submit(kind, id, kind+"-"+id, value); err != nil {
+				t.Errorf("%s: submit %s: %v", id, kind, err)
+			}
+		}
+	}
+}
+
+// A client can open a private chat before the store knows who it is with.
+func TestSubmitV2GuardsAPrivateChatWhosePersonIsntKnownYet(t *testing.T) {
+	f := newGoogleChatFixture(t)
+	chat := googleChat{id: "chat", title: "New chat"}
+	f.save(chat)
+	f.receive(chat.id, "message-chat")
+	shown := f.recipients(chat.id)
+
+	chat.people = []string{"+15550001111"}
+	f.save(chat)
+	for _, kind := range submissionKinds {
+		if _, err := f.submit(kind, chat.id, kind+"-known", shown); err != nil {
+			t.Errorf("%s once the person is known: %v", kind, err)
+		}
+	}
+	chat.group, chat.people = true, []string{"+15550001111", "+15550002222"}
+	f.save(chat)
+	before := f.stored(chat.id)
+	for _, kind := range submissionKinds {
+		if _, err := f.submit(kind, chat.id, kind+"-group", shown); !errors.Is(err, ErrRecipientsChanged) {
+			t.Errorf("%s once the chat is a group = %v, want ErrRecipientsChanged", kind, err)
+		}
+	}
+	if after := f.stored(chat.id); after != before {
+		t.Errorf("refused submissions left rows, messages, files = %v, want %v", after, before)
+	}
+}
+
+// However a chat changes after a client read it, a submission with the value
+// it read is accepted exactly when the chat is still the same kind and, if it
+// is private, still with the same person. A refused one stores nothing.
+func TestSubmitV2AcceptsAnEarlierValueOnlyForTheSamePeople(t *testing.T) {
+	f := newGoogleChatFixture(t)
+	addresses := []string{"+15550001111", "+15550002222", "+15550003333", "22000", "dana@example.com"}
+	chats, outcomes := 0, map[string]int{}
+	property := func(seed int64) bool {
+		r := rand.New(rand.NewSource(seed))
+		chats++
+		people := slices.Clone(addresses)
+		r.Shuffle(len(people), func(i, j int) { people[i], people[j] = people[j], people[i] })
+		chat := googleChat{id: fmt.Sprintf("chat-%d", chats), title: "Chat", group: r.Intn(3) == 0, people: people[:1]}
+		if chat.group {
+			chat.people = people[:2+r.Intn(2)]
+		}
+		f.save(chat)
+		f.receive(chat.id, "message-"+chat.id)
+		shown, value := chat, f.recipients(chat.id)
+
+		var steps []string
+		for n := r.Intn(5); n > 0; n-- {
+			// Every step replaces the slice, so shown keeps its own people.
+			people := slices.Clone(chat.people)
+			outsiders := slices.DeleteFunc(slices.Clone(addresses), func(address string) bool {
+				return slices.Contains(people, address)
+			})
+			step := []string{"becomes a group", "gains a person", "loses a person", "a number changes", "renamed", "new message"}[r.Intn(6)]
+			switch {
+			case step == "becomes a group" && !chat.group:
+				chat.group, chat.people = true, append(people, outsiders[r.Intn(len(outsiders))])
+			case step == "gains a person" && chat.group && len(outsiders) > 0:
+				chat.people = append(people, outsiders[r.Intn(len(outsiders))])
+			case step == "loses a person" && chat.group && len(people) > 1:
+				i := r.Intn(len(people))
+				chat.people = slices.Delete(people, i, i+1)
+			case step == "a number changes" && len(outsiders) > 0:
+				people[r.Intn(len(people))] = outsiders[r.Intn(len(outsiders))]
+				chat.people = people
+			case step == "renamed":
+				chat.title = fmt.Sprintf("Chat %d", r.Intn(100))
+			case step == "new message":
+				f.receive(chat.id, fmt.Sprintf("%s-new-%d", chat.id, n))
+			default:
+				continue
+			}
+			f.save(chat)
+			steps = append(steps, step)
+		}
+
+		same := chat.group == shown.group && (chat.group || slices.Equal(chat.people, shown.people))
+		outcomes[fmt.Sprintf("group %t, same %t", shown.group, same)]++
+		kind := submissionKinds[r.Intn(len(submissionKinds))]
+		before := f.stored(chat.id)
+		_, err := f.submit(kind, chat.id, "key-"+chat.id, value)
+		after := f.stored(chat.id)
+		if same && (err != nil || after == before) {
+			t.Errorf("seed %d: %+v after %v: %s = %v, want it stored", seed, shown, steps, kind, err)
+			return false
+		}
+		if !same && (!errors.Is(err, ErrRecipientsChanged) || after != before) {
+			t.Errorf("seed %d: %+v after %v: %s = %v, stored %v then %v; want it refused with nothing stored",
+				seed, shown, steps, kind, err, before, after)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: 150, Rand: rand.New(rand.NewSource(380))}); err != nil {
+		t.Fatal(err)
+	}
+	for _, outcome := range []string{"group false, same true", "group false, same false", "group true, same true"} {
+		if outcomes[outcome] < 20 {
+			t.Errorf("%q came up %d times, want at least 20: %v", outcome, outcomes[outcome], outcomes)
+		}
+	}
+}

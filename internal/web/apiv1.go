@@ -143,6 +143,8 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		NotBeforeMS     *int64   `json:"not_before_ms,omitempty"`
 		ExpectedIsGroup *bool    `json:"expected_is_group,omitempty"`
 		ExpectedPeers   []string `json:"expected_peers,omitempty"`
+
+		ExpectedRecipients string `json:"expected_recipients,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -175,6 +177,8 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		NotBefore:       notBefore,
 		ExpectedIsGroup: request.ExpectedIsGroup,
 		ExpectedPeers:   request.ExpectedPeers,
+
+		ExpectedRecipients: request.ExpectedRecipients,
 	}
 	var submission messaging.Submission
 	if a.primary {
@@ -357,6 +361,7 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 		ReplyToID:                 strings.TrimSpace(r.FormValue("reply_to_id")),
 		IdempotencyKey:            idempotencyKey,
 		NotBefore:                 notBefore,
+		ExpectedRecipients:        r.FormValue("expected_recipients"),
 	}
 	var submission messaging.Submission
 	if a.primary {
@@ -380,6 +385,8 @@ type reactionRequest struct {
 	Emoji          string `json:"emoji"`
 	Action         string `json:"action"` // "add", "remove", "switch"; default "add"
 	IdempotencyKey string `json:"idempotency_key"`
+
+	ExpectedRecipients string `json:"expected_recipients"`
 }
 
 func (request reactionRequest) input(idempotencyKey string) v2wire.ReactionInput {
@@ -389,6 +396,8 @@ func (request reactionRequest) input(idempotencyKey string) v2wire.ReactionInput
 		Emoji:          request.Emoji,
 		Action:         request.Action,
 		IdempotencyKey: idempotencyKey,
+
+		ExpectedRecipients: request.ExpectedRecipients,
 	}
 }
 
@@ -987,6 +996,8 @@ func v1ErrorResponse(err error) (int, string) {
 		return http.StatusUnprocessableEntity, "reply_target_unavailable"
 	case errors.Is(err, v2wire.ErrReactionTargetUnavailable):
 		return http.StatusUnprocessableEntity, "reaction_target_unavailable"
+	case errors.Is(err, v2wire.ErrRecipientsChanged):
+		return http.StatusConflict, v2wire.ErrRecipientsChanged.Error()
 	case errors.Is(err, messaging.ErrIdempotencyConflict):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, messaging.ErrInvalidState):

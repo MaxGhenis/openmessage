@@ -238,6 +238,7 @@ type SearchResult struct {
 	UnifiedID        string `json:"unified_id,omitempty"`
 	UnifiedName      string `json:"unified_name,omitempty"`
 	Preview          string `json:"preview,omitempty"`
+	Recipients       string `json:"recipients,omitempty"`
 }
 
 // APIHandler creates a handler with minimal options (used by tests).
@@ -1191,7 +1192,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		path := strings.TrimPrefix(r.URL.Path, "/api/conversations/")
 		parts := strings.Split(path, "/")
 		if len(parts) < 2 {
-			httpError(w, "not found", 404)
+			// The chat itself, for a page whose list doesn't reach back to it.
+			conv, err := reads.GetConversation(path)
+			if errors.Is(err, sql.ErrNoRows) {
+				httpError(w, "not found", 404)
+				return
+			}
+			if err != nil {
+				httpError(w, "get conversation: "+err.Error(), 500)
+				return
+			}
+			opts.setPhoneProtocol(conv)
+			writeJSON(w, conv)
 			return
 		}
 		action := parts[len(parts)-1]
@@ -4159,6 +4171,7 @@ func searchResultForConversation(conv *db.Conversation, timestamp int64, preview
 		NotificationMode: conv.NotificationMode,
 		Tab:              conv.Tab,
 		Preview:          preview,
+		Recipients:       conv.Recipients,
 	}
 	if identity, ok := unifiedIdentityForConversation(conv, identityIndex); ok {
 		result.UnifiedID = identity.ID
