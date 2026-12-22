@@ -1,0 +1,42 @@
+name: The WhatsApp test holds (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Flaky proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: A late refresh fails only the old test
+        run: |
+          bad=0; T=internal/whatsapplive/group_reconcile_review_test.go; C=internal/whatsapplive/client.go; N=TestLiveGroupBridgeEmitsV2ConversationIngressFrames
+          git fetch -q --depth 1 origin 3fa6ec899c12b161598cc98e17e8ca73081673c9
+          cp $T /tmp/new.go; git show 3fa6ec899c12b161598cc98e17e8ca73081673c9:$T > /tmp/old.go; cp $C /tmp/client.go
+          go test -race -c -o /tmp/new.test ./internal/whatsapplive || exit 1
+          for i in 1 2 3 4 5 6; do (cd internal/whatsapplive; GOMAXPROCS=1 /tmp/new.test -test.run "$N\$" -test.count=500 > /tmp/new.$i.txt 2>&1) & done; wait
+          echo "new: $(cat /tmp/new.*.txt | grep -c '^--- FAIL') failures in 3000 runs"; grep -h '_test.go:' /tmp/new.*.txt | cut -c1-300 | sort | uniq -c | head -5
+          if [ "$(grep -l '^PASS' /tmp/new.*.txt | wc -l)" = 6 ]; then echo 'PROOF OK: the new test holds'; else echo 'PROOF FAILED: the new test fails at random'; bad=1; fi
+          # The refresh of step 1 wakes after step 4 built its report and before it sends it.
+          sed -i -e 's/^\t\tfor _, chatJID := range fallbackTargets {$/\t\ttime.Sleep(100 * time.Millisecond)\n&/' -e 's/^\tif !b.deliverGroupConversationIngressFrames(pendingIngress) {$/\ttime.Sleep(300 * time.Millisecond)\n&/' $C
+          echo "edits: $(diff /tmp/client.go $C | grep -c '^>')"
+          late() { go test ./internal/whatsapplive -run "$N\$" -count=5 > /tmp/late.txt 2>&1; }
+          cp /tmp/old.go $T; if late; then echo 'PROOF FAILED: a late refresh passes the old test'; bad=1; elif grep -q 'got 6' /tmp/late.txt; then echo 'PROOF OK: a late refresh fails the old test'; else echo 'PROOF BROKEN'; cut -c1-300 /tmp/late.txt | head -20; bad=1; fi
+          cp /tmp/new.go $T; if late; then echo 'PROOF OK: a late refresh leaves the new test alone'; else cut -c1-300 /tmp/late.txt | head -20; bad=1; fi
+          cp /tmp/client.go $C; go test ./internal/whatsapplive || bad=1
+          exit $bad
