@@ -61,8 +61,21 @@ final class NotificationMuteTests: XCTestCase {
         XCTAssertFalse(try mentions("hello", name: "   "))
         XCTAssertFalse(try mentions("al is here", name: "Al"))
         XCTAssertTrue(try mentions("al b. is here", name: "Al B."))
+        // The page counts UTF-16 units, and this name has four in two characters.
+        XCTAssertTrue(try mentions("पूजा!", name: "पूजा"))
         // A name can have characters that mean something in a pattern.
         XCTAssertFalse(try mentions("jamiex", name: "Jamie."))
         XCTAssertTrue(try mentions("hi J.R. Smith", name: "J.R. Smith"))
+    }
+
+    func testAnErrorIsNotAnAnswerWithoutAName() {
+        func name(_ code: Int?, _ json: String) -> String? {
+            NotificationManager.identityName(statusCode: code, data: Data(json.utf8))
+        }
+        XCTAssertEqual(name(200, #"{"identity_name":"Jamie"}"#), "Jamie")
+        XCTAssertEqual(name(200, "{}"), "")
+        XCTAssertNil(name(500, #"{"error":"unavailable"}"#))
+        XCTAssertNil(name(200, "not JSON"))
+        XCTAssertNil(name(nil, "{}"))
     }
 }

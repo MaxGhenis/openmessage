@@ -64,7 +64,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             guard let body, let first = words.first else { return false }
             let fullName = identityName.trimmingCharacters(in: .whitespacesAndNewlines)
             return [fullName, String(first)].contains { name in
-                name.count >= 3 && body.range(
+                name.utf16.count >= 3 && body.range(
                     of: "(^|[^a-z0-9])\(NSRegularExpression.escapedPattern(for: name))([^a-z0-9]|$)",
                     options: [.regularExpression, .caseInsensitive]
                 ) != nil
@@ -74,6 +74,12 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private struct IdentityStatus: Decodable {
         let identity_name: String?
+    }
+
+    /// Your name in the status route's answer, or nil when that is an error.
+    nonisolated static func identityName(statusCode: Int?, data: Data) -> String? {
+        guard statusCode == 200, let status = try? JSONDecoder().decode(IdentityStatus.self, from: data) else { return nil }
+        return status.identity_name ?? ""
     }
 
     private struct PlatformStatus: Decodable {
@@ -461,6 +467,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private func scanRecentConversations(notify: Bool) async {
         do {
             let conversations = try await fetchRecentConversations()
+            var askedForName = false
             for conversation in conversations {
                 let previousTS = lastSeenTimestamps[conversation.conversationID] ?? 0
                 if !notify || previousTS == 0 {
@@ -473,6 +480,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 }
 
                 if !conversation.isMuted {
+                    if conversation.isMentionsOnly && !askedForName {
+                        askedForName = true
+                        await refreshIdentityName()
+                    }
                     await fetchAndNotify(conversation, since: previousTS)
                 }
                 lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
@@ -493,18 +504,16 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     /// The name to look for in messages. If it can't be read, the last one stays.
     private func refreshIdentityName() async {
-        let request = LocalControlAuth.request(apiURL(pathComponents: ["api", "status"]), dataDirectory: dataDirectory)
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
-              let status = try? JSONDecoder().decode(IdentityStatus.self, from: data) else { return }
-        identityName = status.identity_name ?? ""
+        var request = LocalControlAuth.request(apiURL(pathComponents: ["api", "status"]), dataDirectory: dataDirectory)
+        request.timeoutInterval = 5 // the other chats wait for this
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let name = Self.identityName(statusCode: (response as? HTTPURLResponse)?.statusCode, data: data) else { return }
+        identityName = name
     }
 
     private func fetchAndNotify(_ conversation: ConversationSummary, since: Int64) async {
         let conversationID = conversation.conversationID
         let name = conversation.name ?? "OpenMessage"
-        if conversation.isMentionsOnly {
-            await refreshIdentityName()
-        }
         do {
             let url = apiURL(
                 pathComponents: ["api", "conversations", conversationID, "messages"],
