@@ -8,11 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -788,6 +790,155 @@ func TestIngressTeeAppendPanicDoesNotInterruptLegacyHandler(t *testing.T) {
 	}
 }
 
+// A picture that names only its thumbnail is asked for once, although a later
+// update of the message names only the thumbnail again.
+func TestThumbnailOnlyPictureIsAskedForOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, phone := newAskingRun(io.Discard)
+		now := time.Now()
+		r.askForFullImage(thumbnailFrame(now), now)
+		update := thumbnailFrame(now)
+		update.MessageStatus.Status = gmproto.MessageStatusType_INCOMING_DISPLAYED
+		r.askForFullImage(update, now.Add(time.Second))
+		synctest.Wait()
+
+		if len(phone.asked) != 1 {
+			t.Fatalf("requests = %d, want 1", len(phone.asked))
+		}
+		if got, want := <-phone.asked, [2]string{"picture-1", "part-1"}; got != want {
+			t.Fatalf("request = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestWhichFramesAskForAFullSizeImage(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name   string
+		change func(*libgm.WrappedMessage, *gmproto.MediaContent)
+		want   bool
+	}{
+		{"names only a thumbnail", func(*libgm.WrappedMessage, *gmproto.MediaContent) {}, true},
+		{"names the original", func(_ *libgm.WrappedMessage, media *gmproto.MediaContent) {
+			media.MediaID = "original-1"
+		}, false},
+		{"names no media", func(_ *libgm.WrappedMessage, media *gmproto.MediaContent) {
+			media.ThumbnailMediaID = ""
+		}, false},
+		{"comes from the backlog", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
+			frame.IsOld = true
+		}, false},
+		{"has no action message ID", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
+			frame.MessageInfo[0].ActionMessageID = nil
+		}, false},
+		{"was sent 25 hours ago", func(frame *libgm.WrappedMessage, _ *gmproto.MediaContent) {
+			frame.Timestamp = now.Add(-25 * time.Hour).UnixMicro()
+		}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r, _ := newAskingRun(io.Discard)
+			frame := thumbnailFrame(now)
+			test.change(frame, frame.MessageInfo[0].GetMediaContent())
+			r.askForFullImage(frame, now)
+			if _, asked := r.fullImageAsked.Load("picture-1"); asked != test.want {
+				t.Fatalf("asked = %v, want %v", asked, test.want)
+			}
+		})
+	}
+}
+
+// A request the phone leaves open holds up neither the events after it nor the
+// end of the connection.
+func TestOpenFullSizeImageRequestHoldsNothingUp(t *testing.T) {
+	host := newTestApp(t)
+	phone := &askingTransport{asked: make(chan [2]string, 1), hold: make(chan struct{})}
+	t.Cleanup(func() { close(phone.hold) })
+	a := New("google-primary", host, func() bool { return true })
+	a.newClient = func() (*client.Client, transportClient, error) {
+		return newLegacyClient(t), phone, nil
+	}
+	sink := &recordingSink{}
+	run, err := a.Start(context.Background(), bridge.StartRequest{AccountID: "google-primary", Generation: 1}, sink)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		phone.emit(thumbnailFrame(time.Now()))
+		<-phone.asked
+		phone.emit(&gmproto.Conversation{ConversationID: "after-the-picture"})
+	}()
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the picture was not asked for, or its open request held up the next event")
+	}
+	if got := len(sink.ingressRecords()); got != 2 {
+		t.Fatalf("AppendIngress calls = %d, want 2", got)
+	}
+	stopRun(t, run)
+}
+
+// The log shows each request and, once, that the phone named an original it was
+// asked for. It holds no message ID and no error text.
+func TestLogShowsWhetherThePhoneNamesTheFullSizeImage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		r, _ := newAskingRun(&logs)
+		now := time.Now()
+		original, noMedia := thumbnailFrame(now), thumbnailFrame(now)
+		original.MessageInfo[0].GetMediaContent().MediaID = "original-1"
+		noMedia.MessageInfo[0].GetMediaContent().ThumbnailMediaID = ""
+
+		r.askForFullImage(original, now)
+		if logs.Len() != 0 {
+			t.Fatalf("log for a picture nobody asked for = %s", logs.String())
+		}
+
+		r.askForFullImage(thumbnailFrame(now), now)
+		synctest.Wait()
+		r.askForFullImage(noMedia, now.Add(time.Second))
+		r.askForFullImage(original, now.Add(1500*time.Millisecond))
+		r.askForFullImage(original, now.Add(2*time.Second))
+		r.askForFullImage(thumbnailFrame(now), now.Add(3*time.Second))
+		synctest.Wait()
+		want := `{"level":"info","failed":true,"outgoing":false,"message":"Asked the phone for a full-size image"}
+{"level":"info","after":1500,"message":"The phone named a full-size image it was asked for"}
+`
+		if got := logs.String(); got != want {
+			t.Fatalf("log = %s\nwant %s", got, want)
+		}
+	})
+}
+
+// newAskingRun returns a run with no store or connection, whose phone takes
+// requests for full-size images.
+func newAskingRun(logs io.Writer) (*run, *askingTransport) {
+	phone := &askingTransport{asked: make(chan [2]string, 4)}
+	host := &app.App{Logger: zerolog.New(logs)}
+	return &run{adapter: &Adapter{host: host}, transport: phone}, phone
+}
+
+// thumbnailFrame is a live picture message that names only a thumbnail.
+func thumbnailFrame(sentAt time.Time) *libgm.WrappedMessage {
+	return &libgm.WrappedMessage{Message: &gmproto.Message{
+		MessageID:      "picture-1",
+		ConversationID: "conversation-1",
+		Timestamp:      sentAt.UnixMicro(),
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			ActionMessageID: proto.String("part-1"),
+			Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+				MimeType:         "image/jpeg",
+				ThumbnailMediaID: "thumbnail-1",
+			}},
+		}},
+	}}
+}
+
 func newTestApp(t *testing.T) *app.App {
 	t.Helper()
 	t.Setenv("OPENMESSAGES_DATA_DIR", t.TempDir())
@@ -932,6 +1083,25 @@ func (f *fakeTransport) probeCount() int {
 	count := f.probes
 	f.mu.Unlock()
 	return count
+}
+
+// askingTransport is a fakeTransport whose phone takes requests for full-size
+// images and fails each one, after hold closes when it is set.
+type askingTransport struct {
+	fakeTransport
+	asked chan [2]string // message ID and action message ID
+	hold  chan struct{}
+}
+
+func (f *askingTransport) GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
+	f.asked <- [2]string{messageID, actionMessageID}
+	if f.hold != nil {
+		select {
+		case <-f.hold:
+		case <-ctx.Done():
+		}
+	}
+	return nil, errors.New("no answer about " + messageID)
 }
 
 type recordingSink struct {

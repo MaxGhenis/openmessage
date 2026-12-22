@@ -1867,6 +1867,18 @@ memory, so a quarantine cause from hours ago is gone. Capture live:
   --predicate 'subsystem == "com.openmessage.app" AND category == "Backend"'
 ```
 
+**Does the phone send full-size images (#264)?** When a new message names only
+a picture's thumbnail, the backend asks the phone for the original, once per
+connection. Two Info lines tell what came of it:
+
+- `Asked the phone for a full-size image` is logged when the request ends, up
+  to 45 s later, so it can follow the other line. Alone, it means no answer
+  yet. `failed=true` proves nothing: libgm also fails an accepted request.
+- `The phone named a full-size image it was asked for` is the answer, `after`
+  ms later. A reconnect in between loses it.
+
+No line means the picture came with its original, or from the backlog.
+
 To reproduce a quarantine offline, copy `v2/store.sqlite3` with its `-wal` and
 `-shm` files, take the account's frames from the window before the alert, and
 feed them through a worker built with that codec's real decoder. Model it on

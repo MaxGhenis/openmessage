@@ -37,6 +37,16 @@ type relayAwareTransport interface {
 	ProbeWithRelayHook(ctx context.Context, onRelayAccepted func()) error
 }
 
+// fullImageAsker is libgm's request for the original of an image whose message
+// names only a thumbnail.
+type fullImageAsker interface {
+	GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error)
+}
+
+// fullImageMaxAge is the oldest message the phone is asked about: a new phone
+// may send all its old messages again.
+const fullImageMaxAge = 24 * time.Hour
+
 type clientFactory func() (*client.Client, transportClient, error)
 
 // Adapter owns Google connection generations while leaving the legacy
@@ -426,6 +436,10 @@ type run struct {
 	lastActivityAt     time.Time
 	lastActivityDetail string
 	phoneNotResponding bool
+
+	// fullImageAsked maps a message ID to when this connection asked the phone
+	// for its full-size image, or to the zero time once the phone named it.
+	fullImageAsked sync.Map
 }
 
 func (r *run) Ready() <-chan struct{} { return r.ready }
@@ -674,6 +688,9 @@ func (r *run) handleEvent(evt any) {
 
 	r.teeIngress(evt, eventAt)
 	r.generation.Handler.Handle(evt)
+	if message, ok := evt.(*libgm.WrappedMessage); ok {
+		r.askForFullImage(message, eventAt)
+	}
 	if failure, terminal := r.classifyEvent(evt); terminal {
 		if failure.Class == bridge.FailureCredentialsExpired ||
 			failure.Class == bridge.FailureUpgradeRequired {
@@ -681,6 +698,47 @@ func (r *run) handleEvent(evt any) {
 		}
 		r.requestFinish(failure)
 	}
+}
+
+// askForFullImage asks the phone, once per message, for the original of an
+// image whose message names only a thumbnail, and logs whether an update of the
+// message then names it. Nothing else depends on the answer. A message from the
+// backlog raised no notification, so an answer about it would raise a late one.
+func (r *run) askForFullImage(event *libgm.WrappedMessage, at time.Time) {
+	media := client.ExtractMediaInfo(event.Message)
+	if media == nil || media.MediaID == "" || event.IsOld {
+		return
+	}
+	logger := r.adapter.host.Logger
+	messageID := event.GetMessageID()
+	if !media.ThumbnailOnly {
+		if asked, ok := r.fullImageAsked.Load(messageID); ok && !asked.(time.Time).IsZero() {
+			r.fullImageAsked.Store(messageID, time.Time{})
+			logger.Info().Dur("after", at.Sub(asked.(time.Time))).Msg("The phone named a full-size image it was asked for")
+		}
+		return
+	}
+	asker, ok := r.transport.(fullImageAsker)
+	if !ok || media.ActionMessageID == "" || at.Sub(time.UnixMicro(event.GetTimestamp())) > fullImageMaxAge {
+		return
+	}
+	// Any later update of the message, the answer included, can again name
+	// only the thumbnail.
+	if _, asked := r.fullImageAsked.LoadOrStore(messageID, at); asked {
+		return
+	}
+	outgoing := client.MessageIsFromMe(event.Message)
+	// Not counted in r.callbacks: Stop must not wait for the phone. Disconnect
+	// ends libgm's wait, and the deadline ends a request still on its way.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), r.adapter.lookupTimeout())
+		defer cancel()
+		_, err := asker.GetFullSizeImage(ctx, messageID, media.ActionMessageID)
+		// libgm also fails a request the phone accepted without sending data
+		// back. The error can hold a response ID or free text from Google, so
+		// only its presence is logged.
+		logger.Info().Bool("failed", err != nil).Bool("outgoing", outgoing).Msg("Asked the phone for a full-size image")
+	}()
 }
 
 func (r *run) teeIngress(evt any, receivedAt time.Time) {
@@ -942,4 +1000,5 @@ var (
 	_ bridge.CapabilityDeclarer = (*Adapter)(nil)
 	_ bridge.Run                = (*run)(nil)
 	_ app.GoogleHistoryIngress  = (*run)(nil)
+	_ fullImageAsker            = gmTransport{}
 )
