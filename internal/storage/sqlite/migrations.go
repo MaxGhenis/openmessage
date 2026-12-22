@@ -82,6 +82,9 @@ var migration0014SQL string
 //go:embed migrations/0015_start_read.sql
 var migration0015SQL string
 
+//go:embed migrations/0016_conversation_favorites.sql
+var migration0016SQL string
+
 var embeddedMigrations = []migration{
 	newMigration(1, "storage_shell", migration0001SQL, newStorageShellArguments),
 	newMigration(2, "identity_graph", migration0002SQL, nil),
@@ -98,6 +101,7 @@ var embeddedMigrations = []migration{
 	newMigration(13, "edit_window_and_migrated_status", migration0013SQL, nil),
 	newMigration(14, "outbox_expected_target", migration0014SQL, nil),
 	newMigration(15, "start_read", migration0015SQL, nil),
+	newMigration(16, "conversation_favorites", migration0016SQL, nil),
 }
 
 func newMigration(

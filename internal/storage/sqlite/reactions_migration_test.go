@@ -65,8 +65,8 @@ func TestReactionsMigrationAppliesToBlankAndExistingV9Database(t *testing.T) {
 			}
 		})
 		after := readLedgerRows(t, store.db)
-		if len(after) != 15 {
-			t.Fatalf("migrated ledger rows = %d, want 15", len(after))
+		if len(after) != 16 {
+			t.Fatalf("migrated ledger rows = %d, want 16", len(after))
 		}
 		if !slices.Equal(after[:9], before) {
 			t.Fatalf("migrations 0001-0009 changed:\nbefore: %+v\nafter:  %+v", before, after[:9])
@@ -77,10 +77,10 @@ func TestReactionsMigrationAppliesToBlankAndExistingV9Database(t *testing.T) {
 
 func assertReactionsMigration(t *testing.T, store *Store) {
 	t.Helper()
-	if len(embeddedMigrations) != 15 {
-		t.Fatalf("embedded migrations = %d, want 15", len(embeddedMigrations))
+	if len(embeddedMigrations) != 16 {
+		t.Fatalf("embedded migrations = %d, want 16", len(embeddedMigrations))
 	}
-	assertPragmaInt(t, store.db, "user_version", 15)
+	assertPragmaInt(t, store.db, "user_version", 16)
 	ledger := readLedgerRow(t, store.db, 10)
 	if ledger.name != "reactions" {
 		t.Fatalf("migration 0010 name = %q, want reactions", ledger.name)
