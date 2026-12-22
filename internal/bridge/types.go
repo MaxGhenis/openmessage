@@ -72,6 +72,7 @@ type MessageEvent struct {
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
+	MentionsMe           bool
 	OccurredAt           time.Time
 }
 

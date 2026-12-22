@@ -1279,6 +1279,7 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		SenderIdentityID: senderIdentityID,
 		Direction:        direction,
 		Body:             msg.Body,
+		MentionsMe:       msg.MentionsMe,
 		State:            sqlite.MessageStateActive,
 		OccurredAtMS:     msg.TimestampMS,
 	}, Attachments: attachments}); err != nil {

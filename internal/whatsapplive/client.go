@@ -410,6 +410,9 @@ type whatsappMessageIngressEnvelope struct {
 	PushName    string            `json:"push_name"`
 	Mentions    map[string]string `json:"mentions"`
 	ProtoB64    []byte            `json:"proto_b64"`
+	// MentionsMe is in the frame because only the bridge knows this account's
+	// own JIDs. Every other frame keeps the bytes it had before the field.
+	MentionsMe bool `json:"mentions_me,omitempty"`
 }
 
 type whatsappReceiptIngressEnvelope struct {
@@ -2844,6 +2847,7 @@ func (b *Bridge) captureMessageIngress(evt *waevents.Message, chatJID watypes.JI
 		PushName:    evt.Info.PushName,
 		Mentions:    mentions,
 		ProtoB64:    protoBytes,
+		MentionsMe:  b.messageMentionsOwnAccount(evt.Message),
 	})
 	if err != nil {
 		b.logIngressCaptureError("message", err)

@@ -15,10 +15,6 @@ const primaryRegressionSpecs = new Set([
   'starts a new WhatsApp chat with a number from the platform picker',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
-  // The mode is stored and shown. But the page decides "mentions only" from the
-  // message's mentions_me flag, and v2 keeps none: its messages table has no
-  // such column and ingest drops the flag.
-  'supports mentions-only notifications from the conversation context menu',
 ]);
 
 async function openConversation(page, name) {

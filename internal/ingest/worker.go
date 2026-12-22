@@ -2222,6 +2222,7 @@ func (w *Worker) messageProjection(
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
+			MentionsMe:       event.MentionsMe,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
 		},

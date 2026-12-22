@@ -162,8 +162,8 @@ func openIdentityGraphTestStore(t *testing.T) *Store {
 		}
 	})
 
-	if len(embeddedMigrations) != 16 {
-		t.Fatalf("embedded migrations = %d, want 16", len(embeddedMigrations))
+	if len(embeddedMigrations) != 17 {
+		t.Fatalf("embedded migrations = %d, want 17", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 2)

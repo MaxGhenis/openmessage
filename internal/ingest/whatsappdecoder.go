@@ -53,6 +53,7 @@ type whatsAppFrameEnvelope struct {
 	IsGroup                 bool                              `json:"is_group"`
 	PushName                string                            `json:"push_name"`
 	Mentions                map[string]string                 `json:"mentions"`
+	MentionsMe              bool                              `json:"mentions_me,omitempty"`
 	ProtoB64                []byte                            `json:"proto_b64"`
 	ReceiptType             string                            `json:"receipt_type"`
 	MessageIDs              []string                          `json:"message_ids"`
@@ -342,6 +343,7 @@ func (d *WhatsAppDecoder) decodeMessageProto(
 				whatsapplive.ExtractReplyToID(message),
 				"whatsapp:",
 			),
+			MentionsMe: envelope.MentionsMe,
 			OccurredAt: occurredAt,
 		},
 	}

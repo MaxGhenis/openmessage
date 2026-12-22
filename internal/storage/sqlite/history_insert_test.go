@@ -27,6 +27,7 @@ func TestInsertHistoricalMessageInsertsNewRowWithAttachments(t *testing.T) {
 
 	message := messageTestMessage("message-history-new", "conversation-a", "account-a", "remote-history-new", pointer("identity-a"))
 	message.ReplyToRemoteID = pointer("remote-parent")
+	message.MentionsMe = true
 	size := int64(77)
 	inserted, err := repository.InsertHistoricalMessage(context.Background(), MessageProjection{
 		Message: message,
