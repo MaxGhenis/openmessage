@@ -236,19 +236,19 @@ type OutboxItem struct {
 	SendAgainOfOutboxID  *string
 	ResultRemoteID       *string
 	ReconciliationSource *string
-	ErrorClass          *string
-	ErrorCode           *string
-	ErrorDetail         *string
-	AttemptCount        int64
-	LeaseOwner          *string
-	LeaseToken          *string
-	LeaseExpiresAtMS    *int64
-	TransportCalledAtMS *int64
-	ScheduledForMS      int64
-	NextAttemptAtMS     *int64
-	ExpectedTargetJSON  *string
-	CreatedAtMS         int64
-	UpdatedAtMS         int64
+	ErrorClass           *string
+	ErrorCode            *string
+	ErrorDetail          *string
+	AttemptCount         int64
+	LeaseOwner           *string
+	LeaseToken           *string
+	LeaseExpiresAtMS     *int64
+	TransportCalledAtMS  *int64
+	ScheduledForMS       int64
+	NextAttemptAtMS      *int64
+	ExpectedTargetJSON   *string
+	CreatedAtMS          int64
+	UpdatedAtMS          int64
 }
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
