@@ -2395,7 +2395,8 @@ func (b *Bridge) LeaveGroup(conversationID string) error {
 		return err
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
-	if chatJID.Server != watypes.GroupServer {
+	// ParseJID reads some malformed IDs as another group's.
+	if chatJID.Server != watypes.GroupServer || waConversationID(chatJID) != conversationID {
 		return errors.New("conversation is not a WhatsApp group")
 	}
 

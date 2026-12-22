@@ -784,6 +784,7 @@ func TestLeavingAGroupKeepsItsLegacyChatOnlyWhenV2Serves(t *testing.T) {
 // OnIncomingMessage is what brings a chat back from Archive.
 func TestLeftGroupReportsNoIncomingMessageUntilTheAccountIsAddedBack(t *testing.T) {
 	bridge, groupJID, ownJID := newLeaveGroupBridge(t)
+	bridge.KeepLeftGroups = true
 	var incoming []string
 	bridge.callbacks.OnIncomingMessage = func(msg *db.Message) { incoming = append(incoming, msg.Body) }
 	receive := func(body string) {
@@ -825,6 +826,18 @@ func TestLeftGroupReportsNoIncomingMessageUntilTheAccountIsAddedBack(t *testing.
 func TestBridgeLeaveGroupRejectsDirectChats(t *testing.T) {
 	bridge := &Bridge{}
 	err := bridge.LeaveGroup("whatsapp:15551234567@s.whatsapp.net")
+	if err == nil || !strings.Contains(err.Error(), "not a WhatsApp group") {
+		t.Fatalf("LeaveGroup() error = %v, want group validation", err)
+	}
+}
+
+func TestBridgeLeaveGroupRejectsAnIDThatNamesAnotherGroup(t *testing.T) {
+	bridge, groupJID, _ := newLeaveGroupBridge(t)
+	leaveGroup = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) error {
+		t.Errorf("left %s", jid)
+		return nil
+	}
+	err := bridge.LeaveGroup(waConversationID(groupJID) + "@g.us")
 	if err == nil || !strings.Contains(err.Error(), "not a WhatsApp group") {
 		t.Fatalf("LeaveGroup() error = %v, want group validation", err)
 	}

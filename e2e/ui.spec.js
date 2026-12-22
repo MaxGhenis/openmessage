@@ -828,6 +828,20 @@ test('lets you leave a WhatsApp group from the thread header', async ({ page, re
   await expect(page.locator('#messages-area')).toContainText('The kiln is free on Thursday');
 });
 
+test('asks nothing about leaving a group until the page knows where the chat will go', async ({ page }) => {
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  let asked = false;
+  page.on('dialog', (dialog) => {
+    asked = true;
+    dialog.dismiss();
+  });
+  await openConversation(page, 'Pottery Class');
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('OpenMessage is still starting up. Try again in a moment.');
+  expect(asked).toBe(false);
+});
+
 test('says what went wrong when you leave a WhatsApp group', async ({ page }) => {
   const answers = [
     { status: 502, json: { error: 'leave WhatsApp group: info query timed out' } },

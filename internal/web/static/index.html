@@ -11398,6 +11398,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   async function leaveWhatsAppGroup(convo = activeConversation) {
     if (!isLeaveableWhatsAppGroup(convo)) return;
+    if (state.v2Primary === null) throw new Error('OpenMessage is still starting up. Try again in a moment.');
     const groupName = String(convo.Name || 'this group').trim() || 'this group';
     const confirmed = window.confirm(state.v2Primary
       ? `Leave ${groupName} on WhatsApp? The chat moves to Archive.`
