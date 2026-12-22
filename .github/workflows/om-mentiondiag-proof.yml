@@ -1,0 +1,50 @@
+name: Why the mentions-only test fails (temporary)
+on:
+  push:
+    branches: ['test/om-mentiondiag-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Mentions diagnosis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The test alone
+        run: npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'supports mentions-only' || true
+      - name: What the page and the server say
+        run: |
+          python3 - <<'PY'
+          import re
+          p = 'e2e/ui.spec.js'
+          s = open(p).read()
+          i = s.index("test('supports mentions-only notifications")
+          j = s.index("\n});\n", i) + 5
+          t = s[i:j].replace("test('supports mentions-only", "test('DIAG mentions-only", 1)
+          t = t.replace("  const mutedInbound", "  page.on('console', m => console.log('CONSOLE', m.type(), m.text()));\n  page.on('response', async r => { if (/conversations|_e2e|notification-mode/.test(r.url())) console.log('RESPONSE', r.request().method(), r.status(), r.url().replace(/^.*7010/, ''), /messages/.test(r.url()) ? (await r.text().catch(e => String(e))).slice(0, 900) : ''); });\n  const mutedInbound", 1)
+          k = t.index("  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(1);")
+          t = t[:k] + """  await page.waitForTimeout(3000);
+            const m = await (await request.get('/api/conversations/conv2/messages?limit=4')).json();
+            console.log('SERVER', JSON.stringify(m, null, 1));
+            const list = await (await request.get('/api/conversations?limit=200')).json();
+            console.log('LISTED', JSON.stringify(list.filter(c => /Marcus/.test(c.Name)), null, 1));
+            console.log('SHOWN', JSON.stringify(await page.evaluate(() => ({ n: window.__openMessageNotifications, p: window.Notification.permission, pref: localStorage.getItem('openmessage.notifications.enabled'), url: location.href, focus: document.hasFocus(), native: !!window.OpenMessageNativeNotifications, btn: document.querySelector('#notif-btn').className }))));
+          });
+          """
+          open(p, 'w').write(s[:j] + "\n" + t + s[j:])
+          PY
+          node --check e2e/ui.spec.js
+          npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'DIAG mentions-only' 2>&1 | cut -c1-1500
