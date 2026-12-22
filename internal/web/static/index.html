@@ -11155,11 +11155,15 @@ html[data-theme="light"] .theme-icon-moon {
         }
       } catch {}
       syncReadReceiptsButton();
-      showThreadFeedback(
-        (err && err.message) || 'Unable to update read-receipt setting.',
-        'request',
-        'error'
-      );
+      const rawMessage = (err && err.message) || '';
+      const isBrowserNetworkErr = /^(failed to fetch|load failed|networkerror)/i.test(rawMessage)
+        || isConnectivityErrorMessage(rawMessage);
+      const feedback = isBrowserNetworkErr
+        ? (readReadReceiptsPreference() === nextEnabled
+            ? 'Connection interrupted, but the server already reflects that read-receipt setting.'
+            : 'Could not reach the server. Read-receipt setting unchanged.')
+        : (rawMessage || 'Unable to update read-receipt setting.');
+      showThreadFeedback(feedback, 'request', 'error');
     } finally {
       readReceiptToggleInFlight = false;
     }

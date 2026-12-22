@@ -817,6 +817,16 @@ test('pausing aborts an in-flight read-receipt request and failed /api/settings 
   await expect(page.locator('#thread-feedback')).toHaveAttribute('data-tone', 'error');
   await page.unroute('**/api/settings');
 
+  // 3. If /api/settings cannot reach the server at all, report that the setting is unchanged.
+  await page.route('**/api/settings', async (route) => {
+    await route.abort();
+  });
+  await page.locator('#read-receipts-btn').click();
+  await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#thread-feedback')).toHaveAttribute('data-tone', 'error');
+  await expect(page.locator('#thread-feedback')).toContainText('unchanged');
+  await page.unroute('**/api/settings');
+
   const afterFailedEnableMsg = await postSyntheticMessage(request, {
     conversation_id: 'conv5',
     body: `After failed enable ${baseTS}`,

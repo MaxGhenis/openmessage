@@ -241,6 +241,42 @@ func TestSettingsAPIAndSSEBroadcastLastWriteWins(t *testing.T) {
 	if getBody.ReadReceipts.GlobalDefault {
 		t.Fatalf("GET /api/settings = %+v, want false", getBody.ReadReceipts)
 	}
+
+	// Re-enable, break the underlying DB write, and verify disabling pauses in-memory with a restart warning.
+	reEnableReq := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"global_default":true}}`))
+	reEnableRec := httptest.NewRecorder()
+	handler.ServeHTTP(reEnableRec, reEnableReq)
+	if reEnableRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/settings re-enable = %d, want 200", reEnableRec.Code)
+	}
+	select {
+	case <-subCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE settings event on re-enable")
+	}
+	if err := settings.db.Close(); err != nil {
+		t.Fatalf("settings.db.Close(): %v", err)
+	}
+	failOffReq := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"global_default":false}}`))
+	failOffRec := httptest.NewRecorder()
+	handler.ServeHTTP(failOffRec, failOffReq)
+	if failOffRec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /api/settings fail-off = %d, want 500", failOffRec.Code)
+	}
+	if !strings.Contains(failOffRec.Body.String(), "after restart") {
+		t.Fatalf("fail-off body = %q, want restart caveat", failOffRec.Body.String())
+	}
+	if settings.GlobalEnabled() {
+		t.Fatal("GlobalEnabled() = true after failed off, want fail-closed false")
+	}
+	select {
+	case evt := <-subCh:
+		if evt.Type != EventTypeSettings || evt.ReadReceipts == nil || evt.ReadReceipts.GlobalDefault {
+			t.Fatalf("unexpected SSE event after fail-off: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE settings event on fail-off")
+	}
 }
 
 func TestReadReceiptsEndpointEnforcesGlobalSettingAcrossTransports(t *testing.T) {

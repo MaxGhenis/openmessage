@@ -3170,11 +3170,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			settingsMu.Lock()
 			before := opts.ReadReceiptSettings.Snapshot()
 			snap, err := opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault)
-			if err == nil || (!*req.ReadReceipts.GlobalDefault && snap.GlobalDefault != before.GlobalDefault) {
+			pausedTemporarily := err != nil && !*req.ReadReceipts.GlobalDefault && snap.GlobalDefault != before.GlobalDefault
+			if err == nil || pausedTemporarily {
 				publishSettings(snap)
 			}
 			settingsMu.Unlock()
 			if err != nil {
+				if pausedTemporarily {
+					httpError(w, "Read receipts paused for now, but saving failed so they may turn back on after restart: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
 				httpError(w, "save read receipt settings: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
