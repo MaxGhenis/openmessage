@@ -2571,18 +2571,22 @@ test('compose emoji picker fills available width and height without unnecessary 
 
   // Header height growth while open shrinks picker without overlapping #chat-header, and clearing restores height.
   try {
-    await page.evaluate(() => {
-      const status = document.getElementById('chat-header-status');
-      status.textContent = 'Header line 1\nHeader line 2\nHeader line 3';
-      status.style.whiteSpace = 'pre-line';
-    });
-    await expect.poll(async () => {
-      const m = await measureMetrics();
-      return m.headerBottom > desktopAfterInsert.headerBottom
-        && m.panelHeight < desktopAfterInsert.panelHeight
-        && m.panelTop >= m.headerBottom + 8;
-    }).toBe(true);
-    expectPickerBounds(await measureMetrics(), { minHeight: 550 });
+    // The app writes its own text here on a refresh, so write this again until
+    // it has been measured.
+    await expect(async () => {
+      await page.evaluate(() => {
+        const status = document.getElementById('chat-header-status');
+        status.textContent = 'Header line 1\nHeader line 2\nHeader line 3';
+        status.style.whiteSpace = 'pre-line';
+      });
+      await expect.poll(async () => {
+        const m = await measureMetrics();
+        return m.headerBottom > desktopAfterInsert.headerBottom
+          && m.panelHeight < desktopAfterInsert.panelHeight
+          && m.panelTop >= m.headerBottom + 8;
+      }, { timeout: 1000 }).toBe(true);
+      expectPickerBounds(await measureMetrics(), { minHeight: 550 });
+    }).toPass({ timeout: 10_000 });
   } finally {
     await page.evaluate(() => {
       const status = document.getElementById('chat-header-status');
@@ -10276,8 +10280,11 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
 
   // Higher-z #auth-overlay traps Tab past Authorize (never entering covered viewer), blocks shortcuts/Escape
   // for fullscreen beneath it, while higher-z #forward-overlay above #auth-overlay still closes on Escape.
-  await inlineImg.click();
-  await expect(overlay).toBeVisible();
+  // The outbox row's answer can redraw the photo during a click, which loses it.
+  await expect(async () => {
+    if (!await overlay.count()) await inlineImg.click({ timeout: 1000 });
+    await expect(overlay).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
   await expect(zoomResetBtn).toHaveText('100%');
   await page.evaluate(() => {
     const auth = document.getElementById('auth-overlay');
