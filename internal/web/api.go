@@ -261,6 +261,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if reads == nil {
 		reads = store
 	}
+	var state conversationState = store
+	if opts.V2Primary {
+		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
+	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
 	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
 	diagnosticsStartedAt := time.Now()
@@ -1220,11 +1224,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
-				httpError(w, "set notification mode: "+err.Error(), 400)
+			if err := state.SetConversationNotificationMode(convID, req.NotificationMode); err != nil {
+				conversationStateError(w, "set notification mode", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1249,15 +1253,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "favorite is required", 400)
 				return
 			}
-			if err := store.SetConversationFavorite(convID, *req.Favorite); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					httpError(w, "conversation not found", 404)
-					return
-				}
-				httpError(w, "set favorite: "+err.Error(), 500)
+			if err := state.SetConversationFavorite(convID, *req.Favorite); err != nil {
+				conversationStateError(w, "set favorite", err, 500)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					httpError(w, "conversation not found", 404)
@@ -1282,11 +1282,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "invalid JSON: "+err.Error(), 400)
 				return
 			}
-			if err := store.SetConversationTab(convID, req.Tab); err != nil {
-				httpError(w, "set tab: "+err.Error(), 400)
+			if err := state.SetConversationTab(convID, req.Tab); err != nil {
+				conversationStateError(w, "set tab", err, 400)
 				return
 			}
-			convo, err := store.GetConversation(convID)
+			convo, err := reads.GetConversation(convID)
 			if err != nil {
 				httpError(w, "get conversation: "+err.Error(), 500)
 				return
@@ -1418,8 +1418,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "ids is required", 400)
 			return
 		}
-		if err := store.SetConversationsTab(req.IDs, req.Tab); err != nil {
-			httpError(w, "move conversations: "+err.Error(), 400)
+		if err := state.SetConversationsTab(req.IDs, req.Tab); err != nil {
+			conversationStateError(w, "move conversations", err, 400)
 			return
 		}
 		publishConversations()

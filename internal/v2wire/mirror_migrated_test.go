@@ -208,19 +208,25 @@ func TestMirrorOnMigratedStoreAdoptsSafeOwnersAndRefusesUnsafeOnes(t *testing.T)
 			}
 			// Give the v2 row state the legacy mirror would overwrite if it upserted.
 			// Keep Kind consistent on Google direct threads so roster verification matches.
-			archivedAt := owner.LastMessageAtMS + 1
 			owner.Title = "v2-owned title"
 			if conversation.accountID != googleAccountID {
 				owner.Kind = sqlite.ConversationKindGroup
 			}
-			owner.NotificationMode = sqlite.NotificationModeMuted
-			owner.IsFavorite = true
-			owner.ArchivedAtMS = &archivedAt
 			owner.LastMessageAtMS += 10_000
 			owner.MetadataJSON = `{"owned_by":"v2"}`
 			owner.UpdatedAtMS = owner.LastMessageAtMS
 			if err := v2.UpsertConversation(owner); err != nil {
 				t.Fatalf("UpsertConversation(owner): %v", err)
+			}
+			if err := errors.Join(
+				v2.SetConversationNotificationMode(owner.ConversationID, sqlite.NotificationModeMuted),
+				v2.SetConversationFavorite(owner.ConversationID, true),
+				v2.SetConversationArchived(owner.ConversationID, true),
+			); err != nil {
+				t.Fatalf("set owner state: %v", err)
+			}
+			if owner, err = v2.GetConversation(owner.ConversationID); err != nil {
+				t.Fatalf("GetConversation(owner before): %v", err)
 			}
 			accountBefore := mustGetAccount(t, v2, conversation.accountID)
 			devicesBefore := mustListDevices(t, v2, conversation.accountID)

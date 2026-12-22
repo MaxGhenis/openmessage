@@ -768,9 +768,6 @@ const upsertConversationSQL = `
 			kind = excluded.kind,
 			title = excluded.title,
 			remote_revision = excluded.remote_revision,
-			notification_mode = excluded.notification_mode,
-			is_favorite = excluded.is_favorite,
-			archived_at_ms = excluded.archived_at_ms,
 			last_message_at_ms = excluded.last_message_at_ms,
 			metadata_json = excluded.metadata_json,
 			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
@@ -778,7 +775,9 @@ const upsertConversationSQL = `
 
 // UpsertConversation inserts a conversation or updates the row with the same
 // account and remote conversation ID. A natural-key conflict retains the
-// existing conversation ID and creation timestamp.
+// existing conversation ID and creation timestamp, and the notification mode,
+// favorite flag and archive state: the person sets those through the setters
+// below, and a caller's copy of the row can be older than their last change.
 func (s *Store) UpsertConversation(conversation Conversation) error {
 	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
 		return err
@@ -791,8 +790,7 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 // key only when that row has the same conversation ID. If the natural key
 // belongs to a different conversation it writes nothing and fails with
 // ErrConversationIdentityConflict; UpsertConversation would instead rewrite
-// that row's title, kind, archive state, notification mode, favorite flag,
-// and recency in place.
+// that row's title, kind, and recency in place.
 func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
 	affected, err := s.execConversationUpsert(
 		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
@@ -842,6 +840,73 @@ func (s *Store) execConversationUpsert(statement string, conversation Conversati
 		return 0, fmt.Errorf("upsert conversation %q: rows affected: %w", conversation.ConversationID, err)
 	}
 	return affected, nil
+}
+
+// SetConversationNotificationMode stores which messages may notify. The mode
+// also decides whether a later message brings an archived chat back (archived
+// in internal/v2read/map.go), so this settles the archive time first: changing
+// the mode never moves a chat into Archive or out of it.
+func (s *Store) SetConversationNotificationMode(conversationID string, mode NotificationMode) error {
+	return s.updateConversations(`notification_mode = ?, archived_at_ms = CASE
+		WHEN notification_mode = 'all' AND EXISTS (
+			SELECT 1 FROM messages
+			WHERE messages.conversation_id = conversations.conversation_id
+				AND occurred_at_ms > archived_at_ms AND direction = 'incoming'
+		) THEN NULL
+		ELSE MAX(archived_at_ms, last_message_at_ms)
+	END`, mode, conversationID)
+}
+
+// SetConversationFavorite adds the conversation to the favorites or removes it.
+func (s *Store) SetConversationFavorite(conversationID string, favorite bool) error {
+	return s.updateConversations("is_favorite = ?", favorite, conversationID)
+}
+
+// SetConversationArchived archives the conversation or brings it back.
+func (s *Store) SetConversationArchived(conversationID string, archived bool) error {
+	return s.SetConversationsArchived([]string{conversationID}, archived)
+}
+
+// SetConversationsArchived archives the conversations or brings them back, all
+// or none. The archive time is the time of the last message, which readers
+// compare with later messages, and the time now only when there is none.
+func (s *Store) SetConversationsArchived(conversationIDs []string, archived bool) error {
+	if !archived {
+		return s.updateConversations("archived_at_ms = ?", nil, conversationIDs...)
+	}
+	return s.updateConversations("archived_at_ms = COALESCE(NULLIF(last_message_at_ms, 0), ?)", time.Now().UnixMilli(), conversationIDs...)
+}
+
+// updateConversations makes the assignment, which has one placeholder, for
+// value, in every listed conversation. It writes nothing and returns
+// ErrNotFound when one of them doesn't exist.
+func (s *Store) updateConversations(assignment string, value any, conversationIDs ...string) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("update conversations: begin: %w", err)
+	}
+	defer tx.Rollback()
+	for _, conversationID := range conversationIDs {
+		result, err := tx.ExecContext(ctx,
+			"UPDATE conversations SET "+assignment+", updated_at_ms = MAX(updated_at_ms, ?) WHERE conversation_id = ?",
+			value, time.Now().UnixMilli(), conversationID,
+		)
+		if err != nil {
+			return fmt.Errorf("update conversation %q: %w", conversationID, mapConstraintError(err))
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("update conversation %q: rows affected: %w", conversationID, err)
+		}
+		if affected == 0 {
+			return notFound("conversation", conversationID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("update conversations: commit: %w", err)
+	}
+	return nil
 }
 
 // GetConversation returns the conversation with conversationID.
@@ -918,11 +983,11 @@ func (s *Store) ListConversationsByRecency(accountID string) ([]Conversation, er
 // statement over conversations_recency_idx (archived_at_ms, last_message_at_ms
 // DESC, conversation_id). Unarchived conversations are its archived_at_ms IS
 // NULL prefix, already in recency order, so that arm stops after limit rows.
-// Archived ones are the archived_at_ms >= 0 range (the column's CHECK makes
-// that every non-NULL value; IS NOT NULL would plan as a table scan without
-// statistics); the range is ordered by archive time first, so that arm reads
-// and sorts every archived conversation. The read is therefore bounded by the
-// limit plus the archived count, not by the table.
+// Those with an archive time, also ones a new message brought back, are the
+// archived_at_ms >= 0 range (the column's CHECK makes that every non-NULL
+// value; IS NOT NULL would plan as a table scan without statistics); the range
+// is ordered by archive time first, so that arm reads and sorts all of them.
+// The read is therefore bounded by the limit plus their count, not the table.
 const conversationsByRecencyQuery = `
 	SELECT * FROM (
 		SELECT ` + conversationColumns + `
