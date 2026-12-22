@@ -470,6 +470,16 @@ func v2GoogleExpectedTargetWithExtraSelf(
 	if err != nil {
 		return nil, nil, err
 	}
+	return googleExpectedTargetForPeers(v2, conv, v2Peers, extraSelfKeys)
+}
+
+// googleExpectedTargetForPeers builds the snapshot from peers the caller read.
+func googleExpectedTargetForPeers(
+	v2 *sqlite.Store,
+	conv sqlite.Conversation,
+	v2Peers []sqlite.Identity,
+	extraSelfKeys map[string]struct{},
+) (*sqlite.ExpectedTarget, map[string]struct{}, error) {
 	if len(v2Peers) == 0 {
 		return nil, nil, nil
 	}

@@ -10865,6 +10865,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   // Track whether the active conversation is a group chat
   let activeConvoIsGroup = false;
+  // Who the open chat's header names, as a value sends give back (#380). Never
+  // read it from activeConversation, which moves on under an unchanged header.
+  let activeRecipients = '';
+  const RECIPIENTS_CHANGED_MESSAGE = 'Not sent. The people in this chat changed. Check who it goes to, then retry.';
 
   // ─── Utilities ───
   function escapeRegExp(value) {
@@ -11981,7 +11985,7 @@ html[data-theme="light"] .theme-icon-moon {
         const captionedMedia = captionedWhatsAppMedia || targetPlatform === 'signal';
         if (state.v2Primary) {
           const file = new File([blob], forwardFilename(message, mime), { type: mime });
-          await submitV2Media(targetID, file, captionedMedia ? body : '', '', forwardSendKey(targetID, 'media'));
+          await submitV2Media(targetID, file, captionedMedia ? body : '', '', forwardSendKey(targetID, 'media'), targetConvo.recipients);
         } else {
           const form = new FormData();
           form.append('conversation_id', targetID);
@@ -11996,7 +12000,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
         if (body && !captionedMedia) {
           if (state.v2Primary) {
-            await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'));
+            await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'), targetConvo.recipients);
           } else {
             await postJSON('/api/send', {
               conversation_id: targetID,
@@ -12006,7 +12010,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       } else if (body) {
         if (state.v2Primary) {
-          await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'));
+          await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'), targetConvo.recipients);
         } else {
           await postJSON('/api/send', {
             conversation_id: targetID,
@@ -12027,6 +12031,14 @@ html[data-theme="light"] .theme-icon-moon {
       } catch (refreshErr) {
         console.error('Failed to refresh after forwarding:', refreshErr);
       }
+    } catch (err) {
+      // Name who is in the picked chat now, and move the chats before the next press.
+      // If the list doesn't load, the server refuses the old one again.
+      if (err.message === RECIPIENTS_CHANGED_MESSAGE) {
+        await loadConversations();
+        renderForwardTargets();
+      }
+      throw err;
     } finally {
       setForwardBusy(false);
     }
@@ -12196,6 +12208,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (text) {
       try {
         const parsed = JSON.parse(text);
+        if (parsed && parsed.error === 'recipients_changed') return RECIPIENTS_CHANGED_MESSAGE;
         if (parsed && typeof parsed.error === 'string' && parsed.error) return parsed.error;
         if (parsed && typeof parsed.message === 'string' && parsed.message) return parsed.message;
       } catch {}
@@ -12221,7 +12234,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   async function v2SubmissionError(response, media = false) {
     let message = '';
-    if (response.status === 409) message = 'That message conflicts with another send.';
+    if (response.status === 409) {
+      message = await responseError(response);
+      if (message !== RECIPIENTS_CHANGED_MESSAGE) message = 'That message conflicts with another send.';
+    }
     if (response.status === 501) message = "This conversation can't send right now.";
     if (response.status === 422) message = "Can't reply to that message.";
     if (response.status === 503) message = 'Sending is starting up — try again.';
@@ -12236,12 +12252,13 @@ html[data-theme="light"] .theme-icon-moon {
     return error;
   }
 
-  async function submitV2Text(convId, body, replyToId, key, notBeforeMS = 0) {
+  async function submitV2Text(convId, body, replyToId, key, recipients, notBeforeMS = 0) {
     const payload = {
       conversation_id: convId,
       body,
       reply_to_id: replyToId,
       idempotency_key: key,
+      expected_recipients: recipients || undefined,
     };
     if (Number.isFinite(notBeforeMS) && notBeforeMS > 0) {
       payload.not_before_ms = notBeforeMS;
@@ -12255,13 +12272,14 @@ html[data-theme="light"] .theme-icon-moon {
     return response.json();
   }
 
-  async function submitV2Media(convId, file, caption, replyToId, key, notBeforeMS = 0) {
+  async function submitV2Media(convId, file, caption, replyToId, key, recipients, notBeforeMS = 0) {
     const form = new FormData();
     form.append('conversation_id', convId);
     form.append('file', file, file.name || 'attachment');
     form.append('caption', caption || '');
     form.append('reply_to_id', replyToId || '');
     form.append('idempotency_key', key);
+    form.append('expected_recipients', recipients || '');
     if (Number.isFinite(notBeforeMS) && notBeforeMS > 0) {
       form.append('not_before_ms', String(notBeforeMS));
     }
@@ -12319,6 +12337,7 @@ html[data-theme="light"] .theme-icon-moon {
     return {
       id,
       conversation_id: conversationID,
+      expected_recipients: String(raw.expected_recipients || ''),
       platform: normalizePlatform(raw.platform || 'sms'),
       type,
       body: String(raw.body || ''),
@@ -13087,11 +13106,11 @@ html[data-theme="light"] .theme-icon-moon {
   async function sendQueuedItem(item) {
     if (state.v2Primary && item.type === 'media') {
       const file = await pendingSendFile(item);
-      const resp = await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, item.id);
+      const resp = await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, item.id, item.expected_recipients);
       return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (state.v2Primary && item.type === 'text') {
-      const resp = await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id);
+      const resp = await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id, item.expected_recipients);
       return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (item.type === 'gif') {
@@ -13189,6 +13208,7 @@ html[data-theme="light"] .theme-icon-moon {
             });
             if (!keepPending && activeConvoId === liveItem.conversation_id) {
               showThreadFeedback(message, 'send');
+              reloadChangedRecipients(err, liveItem.conversation_id);
             }
           }
         });
@@ -13233,13 +13253,33 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
+  // Show who is in the open chat now, after the app refused a send because
+  // they changed. Retry goes to whoever the header names.
+  async function reloadChangedRecipients(err, conversationID) {
+    if (err.message !== RECIPIENTS_CHANGED_MESSAGE) return;
+    await loadConversations();
+    const listGeneration = conversationsCommittedGeneration;
+    // The list has only the newest chats. An older one, opened from search, isn't in it.
+    const convo = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationID)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS })
+      .catch(() => null);
+    if (activeConvoId !== conversationID) return;
+    // selectConversation prefers the listed chat, which is old if the list didn't
+    // load, and newer than this one if the list was read again meanwhile.
+    if (convo && conversationsCommittedGeneration === listGeneration) applyConversationPatch(conversationID, convo);
+    const reloaded = selectConversation(convo || activeConversation);
+    showThreadFeedback(RECIPIENTS_CHANGED_MESSAGE, 'send');
+    await reloaded;
+  }
+
   async function retryQueuedSend(id) {
     const item = findQueuedSend(id);
     if (!item) {
       showThreadFeedback('Queued message is no longer available.', 'send');
       return;
     }
+    const seesNewRecipients = item.last_error === RECIPIENTS_CHANGED_MESSAGE && activeConvoId === item.conversation_id;
     const updated = updateQueuedSend(id, {
+      expected_recipients: seesNewRecipients ? activeRecipients : item.expected_recipients,
       status: 'pending',
       sending_at: 0,
       wait_for_reconnect: false,
@@ -13949,6 +13989,7 @@ html[data-theme="light"] .theme-icon-moon {
     closeContactPopover();
     clearThreadSearchUI();
     activeConvoIsGroup = !!convo.IsGroup;
+    activeRecipients = convo.recipients || '';
     if (isConversationSwitch) {
       clearTransientComposerState();
       restoreComposeText(convo.ConversationID);
@@ -14833,7 +14874,8 @@ html[data-theme="light"] .theme-icon-moon {
     const retryableQueuedSend = canRetryQueuedSend(message);
     const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
     const beforeEditHTML = message.replaced_by ? '<span class="msg-edited">Before the edit</span>' : '';
-    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
+    const notSentHTML = message._pendingSendItem?.last_error === RECIPIENTS_CHANGED_MESSAGE ? `<div>${RECIPIENTS_CHANGED_MESSAGE}</div>` : '';
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${beforeEditHTML}${message.IsFromMe ? formatStatusIndicator(message) : ''}${notSentHTML}${retryableQueuedSend ? `<button type="button" class="msg-retry-send">${message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry'}</button>` : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -16458,6 +16500,7 @@ html[data-theme="light"] .theme-icon-moon {
           item: {
             id: queuedSendID(),
             conversation_id: sendConvoId,
+            expected_recipients: activeRecipients,
             platform: activePlatform,
             type: 'media',
             body: index === captionMediaIndex ? text : '',
@@ -16476,6 +16519,7 @@ html[data-theme="light"] .theme-icon-moon {
           item: {
             id: queuedSendID(),
             conversation_id: sendConvoId,
+            expected_recipients: activeRecipients,
             platform: activePlatform,
             type: 'text',
             body: text,
@@ -17183,18 +17227,18 @@ html[data-theme="light"] .theme-icon-moon {
     clearThreadFeedback();
     refreshComposeRouteUI();
     autoResize();
+    const sendConvoId = activeConvoId;
     try {
       if (state.v2Primary === true) {
-        const sendConvoId = activeConvoId;
         const rawText = $composeInput.value;
         const scheduledFile = pendingFiles.length === 1 ? pendingFiles[0].file : null;
         const scheduledReply = replyToMsg;
         const replyId = scheduledReply ? scheduledReply.MessageID : '';
         const intent = scheduledV2Intent(sendConvoId, sendAt, text, scheduledFile, replyId);
         if (hasMedia) {
-          await submitV2Media(sendConvoId, scheduledFile, text, replyId, intent.key, sendAt);
+          await submitV2Media(sendConvoId, scheduledFile, text, replyId, intent.key, activeRecipients, sendAt);
         } else {
-          await submitV2Text(sendConvoId, text, replyId, intent.key, sendAt);
+          await submitV2Text(sendConvoId, text, replyId, intent.key, activeRecipients, sendAt);
         }
         if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
           scheduledV2IntentKeys.delete(intent.fingerprint);
@@ -17205,7 +17249,6 @@ html[data-theme="light"] .theme-icon-moon {
         return;
       }
 
-      const sendConvoId = activeConvoId;
       const rawText = $composeInput.value;
       const scheduledFile = hasMedia ? pendingFiles[0].file : null;
       const scheduledReply = replyToMsg;
@@ -17235,6 +17278,7 @@ html[data-theme="light"] .theme-icon-moon {
       }
     } catch (err) {
       showThreadFeedback(err.message || 'Failed to schedule message.');
+      reloadChangedRecipients(err, sendConvoId);
     } finally {
       composeSendInFlight = false;
       refreshComposeRouteUI();
@@ -18438,6 +18482,7 @@ html[data-theme="light"] .theme-icon-moon {
 	        item: {
 	          id: queuedSendID(),
 	          conversation_id: sendConvoId,
+	          expected_recipients: activeRecipients,
 	          platform: activePlatform,
 	          type: 'gif',
 	          body: supportsMediaCaption ? text : '',
@@ -18456,6 +18501,7 @@ html[data-theme="light"] .theme-icon-moon {
 	          item: {
 	            id: queuedSendID(),
 	            conversation_id: sendConvoId,
+	            expected_recipients: activeRecipients,
 	            platform: activePlatform,
 	            type: 'text',
 	            body: text,
@@ -19300,6 +19346,7 @@ html[data-theme="light"] .theme-icon-moon {
       is_favorite: !!(result.IsFavorite || result.is_favorite),
       notification_mode: result.notification_mode || '',
       tab: result.tab || '',
+      recipients: result.recipients || '',
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
@@ -20781,6 +20828,7 @@ html[data-theme="light"] .theme-icon-moon {
           conversation_id: conversationId,
           action: 'add',
           idempotency_key: key,
+          expected_recipients: activeRecipients || undefined,
         }),
       });
     } catch (err) {
@@ -20810,6 +20858,7 @@ html[data-theme="light"] .theme-icon-moon {
     } catch (err) {
       removePendingReaction(pending);
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
+      reloadChangedRecipients(err, conversationId);
       console.error('Failed to send reaction:', err);
     }
   };
@@ -22331,6 +22380,7 @@ html[data-theme="light"] .theme-icon-moon {
     activeConvoId = null;
     unavailablePhotos.clear();
     activeConvoIsGroup = false;
+    activeRecipients = '';
     activeConversation = null;
     resetLoadedThreadState();
     $messagesArea.removeAttribute('aria-busy');
@@ -22789,6 +22839,7 @@ html[data-theme="light"] .theme-icon-moon {
       return;
     }
 
+    const platform = newMsgPlatform;
     $newMsgGo.disabled = true;
     $newMsgGo.innerHTML = '<span class="spinner" aria-hidden="true"></span>Connecting...';
     $newMsgError.style.display = 'none';
@@ -22803,7 +22854,7 @@ html[data-theme="light"] .theme-icon-moon {
       const resp = await fetch(API + '/api/new-conversation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone_number: phone, platform: newMsgPlatform }),
+        body: JSON.stringify({ phone_number: phone, platform }),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -22813,17 +22864,15 @@ html[data-theme="light"] .theme-icon-moon {
       closeNewMsg();
       // Refresh conversation list and select the new one
       await loadConversations();
-      const convo = conversations.find(c => c.ConversationID === data.conversation_id);
-      if (convo) {
-        revealAndSelectConversation(convo);
-      } else {
-        // Conversation might not be in the list yet, create a minimal one
-        revealAndSelectConversation({
-          ConversationID: data.conversation_id,
-          Name: data.name || phone,
-          SourcePlatform: data.source_platform || newMsgPlatform,
-        });
-      }
+      // The list has only the newest chats, and a new one may not be stored yet.
+      const convo = conversations.find(c => c.ConversationID === data.conversation_id)
+        || await fetchJSON(`/api/conversations/${encodeURIComponent(data.conversation_id)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }).catch(() => null);
+      revealAndSelectConversation(convo || {
+        ConversationID: data.conversation_id,
+        Name: data.name || phone,
+        SourcePlatform: data.source_platform || platform,
+        recipients: platform === 'sms' ? 'direct' : '',
+      });
     } catch (err) {
       const isAbort = err && err.name === 'AbortError';
       $newMsgError.textContent = isAbort

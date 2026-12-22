@@ -59,6 +59,10 @@ type Conversation struct {
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
 
+	// Recipients says who a message to this chat reaches, for a client to send
+	// back with one. V2 reads set it on Google chats only.
+	Recipients string `json:"recipients,omitempty"`
+
 	// V2 reads can identify non-phone peers whose canonical address looks
 	// like a phone number. This flag is only for in-memory protocol matching.
 	HasNonPhonePeer bool `json:"-"`

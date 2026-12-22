@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -104,6 +105,7 @@ func (s *Source) mapConversation(
 		mapped.Tab = db.TabArchive
 	}
 	if mapped.SourcePlatform == "sms" {
+		mapped.Recipients = googleRecipients(conversation.Kind, infos)
 		// IdentityKey can strip the domain from a plus-prefixed email.
 		for _, info := range infos {
 			if _, ok := client.InternationalNumber(info.raw); !info.isSelf && !ok {
@@ -127,10 +129,52 @@ func (s *Source) archived(conversation sqlite.Conversation) (bool, error) {
 	return !newer, err
 }
 
+// googleRecipients says who a message to a Google chat reaches, as a short
+// value a client sends back with a message. A changed value refuses the
+// message, so private text can't follow a chat that became a group (#380).
+// People join and leave groups, so a group is only "group". A direct chat
+// with nobody to name, such as one with yourself, is only "direct". The people
+// are hashed: the value shows no number.
+func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) string {
+	if kind == sqlite.ConversationKindGroup {
+		return "group"
+	}
+	var addresses []string
+	for _, info := range infos {
+		address := strings.TrimSpace(info.dto.Number)
+		// IdentityKey can strip the domain from a plus-prefixed email.
+		if raw := strings.TrimSpace(info.raw); strings.Contains(raw, "@") {
+			address = strings.ToLower(raw)
+		}
+		if info.isActive && !info.isSelf && address != "" && !strings.HasPrefix(address, legacyParticipantPrefix) {
+			addresses = append(addresses, address)
+		}
+	}
+	if len(addresses) == 0 {
+		return "direct"
+	}
+	sort.Strings(addresses)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(addresses), "\x1f")))
+	return "direct:" + hex.EncodeToString(sum[:16])
+}
+
+// GoogleRecipients is the db.Conversation.Recipients value of a Google chat
+// with these peers, its active participants other than the account itself.
+func GoogleRecipients(kind sqlite.ConversationKind, peers []sqlite.Identity) string {
+	infos := make([]participantInfo, 0, len(peers))
+	for _, peer := range peers {
+		infos = append(infos, participantInfo{
+			dto: participantDTO{Number: peer.CanonicalValue}, raw: peer.RawValue, isActive: true,
+		})
+	}
+	return googleRecipients(kind, infos)
+}
+
 type participantInfo struct {
-	dto    participantDTO
-	raw    string
-	isSelf bool
+	dto      participantDTO
+	raw      string
+	isSelf   bool
+	isActive bool
 }
 
 func (s *Source) participantInfos(conversationID string) ([]participantInfo, error) {
@@ -159,8 +203,9 @@ func (s *Source) participantInfos(conversationID string) ([]participantInfo, err
 				Number: identity.CanonicalValue,
 				IsMe:   identity.IsSelf,
 			},
-			raw:    identity.RawValue,
-			isSelf: identity.IsSelf,
+			raw:      identity.RawValue,
+			isSelf:   identity.IsSelf,
+			isActive: participant.IsActive,
 		})
 	}
 	return infos, nil
@@ -180,17 +225,20 @@ func participantsJSON(conversationID string, infos []participantInfo) (string, e
 
 // directPeerName picks the display name for a direct conversation from its
 // remote peer, preferring the peer's name and falling back to the canonical
-// address so the thread is at least addressable by number.
+// address so the thread is at least addressable by number. A peer who left
+// names it only if nobody else can: googleRecipients counts the active ones.
 func directPeerName(infos []participantInfo) string {
-	for _, info := range infos {
-		if info.isSelf {
-			continue
-		}
-		if name := strings.TrimSpace(info.dto.Name); name != "" {
-			return name
-		}
-		if number := strings.TrimSpace(info.dto.Number); number != "" {
-			return number
+	for _, active := range []bool{true, false} {
+		for _, info := range infos {
+			if info.isSelf || info.isActive != active {
+				continue
+			}
+			if name := strings.TrimSpace(info.dto.Name); name != "" {
+				return name
+			}
+			if number := strings.TrimSpace(info.dto.Number); number != "" {
+				return number
+			}
 		}
 	}
 	return ""

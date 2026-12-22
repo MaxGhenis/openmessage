@@ -27,8 +27,9 @@ type ReactionInput struct {
 	MessageID string
 	Emoji     string
 	// Action is "add", "remove" or "switch"; empty means add.
-	Action         string
-	IdempotencyKey string
+	Action             string
+	IdempotencyKey     string
+	ExpectedRecipients string
 }
 
 // SubmitReactionV2 resolves a reaction's account and conversation from its
@@ -91,8 +92,17 @@ func SubmitReactionV2(
 		)
 	}
 
-	return deps.Service.SendReaction(ctx, messaging.SendReactionCommand{
+	// A caller without a recipients value reacts as before, with no target.
+	var expectedTarget *sqlite.ExpectedTarget
+	if input.ExpectedRecipients != "" {
+		expectedTarget, err = expectRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey)
+		if err != nil {
+			return messaging.Submission{}, err
+		}
+	}
+	submission, err := deps.Service.SendReaction(ctx, messaging.SendReactionCommand{
 		CommonCommand: messaging.CommonCommand{
+			ExpectedTarget: expectedTarget,
 			AccountID:      target.AccountID,
 			ConversationID: conversation.ConversationID,
 			IdempotencyKey: input.IdempotencyKey,
@@ -101,6 +111,7 @@ func SubmitReactionV2(
 		Emoji:           input.Emoji,
 		Action:          action,
 	})
+	return submission, recipientsError(err, input.ExpectedRecipients)
 }
 
 // namesConversation reports whether a caller-supplied conversation key names

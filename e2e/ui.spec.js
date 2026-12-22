@@ -16661,3 +16661,272 @@ test('thread feedback uses neutral info tone for confirmations and red error ton
     expect(errorStyle).toEqual(expectedByTheme[theme].error);
   }
 });
+
+// Private text must not follow a chat that Google turned into a group (#380).
+// Each test starts and leaves Rachel Green's chat as the private one the seed made.
+test.describe('a chat whose people change', () => {
+  const [rachel, emily, david] = ['+16505550111', '+13105550107', '+14085550108'];
+  const notSent = 'Not sent. The people in this chat changed. Check who it goes to, then retry.';
+
+  const setPeople = async (request, name, ...numbers) => {
+    const response = await request.post('/_e2e/people', { form: { conversation_id: 'conv7', name, numbers: numbers.join(',') } });
+    expect(response.ok(), await response.text()).toBe(true);
+  };
+  const resetPeople = ({ request }) => setPeople(request, 'Rachel Green', rachel);
+  test.beforeEach(resetPeople);
+  test.afterEach(resetPeople);
+
+  const nextSend = page => page.waitForResponse('**/api/v1/outbox/messages');
+  const recipientsSent = response => response.request().postDataJSON().expected_recipients;
+  const storedBodies = page => page.evaluate(async () => {
+    const id = new URLSearchParams(location.search).get('conversation');
+    const response = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return (await response.json()).map(message => message.Body);
+  });
+
+  test('refuses a private message once the chat is a group, and Retry sends it there', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Just for Rachel ${Date.now()}`;
+    const header = page.locator('#chat-header-name');
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill(outbound);
+    await setPeople(request, group, rachel, emily);
+    // The list knows already, but the person goes by the header.
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+    await expect(header).toHaveText('Rachel Green');
+
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    expect(await answer.json()).toEqual({ error: 'recipients_changed' });
+    await expect(header).toHaveText(group);
+    await expect(bubble).toContainText(notSent);
+    expect(await storedBodies(page)).not.toContain(outbound);
+
+    // The people change once more before Retry, which goes by the header too.
+    await setPeople(request, 'Emily Zhang', emily);
+    const refusedAgain = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    const second = await refusedAgain;
+    expect(recipientsSent(second)).toBe('group');
+    expect(second.status()).toBe(409);
+    await expect(header).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(recipientsSent(accepted)).not.toBe(recipientsSent(answer));
+    expect(accepted.ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+    await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  });
+
+  test('refuses a private message once the chat is with someone else', async ({ page, request }) => {
+    const outbound = `Only for Rachel ${Date.now()}`;
+    await openConversation(page, 'Rachel Green');
+    await setPeople(request, 'Emily Zhang', emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  for (const stored of [true, false]) test(`knows who a new chat reaches when the list leaves it out and the server ${stored ? 'has' : 'lacks'} it`, async ({ page }) => {
+    await openConversation(page, 'Rachel Green');
+    const id = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+    const { recipients } = await page.evaluate(async chat => (await fetch(`/api/conversations/${encodeURIComponent(chat)}`)).json(), id);
+    expect(recipients).toMatch(/^direct:[0-9a-f]{32}$/);
+    const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+      json: chats.filter(chat => chat.ConversationID !== id),
+    }));
+    if (!stored) await page.route(url => url.pathname === `/api/conversations/${encodeURIComponent(id)}`, route => route.fulfill({ status: 404, json: { error: 'not found' } }));
+    let answer;
+    const picked = new Promise(resolve => { answer = resolve; });
+    await page.route('**/api/new-conversation', async route => {
+      await picked;
+      await route.fulfill({ json: { conversation_id: id, name: 'Rachel Green' } });
+    });
+    await page.goto('/');
+    await page.locator('#new-msg-btn').click();
+    await page.locator('#new-msg-phone').fill('+14155550123');
+    await expect(page.locator('#new-msg-go')).toHaveText('Start conversation');
+    await page.locator('#new-msg-go').click();
+    await expect(page.locator('#new-msg-go')).toBeDisabled();
+    // Picking another platform while waiting doesn't change what was asked for.
+    await page.locator('.new-msg-platform-chip[data-platform="signal"]').click();
+    answer();
+
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+    await page.locator('#compose-input').fill(`New chat ${Date.now()}`);
+    const sent = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect(recipientsSent(await sent)).toBe(stored ? recipients : 'direct');
+  });
+
+  test('shows who is in a refused chat when the list does not load, so Retry can send', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `List is old ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({ status: 500, json: { error: 'busy' } }));
+    await setPeople(request, group, rachel, emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    expect(recipientsSent(await sent)).toBe('group');
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+
+  test('shows who is in a refused chat that the list leaves out, so Retry can send', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Older chat ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    // The page loads the 200 newest chats, so one opened from search may not be there.
+    const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+      json: chats.filter(chat => chat.Name !== 'Rachel Green'),
+    }));
+    await setPeople(request, group, rachel, emily);
+
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(bubble).toContainText(notSent);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+
+  test('names the newest group when the chat changes again while the page looks it up', async ({ page, request }) => {
+    const [first, second] = ['First', 'Second'].map(name => `${name} group ${Date.now()}`);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill('Just for Rachel');
+    await setPeople(request, first, rachel, emily);
+    let release;
+    const changedAgain = new Promise(resolve => { release = resolve; });
+    const lookedUp = new Promise(resolve => {
+      page.route(url => /^\/api\/conversations\/[^/]+$/.test(url.pathname), async route => {
+        const response = await route.fetch();
+        resolve();
+        await changedAgain;
+        await route.fulfill({ response });
+      });
+    });
+    await page.locator('#send-btn').click();
+    await lookedUp;
+    await setPeople(request, second, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(second, { exact: true })).toBeVisible();
+    release();
+    await expect(page.locator('#chat-header-name')).toHaveText(second);
+  });
+
+  test('does not send a queued private message to a chat that became a group before the phone came back', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Queued for Rachel ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    const statusWhen = connected => ({
+      v2_primary: true,
+      connected,
+      google: { connected, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    });
+    let status = statusWhen(false);
+    await page.route('**/api/status', route => route.fulfill({ json: status }));
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill(outbound);
+    await page.locator('#send-btn').click();
+    await expect(page.locator('#thread-feedback')).toContainText('Message queued.');
+
+    // Seeing the group doesn't change who the waiting message was for.
+    await setPeople(request, group, rachel, emily);
+    await page.reload();
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+    await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+
+    const refused = nextSend(page);
+    status = statusWhen(true);
+    await page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+    expect((await refused).status()).toBe(409);
+    await expect(bubble).toContainText(notSent);
+    expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  test('refuses a forward to a chat that became a group, and waits for its new name', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const targets = page.locator('#forward-list .forward-target');
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+    // Photos that earlier tests left in this thread can load after the hover and move it
+    // away from the pointer, so hover again until the button takes the click.
+    await expect(async () => {
+      await message.hover();
+      await message.locator('.action-forward').click({ timeout: 1000 });
+    }).toPass();
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+
+    // The dialog still names the chat as it was when it opened.
+    const lists = [];
+    let hold = true;
+    await page.route(url => url.pathname === '/api/conversations', async route => {
+      if (hold) await new Promise(resolve => { lists.push(resolve); });
+      await route.continue();
+    });
+    const refused = nextSend(page);
+    await targets.filter({ hasText: 'Rachel Green' }).click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    await expect.poll(() => lists.length).toBeGreaterThan(0);
+    // The list may come back in another order, so nothing can be picked until it does.
+    await page.evaluate(() => new Promise(resolve => { setTimeout(resolve, 200); }));
+    expect(await targets.first().isDisabled()).toBe(true);
+    hold = false;
+    lists.forEach(release => release());
+    await expect(page.locator('#forward-status')).toHaveText(notSent);
+
+    const sent = nextSend(page);
+    await targets.filter({ hasText: group }).click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toBe('group');
+    expect(accepted.ok()).toBe(true);
+  });
+
+  test('still sends to an open group when another person joins it', async ({ page, request }) => {
+    const group = `Growing group ${Date.now()}`;
+    const outbound = `Hello all ${Date.now()}`;
+    await setPeople(request, group, rachel, emily);
+    await openConversation(page, group);
+    await setPeople(request, group, rachel, emily, david);
+
+    await page.locator('#compose-input').fill(outbound);
+    const sent = nextSend(page);
+    await page.locator('#send-btn').click();
+    const answer = await sent;
+    expect(answer.request().postDataJSON().expected_recipients).toBe('group');
+    expect(answer.ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+});
