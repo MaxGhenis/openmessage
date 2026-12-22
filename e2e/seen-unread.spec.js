@@ -2,7 +2,9 @@ const { test, expect } = require('@playwright/test');
 
 const ONE_PIXEL_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-const sarah = { id: 'conv1', name: 'Sarah Chen', number: '+14155550105' }; // SMS
+// SMS. Other specs look for the oldest messages in Sarah Chen's chat, and a thread loads
+// only the newest 100, so nothing here adds to that chat.
+const david = { id: 'conv6', name: 'David Kim', number: '+14085550108' };
 const lisa = { id: 'conv5', name: 'Lisa Rodriguez', number: '+12025550109' }; // WhatsApp
 const taylor = { id: 'signal:+14155550115', name: 'Taylor Price', number: '+14155550115' };
 // Taller than the thread's view.
@@ -105,7 +107,7 @@ test.afterEach(async ({ page, request }) => {
 });
 
 for (const [what, chat, data] of [
-  ['an SMS', sarah],
+  ['an SMS', david],
   ['a WhatsApp message', lisa],
   ['a Signal message', taylor],
   ['a photo without a caption', lisa, { body: '[Photo]', media_mime: 'image/png', media_base64: ONE_PIXEL_PNG_BASE64 }],
@@ -242,7 +244,7 @@ test('a failed mark-read is tried again', async ({ page, request }) => {
 });
 
 test('opening an unread chat marks it read once', async ({ page, request }) => {
-  await openChat(page, sarah);
+  await openChat(page, david);
   await receive(request, lisa);
   await expect(unread(page, lisa)).toHaveText('1');
   // A list answer from before the click would bring the count back.
@@ -255,7 +257,7 @@ test('opening an unread chat marks it read once', async ({ page, request }) => {
 
 test('a chat is marked read after one with later messages', async ({ page, request }) => {
   const newestTime = async chat => (await storedChat(request, chat)).LastMessageTS;
-  const chats = await newestTime(lisa) > await newestTime(sarah) ? [lisa, sarah] : [sarah, lisa];
+  const chats = await newestTime(lisa) > await newestTime(david) ? [lisa, david] : [david, lisa];
   for (const chat of chats) {
     await openChat(page, chat);
     await receive(request, chat);
