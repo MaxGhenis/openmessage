@@ -16267,6 +16267,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function clearThreadSearchResults() {
+    // A search on its way would open them again.
+    clearTimeout(threadSearchTimer);
+    threadSearchRequestID++;
     if ($threadSearchResults) {
       // Typing closes the results only after the check that the key starts.
       if (!$threadSearchResults.hidden) setTimeout(markSeenMessagesRead, 0);
@@ -16276,8 +16279,6 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function clearThreadSearchUI() {
-    clearTimeout(threadSearchTimer);
-    threadSearchRequestID++;
     threadSearchMode = 'latest';
     threadSearchAnchorMessageID = '';
     if ($threadSearchInput) $threadSearchInput.value = '';

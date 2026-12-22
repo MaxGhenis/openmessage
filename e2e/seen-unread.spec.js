@@ -59,9 +59,11 @@ async function openChat(page, chat) {
 }
 
 async function scrollBy(page, distance) {
-  await page.locator('#messages-area').evaluate((el, by) => {
+  await page.locator('#messages-area').evaluate(async (el, by) => {
     el.dispatchEvent(new WheelEvent('wheel', { deltaY: by }));
     el.scrollTop += by;
+    // The page learns of a scroll in the next frame. A message before then could still move the thread.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }, distance);
 }
 
@@ -327,6 +329,44 @@ test('a message under the search results is marked read when you empty the searc
   await page.locator('#thread-search-input').press('Backspace');
   await expect(page.locator('#thread-search-results')).toBeHidden();
   await expectCleared(page, request, lisa);
+});
+
+test('search results that you close stay closed when another search is on its way', async ({ page, request }) => {
+  await receive(request, lisa, { body: `Closed hit ${Date.now()}` });
+  await openChat(page, lisa);
+  const results = page.locator('#thread-search-results');
+  const searches = [];
+  const { released, release } = hold();
+  await page.route(url => url.pathname.endsWith('/search') && url.searchParams.get('q').startsWith('Closed'), async route => {
+    searches.push(new URL(route.request().url()).searchParams.get('q'));
+    if (searches.length === 2) await released;
+    await route.continue();
+  });
+
+  await page.locator('#thread-search-input').fill('Closed');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').fill('Closed h');
+  await expect.poll(() => searches).toEqual(['Closed', 'Closed h']);
+  await page.locator('#messages-area').evaluate(area => area.click());
+  await expect(results).toBeHidden();
+  const answered = page.waitForResponse(response => response.url().includes('/search?'));
+  release();
+  await (await answered).finished();
+  await page.waitForTimeout(200);
+  await expect(results).toBeHidden();
+
+  // The same when you close them before the next search has started.
+  await page.locator('#thread-search-input').fill('Closed hi');
+  await expect(results.locator('.thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-input').evaluate(input => {
+    input.value = 'Closed hit';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#messages-area').click();
+  });
+  await expect(results).toBeHidden();
+  await page.waitForTimeout(500);
+  await expect(results).toBeHidden();
+  expect(searches).toEqual(['Closed', 'Closed h', 'Closed hi']);
 });
 
 test('a message below the view is marked read when a search result shows it', async ({ page, request }) => {
