@@ -7365,6 +7365,10 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptsEnabled = false;
   let readReceiptToggleInFlight = false;
   let readReceiptSettingsChanges = 0;
+  let seenCheckTimer = null;
+  // For the open chat: the newest message time the user saw, the newest one that needs
+  // no more sending, and whether a request, or the wait after a failed one, is under way.
+  let seenInChat = null; // { upToMS, sentMS, busy }
   let browserOnline = browserReportsOnline();
   let googleStatus = {
     connected: false,
@@ -13828,10 +13832,13 @@ html[data-theme="light"] .theme-icon-moon {
     return platform === 'whatsapp' || platform === 'signal' || platform === 'sms';
   }
 
+  function threadIsOnScreen() {
+    if (!activeConvoId || !activeConversation) return false;
+    return document.visibilityState === 'visible' && document.hasFocus();
+  }
+
   function canSendVisibleReadReceipts() {
-    if (!readReadReceiptsPreference()) return false;
-    if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
-    if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+    if (!readReadReceiptsPreference() || !activeThreadHasCommitted || !threadIsOnScreen()) return false;
     return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
 
@@ -13841,14 +13848,68 @@ html[data-theme="light"] .theme-icon-moon {
       readReceiptTimer = null;
       sendVisibleReadReceipts();
     }, delay);
+    scheduleSeenCheck(delay);
   }
 
-  function sendVisibleReadReceipts() {
-    if (!canSendVisibleReadReceipts() || !$messagesArea) return;
-    const convoId = activeConvoId;
-    const platform = sourcePlatformOf(activeConversation);
-    if (!isReadReceiptPlatform(platform)) return;
+  // About half of the message, or half of the view, with nothing on top. Four
+  // points down the part in view tell how much of it is uncovered.
+  function isMessageOnScreen(msgEl, viewRect) {
+    const r = msgEl.getBoundingClientRect();
+    const left = Math.max(r.left, viewRect.left);
+    const right = Math.min(r.right, viewRect.right);
+    const top = Math.max(r.top, viewRect.top);
+    const bottom = Math.min(r.bottom, viewRect.bottom);
+    const height = bottom - top;
+    if (right - left <= 1 || height <= 1) return false;
+    const uncovered = [1, 3, 5, 7].filter(eighth =>
+      msgEl.contains(document.elementFromPoint((left + right) / 2, top + height * eighth / 8))).length / 4;
+    return height * uncovered >= Math.min(r.height, viewRect.bottom - viewRect.top) / 2;
+  }
 
+  function newestTimeOnScreen() {
+    const viewRect = visibleThreadRect();
+    if (!viewRect) return 0;
+    const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
+    const timeOf = msgEl => Number(msgEl?._renderedMessage?.TimestampMS || 0);
+    const lowest = nodes.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect));
+    const ms = timeOf(nodes[lowest]);
+    // WhatsApp times are whole seconds. Leave out a time that the next message down shares.
+    return ms && timeOf(nodes[lowest + 1]) === ms ? ms - 1 : ms;
+  }
+
+  function scheduleSeenCheck(delay) {
+    clearTimeout(seenCheckTimer);
+    seenCheckTimer = setTimeout(markSeenMessagesRead, delay);
+  }
+
+  // Clears the open chat's unread count as far as the user has seen it. This sends no
+  // read receipt, so it doesn't follow that setting. Opening a chat or a search result
+  // empties the thread first, so every message drawn belongs to the open chat. A message
+  // can be seen before the list counts it, so the count holds back only the request.
+  async function markSeenMessagesRead() {
+    if (state.v2Primary !== true || !activeConversation) return;
+    const seen = seenInChat;
+    if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
+    if (!(activeConversation.UnreadCount > 0) || seen.busy || seen.upToMS <= seen.sentMS) return;
+    seen.busy = true;
+    const upToMS = seen.upToMS;
+    const res = await fetch(API + '/api/mark-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS),
+      body: JSON.stringify({ conversation_id: activeConvoId, up_to_ms: upToMS }),
+    }).catch(() => null);
+    // A 4xx answer would be the same next time, so only other failures are tried again.
+    if (res && res.status < 500) seen.sentMS = upToMS;
+    else await new Promise(resolve => setTimeout(resolve, 5000));
+    seen.busy = false;
+    // Send what the user saw meanwhile, or what failed, unless another chat is open.
+    if (seen === seenInChat) markSeenMessagesRead();
+  }
+
+  // The part of the thread that the window shows, or null.
+  function visibleThreadRect() {
+    if (!$messagesArea) return null;
     const areaRect = $messagesArea.getBoundingClientRect();
     const vv = window.visualViewport;
     const vvLeft = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
@@ -13867,7 +13928,16 @@ html[data-theme="light"] .theme-icon-moon {
       left: Math.max(areaRect.left, 0, vvLeft),
       right: Math.min(areaRect.right, visRight),
     };
-    if (viewRect.bottom <= viewRect.top || viewRect.right <= viewRect.left) return;
+    return viewRect.bottom > viewRect.top && viewRect.right > viewRect.left ? viewRect : null;
+  }
+
+  function sendVisibleReadReceipts() {
+    if (!canSendVisibleReadReceipts()) return;
+    const convoId = activeConvoId;
+    const platform = sourcePlatformOf(activeConversation);
+    if (!isReadReceiptPlatform(platform)) return;
+    const viewRect = visibleThreadRect();
+    if (!viewRect) return;
 
     const claims = [];
     const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
@@ -13971,6 +14041,7 @@ html[data-theme="light"] .theme-icon-moon {
       clearTimeout(readReceiptTimer);
       readReceiptTimer = null;
       pendingReadReceiptRecheck = false;
+      seenInChat = { upToMS: 0, sentMS: 0, busy: false };
       if (activeReadReceiptController) {
         activeReadReceiptController.abort();
         activeReadReceiptController = null;
@@ -14875,6 +14946,11 @@ html[data-theme="light"] .theme-icon-moon {
   window.addEventListener('focus', () => {
     scheduleVisibleReadReceiptCheck(60);
   });
+  // A click or a key can close what covered a message, and has done so 80 ms after its
+  // release. Each release has its own timer, so fast typing can't keep putting a check off.
+  const checkSeenAfterRelease = () => setTimeout(markSeenMessagesRead, 80);
+  document.addEventListener('pointerup', checkSeenAfterRelease, true);
+  document.addEventListener('keyup', checkSeenAfterRelease, true);
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', () => {
       scheduleVisibleReadReceiptCheck(80);
@@ -20846,6 +20922,8 @@ html[data-theme="light"] .theme-icon-moon {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
         if (refreshedActive) {
           activeConversation = refreshedActive;
+          // The thread may have been drawn before the list knew of a new message.
+          if (refreshedActive.UnreadCount > 0) scheduleSeenCheck(80);
           if (activeConvoId === refreshedActive.ConversationID) {
             updateChatHeaderAvatar(refreshedActive);
             refreshConversationChrome();

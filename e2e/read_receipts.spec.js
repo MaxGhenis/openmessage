@@ -463,7 +463,7 @@ test('receipt bookkeeping does not bump data_version or snap a slightly scrolled
     }));
   }
 
-  // The page marks a chat read only if its list shows it as unread when you open it.
+  // Opening a chat marks it read only if the list shows it as unread.
   const lisaRow = page.locator('#conversation-list .convo-item')
     .filter({ has: page.getByText('Lisa Rodriguez', { exact: true }) }).first();
   await expect(lisaRow.locator('.convo-unread')).toBeVisible();
