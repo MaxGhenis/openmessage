@@ -1,0 +1,40 @@
+name: Typing keeps the thread at its end (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Scroll proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The new tests pass ten times, each on a fresh server
+        run: |
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            npx playwright test e2e/scroll-to-bottom.spec.js e2e/read_receipts.spec.js --retries=0 --reporter=line --grep 'stays there while a message of several lines|leaves a slightly scrolled-up thread|left at its end by a long scroll|asks again' || exit 1
+          done
+      - name: Without the fix, the typing test fails
+        run: |
+          grep -c 'scrollTop !== threadTop' internal/web/static/index.html
+          sed -i '/scrollTop !== threadTop/d' internal/web/static/index.html
+          if grep -q 'scrollTop !== threadTop' internal/web/static/index.html; then echo "PROOF BROKEN: the fix is still there"; exit 1; fi
+          if npx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --reporter=list --grep 'stays there while a message of several lines' > out.txt 2>&1; then
+            cat out.txt; echo "PROOF FAILED: the test passes without the fix"; exit 1
+          fi
+          cat out.txt
+          grep -q 'px from the end' out.txt && echo "PROOF OK: it failed on the thread's position"
