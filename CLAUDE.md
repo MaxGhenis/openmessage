@@ -251,6 +251,7 @@ on a legacy-primary install the tool saves through the app's
 - `GET /api/stats/{conversation_id}` — conversation statistics JSON
 - `GET /api/story/{conversation_id}?style=intimate&api_key=...` — generated story JSON
 - `GET /api/conversations?limit=50` — list all conversations (all platforms)
+- `GET /api/conversations/<id>` — one conversation, however old
 - `GET /api/search?q=...` — **conversation-level** search: one row per matching
   conversation (`ConversationID`/`Name`/`Participants`/`preview`), matched by
   message text and by conversation name/participants. This feeds the web UI's

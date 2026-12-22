@@ -35,6 +35,7 @@ type TextInput struct {
 	NotBefore                 time.Time
 	ExpectedIsGroup           *bool
 	ExpectedPeers             []string
+	ExpectedRecipients        string // v2-primary only; see checkExpectedRecipients
 }
 
 type MediaInput struct {
@@ -47,6 +48,7 @@ type MediaInput struct {
 	ReplyToID                 string
 	IdempotencyKey            string
 	NotBefore                 time.Time
+	ExpectedRecipients        string // v2-primary only; see checkExpectedRecipients
 }
 
 // SubmitText mirrors only the graph needed by the durable service, rejects

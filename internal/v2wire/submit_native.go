@@ -4,12 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2read"
 )
+
+// ErrRecipientsChanged reports that a chat no longer reaches the people the
+// caller was shown.
+var ErrRecipientsChanged = errors.New("recipients_changed")
 
 // NativeDeps are the v2 store and services needed to submit using v2-native
 // conversation and message IDs. Unlike Deps, this path has no legacy store.
@@ -63,6 +69,9 @@ func SubmitTextV2(
 			conversation.ConversationID,
 			err,
 		)
+	}
+	if err := checkExpectedRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey); err != nil {
+		return messaging.Submission{}, err
 	}
 	expectedRemoteID := ""
 	if expectedTarget != nil {
@@ -125,6 +134,9 @@ func SubmitMediaV2(
 			err,
 		)
 	}
+	if err := checkExpectedRecipients(ctx, deps, conversation, input.ExpectedRecipients, input.IdempotencyKey); err != nil {
+		return messaging.Submission{}, err
+	}
 	expectedRemoteID := ""
 	if expectedTarget != nil {
 		expectedRemoteID = conversation.RemoteConversationID
@@ -163,6 +175,40 @@ func validateNativeSubmitDeps(ctx context.Context, deps NativeDeps) error {
 		return errors.New("submit v2 message: registry is nil")
 	}
 	return nil
+}
+
+// checkExpectedRecipients refuses a submission when the chat's
+// db.Conversation.Recipients is no longer the value the caller read. Empty
+// means the caller has none. "direct" means a private chat whose person wasn't
+// known yet, so it still matches once they are. Text and media call it after
+// capturing their ExpectedTarget: a change before this read is refused here,
+// and enqueue refuses one after it. A key that is already stored passes,
+// because enqueue then returns the stored row and creates nothing.
+func checkExpectedRecipients(
+	ctx context.Context,
+	deps NativeDeps,
+	conversation sqlite.Conversation,
+	expected, idempotencyKey string,
+) error {
+	if expected == "" {
+		return nil
+	}
+	current, err := v2read.New(deps.V2).GetConversation(conversation.ConversationID)
+	if err != nil {
+		return fmt.Errorf("read recipients of v2 conversation %q: %w", conversation.ConversationID, err)
+	}
+	if current.Recipients == expected || expected == "direct" && strings.HasPrefix(current.Recipients, "direct:") {
+		return nil
+	}
+	outbox, err := sqlite.NewOutboxRepository(deps.V2, time.Now)
+	if err != nil {
+		return err
+	}
+	_, err = outbox.FindByIdempotencyKey(ctx, conversation.AccountID, idempotencyKey)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return ErrRecipientsChanged
+	}
+	return err
 }
 
 func validateNativeReplyTarget(

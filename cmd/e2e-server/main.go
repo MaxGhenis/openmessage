@@ -1021,6 +1021,32 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 	})
 
+	// Changes who a seeded SMS chat is with. Two or more numbers make it a group.
+	mux.HandleFunc("POST /_e2e/people", func(w http.ResponseWriter, r *http.Request) {
+		conversation, err := v2Store.GetConversation(v2ConversationIDForLegacy(store, r.FormValue("conversation_id")))
+		numbers := strings.Split(r.FormValue("numbers"), ",")
+		conversation.Title, conversation.Kind = r.FormValue("name"), sqlite.ConversationKindDirect
+		if len(numbers) > 1 {
+			conversation.Kind = sqlite.ConversationKindGroup
+		}
+		err = errors.Join(err, v2Store.UpsertConversation(conversation))
+		var people []sqlite.ConversationParticipant
+		for _, number := range numbers {
+			identity, readErr := v2Store.GetIdentityByCanonical(conversation.AccountID, "e164", number)
+			err = errors.Join(err, readErr)
+			people = append(people, sqlite.ConversationParticipant{
+				IdentityID: identity.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: identity.DisplayName, IsActive: true,
+			})
+		}
+		if err = errors.Join(err, v2Store.ReplaceConversationParticipants(conversation.ConversationID, people)); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		events.PublishConversations()
+		signalE2EChange()
+		writeJSON(w, map[string]any{"success": true})
+	})
+
 	mux.HandleFunc("POST /_e2e/account", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Platform         string `json:"platform"`

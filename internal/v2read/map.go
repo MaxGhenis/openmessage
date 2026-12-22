@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -98,6 +99,7 @@ func (s *Source) mapConversation(
 		NotificationMode: string(conversation.NotificationMode),
 	}
 	if mapped.SourcePlatform == "sms" {
+		mapped.Recipients = googleRecipients(conversation.Kind, infos)
 		// IdentityKey can strip the domain from a plus-prefixed email.
 		for _, info := range infos {
 			if _, ok := client.InternationalNumber(info.raw); !info.isSelf && !ok {
@@ -109,10 +111,36 @@ func (s *Source) mapConversation(
 	return mapped, nil
 }
 
+// googleRecipients says who a message to a Google chat reaches, as a short
+// value a client sends back with a message. A changed value refuses the
+// message, so private text can't follow a chat that became a group (#380).
+// People join and leave groups, so a group is only "group". A direct chat
+// with nobody to name, such as one with yourself, is only "direct". The people
+// are hashed: the value shows no number.
+func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) string {
+	if kind == sqlite.ConversationKindGroup {
+		return "group"
+	}
+	var addresses []string
+	for _, info := range infos {
+		address := strings.TrimSpace(info.dto.Number)
+		if info.isActive && !info.isSelf && address != "" && !strings.HasPrefix(address, legacyParticipantPrefix) {
+			addresses = append(addresses, address)
+		}
+	}
+	if len(addresses) == 0 {
+		return "direct"
+	}
+	sort.Strings(addresses)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(addresses), "\x1f")))
+	return "direct:" + hex.EncodeToString(sum[:16])
+}
+
 type participantInfo struct {
-	dto    participantDTO
-	raw    string
-	isSelf bool
+	dto      participantDTO
+	raw      string
+	isSelf   bool
+	isActive bool
 }
 
 func (s *Source) participantInfos(conversationID string) ([]participantInfo, error) {
@@ -141,8 +169,9 @@ func (s *Source) participantInfos(conversationID string) ([]participantInfo, err
 				Number: identity.CanonicalValue,
 				IsMe:   identity.IsSelf,
 			},
-			raw:    identity.RawValue,
-			isSelf: identity.IsSelf,
+			raw:      identity.RawValue,
+			isSelf:   identity.IsSelf,
+			isActive: participant.IsActive,
 		})
 	}
 	return infos, nil
