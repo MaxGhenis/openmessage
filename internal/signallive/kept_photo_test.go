@@ -390,29 +390,30 @@ func TestSignalEditsSwitchPhotosAsBefore(t *testing.T) {
 	}
 }
 
-// An edit whose own message isn't stored can land on a nearby photo of mine
-// and bring its photo, as on main. The next copy of my message, or my own edit
-// of it, then names its own file, as on main, and the file I kept stays on disk.
-func TestSignalMisplacedEditOnMyPhoto(t *testing.T) {
+// An edit whose own message isn't stored leaves a nearby photo of mine alone.
+// The next copy of my message then keeps it too, and my own edit of it names
+// its own file, as on main. The file I kept stays on disk.
+func TestSignalEditOfAnotherMessageNearMyPhoto(t *testing.T) {
 	other, editTime := keptPhotoTime+5_000, keptPhotoTime+60_000
-	misplaced := fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"other caption","attachments":[{"contentType":"image/jpeg","id":"other.jpg","size":10}]}}}}}}`,
+	another := fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"other caption","attachments":[{"contentType":"image/jpeg","id":"other.jpg","size":10}]}}}}}}`,
 		keptPhotoAccount, keptPhotoAccount, editTime, keptPhotoContact, editTime, other, editTime)
 	for _, next := range []struct{ name, line, media, body string }{
 		{"then its own copy", fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"message":"","attachments":[{"contentType":"image/jpeg","id":"mine.jpg","size":10}]}}}}`,
-			keptPhotoAccount, keptPhotoAccount, keptPhotoTime, keptPhotoContact, keptPhotoTime), "signalatt:mine.jpg", ""},
+			keptPhotoAccount, keptPhotoAccount, keptPhotoTime, keptPhotoContact, keptPhotoTime), "", ""},
 		{"then its own edit", fmt.Sprintf(`{"account":%q,"envelope":{"source":%q,"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":%q,"timestamp":%d,"editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"my caption","attachments":[{"contentType":"image/jpeg","id":"mine2.jpg","size":10}]}}}}}}`,
 			keptPhotoAccount, keptPhotoAccount, editTime+10_000, keptPhotoContact, editTime+10_000, keptPhotoTime, editTime+10_000), "signalatt:mine2.jpg", "my caption"},
 	} {
 		t.Run(next.name, func(t *testing.T) {
 			k := newSentPhoto(t, keptPhotoTime)
 			storeSignalAttachmentForTest(t, k.bridge.configDir, "other.jpg", "all of it!")
-			for _, step := range []struct{ line, media, body string }{{misplaced, "signalatt:other.jpg", ""}, {next.line, next.media, next.body}} {
+			for _, step := range []struct{ line, media, body string }{{another, "", ""}, {next.line, next.media, next.body}} {
 				if err := k.bridge.handleReceiveOutput(keptPhotoAccount, []byte(step.line+"\n")); err != nil {
 					t.Fatal(err)
 				}
 				msg, err := k.store.GetMessageByID(k.id)
-				if err != nil || msg == nil || msg.MediaID != step.media {
-					t.Fatalf("message = %+v, %v; want %s", msg, err, step.media)
+				media := firstNonEmpty(step.media, encodeSignalLocalAttachmentRef(k.path))
+				if err != nil || msg == nil || msg.MediaID != media {
+					t.Fatalf("message = %+v, %v; want %s", msg, err, media)
 				}
 				if step.body != "" && msg.Body != step.body {
 					t.Fatalf("caption = %q, want %q", msg.Body, step.body)

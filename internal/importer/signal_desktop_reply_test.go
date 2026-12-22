@@ -53,6 +53,8 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 			[]signalDesktopMessageRow{reply(sent, myACI)}, "live"},
 		{"theirs, quoted by the time of its edit", live("signal:theirs", "live", taylor, sent, false),
 			[]signalDesktopMessageRow{reply(edited, taylor)}, "live"},
+		{"theirs, whose edit came first", live("signal:missing-edit:0c", "their edited text", taylor, sent, false),
+			[]signalDesktopMessageRow{theirs, reply(sent, taylor)}, "their edited text"},
 		{"theirs, imported after it, when I sent one at the same time", live(fmt.Sprintf("signal:%d", sent), "live", me, sent, true),
 			[]signalDesktopMessageRow{reply(sent, taylor), theirs}, "theirs"},
 		{"my Note to Self, imported after it", nil, []signalDesktopMessageRow{noteReply, note}, "note"},
@@ -64,7 +66,7 @@ func TestSignalDesktopReplyLinksToTheMessageItQuotes(t *testing.T) {
 			}
 			t.Cleanup(func() { store.Close() })
 			if tc.stored != nil {
-				if err := store.UpsertSignalEdit(tc.stored, edited, true); err != nil {
+				if err := store.UpsertSignalEdit(tc.stored, edited); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -79,7 +79,7 @@ func (s *Store) dedupeSignalMessages() error {
 // when the stored row ranks first (often only on the message_id tie-break),
 // the cleanup deletes the imported copy. Skipping such a copy keeps every
 // periodic full rescan from inserting rows that the next store open deletes
-// again.
+// again. A waiting edit doesn't count: the message takes it when it's stored.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 {
 		return false, nil
@@ -94,7 +94,7 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 			SELECT 1 FROM messages
 			WHERE source_platform = 'signal'
 				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
-				AND message_id != ?
+				AND message_id != ? AND message_id NOT LIKE '`+signalStandInPrefix+`%'
 				AND ((edited != 0) > ?
 					OR ((edited != 0) = ?
 						AND (length(reactions) > length(?)
