@@ -106,7 +106,7 @@ func (s *Source) mapConversation(
 	}
 	if mapped.SourcePlatform == "sms" {
 		mapped.Recipients = googleRecipients(conversation.Kind, infos)
-		// IdentityKey can strip the domain from a plus-prefixed email.
+		// Older versions stored an email that starts with "+" as its digits alone.
 		for _, info := range infos {
 			if _, ok := client.InternationalNumber(info.raw); !info.isSelf && !ok {
 				mapped.HasNonPhonePeer = true
@@ -142,7 +142,7 @@ func googleRecipients(kind sqlite.ConversationKind, infos []participantInfo) str
 	var addresses []string
 	for _, info := range infos {
 		address := strings.TrimSpace(info.dto.Number)
-		// IdentityKey can strip the domain from a plus-prefixed email.
+		// Older versions stored an email that starts with "+" as its digits alone.
 		if raw := strings.TrimSpace(info.raw); strings.Contains(raw, "@") {
 			address = strings.ToLower(raw)
 		}

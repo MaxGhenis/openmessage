@@ -90,7 +90,7 @@ func TestGoogleRecipientsNameTheOtherActivePeople(t *testing.T) {
 			seen[got] = true
 		}
 	}
-	// Both are stored under the digits alone.
+	// Older versions stored both under the digits alone.
 	one, two := person("+15550000001"), person("+15550000001")
 	one.raw, two.raw = "+15550000001@one.example", "+15550000001@two.example"
 	if value(one) == value(two) || value(one) == value(alice) {
