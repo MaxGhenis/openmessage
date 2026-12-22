@@ -1,0 +1,30 @@
+name: Reply links proof (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: All Go tests on main plus this change
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          echo "PROBE merged tree PASS"
+      - name: The new test fails when edits matched by an edit time get no link
+        run: |
+          f=internal/signallive/client.go
+          sed -i 's/replyToID != "" \&\& match != signalTargetNearby {/replyToID != "" \&\& match == signalTargetSent {/' $f
+          git diff --stat; git diff --quiet && { echo "PROBE the edit did not apply"; exit 1; }
+          if go test ./internal/signallive -run TestSignalReplyLinksToTheMessageItQuotes -count=1 > out.txt 2>&1; then echo "PROBE not caught"; exit 1; fi
+          cat out.txt
+          grep -- '--- FAIL: .*/' out.txt | sort > failed.txt; cat failed.txt
+          [ "$(wc -l < failed.txt)" = 1 ] && grep -q 'edited_twice' failed.txt && echo "PROBE caught by the new case only"
