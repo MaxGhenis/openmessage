@@ -373,12 +373,57 @@ func mirrorConversationWithSnapshot(
 			sqlite.ErrConversationIdentityConflict,
 		)
 	}
+	if accountID == googleAccountID {
+		if err := mirrorGooglePeople(v2, mirrored.ConversationID, conversation, nowMS); err != nil {
+			return mirroredConversation{}, fmt.Errorf("mirror people of conversation %q: %w", legacyConversationID, err)
+		}
+	}
 	return mirroredConversation{
 		accountID:      accountID,
 		conversationID: mirrored.ConversationID,
 		remoteID:       mirrored.RemoteConversationID,
 		deviceID:       deviceID,
 	}, nil
+}
+
+// mirrorGooglePeople stores a legacy chat's people on a mirrored chat that has
+// nobody, because a send is refused when only the phone knows who a chat is
+// with (ingest.CheckSendTarget).
+func mirrorGooglePeople(v2 *sqlite.Store, conversationID string, legacyConv *db.Conversation, nowMS int64) error {
+	peers, err := v2.ListConversationPeerIdentities(googleAccountID, conversationID)
+	if err != nil || len(peers) > 0 {
+		return err
+	}
+	keys, _ := parseLegacyGooglePeerKeys(googleAccountID, legacyConv.Participants, mergeLegacySelfKeys(nil, legacyConv))
+	for key := range keys {
+		kind, canonical, _ := strings.Cut(key, "\x1f")
+		identity, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind(kind), canonical)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			identity = sqlite.Identity{
+				IdentityID:     v2keys.DeriveID("identity", googleAccountID, key),
+				AccountID:      googleAccountID,
+				Kind:           sqlite.IdentityKind(kind),
+				CanonicalValue: canonical,
+				RawValue:       canonical,
+				MetadataJSON:   "{}",
+				CreatedAtMS:    nowMS,
+				UpdatedAtMS:    nowMS,
+			}
+			err = v2.UpsertIdentity(identity)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := v2.EnsureConversationParticipant(sqlite.ConversationParticipant{
+			ConversationID: conversationID,
+			IdentityID:     identity.IdentityID,
+			Role:           sqlite.ParticipantRoleMember,
+			IsActive:       true,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resolveLegacyConversationID maps a v2 conversation back to the legacy thread

@@ -248,7 +248,8 @@ func TestSubmitV2ReachesChatsWithoutAPhoneNumber(t *testing.T) {
 	}
 }
 
-// A client can open a private chat before the store knows who it is with.
+// A client can open a private chat before the store knows who it is with. Once
+// it does, the client has to read the chat again before it can send.
 func TestSubmitV2GuardsAPrivateChatWhosePersonIsntKnownYet(t *testing.T) {
 	f := newGoogleChatFixture(t)
 	chat := googleChat{id: "chat", title: "New chat"}
@@ -259,8 +260,11 @@ func TestSubmitV2GuardsAPrivateChatWhosePersonIsntKnownYet(t *testing.T) {
 	chat.people = []string{"+15550001111"}
 	f.save(chat)
 	for _, kind := range submissionKinds {
-		if _, err := f.submit(kind, chat.id, kind+"-known", shown); err != nil {
-			t.Errorf("%s once the person is known: %v", kind, err)
+		if _, err := f.submit(kind, chat.id, kind+"-known", shown); !errors.Is(err, ErrRecipientsChanged) {
+			t.Errorf("%s once the person is known = %v, want ErrRecipientsChanged", kind, err)
+		}
+		if _, err := f.submit(kind, chat.id, kind+"-reread", f.recipients(chat.id)); err != nil {
+			t.Errorf("%s with the value read again: %v", kind, err)
 		}
 	}
 	chat.group, chat.people = true, []string{"+15550001111", "+15550002222"}
@@ -300,6 +304,7 @@ func TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead(t *testing.T) {
 		"known person to a group":          {[]string{alice}, group},
 		"known person to someone else":     {[]string{alice}, googleChat{people: []string{bob}}},
 		"person not known yet, to a group": {nil, group},
+		"person not known yet, to someone": {nil, googleChat{people: []string{alice}}},
 	} {
 		for _, sameIDs := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, same IDs %t", name, sameIDs), func(t *testing.T) {
@@ -489,7 +494,8 @@ func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
 	}{
 		{"nothing changes", googleChat{people: []string{alice}}, googleChat{people: []string{alice}}, true},
 		{"private chat becomes a group", googleChat{people: []string{alice}}, googleChat{group: true, people: []string{alice, bob}}, false},
-		{"unknown person becomes known", googleChat{}, googleChat{people: []string{alice}}, true},
+		{"nothing changes in a chat with yourself", googleChat{}, googleChat{}, true},
+		{"unknown person becomes known", googleChat{}, googleChat{people: []string{alice}}, false},
 		{"chat with an unknown person becomes a group", googleChat{}, googleChat{group: true, people: []string{alice, bob}}, false},
 		{"group gains a person", googleChat{group: true, people: []string{alice}}, googleChat{group: true, people: []string{alice, bob}}, true},
 	} {
@@ -517,8 +523,8 @@ func TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor(t *testing.T) {
 	}
 }
 
-// A message to a private chat whose person isn't known is for whoever the chat
-// turns out to be with. If they are replaced while it waits, it is for nobody.
+// A message to a private chat with nobody on record isn't for whoever the chat
+// gets later. The last check would refuse it, and so does replacing them.
 func TestAWaitingSubmissionV2IsRefusedOnceThePersonItFoundIsReplaced(t *testing.T) {
 	const alice, bob = "+15550001111", "+15550002222"
 	for name, after := range map[string][]string{"someone else": {bob}, "nobody": nil} {
@@ -550,34 +556,70 @@ func TestAWaitingSubmissionV2IsRefusedOnceThePersonItFoundIsReplaced(t *testing.
 }
 
 // The chat can also change while the app asks the phone about it. If the phone
-// doesn't answer, the message is tried again only for the same person.
-func TestASubmissionV2IsTriedAgainOnlyForThePersonItFound(t *testing.T) {
+// doesn't answer, the message is tried again only for the same people.
+func TestASubmissionV2IsTriedAgainOnlyForTheSamePeople(t *testing.T) {
 	const alice, bob = "+15550001111", "+15550002222"
-	for person, want := range map[string]sqlite.OutboxState{alice: sqlite.OutboxNotDispatched, bob: sqlite.OutboxRejected} {
+	for name, tc := range map[string]struct {
+		before, after []string
+		want          sqlite.OutboxState
+	}{
+		"still Alice":        {[]string{alice}, []string{alice}, sqlite.OutboxNotDispatched},
+		"Alice, then Bob":    {[]string{alice}, []string{bob}, sqlite.OutboxRejected},
+		"still nobody":       {nil, nil, sqlite.OutboxNotDispatched},
+		"nobody, then Alice": {nil, []string{alice}, sqlite.OutboxRejected},
+	} {
 		for _, sameIDs := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, same IDs %t", person, sameIDs), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s, same IDs %t", name, sameIDs), func(t *testing.T) {
 				f := newGoogleChatFixture(t)
 				f.sameIDs = sameIDs
-				f.save(googleChat{id: "chat"})
+				f.save(googleChat{id: "chat", people: tc.before})
 				submission, err := f.submit("text", "chat", "key", f.recipients("chat"))
 				if err != nil {
 					t.Fatalf("submit: %v", err)
 				}
-				f.save(googleChat{id: "chat", people: []string{alice}})
 				if err := f.lastChecks(1)[0]; err != nil {
 					t.Fatalf("the last check before the send: %v", err)
 				}
-				f.save(googleChat{id: "chat", people: []string{person}})
+				f.save(googleChat{id: "chat", people: tc.after})
+				var checked []string
+				for _, person := range tc.before {
+					checked = append(checked, "identity-"+person)
+				}
 				if err := f.outbox.MarkCalledNotDispatchedForPeers(context.Background(), submission.OutboxID, *f.row(submission).LeaseToken,
 					"transient", "no_answer", "the phone didn't answer", time.Now().Add(time.Minute),
-					sqlite.ConversationKindDirect, []string{"identity-" + alice}); err != nil {
+					sqlite.ConversationKindDirect, checked); err != nil {
 					t.Fatalf("MarkCalledNotDispatchedForPeers(): %v", err)
 				}
-				if state := f.row(submission).State; state != want {
-					t.Errorf("the row is %s, want %s", state, want)
+				if state := f.row(submission).State; state != tc.want {
+					t.Errorf("the row is %s, want %s", state, tc.want)
 				}
 			})
 		}
+	}
+}
+
+// A message that may not have arrived can be sent again by hand, but not to
+// somebody the chat got since.
+func TestASubmissionV2ToNobodyIsNotSentAgainToSomebody(t *testing.T) {
+	f := newGoogleChatFixture(t)
+	f.save(googleChat{id: "chat"})
+	submission, err := f.submit("text", "chat", "key", f.recipients("chat"))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if err := f.lastChecks(1)[0]; err != nil {
+		t.Fatalf("the last check before the send: %v", err)
+	}
+	if err := f.outbox.MarkUncertain(context.Background(), submission.OutboxID, *f.row(submission).LeaseToken,
+		"transient", "send_text", "the phone didn't answer"); err != nil {
+		t.Fatalf("MarkUncertain(): %v", err)
+	}
+	if _, err := f.deps.Service.SendAgain(context.Background(), submission.OutboxID, "still-nobody"); err != nil {
+		t.Errorf("SendAgain() with still nobody = %v", err)
+	}
+	f.save(googleChat{id: "chat", people: []string{"+15550001111"}})
+	if _, err := f.deps.Service.SendAgain(context.Background(), submission.OutboxID, "somebody"); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Errorf("SendAgain() once there is somebody = %v, want ErrConversationIdentityConflict", err)
 	}
 }
 

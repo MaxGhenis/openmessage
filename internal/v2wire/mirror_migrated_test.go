@@ -2271,7 +2271,7 @@ func TestMirrorConversationAdoptionEdgeCases(t *testing.T) {
 
 		// Negative control 2: if all captured expected peers later become IsSelf=true
 		// (leaving zero non-self recipients), dispatch must still reject via
-		// expectedTargetMismatch (non-derived conversation ID bypasses missingDerivedGooglePeerRoster).
+		// expectedTargetMismatch.
 		const selfOnlyRemote = "google-native-all-became-self"
 		const selfOnlyConvID = "conv-native-all-became-self"
 		selfOnlyOwnerID := v2keys.DeriveID("identity", googleAccountID, "e164\x1f+15550009696")

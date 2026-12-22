@@ -25,13 +25,16 @@ type SendTargetCheck struct {
 	Shared      int
 }
 
-// CheckSendTarget applies historySnapshotContradicts' rule to a send, and also
-// compares the kinds when the stored conversation names nobody: the
+// CheckSendTarget applies historySnapshotContradicts' rule to a send, and is
+// stricter when the stored conversation names nobody: the
 // stored conversation comes from the dispatcher's ConversationRef and the
-// snapshot from the transport's lookup of RemoteID just before sending. For
-// ordinary sends (ExactPeers == false), the kinds must agree unless the ref has
-// no Kind. A ref without Peers, or a snapshot that names no one but this
-// account, proves nothing more; otherwise the rosters must pass #176's consistency
+// snapshot from the transport's lookup of RemoteID just before sending. A ref
+// without a Kind is not checked. Otherwise the kinds must agree. With no stored
+// peers, a direct snapshot must name no one with a usable address but this
+// account, so a chat with yourself or with someone who has no address passes,
+// and a group must name no one else at all. With stored peers, for
+// ordinary sends (ExactPeers == false), a snapshot that names no one but this
+// account proves nothing more; otherwise the rosters must pass #176's consistency
 // rule (a direct thread's peer set must match exactly, and a group's must share
 // at least one member), leaving out snapshot entries whose address v2keys
 // cannot key. When ref.ExactPeers is true (adopted Google threads), the
@@ -101,7 +104,9 @@ func CheckSendTarget(
 		check.Contradicts = true
 		return check
 	}
+	direct := ref.Kind == string(sqlite.ConversationKindDirect)
 	if len(storedPeers) == 0 {
+		check.Contradicts = len(remotePeers) > 0 || !direct && unverifiableNonSelf
 		return check
 	}
 	if ref.ExactPeers {
@@ -111,7 +116,6 @@ func CheckSendTarget(
 	if len(remotePeers) == 0 {
 		return check
 	}
-	direct := ref.Kind == string(sqlite.ConversationKindDirect)
 	check.Contradicts = !rostersConsistent(direct, remotePeers, storedPeers)
 	return check
 }

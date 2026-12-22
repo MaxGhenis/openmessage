@@ -22893,7 +22893,6 @@ html[data-theme="light"] .theme-icon-moon {
         ConversationID: data.conversation_id,
         Name: data.name || phone,
         SourcePlatform: data.source_platform || platform,
-        recipients: platform === 'sms' ? 'direct' : '',
       });
     } catch (err) {
       const isAbort = err && err.name === 'AbortError';

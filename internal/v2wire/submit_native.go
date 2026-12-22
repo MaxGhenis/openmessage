@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -173,7 +172,7 @@ var afterReadingPeers func()
 // refuses it unless they are who the caller's db.Conversation.Recipients value
 // names. Both come from one read of the chat's people, so the ones enqueue and
 // dispatch check again are the ones the caller was shown. A private chat with
-// nobody to name yet can only be held to staying private in this store.
+// nobody on record is held to staying that way.
 func expectRecipients(
 	ctx context.Context,
 	deps NativeDeps,
@@ -211,7 +210,7 @@ func expectRecipients(
 		return nil, fmt.Errorf("capture native google expected target %q: %w", conversation.ConversationID, err)
 	}
 	if target == nil {
-		// Nobody is known yet, or only an own number that isn't marked as one.
+		// Nobody is on record, or only an own number that isn't marked as one.
 		target = &sqlite.ExpectedTarget{Kind: conversation.Kind, RemoteConversationID: conversation.RemoteConversationID}
 		for _, peer := range peers {
 			target.PeerIdentityIDs = append(target.PeerIdentityIDs, peer.IdentityID)
@@ -230,15 +229,14 @@ func recipientsError(err error, expected string) error {
 }
 
 // checkExpectedRecipients compares the chat's current value with the one the
-// caller read. "direct" means a private chat whose person wasn't known yet, so
-// it still matches once they are. A key that is already stored passes, because
-// enqueue then returns the stored row and creates nothing.
+// caller read. A key that is already stored passes, because enqueue then
+// returns the stored row and creates nothing.
 func checkExpectedRecipients(
 	ctx context.Context,
 	deps NativeDeps,
 	accountID, current, expected, idempotencyKey string,
 ) error {
-	if current == expected || expected == "direct" && strings.HasPrefix(current, "direct:") {
+	if current == expected {
 		return nil
 	}
 	outbox, err := sqlite.NewOutboxRepository(deps.V2, time.Now)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -877,7 +878,8 @@ func (s *MessageService) SendAgain(
 	if item.State == sqlite.OutboxRejected &&
 		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
 		!expectedTarget.NamesPeople() &&
-		(stringValue(item.ErrorCode) == "google_roster_changed" || stringValue(item.ErrorCode) == "google_missing_peer_roster") {
+		// Only older rows have google_missing_peer_roster.
+		slices.Contains([]string{"google_roster_changed", "google_missing_peer_roster", textOperation, mediaOperation}, stringValue(item.ErrorCode)) {
 		return Submission{}, fmt.Errorf(
 			"%w: cannot send again outbox item %q rejected for %s without fresh recipient verification",
 			ErrInvalidState,

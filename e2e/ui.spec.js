@@ -16974,7 +16974,7 @@ test.describe('a chat whose people change', () => {
     await page.locator('#compose-input').fill(`New chat ${Date.now()}`);
     const sent = nextSend(page);
     await page.locator('#send-btn').click();
-    expect(recipientsSent(await sent)).toBe(stored ? recipients : 'direct');
+    expect(recipientsSent(await sent)).toBe(stored ? recipients : undefined);
   });
 
   test('shows who is in a refused chat when the list does not load, so Retry can send', async ({ page, request }) => {

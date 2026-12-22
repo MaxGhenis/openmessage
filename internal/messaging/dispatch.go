@@ -343,15 +343,6 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
-	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
-		return s.rejectPreCall(
-			ctx,
-			item,
-			string(bridge.FailureRecipientMismatch),
-			"google_missing_peer_roster",
-			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
-		)
-	}
 	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
 	if mismatchErr != nil {
 		return s.rejectPreCall(
@@ -550,15 +541,6 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			"load_roster",
 			err,
 			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
-		return s.rejectPreCall(
-			ctx,
-			item,
-			string(bridge.FailureRecipientMismatch),
-			"google_missing_peer_roster",
-			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
 	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
@@ -873,15 +855,6 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			"load_roster",
 			err,
 			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	if missingDerivedGooglePeerRoster(dispatchLease.Platform, conversation, conversationRef) {
-		return s.rejectPreCall(
-			ctx,
-			item,
-			string(bridge.FailureRecipientMismatch),
-			"google_missing_peer_roster",
-			fmt.Errorf("refuse google send: conversation %q has no peer roster to verify recipient", conversation.ConversationID),
 		)
 	}
 	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
@@ -1650,19 +1623,6 @@ func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversa
 	}, peers, self, peerIDs, nil
 }
 
-// missingDerivedGooglePeerRoster guards derived/adopted Google conversations
-// whose peer roster disappeared while an intent was queued: CheckSendTarget
-// cannot detect a moved device-local Google thread ID when Peers is empty.
-func missingDerivedGooglePeerRoster(
-	platform bridge.Platform,
-	conversation sqlite.Conversation,
-	ref bridge.ConversationRef,
-) bool {
-	return platform == bridge.PlatformGoogle &&
-		conversation.ConversationID == v2keys.DeriveID("conversation", conversation.AccountID, conversation.RemoteConversationID) &&
-		len(ref.Peers) == 0
-}
-
 // expectedTargetMismatch verifies a persisted expected_target_json snapshot
 // against the current conversation at dispatch time and returns the parsed
 // ExpectedTarget when valid so callers can configure ExactPeers and verified
@@ -1689,6 +1649,9 @@ func expectedTargetMismatch(
 		)
 	}
 	effectivePeerIDs := filterPeerIdentitiesExcludingExpectedSelf(conversation.AccountID, currentPeers, expected)
+	if !expected.NamesPeople() && conversation.Kind == sqlite.ConversationKindDirect && len(effectivePeerIDs) > 0 {
+		return nil, fmt.Errorf("refuse send: conversation %q had nobody on record and now has somebody", conversation.ConversationID)
+	}
 	wantPeerIDs := expected.PeerIdentityIDs
 	if len(wantPeerIDs) > 0 && len(selfIdentities) > 0 {
 		learnedSelf := make(map[string]struct{}, len(selfIdentities))
