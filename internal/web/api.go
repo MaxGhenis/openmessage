@@ -620,9 +620,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	}
 	// The send keys this process has claimed. Only this handler claims them, and
 	// serve holds the instance lock. So a send in progress that isn't here belongs
-	// to a process that died, and its message may or may not have gone out.
+	// to a process that died, and its message may or may not have gone out. Each
+	// has the interrupted_at of the send its last claim took over, or 0 for none.
 	var claimedSendsMu sync.Mutex
-	claimedSends := map[string]bool{}
+	claimedSends := map[string]int64{}
 	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey, interrupted bool) {
 		w.Header().Set("Content-Type", "application/json")
 		payload := map[string]any{
@@ -682,6 +683,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		claimedSendsMu.Lock()
 		claimed, existing, err := store.ClaimOutgoingSendKey(key, conversationID)
+		_, claimedHere := claimedSends[key]
+		takenOverAt := int64(0)
 		// A send this process is still working on can't be repeated, and a send
 		// with confirmed transport delivery or active transport retry evidence
 		// can never be reclaimed.
@@ -690,24 +693,24 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			existing.DeliveryStatus != db.OutgoingSendDeliveryRetrying &&
 			(existing.Status == db.OutgoingSendStatusFailed ||
 				(existing.Status != db.OutgoingSendStatusSending && existing.DeliveryStatus == db.OutgoingSendDeliveryFailed) ||
-				!claimedSends[key])
+				!claimedHere)
 		if err == nil && !claimed && sendAgain > 0 && canReclaim {
 			claimed, err = store.ReclaimOutgoingSendKey(key, sendAgain)
+			takenOverAt = sendAgain
 			if err == nil && !claimed {
 				existing, err = store.GetOutgoingSendKey(key)
 			}
 		}
 		if err == nil && claimed {
-			claimedSends[key] = true
+			claimedSends[key] = takenOverAt
 		}
-		interrupted := !claimedSends[key]
 		claimedSendsMu.Unlock()
 		if err != nil {
 			httpError(w, "claim idempotency key: "+err.Error(), 500)
 			return false, false
 		}
 		if !claimed {
-			writeIdempotentSendResponse(w, existing, interrupted)
+			writeIdempotentSendResponse(w, existing, !claimedHere)
 			return false, true
 		}
 		return true, true
@@ -723,11 +726,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	completeIdempotentSend := func(key, messageID, status string) {
 		completeIdempotentSendForWire(key, "", messageID, status)
 	}
+	// takenOverAt returns the interrupted_at of the send that this claim took
+	// over, or 0 for a new claim. Nobody else can claim key until it's released.
+	takenOverAt := func(key string) int64 {
+		claimedSendsMu.Lock()
+		defer claimedSendsMu.Unlock()
+		return claimedSends[key]
+	}
 	releaseIdempotentSend := func(key string) {
 		if key == "" {
 			return
 		}
-		if err := store.ReleaseOutgoingSendKey(key); err != nil {
+		if err := store.ReleaseOutgoingSendKey(key, takenOverAt(key)); err != nil {
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release idempotent send")
 		}
 	}
@@ -735,12 +745,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if key == "" {
 			return
 		}
-		if err := store.ReleaseUnboundOutgoingSendKey(key); err != nil {
+		if err := store.ReleaseUnboundOutgoingSendKey(key, takenOverAt(key)); err != nil {
 			logger.Warn().Err(err).Str("idempotency_key", key).Msg("Failed to release unbound idempotent send")
 		}
 	}
 	// failIdempotentSendForWire records a WhatsApp or Signal send that failed.
-	// If nothing went out, it gives the key back, so a retry sends the message.
+	// If nothing went out, it gives the key back, so a retry sends the message. A
+	// repeat gives it back to the send it took over, which may have gone out.
 	// If it may have gone out, the key stays taken until the person asks to send
 	// it again, and keeps any dispatched transport message ID on the claim.
 	failIdempotentSendForWire := func(key, wireID string, nothingSent bool, messageID string) {

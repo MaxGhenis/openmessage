@@ -24,16 +24,23 @@ func (e signalNotDispatchedError) SignalSendNotDispatched() {}
 // it may have gone out, the person is asked, and each yes covers one send.
 func TestFailedSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 	const whatsApp, signal = "whatsapp:15551234567@s.whatsapp.net", "signal:+15551234567"
+	whatsAppOffline := fmt.Errorf("not connected: %w", whatsapplive.ErrSendNotDispatched)
+	whatsAppTimeout := fmt.Errorf("send WhatsApp message: %w", context.DeadlineExceeded)
+	signalUnpaired := errors.New("signal is not paired")
+	signalTimeout := signallive.NewCommandError("send Signal message: timed out")
 	for _, tc := range []struct {
 		name, conversationID string
 		err                  error
 		nothingWentOut       bool
+		repeatErr            error // a repeat that sends nothing fails with this
 	}{
-		{"WhatsApp not connected", whatsApp, fmt.Errorf("not connected: %w", whatsapplive.ErrSendNotDispatched), true},
-		{"WhatsApp timeout", whatsApp, fmt.Errorf("send WhatsApp message: %w", context.DeadlineExceeded), false},
-		{"Signal not paired", signal, errors.New("signal is not paired"), true},
-		{"Signal daemon stopped", signal, signalNotDispatchedError{signallive.NewCommandError("send Signal message: daemon not running")}, true},
-		{"Signal timeout", signal, signallive.NewCommandError("send Signal message: timed out"), false},
+		{"WhatsApp not connected", whatsApp, whatsAppOffline, true, nil},
+		{"WhatsApp timeout", whatsApp, whatsAppTimeout, false, nil},
+		{"WhatsApp timeout, then not connected", whatsApp, whatsAppTimeout, false, whatsAppOffline},
+		{"Signal not paired", signal, signalUnpaired, true, nil},
+		{"Signal daemon stopped", signal, signalNotDispatchedError{signallive.NewCommandError("send Signal message: daemon not running")}, true, nil},
+		{"Signal timeout", signal, signalTimeout, false, nil},
+		{"Signal timeout, then not paired", signal, signalTimeout, false, signalUnpaired},
 	} {
 		for _, path := range []string{"/api/send", "/api/send-media"} {
 			t.Run(tc.name+path, func(t *testing.T) {
@@ -50,9 +57,17 @@ func TestFailedSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 				media := func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 					return record()
 				}
-				ts := newTestServerWithOptions(t, APIOptions{
+				opts := APIOptions{
 					SendWhatsAppText: text, SendWhatsAppMedia: media, SendSignalText: text, SendSignalMedia: media,
-				})
+				}
+				if tc.repeatErr != nil {
+					// As in the app, where each WhatsApp try has its own message ID.
+					opts.SendWhatsAppTextWithID = func(_, _, _, _ string) (*db.Message, error) { return record() }
+					opts.SendWhatsAppMediaContextWithID = func(context.Context, string, []byte, string, string, string, string, string) (*db.Message, error) {
+						return record()
+					}
+				}
+				ts := newTestServerWithOptions(t, opts)
 				// send posts the message and returns the answer's interrupted_at.
 				send := func(step string, sendAgain int64, wantCode, wantSends int) int64 {
 					t.Helper()
@@ -93,12 +108,29 @@ func TestFailedSendIsRetriedOnlyIfNothingWentOut(t *testing.T) {
 
 				send("a send that fails", 0, http.StatusBadGateway, 1)
 				if tc.nothingWentOut {
+					// There's no earlier send to give the key back to.
+					send("asking to repeat a send the app doesn't know", 1234, http.StatusBadGateway, 2)
 					sendErr = nil
-					send("a retry", 0, http.StatusOK, 2)
-					send("another retry", 0, http.StatusOK, 2)
+					send("a retry", 0, http.StatusOK, 3)
+					send("another retry", 0, http.StatusOK, 3)
 					return
 				}
 				first := send("a retry", 0, http.StatusConflict, 1)
+				if tc.repeatErr != nil {
+					// The first send may have gone out, whatever became of its repeats.
+					sendErr = tc.repeatErr
+					for tries := 2; tries < 4; tries++ {
+						send("asking to send it again, but nothing goes out", first, http.StatusBadGateway, tries)
+						if again := send("a retry in another tab", 0, http.StatusConflict, tries); again != first {
+							t.Fatalf("a retry in another tab asks about the send at %d, want the first one at %d", again, first)
+						}
+					}
+					sendErr = nil
+					send("the first yes, once it can be sent", first, http.StatusOK, 4)
+					send("the same yes again", first, http.StatusOK, 4)
+					send("a retry once it's sent", 0, http.StatusOK, 4)
+					return
+				}
 				send("asking about another send", first+1, http.StatusConflict, 1)
 				send("asking to send it again, which fails too", first, http.StatusBadGateway, 2)
 				sendErr = nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -623,6 +624,18 @@ func TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// An earlier send that may have gone out.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_mx_repeat", convID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_mx_repeat", "", db.OutgoingSendStatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.GetOutgoingSendKey("tmp_mx_repeat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -663,6 +676,20 @@ func TestGoogleSendPreDispatchErrorReleasesClaimAndReturns500(t *testing.T) {
 	}
 	if key, err := store.GetOutgoingSendKey("tmp_draft_draft-predisp-1"); err != nil || key != nil {
 		t.Fatalf("/api/drafts/send pre-dispatch should release idempotency key, got (%+v, %v)", key, err)
+	}
+
+	// 3. A repeat gives the key back to the send it took over.
+	repeatReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/send", strings.NewReader(fmt.Sprintf(
+		`{"conversation_id":"conv-r3-predisp","message":"hello pre","idempotency_key":"tmp_mx_repeat","send_again":%d}`, first.UpdatedAtMS,
+	)))
+	repeatReq.Header.Set("Content-Type", "application/json")
+	repeatRec := httptest.NewRecorder()
+	handler.ServeHTTP(repeatRec, repeatReq)
+	if repeatRec.Code != http.StatusInternalServerError {
+		t.Fatalf("repeat status = %d (%s), want 500", repeatRec.Code, repeatRec.Body.String())
+	}
+	if key, err := store.GetOutgoingSendKey("tmp_mx_repeat"); err != nil || key == nil || *key != *first {
+		t.Fatalf("key after the repeat = (%+v, %v), want the earlier send %+v", key, err, first)
 	}
 	if reqs := snapshotReqs(); len(reqs) != 0 {
 		t.Fatalf("captured %d Google requests on pre-dispatch failure, want 0", len(reqs))

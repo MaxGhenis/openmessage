@@ -47,7 +47,7 @@ func TestOutgoingSendKeyClaimCompleteRelease(t *testing.T) {
 		t.Fatalf("unexpected completed item: %#v", item)
 	}
 
-	if err := store.ReleaseOutgoingSendKey("tmp_key_1"); err != nil {
+	if err := store.ReleaseOutgoingSendKey("tmp_key_1", 0); err != nil {
 		t.Fatal(err)
 	}
 	item, err = store.GetOutgoingSendKey("tmp_key_1")
@@ -92,7 +92,7 @@ func TestOutgoingSendKeyFailedClaimBlocksResend(t *testing.T) {
 
 	// A released key (provably-not-dispatched path) can be claimed again so a
 	// post-re-pair retry sends the message exactly once.
-	if err := store.ReleaseOutgoingSendKey("tmp_ambig"); err != nil {
+	if err := store.ReleaseOutgoingSendKey("tmp_ambig", 0); err != nil {
 		t.Fatal(err)
 	}
 	if claimed, _, err := store.ClaimOutgoingSendKey("tmp_ambig", "conv1"); err != nil || !claimed {
@@ -146,7 +146,7 @@ func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 			}
-			for other.ReleaseOutgoingSendKey("tmp_shared") != nil {
+			for other.ReleaseOutgoingSendKey("tmp_shared", 0) != nil {
 			}
 		}
 	}()
@@ -160,7 +160,7 @@ func TestRefusedClaimReturnsTheSendThatHoldsTheKey(t *testing.T) {
 		want := "conv1"
 		if claimed {
 			want = "conv2"
-			if err := store.ReleaseOutgoingSendKey("tmp_shared"); err != nil {
+			if err := store.ReleaseOutgoingSendKey("tmp_shared", 0); err != nil {
 				t.Fatalf("release: %v", err)
 			}
 		} else {
@@ -265,6 +265,83 @@ func TestReclaimOutgoingSendKeyByStatus(t *testing.T) {
 			t.Fatalf("%s: one decision repeated two sends (%v, %v)", status, ok, err)
 		}
 	}
+}
+
+// A repeat that sent nothing gives the key back to the send it took over, which
+// may have gone out. That send's time then allows one more repeat.
+func TestReleasedRepeatGivesTheKeyBackToTheFirstSend(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const key, firstWire, secondWire, thirdWire = "tmp_key", "whatsapp:one", "whatsapp:two", "whatsapp:three"
+	check := func(step string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+	get := func() OutgoingSendKey {
+		t.Helper()
+		item, err := store.GetOutgoingSendKey(key)
+		if err != nil || item == nil {
+			t.Fatalf("get key = %+v, %v", item, err)
+		}
+		return *item
+	}
+
+	_, _, err = store.ClaimOutgoingSendKey(key, "whatsapp:chat")
+	check("claim", err)
+	check("bind", store.BindOutgoingSendKeyWireID(key, firstWire))
+	check("fail", store.CompleteOutgoingSendKeyForWire(key, firstWire, firstWire, OutgoingSendStatusFailed))
+	first := get()
+	repeat := func(want bool) {
+		t.Helper()
+		if ok, err := store.ReclaimOutgoingSendKey(key, first.UpdatedAtMS); err != nil || ok != want {
+			t.Fatalf("repeat the first send = %v, %v; want %v", ok, err, want)
+		}
+	}
+	givenBack := OutgoingSendKey{
+		Key: key, ConversationID: "whatsapp:chat", Status: OutgoingSendStatusFailed,
+		CreatedAtMS: first.CreatedAtMS, UpdatedAtMS: first.UpdatedAtMS,
+	}
+	wantGivenBack := func(step string) {
+		t.Helper()
+		if got := get(); got != givenBack {
+			t.Fatalf("%s: key = %+v, want %+v", step, got, givenBack)
+		}
+	}
+
+	repeat(true)
+	check("release unbound", store.ReleaseUnboundOutgoingSendKey(key, first.UpdatedAtMS))
+	wantGivenBack("a repeat that was never bound")
+
+	repeat(true)
+	check("bind again", store.BindOutgoingSendKeyWireID(key, secondWire))
+	bound := get()
+	check("release unbound", store.ReleaseUnboundOutgoingSendKey(key, first.UpdatedAtMS))
+	if got := get(); got != bound {
+		t.Fatalf("a bound repeat was released as unbound: %+v, want %+v", got, bound)
+	}
+	check("failure report", recordSendKeyDeliveryTx(store.db, secondWire, secondWire, "failed", 5000))
+	check("release", store.ReleaseOutgoingSendKey(key, first.UpdatedAtMS))
+	wantGivenBack("a bound repeat")
+	for _, wire := range []string{firstWire, secondWire} {
+		check("late report", store.RecordOutgoingDeliveryEvidence(wire, wire, "delivered"))
+		wantGivenBack("a late report for " + wire)
+	}
+
+	repeat(true)
+	repeat(false)
+	check("bind a third time", store.BindOutgoingSendKeyWireID(key, thirdWire))
+	check("delivery report", store.RecordOutgoingDeliveryEvidence(thirdWire, thirdWire, "delivered"))
+	delivered := get()
+	check("release", store.ReleaseOutgoingSendKey(key, first.UpdatedAtMS))
+	if got := get(); got != delivered || got.DeliveryStatus != OutgoingSendDeliveryDelivered {
+		t.Fatalf("a delivered repeat was given back: %+v, want %+v", got, delivered)
+	}
+	repeat(false)
 }
 
 func TestCompleteOutgoingSendKeyIgnoresProvisionalAlias(t *testing.T) {
