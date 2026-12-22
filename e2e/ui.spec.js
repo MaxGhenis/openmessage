@@ -4290,21 +4290,55 @@ test('Retry sends a message that waits for a reconnect, from the button, the sho
 
 test('Retry while offline sends the waiting message once the page is back online', async ({ page }) => {
   const { bubble, sends } = await queueWaitingText(page, [sentOnRetry]);
+  const banner = page.locator('#connection-banner');
   // Alone, going offline and back on the same Google connection sends nothing.
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await page.waitForTimeout(500);
   expect(sends).toHaveLength(1);
 
+  await expect(banner).toBeHidden();
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('No internet connection');
   await bubble.locator('.msg-retry-send').click();
   await expect(page.locator('#thread-feedback')).toContainText('It will send when you are back online.');
   await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
   expect(sends).toHaveLength(1);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(banner).toBeHidden();
   await expect.poll(() => sends.length).toBe(2);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect(sendOf(sends[1])).toEqual(sendOf(sends[0]));
+});
+
+test('a GIF search that times out does not hold messages', async ({ page }) => {
+  const outbound = `After a slow GIF search ${Date.now()}`;
+  const sends = [];
+  await serveLegacySends(page);
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 502,
+    json: { error: 'search GIFs: context deadline exceeded (Client.Timeout exceeded while awaiting headers)' },
+  }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON().message);
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'e2e-after-gif-timeout' } });
+  });
+  await page.reload();
+  await openConversation(page, 'David Kim');
+
+  // The panel shows the network message, so the page read the error as one.
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-status')).toContainText('No internet connection');
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sends).toEqual([outbound]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sends).toEqual([outbound]);
 });
 
 for (const [change, answer, buttonText] of [

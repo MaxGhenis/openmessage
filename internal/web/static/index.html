@@ -7366,7 +7366,6 @@ html[data-theme="light"] .theme-icon-moon {
   let readReceiptToggleInFlight = false;
   let readReceiptSettingsChanges = 0;
   let browserOnline = browserReportsOnline();
-  let networkIssueDetected = false;
   let googleStatus = {
     connected: false,
     paired: false,
@@ -12143,13 +12142,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function browserIsOffline() {
-    return browserOnline === false || networkIssueDetected;
-  }
-
-  function markConnectivityIssue() {
-    networkIssueDetected = true;
-    setConnectionState();
-    autoResize();
+    return browserOnline === false;
   }
 
   function offlineFeedbackMessage(context = 'request') {
@@ -12198,7 +12191,6 @@ html[data-theme="light"] .theme-icon-moon {
       : String(error || '');
     if (!message) return '';
     if (isConnectivityErrorMessage(message)) {
-      markConnectivityIssue();
       return offlineFeedbackMessage(context);
     }
     return message;
@@ -22889,7 +22881,6 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function retryConnection() {
-    networkIssueDetected = false;
     browserOnline = browserReportsOnline();
     setConnectionState();
     await checkStatus();
@@ -23080,7 +23071,6 @@ html[data-theme="light"] .theme-icon-moon {
   });
   window.addEventListener('offline', () => {
     browserOnline = false;
-    networkIssueDetected = false;
     setConnectionState();
     autoResize();
     showThreadFeedback('Offline. New messages will queue until you are back online.');
@@ -23088,7 +23078,6 @@ html[data-theme="light"] .theme-icon-moon {
 
   window.addEventListener('online', () => {
     browserOnline = true;
-    networkIssueDetected = false;
     setConnectionState();
     autoResize();
     checkStatus();
