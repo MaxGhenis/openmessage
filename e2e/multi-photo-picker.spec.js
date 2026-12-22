@@ -186,9 +186,10 @@ test('allows picking attachments when queue is full for scheduling, and enforces
       platform: 'sms',
       type: 'text',
       body: `queued ${idx}`,
-      timestamp_ms: 1700000000000 + idx,
-      status: 'failed',
+      timestamp_ms: Date.now(),
+      status: 'pending',
       attempts: 1,
+      next_attempt_at: Date.now() + 60 * 60 * 1000, // waits, and so counts
     }));
     localStorage.setItem(storageKey, JSON.stringify(existing));
   }, LIST_KEY);

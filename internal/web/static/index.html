@@ -11788,6 +11788,10 @@ html[data-theme="light"] .theme-icon-moon {
         label: message._pendingSendItem.interrupted_at ? SEND_AGAIN_LABEL : 'Retry send',
         action: message._pendingSendItem.interrupted_at ? 'send-queued-again' : 'retry-queued-send',
       } : null,
+      queuedSendCanBeRemoved(message && message._pendingSendItem) ? {
+        label: 'Remove failed message',
+        action: 'remove-queued-send',
+      } : null,
       retryableQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
@@ -12103,7 +12107,7 @@ html[data-theme="light"] .theme-icon-moon {
     const s = String(status).toUpperCase();
     return s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
       s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
-      s.includes('NOT_DELIVERED_YET');
+      s.includes('NOT_DELIVERED_YET') || s.includes('AWAITING_RETRY');
   }
 
   function formatStatusIndicator(message) {
@@ -12718,10 +12722,19 @@ html[data-theme="light"] .theme-icon-moon {
     };
   }
 
-  function queuedTextConfirmedByMessage(item, message) {
-    if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
+  function queuedSendConfirmedByMessage(item, message) {
+    if (!item || item.status !== 'failed' || !message || message._pendingSend) return false;
     if (!message.IsFromMe) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
+    // The queued copy may hold the only Retry, so a failed message never clears it.
+    if (isFailedMessageStatus(message.Status)) return false;
+    // Google's first try can carry the copy's own ID, and then the server has the message.
+    if (message.MessageID === item.id) return true;
+    // Any other message still being sent may be another send of the same words.
+    if (isSendingMessageStatus(message.Status)) return false;
+    // The key says which send a message came from. Without one, only a text can be matched.
+    if (message.idempotency_key) return message.idempotency_key === item.id;
+    if (item.type !== 'text') return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
     if (String(message.ReplyToID || '') !== String(item.reply_to_id || '')) return false;
     if (String(message.Body || '').trim() !== String(item.body || '').trim()) return false;
@@ -12768,7 +12781,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (confirmedMessages.length) {
       pendingSendQueue = pendingSendQueue.filter(item => {
         if (!item || item.conversation_id !== conversationID) return true;
-        if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
+        if (!confirmedMessages.some(message => queuedSendConfirmedByMessage(item, message))) return true;
         removed.push(item.id);
         return false;
       });
@@ -12865,6 +12878,11 @@ html[data-theme="light"] .theme-icon-moon {
   function mergeQueuedSends(messages, conversationID, lockState = null) {
     pruneQueuedSendsConfirmedByMessages(messages, conversationID, lockState);
     const base = (messages || []).filter(message => !message._pendingSend);
+    // The server keeps a message Google refused, under the copy's ID. The page can't remove that one.
+    base.forEach(message => {
+      const item = findQueuedSend(message.MessageID);
+      if (item) item.server_has_row = true;
+    });
     const queued = queuedSendsForConversation(conversationID).map(queuedSendMessage);
     const queuedIDs = new Set(queued.map(m => m.MessageID));
     const settling = Array.from(settlingQueuedSends.values())
@@ -12896,6 +12914,13 @@ html[data-theme="light"] .theme-icon-moon {
     }
     return item;
   }
+
+  // Another tab can hold the same message, and would still send it or offer Retry.
+  const removedQueuedSends = typeof BroadcastChannel === 'function' ? new BroadcastChannel('openmessage.removedSends') : null;
+  removedQueuedSends?.addEventListener('message', event => {
+    const item = findQueuedSend(event.data);
+    if (item && item.status !== 'sending') removeQueuedSend(item.id);
+  });
 
   async function removeQueuedSend(id, { preserveVisible = false, acceptedMessageID = '' } = {}) {
     const item = findQueuedSend(id);
@@ -12933,7 +12958,7 @@ html[data-theme="light"] .theme-icon-moon {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
       updateLoadedMessageBounds();
       lastThreadSignature = null;
-      renderLoadedMessages({stickToBottom: true});
+      renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: isThreadNearBottom() });
     }
   }
 
@@ -12977,7 +13002,9 @@ html[data-theme="light"] .theme-icon-moon {
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
     const count = Math.max(0, Number(additionalItems || 0));
-    return pendingSendQueue.length + count <= PENDING_SEND_MAX_ITEMS;
+    // A failed message doesn't send by itself, so it holds no other message back.
+    const waiting = pendingSendQueue.filter(item => item.status !== 'failed').length;
+    return waiting + count <= PENDING_SEND_MAX_ITEMS;
   }
 
   function platformReadyForQueuedSend(platform) {
@@ -14806,6 +14833,10 @@ html[data-theme="light"] .theme-icon-moon {
   // A message waiting for a reconnect goes by itself after one, but Retry tries it now.
   function queuedSendCanRetry(item) {
     return !!item && (item.status === 'failed' || (item.status === 'pending' && !!item.wait_for_reconnect));
+  }
+
+  function queuedSendCanBeRemoved(item) {
+    return !!item && item.status === 'failed' && !item.server_has_row;
   }
 
   function canRetryQueuedSend(message) {
@@ -21077,6 +21108,26 @@ html[data-theme="light"] .theme-icon-moon {
             const item = findQueuedSend(message.MessageID);
             const asked = item && item.interrupted_at ? 'send-queued-again' : 'retry-queued-send';
             if (queuedSendCanRetry(item) && action === asked) await retryQueuedSend(item.id);
+            return;
+          }
+          if (action === 'remove-queued-send') {
+            // The page can hear that Google refused a message before it has read the server's row.
+            const threadToken = activeThreadToken;
+            await loadMessages(activeConvoId, { poll: true });
+            const lockState = await queryLiveQueuedSendLockState();
+            const item = findQueuedSend(message.MessageID);
+            // Once another chat is open, that read counts for nothing.
+            if (threadToken !== activeThreadToken || !queuedSendCanBeRemoved(item)) return;
+            // Another tab may be sending it. Only storage says so.
+            const stored = storedQueuedSends().find(candidate => candidate.id === item.id);
+            if (stored && stored.status === 'sending' && storedSendingQueuedSendIsLive(stored, lockState) !== false) {
+              showThreadFeedback('Another tab is sending this message.', 'send');
+              return;
+            }
+            const removed = removeQueuedSend(item.id);
+            // By now storage has let go of it, so a tab that opens after this doesn't load it.
+            removedQueuedSends?.postMessage(item.id);
+            await removed;
             return;
           }
           if (action === 'reply-message') {
