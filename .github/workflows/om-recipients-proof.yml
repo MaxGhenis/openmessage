@@ -1,0 +1,110 @@
+name: The recipient tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Recipients proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go tests pass
+        run: go test ./internal/v2read ./internal/v2wire ./internal/messaging ./internal/storage/sqlite ./internal/web -count=1
+      - name: The browser tests pass five times, each on a fresh server
+        run: |
+          for i in 1 2 3 4 5; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'a chat whose people change' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          page=internal/web/static/index.html
+          native=internal/v2wire/submit_native.go
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep "$1"; }
+          wire() { go test ./internal/v2wire -run "$1" -count=1; }
+
+          broken 'a reaction keeps who it was for' internal/v2wire/submit_reaction.go 's/ExpectedTarget: expectedTarget,/ExpectedTarget: map[bool]*sqlite.ExpectedTarget{true: expectedTarget}[false],/' \
+            wire 'TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor/.*group/reaction'
+          broken 'the service passes it on' internal/messaging/service.go '/ExpectedTarget: *cmd.ExpectedTarget,/{N;/OutboxKindReaction/s/^[^\n]*\n//}' \
+            wire 'TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor/.*group/reaction'
+          broken 'a chat with an unknown person stays private' $native 's/^\tif target == nil {$/\tif target == nil \&\& expected == "never" {/' \
+            wire 'TestAWaitingSubmissionV2GoesOnlyToThePeopleItWasFor/chat_with_an_unknown_person'
+          broken 'the value and the people come from one read' $native 's/current = v2read.GoogleRecipients(conversation.Kind, peers)$/defer func() {}()/; s/^\tif err := checkExpectedRecipients(ctx, deps, conversation.AccountID, current,/\tif c, _ := v2read.New(deps.V2).GetConversation(conversation.ConversationID); c != nil { current = c.Recipients }\n&/' \
+            wire 'TestSubmitV2HoldsAMessageToThePeopleItChecked'
+          broken 'the target comes from that read too' $native 's/googleExpectedTargetForPeers(deps.V2, conversation, peers, nil)/v2GoogleExpectedTarget(deps.V2, conversation)/' \
+            wire 'TestSubmitV2HoldsAMessageToThePeopleItChecked/Alice,_then_someone_else'
+          broken 'a chat whose IDs match keeps who it was for' $native 's/^\tif conversation.AccountID != googleAccountID {$/\tif conversation.AccountID != googleAccountID || conversation.ConversationID == conversation.RemoteConversationID {/' \
+            wire 'TestSubmitV2RefusesAChatThatBecomesAGroupWhileItIsRead/same_IDs_true'
+          broken 'a message for a private chat is held to that' internal/v2wire/mirror.go 's/^\t\tKind:  *conv.Kind,$/\t\tKind: "",/' \
+            wire 'TestSubmitV2RefusesAChatThatBecomesAGroupWhileItIsRead/same_IDs_false'
+          broken 'an own number that is not marked is still a person' $native '/target.PeerIdentityIDs = append(target.PeerIdentityIDs, peer.IdentityID)/s/.*/_ = peer/' \
+            wire 'TestSubmitV2TakesTheValueShownWhoeverIsInTheChat'
+          broken 'the value is the one the page shows' internal/v2read/map.go 's/raw: peer.RawValue, isActive: true,/isActive: true,/' \
+            wire 'TestSubmitV2TakesTheValueShownWhoeverIsInTheChat'
+          broken 'a change while the file is read has the same answer' $native 's/if expected != "" \&\& errors.Is/if expected == "never" \&\& errors.Is/' \
+            wire 'TestSubmitV2RefusesAChatThatChangesWhileTheFileIsRead'
+          broken 'the projector skips a target without peers' internal/v2wire/projector.go 's/if expected != nil \&\& len(expected.PeerKeys) > 0 \&\&/if expected != nil \&\&/' \
+            wire 'TestProjectorSkipsASubmissionToAPersonNotKnownYet'
+          broken 'emails that start with a number differ' internal/v2read/map.go 's/strings.Contains(raw, "@")/strings.Contains(raw, "@@")/' \
+            go test ./internal/v2read -run 'TestGoogleRecipientsNameTheOtherActivePeople' -count=1
+          broken 'a chat is named after who is in it' internal/v2read/map.go 's/info.isSelf || info.isActive != active/info.isSelf || active/' \
+            go test ./internal/v2read -run 'TestAPrivateChatIsNamedAfterThePersonItReaches' -count=1
+          broken 'an old list does not hide the change' $page '/^    if (convo .* applyConversationPatch(conversationID, convo);$/d' \
+            web 'when the list does not load'
+          broken 'an older answer does not replace a newer list' $page 's/if (convo \&\& conversationsCommittedGeneration === listGeneration)/if (convo)/' \
+            web 'names the newest group'
+          broken 'a new chat comes from the server' $page '/^        || await fetchJSON(`\/api\/conversations\/.*data.conversation_id/d' \
+            web 'the server has it'
+          broken 'the platform is the one asked for' $page "s/recipients: platform === 'sms'/recipients: newMsgPlatform === 'sms'/" \
+            web 'the server lacks it'
+          broken 'the page sends the value it shows' $page 's/expected_recipients: recipients || undefined,/expected_recipients: undefined,/' \
+            web 'with someone else'
+          broken 'a waiting message names its person' $native 's/^\tif conversation.AccountID != googleAccountID {$/\tif conversation.AccountID != googleAccountID || conversation.ConversationID == conversation.RemoteConversationID {/' \
+            wire 'TestSubmitV2TakesTheValueShownWhoeverIsInTheChat/.*0_others,_same_IDs_true'
+          broken 'a kind alone does not match the people' internal/storage/sqlite/repositories.go 's/parseErr == nil \&\& target.NamesPeople()/parseErr == nil \&\& target != nil/' \
+            wire 'TestAWaitingSubmissionV2IsRefusedOnceThePersonItFoundIsReplaced'
+          broken 'send again needs a named person' internal/messaging/service.go 's/!expectedTarget.NamesPeople() \&\&/expectedTarget == nil \&\&/' \
+            wire 'TestAWaitingSubmissionV2IsRefusedOnceThePersonItFoundIsReplaced'
+          broken 'a retry is for the same person' internal/storage/sqlite/outbox.go 's/if !expectedTarget.NamesPeople() \&\& len/if expectedTarget == nil \&\& len/' \
+            wire 'TestASubmissionV2IsTriedAgainOnlyForThePersonItFound'
+          broken 'a reply goes out in a chat with one ID' internal/messaging/reply_ref.go 's/item.ConversationID != expected.RemoteConversationID {/true {/' \
+            wire 'TestAReplyV2WaitsForThePermanentIDUnlessTheChatHasOneID/same_IDs_true'
+          broken 'a reply waits in other chats' internal/messaging/reply_ref.go 's/item.ConversationID != expected.RemoteConversationID {/false {/' \
+            wire 'TestAReplyV2WaitsForThePermanentIDUnlessTheChatHasOneID/same_IDs_false'
+          broken 'the forward list waits for the new order' $page '/await loadConversations();/{N;s/await loadConversations();\n *renderForwardTargets();/loadConversations().then(renderForwardTargets);/}' \
+            web 'refuses a forward'
+          broken 'a chat with one ID is copied without an address' internal/v2wire/projector.go 's/if row.ConversationID != expected.RemoteConversationID {$/if true {/' \
+            wire 'TestProjectorCopiesASubmissionToTheSamePerson/a_person_without_an_address,_same_IDs_true'
+          broken 'other chats wait for an address' internal/v2wire/projector.go 's/if row.ConversationID != expected.RemoteConversationID {$/if false {/' \
+            wire 'TestProjectorCopiesASubmissionToTheSamePerson/a_person_without_an_address,_same_IDs_false'
+          exit $bad
