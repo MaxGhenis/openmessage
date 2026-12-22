@@ -927,7 +927,7 @@ func TestLogShowsWhetherThePhoneNamesTheFullSizeImage(t *testing.T) {
 // the request open for good. Another picture of the message is no answer.
 func TestFullSizeImageCanComeBeforeTheRequestEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var logs bytes.Buffer
+		var logs lockedLog
 		r, phone := newAskingRun(&logs)
 		phone.hold = make(chan struct{})
 		now := time.Now()
@@ -939,7 +939,7 @@ func TestFullSizeImageCanComeBeforeTheRequestEnds(t *testing.T) {
 		r.askForFullImage(thumbnailFrame(now), now)
 		r.askForFullImage(other, now.Add(time.Second))
 		synctest.Wait()
-		if logs.Len() != 0 {
+		if logs.String() != "" {
 			t.Fatalf("log before the picture's own original = %s", logs.String())
 		}
 		r.askForFullImage(original, now.Add(1500*time.Millisecond))
@@ -955,6 +955,24 @@ func TestFullSizeImageCanComeBeforeTheRequestEnds(t *testing.T) {
 			t.Fatalf("log = %s\nwant %s", got, want)
 		}
 	})
+}
+
+// lockedLog can be read while a request is still open and may write to it.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 // newAskingRun returns a run with no store or connection, whose phone takes
