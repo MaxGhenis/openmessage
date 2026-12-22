@@ -6858,6 +6858,22 @@ test('deselecting shows select-a-conversation state, not onboarding copy', async
   await expect(page.locator('#empty-state-cta')).toBeHidden();
 });
 
+test('a list refresh opens no chat after you close one, and leaves a menu open', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.keyboard.press('Escape'); // blur compose focus if any
+  await page.keyboard.press('Escape'); // deselect conversation
+  await expect(page.locator('#empty-state-title')).toBeVisible();
+  const row = page.locator(`#conversation-list .convo-item[data-id="${await conversationIDNamed(page, 'Marcus Johnson')}"]`);
+  await row.click({ button: 'right' });
+  const inbound = `While no chat is open ${Date.now()}`;
+  await receiveFromMarcus(page, request, inbound);
+  await expect(row).toContainText(inbound);
+  await expect(page.locator('#chat-header')).toBeHidden();
+  await expect(page.locator('#empty-state-title')).toHaveText('Select a conversation');
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await markChatsRead(request);
+});
+
 test('conversation rows are keyboard-activatable', async ({ page }) => {
   const row = page.locator('#conversation-list .convo-item').first();
   await expect(row).toHaveAttribute('role', 'button');

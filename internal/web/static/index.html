@@ -7277,6 +7277,7 @@ html[data-theme="light"] .theme-icon-moon {
   // "send again", so one that ends unresolved is reported when it is sent.
   const OUTBOX_REACTION_STATES = new Set(['queued', 'dispatching', 'not_dispatched']);
   let activeConvoId = null;
+  let chatOpened = false; // whether this page has had a chat open yet
   let conversations = [];
   let allConversations = [];
   let activeConversation = null;
@@ -13983,6 +13984,7 @@ html[data-theme="light"] .theme-icon-moon {
     }
     activeConvoId = convo.ConversationID;
     activeConversation = convo;
+    chatOpened = true;
     pendingDeepLinkConversationID = '';
     document.body.classList.add('thread-open');
     if (!fromPopState) {
@@ -20863,12 +20865,12 @@ html[data-theme="light"] .theme-icon-moon {
         }
         pendingDeepLinkConversationID = requestedConversationID;
       }
-      // Auto-select the most recent conversation when none is specified —
+      // On startup, auto-select the most recent conversation when none is specified —
       // but not in the narrow single-pane layout, where the right landing
       // surface is the list itself, not a thread with the list hidden
-      // behind it.
+      // behind it. Later, no open chat is the user's choice, and opening one marks it read.
       const narrowLayout = isNarrowLayout();
-      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
+      if (!requestedConversationID && !chatOpened && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
         if (first) first.click();
       }
