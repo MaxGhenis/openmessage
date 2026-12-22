@@ -16,4 +16,53 @@ final class NotificationMuteTests: XCTestCase {
         // The backend leaves the field out when it's empty.
         XCTAssertFalse(try isMuted(#"{"ConversationID":"c1","LastMessageTS":5}"#))
     }
+
+    func testWhichMessagesNotify() throws {
+        let messages = try JSONDecoder().decode([NotificationManager.MessageSummary].self, from: Data(#"""
+        [{"MessageID":"old","TimestampMS":5,"IsFromMe":false,"Body":"hi Jamie"},
+         {"MessageID":"plain","TimestampMS":6,"IsFromMe":false,"Body":"lunch?"},
+         {"MessageID":"flag","TimestampMS":7,"IsFromMe":false,"Body":"lunch?","mentions_me":true},
+         {"MessageID":"name","TimestampMS":8,"IsFromMe":false,"Body":"hi Jamie"},
+         {"MessageID":"mine","TimestampMS":9,"IsFromMe":true,"Body":"Jamie here"}]
+        """#.utf8))
+        for (mode, want) in [
+            (#""all""#, ["plain", "flag", "name"]),
+            (#""mentions""#, ["flag", "name"]),
+            (#""muted""#, []),
+            ("null", ["plain", "flag", "name"]),
+        ] {
+            let json = #"{"ConversationID":"c1","LastMessageTS":9,"notification_mode":\#(mode)}"#
+            let chat = try JSONDecoder().decode(NotificationManager.ConversationSummary.self, from: Data(json.utf8))
+            XCTAssertEqual(chat.notifiable(messages, since: 5, identityName: "Jamie Rivera").map(\.messageID), want, mode)
+        }
+    }
+
+    func testWhichMessagesMentionYou() throws {
+        func mentions(_ body: String, flag: String = "", name: String = "Jamie Rivera") throws -> Bool {
+            let encoded = try XCTUnwrap(String(data: JSONEncoder().encode(body), encoding: .utf8))
+            let json = #"{"MessageID":"m1","TimestampMS":5,"IsFromMe":false,"Body":\#(encoded)\#(flag)}"#
+            return try JSONDecoder().decode(NotificationManager.MessageSummary.self, from: Data(json.utf8)).mentions(identityName: name)
+        }
+        // The backend leaves the flag out when it's false.
+        XCTAssertTrue(try mentions("see you there", flag: #","mentions_me":true"#))
+        XCTAssertTrue(try mentions("see you there", flag: #","mentions_me":true"#, name: ""))
+        XCTAssertFalse(try mentions("see you there"))
+        XCTAssertFalse(try mentions(""))
+
+        XCTAssertTrue(try mentions("Jamie Rivera is in"))
+        XCTAssertTrue(try mentions("thanks JAMIE!"))
+        XCTAssertTrue(try mentions("first line\njamie, second line"))
+        XCTAssertTrue(try mentions("thanks jamie", name: "  Jamie   Rivera "))
+        XCTAssertFalse(try mentions("the jamies are here"))
+        XCTAssertFalse(try mentions("Rivera is a last name"))
+
+        // Without a name, or with a very short one, only the flag counts.
+        XCTAssertFalse(try mentions("hello", name: ""))
+        XCTAssertFalse(try mentions("hello", name: "   "))
+        XCTAssertFalse(try mentions("al is here", name: "Al"))
+        XCTAssertTrue(try mentions("al b. is here", name: "Al B."))
+        // A name can have characters that mean something in a pattern.
+        XCTAssertFalse(try mentions("jamiex", name: "Jamie."))
+        XCTAssertTrue(try mentions("hi J.R. Smith", name: "J.R. Smith"))
+    }
 }

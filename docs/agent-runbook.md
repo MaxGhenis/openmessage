@@ -538,9 +538,10 @@ v2-primary daemon:
   Signal mention counts only when it carries your phone number. A later copy of
   a message can set the flag but never clears it, and an edit leaves it alone.
   Messages v2 stored before migration 0017, and WhatsApp history, have it at 0.
-  In a mentions-only chat the page notifies for a message with the flag or with
-  your name in its text. The Mac app doesn't read the flag yet, so there such a
-  chat still notifies for every message.
+  In a mentions-only chat the page and the Mac app notify for a message with the
+  flag or with your name in its text. Each has its own copy of that rule:
+  `messageMentionsIdentity` in `internal/web/static/index.html` and `mentions` in
+  `macos/OpenMessage/Sources/NotificationManager.swift`.
 - **Unread counts come from v2 on v2-primary, and none is stored.** A chat's
   count is its incoming, undeleted messages newer than both the local device's
   `read_cursors` row and the newest message you sent, up to 100 (`UnreadCounts` in

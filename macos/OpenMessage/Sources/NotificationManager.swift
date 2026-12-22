@@ -26,17 +26,25 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             case notificationMode = "notification_mode"
         }
 
-        /// A chat set to mentions only still notifies for every message: this
-        /// app doesn't read which messages mention you.
         var isMuted: Bool { notificationMode == "muted" }
+        var isMentionsOnly: Bool { notificationMode == "mentions" }
+
+        /// The messages newer than `since` that this chat notifies for.
+        func notifiable(_ messages: [MessageSummary], since: Int64, identityName: String) -> [MessageSummary] {
+            guard !isMuted else { return [] }
+            return messages.filter {
+                !$0.isFromMe && $0.timestampMS > since && (!isMentionsOnly || $0.mentions(identityName: identityName))
+            }
+        }
     }
 
-    private struct MessageSummary: Decodable {
+    struct MessageSummary: Decodable {
         let messageID: String
         let timestampMS: Int64
         let isFromMe: Bool
         let body: String?
         let senderName: String?
+        let mentionsMe: Bool?
 
         enum CodingKeys: String, CodingKey {
             case messageID = "MessageID"
@@ -44,7 +52,28 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             case isFromMe = "IsFromMe"
             case body = "Body"
             case senderName = "SenderName"
+            case mentionsMe = "mentions_me"
         }
+
+        /// Whether the message mentions you: the service said so, or the text has
+        /// your full or first name as a word of its own. The page has the same
+        /// rule, in messageMentionsIdentity (index.html).
+        func mentions(identityName: String) -> Bool {
+            if mentionsMe == true { return true }
+            let words = identityName.split(whereSeparator: \.isWhitespace)
+            guard let body, let first = words.first else { return false }
+            let fullName = identityName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [fullName, String(first)].contains { name in
+                name.count >= 3 && body.range(
+                    of: "(^|[^a-z0-9])\(NSRegularExpression.escapedPattern(for: name))([^a-z0-9]|$)",
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+            }
+        }
+    }
+
+    private struct IdentityStatus: Decodable {
+        let identity_name: String?
     }
 
     private struct PlatformStatus: Decodable {
@@ -71,6 +100,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private var seenMessageIDs = Set<String>()
     private var seenMessageOrder: [String] = []
     private var preferenceEnabled: Bool
+    private var identityName = ""
     // Platform keys currently in a notified "needs attention" state, so we alert
     // on the rising edge only (once per outage) and re-arm after recovery. The
     // failure this guards against is a platform silently dying for days — the
@@ -79,6 +109,9 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private let recentConversationLimit = 50
     private let recentMessageLimit = 10
+    // The backend returns the oldest first, so a mention can come after many
+    // messages that don't notify.
+    private let mentionSearchLimit = 1000
     private let reconnectDelay: Duration = .seconds(2)
     private let healthCheckInterval: Duration = .seconds(300)
     private let seenMessageCap = 500
@@ -440,7 +473,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 }
 
                 if !conversation.isMuted {
-                    await fetchAndNotify(conversationID: conversation.conversationID, name: conversation.name ?? "OpenMessage", since: previousTS)
+                    await fetchAndNotify(conversation, since: previousTS)
                 }
                 lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
             }
@@ -458,20 +491,32 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         return try JSONDecoder().decode([ConversationSummary].self, from: data)
     }
 
-    private func fetchAndNotify(conversationID: String, name: String, since: Int64) async {
+    /// The name to look for in messages. If it can't be read, the last one stays.
+    private func refreshIdentityName() async {
+        let request = LocalControlAuth.request(apiURL(pathComponents: ["api", "status"]), dataDirectory: dataDirectory)
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let status = try? JSONDecoder().decode(IdentityStatus.self, from: data) else { return }
+        identityName = status.identity_name ?? ""
+    }
+
+    private func fetchAndNotify(_ conversation: ConversationSummary, since: Int64) async {
+        let conversationID = conversation.conversationID
+        let name = conversation.name ?? "OpenMessage"
+        if conversation.isMentionsOnly {
+            await refreshIdentityName()
+        }
         do {
             let url = apiURL(
                 pathComponents: ["api", "conversations", conversationID, "messages"],
                 queryItems: [
                     URLQueryItem(name: "after", value: String(since)),
-                    URLQueryItem(name: "limit", value: String(recentMessageLimit)),
+                    URLQueryItem(name: "limit", value: String(conversation.isMentionsOnly ? mentionSearchLimit : recentMessageLimit)),
                 ]
             )
             let (data, _) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDirectory))
             let messages = try JSONDecoder().decode([MessageSummary].self, from: data)
 
-            let incoming = messages
-                .filter { !$0.isFromMe && $0.timestampMS > since }
+            let incoming = conversation.notifiable(messages, since: since, identityName: identityName)
                 .filter { rememberMessage(id: $0.messageID) }
                 .sorted { lhs, rhs in
                     if lhs.timestampMS != rhs.timestampMS {
