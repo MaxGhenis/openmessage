@@ -186,6 +186,7 @@ type APIOptions struct {
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
 
+	ReadReceiptSettings     *ReadReceiptSettingsStore
 	ReadReceiptTracker      *ReadReceiptTracker
 	GoogleReadReceipts      *GoogleReadReceipts
 	GooglePhone             GoogleReadPhone
@@ -307,6 +308,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	publishStatus := func(connected bool) {
 		if opts.Events != nil {
 			opts.Events.PublishStatus(connected)
+		}
+	}
+	var settingsMu sync.Mutex
+	publishSettings := func(snap ReadReceiptSettingsSnapshot) {
+		if opts.Events != nil {
+			opts.Events.PublishSettings(snap)
 		}
 	}
 	recordGoogleSend := func(success bool) {
@@ -466,6 +473,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
+		payload["read_receipts"] = opts.ReadReceiptSettings.Snapshot()
 		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
 		hasWhatsAppMediaSender := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || opts.SendWhatsAppMediaContextWithID != nil
 		canSendWhatsAppMedia := hasWhatsAppMediaSender || (opts.V2 != nil && opts.V2Primary)
@@ -3134,6 +3142,54 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	})
 
 	mux.HandleFunc("/api/read-receipts", receiptDispatcher.handleReadReceipts)
+
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, map[string]any{
+				"read_receipts": opts.ReadReceiptSettings.Snapshot(),
+			})
+		case http.MethodPost:
+			if opts.ReadReceiptSettings == nil {
+				httpError(w, "read receipt settings unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var req struct {
+				ReadReceipts *struct {
+					GlobalDefault *bool `json:"global_default"`
+				} `json:"read_receipts"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if req.ReadReceipts == nil || req.ReadReceipts.GlobalDefault == nil {
+				httpError(w, "read_receipts.global_default is required", http.StatusBadRequest)
+				return
+			}
+			settingsMu.Lock()
+			before := opts.ReadReceiptSettings.Snapshot()
+			snap, err := opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault)
+			pausedTemporarily := err != nil && !*req.ReadReceipts.GlobalDefault && snap.GlobalDefault != before.GlobalDefault
+			if err == nil || pausedTemporarily {
+				publishSettings(snap)
+			}
+			settingsMu.Unlock()
+			if err != nil {
+				if pausedTemporarily {
+					httpError(w, "Read receipts paused for now, but saving failed so they may turn back on after restart: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				httpError(w, "save read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, map[string]any{
+				"read_receipts": snap,
+			})
+		default:
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
 
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
 		conversationID := r.URL.Query().Get("conversation_id")

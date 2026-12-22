@@ -266,11 +266,19 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	identityName := app.LocalIdentityName()
 	var receiptTracker *web.ReadReceiptTracker
 	var googleReceipts *web.GoogleReadReceipts
-	if opts.web && !isDemo {
-		receiptTracker = web.NewReadReceiptTracker()
-		a.OnReadReceiptCandidate = receiptTracker.Add
-		googleReceipts = web.NewGoogleReadReceipts()
-		a.OnGoogleConversation = googleReceipts.Observe
+	var receiptSettings *web.ReadReceiptSettingsStore
+	if opts.web {
+		receiptSettings, err = web.OpenReadReceiptSettingsStore(a.DataDir)
+		if err != nil {
+			return fmt.Errorf("initialize read receipt settings store: %w", err)
+		}
+		defer func() { _ = receiptSettings.Close() }()
+		if !isDemo {
+			receiptTracker = web.NewReadReceiptTracker()
+			a.OnReadReceiptCandidate = receiptTracker.Add
+			googleReceipts = web.NewGoogleReadReceipts()
+			a.OnGoogleConversation = googleReceipts.Observe
+		}
 	}
 
 	var googleLifecycle *googleadapter.Adapter
@@ -784,6 +792,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				V2IngestCounters:        v2IngestCounters,
 				Activity:                freshnessActivity,
 				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
+				ReadReceiptSettings:     receiptSettings,
 				ReadReceiptTracker:      receiptTracker,
 				GoogleReadReceipts:      googleReceipts,
 				GooglePhone:             googleLifecycle,

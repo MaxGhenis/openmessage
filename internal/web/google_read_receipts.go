@@ -98,10 +98,29 @@ func googleReadTarget(list []bridge.GoogleReadMessage, known string, claims map[
 }
 
 func (g *GoogleReadReceipts) send(ctx context.Context, phone GoogleReadPhone, id string, batch []readReceiptClaim, done func(string)) int {
-	if g == nil || phone == nil || g.turn.Acquire(ctx, 1) != nil {
+	return g.sendWithSettings(ctx, phone, id, batch, done, nil)
+}
+
+func (g *GoogleReadReceipts) sendWithSettings(ctx context.Context, phone GoogleReadPhone, id string, batch []readReceiptClaim, done func(string), settings *ReadReceiptSettingsStore) int {
+	enabled := func() bool {
+		return settings == nil || settings.GlobalEnabled()
+	}
+	if !enabled() {
+		return 0
+	}
+	waitCtx := ctx
+	if settings != nil {
+		var stopWait context.CancelFunc
+		waitCtx, stopWait = settings.ContextForSend(ctx)
+		defer stopWait()
+	}
+	if g == nil || phone == nil || g.turn.Acquire(waitCtx, 1) != nil {
 		return 0
 	}
 	defer g.turn.Release(1)
+	if !enabled() {
+		return 0
+	}
 	g.mu.Lock()
 	s := g.convs[id]
 	if s == nil {
@@ -127,22 +146,34 @@ func (g *GoogleReadReceipts) send(ctx context.Context, phone GoogleReadPhone, id
 	}
 	known, check := s.known, len(s.claims) > 0 && !s.checked
 	g.mu.Unlock()
-	if !check {
+	if !check || !enabled() {
 		return 0
 	}
 
-	// Switching chats cancels the browser request. Only the adapter should time out phone calls.
-	ctx = context.WithoutCancel(ctx)
-	list, err := phone.ListReadMessagesWithClient(ctx, s.client, id)
+	// Switching chats cancels the browser request; only global opt-out cancels the phone call.
+	phoneCtx := context.WithoutCancel(ctx)
+	if settings != nil {
+		var stopPhone context.CancelFunc
+		phoneCtx, stopPhone = settings.ContextForSend(phoneCtx)
+		defer stopPhone()
+	}
+	list, err := phone.ListReadMessagesWithClient(phoneCtx, s.client, id)
 	g.mu.Lock()
 	var target bridge.GoogleReadMessage
 	if err == nil && g.convs[id] == s && s.known == known {
 		s.checked = true
 		target = googleReadTarget(list, known, s.claims)
 	}
+	if target.ID != "" && !enabled() {
+		if g.convs[id] == s {
+			s.checked = false
+		}
+		g.mu.Unlock()
+		return 0
+	}
 	if target.ID != "" {
 		g.mu.Unlock()
-		err = phone.MarkReadWithClient(ctx, s.client, id, target.ID)
+		err = phone.MarkReadWithClient(phoneCtx, s.client, id, target.ID)
 		g.mu.Lock()
 	}
 	defer g.mu.Unlock()
