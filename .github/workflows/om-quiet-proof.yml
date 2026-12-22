@@ -1,0 +1,42 @@
+name: The quiet save tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Quiet proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go tests pass
+        run: go vet ./internal/db && go test ./internal/db ./internal/importer ./internal/signallive ./internal/app ./internal/web ./internal/ingest ./cmd/... -count=1
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          broken() {
+            name=$1; file=$2; script=$3; pkg=$4; run=$5
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if go test "$pkg" -run "$run" -count=1 > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'rows that stay the same aren'"'"'t written' internal/db/messages.go 's~WHERE (`+upsertedMessageColumns+`) IS NOT (`+upsertedMessageValues+`)~WHERE true~' ./internal/db TestUpsertMessageWritesOnlyChanges
+          broken 'nor their index pages' internal/db/messages.go 's~WHERE (`+upsertedMessageColumns+`) IS NOT (`+upsertedMessageValues+`)~WHERE true~' ./internal/db TestStoringAMessageAgainWritesNothing
+          broken 'every value counts, not only the status' internal/db/messages.go 's~WHERE (`+upsertedMessageColumns+`) IS NOT (`+upsertedMessageValues+`)~WHERE messages.status IS NOT excluded.status~' ./internal/db TestUpsertMessageWritesOnlyChanges
+          broken 'an empty value isn'"'"'t a change' internal/db/messages.go 's~CASE WHEN excluded.media_id != '"'"''"'"' THEN excluded.media_id ELSE messages.media_id END~excluded.media_id~' ./internal/db TestUpsertMessageWritesOnlyChanges
+          broken 'the text from before an edit isn'"'"'t one' internal/db/messages.go 's~excluded.body != '"'"''"'"' AND (messages.edited = 0 OR excluded.edited != 0)~excluded.body != '"'"''"'"'~' ./internal/db TestUpsertMessageWritesOnlyChanges
+          exit $bad
