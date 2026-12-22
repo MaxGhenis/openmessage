@@ -676,7 +676,7 @@ func (w *Worker) applyEvents(
 	googleSnapshotOrder := make([]string, 0)
 	// contradicted holds remote conversation IDs whose snapshot in this frame
 	// says the bound thread is a different thread now; history files nothing
-	// under them.
+	// under them and reads no receipt for them.
 	contradicted := make(map[string]bool)
 	for _, event := range events {
 		if event.Kind != bridge.EventConversation {
@@ -1002,7 +1002,8 @@ func (w *Worker) applyEvents(
 		if event.Kind != bridge.EventReceipt {
 			continue
 		}
-		if !event.Receipt.Actor.IsSelf {
+		if !event.Receipt.Actor.IsSelf ||
+			contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Receipt.RemoteConversationID)] {
 			w.counters.account(accountID).receiptsDropped.Add(1)
 			continue
 		}

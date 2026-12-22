@@ -92,7 +92,6 @@ func (s *Source) mapConversation(
 		IsGroup:          conversation.Kind == sqlite.ConversationKindGroup,
 		Participants:     participants,
 		LastMessageTS:    conversation.LastMessageAtMS,
-		UnreadCount:      0,
 		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
 		IsFavorite:       conversation.IsFavorite,
 		NotificationMode: string(conversation.NotificationMode),

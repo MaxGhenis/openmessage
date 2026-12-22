@@ -580,8 +580,34 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			}
 		}
 		events = append(events, convMessages...)
+		// The phone says how many messages it still has unread. It read every
+		// incoming one before those.
+		var incoming []time.Time
+		for _, event := range convMessages {
+			if event.Message.Direction == "incoming" {
+				incoming = append(incoming, event.Message.OccurredAt)
+			}
+		}
+		sort.Slice(incoming, func(i, j int) bool { return incoming[i].After(incoming[j]) })
+		if unread := int(conversation.GetUnreadCount()); unread < len(incoming) {
+			events = append(events, selfReadEvent(whatsAppRemoteConversationID(chatJID), incoming[unread]))
+		}
 	}
 	return events, nil
+}
+
+// selfReadEvent says that the person read a conversation, on any device, up to
+// and including a time.
+func selfReadEvent(remoteConversationID string, readAt time.Time) bridge.Event {
+	return bridge.Event{
+		Kind: bridge.EventReceipt,
+		Receipt: &bridge.ReceiptEvent{
+			RemoteConversationID: remoteConversationID,
+			Actor:                bridge.IdentityRef{IsSelf: true},
+			Status:               "read",
+			OccurredAt:           readAt,
+		},
+	}
 }
 
 func whatsAppAttachments(message *waE2E.Message) ([]bridge.Attachment, error) {

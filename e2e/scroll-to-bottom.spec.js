@@ -70,6 +70,28 @@ async function expectAtLatest(page, n) {
   await expect(button(page)).toBeHidden();
 }
 
+// A message arrives in Marcus Johnson's chat, a second after the last one he
+// starts with, so the list keeps its order. The open thread is then read again:
+// the messages, then the drafts. Returns once the thread has had time to draw.
+async function refreshFromAnotherChat(page, request) {
+  const refreshed = page.waitForRequest(read => isThreadRead('messages')(new URL(read.url())))
+    .then(() => page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/drafts'));
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv2',
+      body: 'A message in another chat',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: 1738956601000,
+    },
+  });
+  expect(response.ok()).toBe(true);
+  await refreshed;
+  await page.evaluate(async () => {
+    for (let i = 0; i < 6; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+}
+
 test('the button shows away from the latest message, and a click goes there and follows it', async ({ page }) => {
   const thread = { latest: () => makeMessages(1, 60) };
   await openThread(page, thread);
@@ -104,6 +126,43 @@ test('a click goes to the latest loaded message at once and then asks for newer 
   await expectAtLatest(page, 60);
   release(makeMessages(1, 61));
   await expectAtLatest(page, 61);
+});
+
+test('a message in another chat leaves a slightly scrolled-up thread where it is', async ({ page, request }) => {
+  const thread = { latest: () => makeMessages(1, 60) };
+  await openThread(page, thread);
+  const top = (await scrollEnd(page)) - 40;
+  await scrollTo(page, top);
+  await refreshFromAnotherChat(page, request);
+  expect(await area(page).evaluate(el => el.scrollTop)).toBe(top);
+
+  // A message in this chat still comes into view.
+  thread.latest = () => makeMessages(1, 61);
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expectAtLatest(page, 61);
+});
+
+test('a thread left at its end by a long scroll follows it again after a refresh', async ({ page, request }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60) });
+  await scrollTo(page, 300);
+  // A flick can go on after its last touch stops counting as a scroll, 400 ms later.
+  await page.waitForTimeout(500);
+  await area(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await refreshFromAnotherChat(page, request);
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await expectAtLatest(page, 60);
+});
+
+test('a thread at its end stays there while a message of several lines is typed', async ({ page, request }) => {
+  await openThread(page, { latest: () => makeMessages(1, 60) });
+  const box = page.locator('#compose-input');
+  await box.fill('one\ntwo\nthree\nfour');
+  await expectAtLatest(page, 60);
+  await box.press('x');
+  await expectAtLatest(page, 60);
+  // Each refresh of the conversation list measures the box again.
+  await refreshFromAnotherChat(page, request);
+  await expectAtLatest(page, 60);
 });
 
 test('the button covers neither the thread nor the typed text', async ({ page }) => {

@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ReadCursor is the latest device-scoped read position for one conversation.
@@ -128,4 +130,108 @@ func (s *Store) GetReadCursor(deviceID, conversationID string) (ReadCursor, erro
 		)
 	}
 	return cursor, nil
+}
+
+// localDeviceOfConversation picks the device GetLocalInstallationDevice returns
+// for the account of conversation c.
+const localDeviceOfConversation = `(
+	SELECT device_id FROM devices
+	WHERE account_id = c.account_id AND kind = 'local_installation'
+	ORDER BY is_current DESC, device_id
+	LIMIT 1
+)`
+
+// unreadCountsQuery counts the unread messages of each listed conversation: the
+// incoming, undeleted ones newer than both the local device's cursor and the
+// newest message sent from this account. It walks each conversation newest first
+// through messages_conversation_time_idx, stops at the cursor or after 100 rows,
+// and counts the rows before the first sent one, so it never reads old messages.
+//
+// A cursor with no message ID covers its whole millisecond. With no cursor,
+// reading starts when the device was created, or when this store was if that is
+// later: the copy from legacy dates its devices to the oldest legacy message.
+// A conversation whose account has no local device gets no row.
+const unreadCountsQuery = `
+	SELECT c.conversation_id, (
+		SELECT COALESCE(MIN(CASE direction WHEN 'outgoing' THEN position END) - 1, COUNT(*))
+		FROM (
+			SELECT m.direction,
+			       ROW_NUMBER() OVER (ORDER BY m.occurred_at_ms DESC, m.message_id DESC) AS position
+			FROM messages AS m
+			WHERE m.conversation_id = c.conversation_id
+			  AND (m.occurred_at_ms, m.message_id) > (
+			      COALESCE(r.last_read_at_ms, MAX(d.created_at_ms, (SELECT created_at_ms FROM store_metadata)))
+			          + (r.last_read_message_id IS NULL),
+			      COALESCE(r.last_read_message_id, '')
+			  )
+			  AND (m.direction = 'outgoing' OR m.state <> 'deleted')
+			ORDER BY m.occurred_at_ms DESC, m.message_id DESC
+			LIMIT 100
+		)
+	)
+	FROM conversations AS c
+	JOIN devices AS d ON d.device_id = ` + localDeviceOfConversation + `
+	LEFT JOIN read_cursors AS r
+	  ON r.device_id = d.device_id AND r.conversation_id = c.conversation_id
+	WHERE c.conversation_id IN (SELECT value FROM json_each(?))
+`
+
+// UnreadCounts returns how many unread messages each conversation has, at most
+// 100. A conversation with none may be missing from the map.
+func (s *Store) UnreadCounts(conversationIDs []string) (map[string]int, error) {
+	ids, err := json.Marshal(conversationIDs)
+	if err != nil {
+		return nil, fmt.Errorf("count unread messages: %w", err)
+	}
+	rows, err := s.db.QueryContext(context.Background(), unreadCountsQuery, string(ids))
+	if err != nil {
+		return nil, fmt.Errorf("count unread messages: %w", err)
+	}
+	defer rows.Close()
+	counts := make(map[string]int, len(conversationIDs))
+	for rows.Next() {
+		var conversationID string
+		var count int
+		if err := rows.Scan(&conversationID, &count); err != nil {
+			return nil, fmt.Errorf("count unread messages: %w", err)
+		}
+		counts[conversationID] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count unread messages: %w", err)
+	}
+	return counts, nil
+}
+
+// MarkConversationRead moves the local device's cursor to the time of the newest
+// message stored in the conversation, never back. It names no message, since a
+// message that a cursor names can't be repaired into another conversation. It
+// writes nothing for a conversation that has no messages or whose account has no
+// local device.
+func (s *Store) MarkConversationRead(conversationID string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO read_cursors (
+			account_id, device_id, conversation_id,
+			last_read_message_id, last_read_at_ms, updated_at_ms
+		)
+		SELECT c.account_id, d.device_id, c.conversation_id, NULL, m.occurred_at_ms, ?
+		FROM conversations AS c
+		JOIN devices AS d ON d.device_id = `+localDeviceOfConversation+`
+		JOIN messages AS m ON m.message_id = (
+			SELECT message_id FROM messages
+			WHERE conversation_id = c.conversation_id
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT 1
+		)
+		WHERE c.conversation_id = ?
+		ON CONFLICT(device_id, conversation_id) DO UPDATE SET
+			last_read_message_id = excluded.last_read_message_id,
+			last_read_at_ms      = excluded.last_read_at_ms,
+			updated_at_ms        = excluded.updated_at_ms
+		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
+	`, time.Now().UnixMilli(), conversationID)
+	if err != nil {
+		return fmt.Errorf("mark conversation %q read: %w", conversationID, mapConstraintError(err))
+	}
+	return nil
 }

@@ -533,14 +533,14 @@ v2-primary daemon:
   `internal/storage/sqlite/repositories.go` change these three columns on an
   existing row: `UpsertConversation` sets them when it inserts and keeps them
   when it updates, since ingest writes back a row it read earlier.
-- **Mark-read still changes nothing the web UI shows.** On v2-primary,
-  `/api/mark-read` writes only to the legacy store, with the v2 ID the UI
-  would send, and answers 200. The UI never posts it there, since v2 reads
-  always report an unread count of 0. Before PR #217, the v2 mirror rewrote
-  the account's bridge key and display name before failing. That made Google
-  threads read as `google` instead of `sms` and caused the Google
-  echo-duplicate repair (`RepairUncorrelatedEchoDuplicates`) to skip the
-  account.
+- **Unread counts come from v2 on v2-primary, and none is stored.** A chat's
+  count is its incoming, undeleted messages newer than both the local device's
+  `read_cursors` row and your own newest message, up to 100 (`UnreadCounts` in
+  `internal/storage/sqlite/read_cursors.go`). `/api/mark-read` moves that cursor
+  and leaves the legacy count alone. Google and WhatsApp also move it when you
+  read a chat on the phone, and the history WhatsApp sends when you link it moves
+  it as far as the phone had read; Signal sends no such signal. Migration 0015
+  started every chat as read.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo

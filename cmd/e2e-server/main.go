@@ -1107,7 +1107,8 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 // v2-primary read boundary. Production remains authoritative for message and
 // conversation state; this adapter only translates IDs for legacy draft
 // fixtures and restores metadata intentionally absent from the clean schema.
-// A chat's favorite, notification mode and tab always come from the v2 reads.
+// A chat's unread count, favorite, notification mode and tab always come from
+// the v2 reads.
 func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/drafts" {
@@ -1143,6 +1144,7 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2
 					row := fixtureConversationMap(conversation)
 					if stored, err := reads.GetConversation(v2ConversationIDForLegacy(legacy, conversation.ConversationID)); err == nil {
 						row["is_favorite"], row["notification_mode"], row["tab"] = stored.IsFavorite, stored.NotificationMode, stored.Tab
+						row["UnreadCount"] = stored.UnreadCount
 					}
 					rows = append(rows, row)
 				}
@@ -1174,7 +1176,7 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"ConversationID": conversation.ConversationID,
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
-		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
+		"source_platform": conversation.SourcePlatform,
 		"DisplayProtocol": conversation.DisplayProtocol,
 	}
 }
