@@ -20776,8 +20776,13 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   async function checkStatus() {
-    const wasWAConnected = !!whatsAppStatus.connected;
-    const wasSignalConnected = !!signalStatus.connected;
+    const before = { whatsapp: whatsAppStatus, signal: signalStatus };
+    // The message box depends on both. An account can be unlinked while it isn't connected.
+    const activeAccountChanged = () => {
+      const now = { whatsapp: whatsAppStatus, signal: signalStatus };
+      const platform = sourcePlatformOf(activeConversation);
+      return !!now[platform] && ['connected', 'paired'].some(key => !!now[platform][key] !== !!before[platform][key]);
+    };
     const refreshActiveThreadForStatusChange = () => {
       refreshComposeRouteUI();
       if (activeConvoId && loadedMessages.length) {
@@ -20810,20 +20815,22 @@ html[data-theme="light"] .theme-icon-moon {
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
       if (readReceiptSettingsChanges === settingsChangesBefore) applyReadReceiptSettings(status.read_receipts);
-      const activePlatform = sourcePlatformOf(activeConversation);
-      const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
-        || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
-      if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
+      if (v2PrimaryChanged || capabilitiesChanged || activeAccountChanged()) {
         if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
       }
     } catch {
       browserOnline = browserReportsOnline();
-      applyAppStatus({ connected: false });
-      const activePlatform = sourcePlatformOf(activeConversation);
-      if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
-        refreshActiveThreadForStatusChange();
-      }
+      // Not getting an answer doesn't unpair anything, so keep what was known. The message box then
+      // keeps its files and reply, and a new message waits in the queue.
+      applyAppStatus({
+        ...appStatus,
+        connected: false,
+        google: { ...googleStatus, connected: false },
+        whatsapp: { ...whatsAppStatus, connected: false },
+        signal: { ...signalStatus, connected: false },
+      });
+      if (activeAccountChanged()) refreshActiveThreadForStatusChange();
     }
   }
 

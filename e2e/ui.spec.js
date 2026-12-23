@@ -858,6 +858,123 @@ test('says what went wrong when you leave a WhatsApp group', async ({ page }) =>
   await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
 });
 
+test.describe('while the page cannot read the app status', () => {
+  const askAgain = page => page.evaluate(() => window.dispatchEvent(new Event('online')));
+  const inPage = (page, ms) => page.evaluate(ms => new Promise(done => setTimeout(done, ms)), ms);
+  let answer; // changes the server's answer, or null when there is none
+  let pending;
+
+  test.beforeEach(async ({ page }) => {
+    answer = status => status;
+    pending = 0;
+    await page.route('**/api/status', async route => {
+      if (!answer) return route.abort();
+      pending += 1;
+      try {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: answer ? answer(await response.json()) : {} });
+      } finally {
+        pending -= 1;
+      }
+    });
+    await page.reload(); // so that every status request comes through here
+  });
+
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' }));
+
+  async function loseStatus(page) {
+    await expect.poll(() => pending).toBe(0); // an earlier answer would end the outage
+    await inPage(page, 100); // the page uses the last one
+    answer = null;
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+  }
+
+  async function findStatus(page) {
+    answer = status => status;
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).not.toHaveClass(/is-queueing-route/);
+  }
+
+  for (const [platform, name] of [['Google Messages', 'David Kim'], ['WhatsApp', 'Mia Torres'], ['Signal', 'Priya Shah']]) {
+    test(`the message box keeps its file, reply and text on ${platform}`, async ({ page }) => {
+      await openConversation(page, name);
+      const compose = page.locator('#compose-input');
+      const theirs = page.locator('#messages-area .msg.received').last();
+      await theirs.hover();
+      await theirs.locator('.action-reply').click();
+      await page.locator('#file-input').setInputFiles({ name: 'kept.png', mimeType: 'image/png', buffer: makeSolidPNG(40, 30) });
+      await compose.fill('Still here');
+      const kept = async () => {
+        await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+        await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+        await expect(compose).toBeEnabled();
+        await expect(compose).toHaveValue('Still here');
+      };
+      await kept();
+      await loseStatus(page);
+      await expect(page.locator('#connection-banner')).toBeVisible();
+      await expect(page.locator('#connection-banner')).toContainText('Google Messages sync is paused');
+      await kept();
+      await findStatus(page);
+      await kept();
+    });
+  }
+
+  test('a new message waits, and goes once the status is back', async ({ page }) => {
+    await openConversation(page, 'Mia Torres');
+    await loseStatus(page);
+    const text = `Sent meanwhile ${Date.now()}`;
+    let sends = 0;
+    page.on('request', request => {
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(request.url()) && request.postData().includes(text)) sends += 1;
+    });
+    const compose = page.locator('#compose-input');
+    await compose.fill(text);
+    await compose.press('Enter');
+    await expect(compose).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).toHaveText('Message queued. It will send when WhatsApp reconnects.');
+    const waiting = page.locator('#messages-area .msg.sent[data-msg-id^="tmp_"]').filter({ hasText: text });
+    await expect(waiting).toHaveCount(1);
+    // Another failed answer makes the page look at the queue again.
+    const failed = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/status'));
+    await askAgain(page);
+    await failed;
+    await inPage(page, 400); // it looks 250 ms after the answer
+    expect(sends).toBe(0);
+    await findStatus(page);
+    await expect(waiting).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: text })).toHaveCount(1);
+    expect(sends).toBe(1);
+  });
+
+  test('the message box turns off when the account was unlinked meanwhile', async ({ page }) => {
+    await openConversation(page, 'Mia Torres');
+    const compose = page.locator('#compose-input');
+    await expect(compose).toBeEnabled();
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+    // Loading the chats or the messages again redraws the box too, so hold both back.
+    let load;
+    const loading = new Promise(resolve => { load = resolve; });
+    await page.route(/\/api\/conversations(\/[^/]+\/messages)?\?/, async route => {
+      await loading;
+      await route.continue();
+    });
+    await loseStatus(page);
+    await expect(compose).toBeEnabled();
+    answer = status => ({
+      ...status,
+      connected: false,
+      google: { ...status.google, connected: false, paired: true }, // the test server sends no Google status
+      whatsapp: { ...status.whatsapp, connected: false, paired: false },
+      signal: { ...status.signal, connected: false },
+    });
+    await askAgain(page);
+    await expect(compose).toBeDisabled();
+    load();
+  });
+});
+
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
   await page.locator('#search-input').fill('Jordan');
 
