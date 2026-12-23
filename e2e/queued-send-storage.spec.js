@@ -4,6 +4,7 @@ test.use({ viewport: { width: 1280, height: 800 } });
 
 const LIST = 'openmessage.pendingSends.v1';
 const SEND_TEXT = /\/api\/(send|v1\/outbox\/messages)$/;
+const SEND_FILE = /\/api\/(send-media|v1\/outbox\/media)$/;
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAIAAADUVFKvAAAAEElEQVR42mOQCVmAjBgI8AF3Aw/xEHXJlwAAAABJRU5ErkJggg==', 'base64');
 const unique = text => `${text} ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 // Bytes after the end of a PNG are ignored, so each photo can differ.
@@ -698,4 +699,115 @@ test('a photo is saved in the browser once storage that would not open recovers'
   await goOnline(page);
   await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
   await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+});
+
+test('a photo that could not be saved goes at once, and a saved one waits for an earlier text', async ({ page }) => {
+  test.setTimeout(60_000);
+  const text = unique('tried again');
+  const [unsaved, savedPhoto] = [newPhoto(), newPhoto()];
+  const order = [];
+  let busy = true;
+  await page.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+    window.__repair = () => { IDBFactory.prototype.open = open; };
+  });
+  // Each 504 is tried again on a timer.
+  await page.route(SEND_TEXT, route => {
+    if (busy) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    order.push('text');
+    return route.continue();
+  });
+  page.on('request', request => { if (SEND_FILE.test(request.url())) order.push('photo'); });
+  const threadID = await openThread(page);
+  const attach = buffer => page.locator('#file-input').setInputFiles({ name: 'photo.png', mimeType: 'image/png', buffer });
+
+  await queueText(page, text);
+  await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
+  await attach(unsaved);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, unsaved)).toBe(true);
+  expect(await delivered(page, threadID, [text])).toEqual([0]);
+
+  await page.evaluate(() => window.__repair());
+  await attach(savedPhoto);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => storedFiles(page)).toEqual([savedPhoto.toString('base64')]);
+  await page.waitForTimeout(500);
+  expect(order).toEqual(['photo']);
+
+  busy = false;
+  await expect.poll(() => hasAttachment(page, threadID, savedPhoto), { timeout: 20_000 }).toBe(true);
+  expect(await delivered(page, threadID, [text])).toEqual([1]);
+  expect(order).toEqual(['photo', 'text', 'photo']);
+  await expect.poll(() => savedTexts(page)).toEqual([]);
+});
+
+test('two photos sent together go in order, past an earlier text, when only the second could not be saved', async ({ page }) => {
+  test.setTimeout(60_000);
+  const text = unique('tried again');
+  const [first, second] = [newPhoto(), newPhoto()];
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    window.__saves = [];
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (!(value instanceof File)) return put.call(this, value, key);
+      window.__saves.push(value.name);
+      if (value.name === 'second.png') throw new DOMException('full', 'QuotaExceededError');
+      return put.call(this, value, key);
+    };
+  });
+  await page.route(SEND_TEXT, route => route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } }));
+  // The first photo needs a second try, so the other has a chance to go before it.
+  let uploads = 0;
+  await page.route(SEND_FILE, route => {
+    uploads += 1;
+    if (uploads === 1) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    return route.continue();
+  });
+  const threadID = await openThread(page);
+  await queueText(page, text);
+  await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
+
+  await page.locator('#file-input').setInputFiles([
+    { name: 'first.png', mimeType: 'image/png', buffer: first },
+    { name: 'second.png', mimeType: 'image/png', buffer: second },
+  ]);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => hasAttachment(page, threadID, second), { timeout: 20_000 }).toBe(true);
+  expect(await hasAttachment(page, threadID, first)).toBe(true);
+  expect(uploads).toBe(3);
+  expect(await page.evaluate(() => window.__saves)).toEqual(['first.png', 'second.png']);
+  await expect.poll(() => savedTexts(page)).toEqual([text]);
+});
+
+test('the text after an unsaved file that failed for good waits for an earlier text', async ({ page }) => {
+  test.setTimeout(60_000);
+  const [earlier, later] = [unique('tried again'), unique('after the file')];
+  await page.addInitScript(() => {
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+  });
+  let busy = true;
+  const tried = [];
+  await page.route(SEND_TEXT, route => {
+    tried.push(route.request().postData().includes(later) ? 'later' : 'earlier');
+    if (busy) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    return route.continue();
+  });
+  await page.route(SEND_FILE, route => route.fulfill({ status: 413, json: { error: 'too large' } }));
+  const threadID = await openThread(page);
+  await queueText(page, earlier);
+  await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
+
+  await page.locator('#file-input').setInputFiles({ name: 'plan.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4') });
+  await page.locator('#compose-input').fill(later);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg-retry-send')).toHaveCount(1);
+  await expect(bubble(page, later)).toHaveCount(1);
+  await page.waitForTimeout(500);
+  expect(tried).not.toContain('later');
+
+  busy = false;
+  await expect.poll(() => delivered(page, threadID, [earlier, later]), { timeout: 20_000 }).toEqual([1, 1]);
+  expect(tried.slice(-2)).toEqual(['earlier', 'later']);
 });
