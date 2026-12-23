@@ -124,7 +124,8 @@ type MessageRef struct {
 	// the request ID its send was given and the store has no ID from the
 	// platform. Unlike ProvisionalRemoteID it has no time limit: a send whose
 	// outcome is unknown can stay this way for good. An adapter whose platform
-	// knows the message by another ID translates it or refuses the target.
+	// knows the message by another ID translates it or refuses the target. A
+	// reply leaves it unset.
 	UnderRequestID bool
 	SentAt         time.Time
 	// Text, HasAttachment and AttachmentMIME are filled for reply targets
