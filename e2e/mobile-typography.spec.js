@@ -206,11 +206,11 @@ test.describe('Mobile native typography and OS root font scaling', () => {
   test('the largest text size leaves room for names, long sender names and a line of text', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 667 });
     await page.goto('/');
+    await page.evaluate(() => { document.documentElement.style.fontSize = '53px'; });
     const row = page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first();
     await expect(row).toBeVisible();
     // Set the date and measure in one step: the list can redraw at any time.
-    const list = await row.evaluate((el) => {
-      document.documentElement.style.fontSize = '53px';
+    const measure = () => row.evaluate((el) => {
       el.querySelector('.convo-time').textContent = 'Yesterday';
       if (!el.querySelector('.convo-unread')) {
         const badge = document.createElement('div');
@@ -218,11 +218,25 @@ test.describe('Mobile native typography and OS root font scaling', () => {
         badge.textContent = '3';
         el.append(badge);
       }
-      return { name: el.querySelector('.convo-name').clientWidth, row: el.clientWidth, rowText: el.scrollWidth };
+      return { name: el.querySelector('.convo-name').clientWidth, overflow: el.scrollWidth - el.clientWidth };
     });
+    const list = await measure();
     expect(list.name).toBeGreaterThan(70);
-    expect(list.rowText).toBeLessThanOrEqual(list.row);
+    expect(list.overflow).toBeLessThanOrEqual(0);
 
+    // On the narrowest phones, choosing chats leaves names as much room as before.
+    await page.setViewportSize({ width: 320, height: 568 });
+    const narrow = await measure();
+    expect(narrow.name).toBeGreaterThan(50);
+    await page.locator('#select-toggle-btn').click();
+    await expect(row.locator('.convo-select-box')).toBeVisible();
+    const choosing = await measure();
+    expect(choosing.name).toBeGreaterThanOrEqual(narrow.name - 3);
+    expect(choosing.overflow).toBeLessThanOrEqual(0);
+    await page.locator('#bulk-cancel-btn').click();
+    await expect(row.locator('.convo-select-box')).toHaveCount(0);
+
+    await page.setViewportSize({ width: 375, height: 667 });
     await row.click();
     const received = page.locator('#messages-area .msg.received').first();
     await expect(received).toBeVisible();
@@ -231,10 +245,10 @@ test.describe('Mobile native typography and OS root font scaling', () => {
       label.className = 'msg-sender';
       label.textContent = 'Averylongsinglewordnamewithoutanyspaces';
       el.prepend(label);
-      return { width: label.clientWidth, text: label.scrollWidth };
+      return { text: label.scrollWidth, room: el.clientWidth };
     });
-    expect(sender.width).toBeGreaterThan(0);
-    expect(sender.text).toBeLessThanOrEqual(sender.width);
+    expect(sender.text).toBeGreaterThan(0);
+    expect(sender.text).toBeLessThanOrEqual(sender.room);
 
     await page.setViewportSize({ width: 568, height: 320 });
     const compose = page.locator('#compose-input');
@@ -255,8 +269,11 @@ test.describe('Mobile native typography and OS root font scaling', () => {
     await expect(draft).toBeVisible();
     await compose.fill(text);
     const size = el => ({ height: el.clientHeight, hidden: Math.max(0, el.scrollHeight - el.clientHeight) });
-    // Let the resizing that follows opening the chat finish.
-    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)))));
+    // Let the resizing that follows opening the chat and loading the fonts finish.
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+    });
     const before = { compose: await compose.evaluate(size), draft: await draft.evaluate(size) };
     expect([before.compose.hidden, before.draft.hidden]).toEqual([0, 0]);
 
