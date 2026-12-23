@@ -6,16 +6,24 @@ import Foundation
 /// without a running backend.
 struct PlatformAttention: Equatable {
     enum Reason: Equatable {
-        /// Re-pair or reauth needed, a paired platform is disconnected, or its
-        /// newest message trails the other platforms by days.
+        /// Re-pair or reauth needed, Google is disconnected and not recovering,
+        /// or a platform's newest message trails the others by days.
         case needsRepair
+        /// WhatsApp or Signal is paired but disconnected, and nothing says the
+        /// link itself ended. Both report that separately (`logged_out`,
+        /// `needs_reauth`). Between two tries neither reports `connecting`.
+        case disconnected
+        /// Signal stays disconnected until signal-cli is updated
+        /// (`upgrade_required`). Pairing again wouldn't help.
+        case needsSignalUpdate
         /// The link was ended from the phone or by the platform (`logged_out`).
         /// The old device can still read as paired while the backend deletes
         /// it, or longer if deleting fails. A platform that was never linked,
         /// or was unlinked in OpenMessage, doesn't report this.
         case loggedOut
         /// Paired and disconnected, but the backend is recovering on its own:
-        /// it reports `reconnecting`, or Google's `auth_expired` while it
+        /// it reports `reconnecting` (`connecting` for WhatsApp and Signal),
+        /// or Google's `auth_expired` while it
         /// refreshes the sign-in cookies from Chrome. On 2026-10-22 the menu
         /// said "needs re-pairing" while a cookie refresh was all it needed.
         case reconnecting(refreshingSignIn: Bool)
@@ -64,7 +72,7 @@ struct PlatformAttention: Equatable {
             let needsReauth = (p["needs_reauth"] as? Bool) ?? false
             let needsRepair = (p["needs_repair"] as? Bool) ?? false
             let authExpired = (p["auth_expired"] as? Bool) ?? false
-            let reconnecting = (p["reconnecting"] as? Bool) ?? false
+            let reconnecting = ((p["reconnecting"] as? Bool) ?? false) || ((p["connecting"] as? Bool) ?? false)
             // A confirmed logout wins even while the old session is still on
             // disk: the backend may delete it before or after the logout
             // arrives, or fail to delete it.
@@ -78,6 +86,12 @@ struct PlatformAttention: Equatable {
                 && (reconnecting || authExpired) {
                 return PlatformAttention(
                     key: platform.key, name: platform.name, reason: .reconnecting(refreshingSignIn: authExpired)
+                )
+            }
+            if paired && !connected && !needsReauth && platform.key != "google" {
+                let needsUpdate = (p["upgrade_required"] as? Bool) ?? false
+                return PlatformAttention(
+                    key: platform.key, name: platform.name, reason: needsUpdate ? .needsSignalUpdate : .disconnected
                 )
             }
             if needsPairing || needsReauth || (paired && !connected) {
@@ -142,6 +156,10 @@ struct PlatformAttention: Equatable {
                 sentences.append(refreshingSignIn
                     ? "\(item.name) is reconnecting: refreshing its Google sign-in from Chrome. No re-pair needed."
                     : "\(item.name) is reconnecting.")
+            case .disconnected:
+                sentences.append("\(item.name) is disconnected. If it stays that way, open Platforms to see why.")
+            case .needsSignalUpdate:
+                sentences.append("Signal has stopped syncing until signal-cli is updated. Open Platforms for details.")
             case .signInRefreshFailing:
                 sentences.append("\(item.name) can't refresh its Google sign-in from Chrome. "
                     + "Make sure Chrome is signed in to your Google account; OpenMessage keeps retrying.")
