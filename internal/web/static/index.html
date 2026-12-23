@@ -9051,11 +9051,21 @@ html[data-theme="light"] .theme-icon-moon {
     return Date.now() - ts <= windowMS;
   }
 
+  // A text just sent can't be edited until it has gone out, and ArrowUp shouldn't open an older
+  // one in its place. A text whose sending was never confirmed shows as sending for good, so
+  // this lasts two minutes.
+  function isTextOnItsWay(message) {
+    return !!message && message.IsFromMe && !message.MediaID && !message.MimeType
+      && isSendingMessageStatus(message.Status)
+      && Date.now() - Number(message.TimestampMS || 0) < 2 * 60 * 1000;
+  }
+
   function latestEditableMessage(convo = activeConversation, messages = loadedMessages) {
     if (!convo || !Array.isArray(messages) || !conversationSupportsEdit(convo)) return null;
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
       if (isMessageEditable(message, convo)) return message;
+      if (isTextOnItsWay(message)) return null;
     }
     return null;
   }
