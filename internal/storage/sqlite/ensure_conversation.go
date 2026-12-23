@@ -38,9 +38,10 @@ type SeedConversationRequest struct {
 //
 // Existing account, device, identity, and conversation metadata are never
 // overwritten. When RosterAwareRebind is true:
-//   - An existing active binding is never displaced or given new non-self peers
-//     here (live ingest owns active binding transitions); any roster
-//     contradiction or ambiguous empty-roster mutation returns
+//   - An existing active binding is never displaced here (live ingest owns
+//     active binding transitions). A private chat with nobody stored takes the
+//     one person a complete roster names, if canAddFirstPersonTx allows it. Any
+//     other new non-self peer or roster contradiction returns
 //     ErrConversationBindingConflict without mutating the stored row.
 //   - When RemoteConversationID is unbound, only a previously displaced 1:1
 //     direct row matching the exact sole peer may be rebound — active bindings
@@ -110,13 +111,20 @@ func (s *Store) EnsureSeededConversation(
 		}
 
 		if req.RosterAwareRebind {
-			// Never attach new non-self peers onto an existing Google binding
-			// (whether empty or populated) and never displace an active binding
-			// out from under live ingest. Reject contradictions or ambiguous
-			// empty-roster writes cleanly so queued sends can never be steered
-			// onto a replacement recipient.
+			// Never attach new non-self peers onto an existing Google binding,
+			// except the first person of a chat that holds nothing for anybody
+			// else, and never displace an active binding out from under live
+			// ingest. Reject contradictions or ambiguous empty-roster writes
+			// cleanly so queued sends can never be steered onto a replacement
+			// recipient.
+			addPerson := false
+			if len(existingPeers) == 0 && len(seedPeerIDs) == 1 {
+				if addPerson, err = canAddFirstPersonTx(ctx, tx, req, existing, seedPeerIDs[0]); err != nil {
+					return Conversation{}, err
+				}
+			}
 			if len(existingPeers) == 0 {
-				if len(seedPeerIDs) > 0 {
+				if len(seedPeerIDs) > 0 && !addPerson {
 					return Conversation{}, fmt.Errorf(
 						"%w: existing conversation %q for remote ID %q has no stored peer roster",
 						ErrConversationBindingConflict,
@@ -133,7 +141,7 @@ func (s *Store) EnsureSeededConversation(
 				)
 			}
 			for _, identity := range resolvedIdentities {
-				if !identity.IsSelf {
+				if !identity.IsSelf && !addPerson {
 					continue
 				}
 				if err := insertConversationParticipantIfAbsentTx(ctx, tx, accountID, existing.ConversationID, identity); err != nil {
@@ -198,6 +206,47 @@ func (s *Store) EnsureSeededConversation(
 		return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 	}
 	return created, nil
+}
+
+// canAddFirstPersonTx reports whether a stored Google chat with nobody in it can
+// take the one person the phone names for it. A new chat's first message can be
+// Google's own line, which names no sender, so the chat is stored with nobody.
+// The chat must be private on both sides and the phone's roster complete, and
+// nothing in the chat may be about anybody else: no other title, no message from
+// another person, and no send still open that doesn't say who it is for. A send
+// that says so is checked against the chat's people before it goes out.
+func canAddFirstPersonTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req SeedConversationRequest,
+	existing Conversation,
+	personID string,
+) (bool, error) {
+	if existing.Kind != ConversationKindDirect || req.Kind != ConversationKindDirect || req.RosterIncomplete {
+		return false, nil
+	}
+	if title := strings.TrimSpace(existing.Title); title != "" && title != strings.TrimSpace(req.Title) {
+		return false, nil
+	}
+	var elsewhere bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM messages
+			WHERE conversation_id = ?
+			  AND direction = 'incoming'
+			  AND sender_identity_id IS NOT NULL
+			  AND sender_identity_id <> ?
+		) OR EXISTS (
+			SELECT 1 FROM outbox
+			WHERE conversation_id = ?
+			  AND kind IN ('text', 'media', 'reaction')
+			  AND state IN ('queued', 'not_dispatched', 'dispatching', 'uncertain')
+			  AND expected_target_json IS NULL
+		)
+	`, existing.ConversationID, personID, existing.ConversationID).Scan(&elsewhere); err != nil {
+		return false, fmt.Errorf("check empty conversation %q: %w", existing.ConversationID, err)
+	}
+	return !elsewhere, nil
 }
 
 func ensureAccountIfAbsentTx(

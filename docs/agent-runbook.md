@@ -715,6 +715,10 @@ stored peers, a phone answer naming only this account proves nothing and sends.
 With no stored peer, a direct thread is refused when the phone names someone
 else with a usable address, and a group when it names anyone else, so a chat with
 yourself or with someone who has no address still sends. After such a refusal,
+start a new message to the person's number (`send_message` to the number does
+the same): if the phone says the thread is private and names that one person,
+the app adds them to the stored chat. It doesn't if the chat has another title, a
+message from somebody else, or an open send without `expected_recipients`. Or
 send from the phone: the app learns who the chat is with from their next message
 or from a live update of the thread, and can then send to them. Clearing or
 replacing a Google thread's peer roster while a send is queued rejects the queued

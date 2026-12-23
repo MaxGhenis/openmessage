@@ -3018,7 +3018,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// When Google returns no usable peer participants (and no ambiguous
 		// local-format peer), fall back to the caller's recipient only if it
 		// normalizes to canonical E.164. Caller fallback marks the seed
-		// incomplete so it can never reactivate a displaced binding.
+		// incomplete so it can never reactivate a displaced binding or become
+		// the person of a chat stored with nobody.
 		hasPeerParticipant := hasProviderPeer
 		if !hasPeerParticipant && !ambiguousPeer {
 			if canonicalFallback, ok := canonicalGoogleE164(rawRecipient); ok {
