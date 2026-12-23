@@ -1,0 +1,41 @@
+name: The fullscreen test, watched (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  whole:
+    name: Fullscreen test
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The fullscreen test on busy machines, with what the page did when it fails
+        run: |
+          failed=0
+          busy=$(( ${{ matrix.run }} <= 4 ? 6 : 14 ))
+          for k in $(seq $busy); do (while :; do :; done) & done
+          echo "FSDIAG busy with $busy loops on $(nproc) cores"
+          for i in 1 2 3 4; do
+            npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --repeat-each=8 --timeout=180000 --grep 'fullscreen modal traps focus' > out.txt 2>&1 || failed=1
+            grep -aE 'FSDIAG|[0-9]+ (passed|failed)|spec.js:[0-9]+:[0-9]+$|Error:' out.txt || tail -30 out.txt
+          done
+          kill $(jobs -p) || true
+          exit $failed
