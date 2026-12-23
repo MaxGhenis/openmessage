@@ -20,7 +20,8 @@ const personNumberLookupLimit = 100
 // findPersonConversationsForName finds the serving store's conversations for a
 // person name by combining:
 //  1. Substring matches against Name and Participants (keeping group chats only
-//     when includeGroups is true, matching existing behavior).
+//     when includeGroups is true, matching existing behavior). The account
+//     owner is a participant of every chat, so see participantsMatch.
 //  2. Direct (non-group) conversations whose non-self participant matches a
 //     number associated with name in the legacy store (address book, thread
 //     participants, and sender names), never matching group chats or thread-ID
@@ -50,7 +51,7 @@ func findPersonConversationsForName(
 			continue
 		}
 		if strings.Contains(strings.ToLower(c.Name), nameLower) ||
-			strings.Contains(strings.ToLower(c.Participants), nameLower) {
+			participantsMatch(c.Participants, nameLower) {
 			seen[c.ConversationID] = c
 		}
 	}
@@ -97,6 +98,31 @@ func findPersonConversationsForName(
 		return results[i].ConversationID < results[j].ConversationID
 	})
 	return results, nil
+}
+
+// participantsMatch reports whether nameLower is part of a participant's name or
+// address. The account owner counts only in a chat that holds nobody else.
+func participantsMatch(participantsJSON, nameLower string) bool {
+	var participants []routeParticipant
+	if err := json.Unmarshal([]byte(participantsJSON), &participants); err != nil {
+		return strings.Contains(strings.ToLower(participantsJSON), nameLower)
+	}
+	owner, others := false, false
+	for _, p := range participants {
+		matches := false
+		for _, value := range []string{p.Name, p.Number, p.Phone, p.Email, p.ID} {
+			matches = matches || strings.Contains(strings.ToLower(value), nameLower)
+		}
+		if p.IsMe || p.IsMeCamel {
+			owner = owner || matches
+			continue
+		}
+		if matches {
+			return true
+		}
+		others = true
+	}
+	return owner && !others
 }
 
 func directConversationHasOtherParticipant(conv *db.Conversation, wantNorm string) bool {
