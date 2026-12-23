@@ -50,7 +50,8 @@ jobs:
   go-race:
     name: Go Race
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The suite usually takes 20 to 22 minutes, and over 30 on a slow runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
