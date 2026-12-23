@@ -17,12 +17,14 @@ import (
 // (signalQuoteSpec). Outgoing reports that this account sent the message;
 // resolveQuoteSpec does not read it and still takes an empty AuthorID as this
 // account. ProvisionalRemoteID reports that RemoteID is still the request ID
-// of this account's send; resolveQuoteSpec does not read it either.
+// of this account's send, and UnderRequestID that the store has no other ID for
+// it; resolveQuoteSpec reads neither.
 type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
 	Outgoing            bool
 	ProvisionalRemoteID bool
+	UnderRequestID      bool
 	SentAt              time.Time
 	Text                string
 	HasAttachment       bool

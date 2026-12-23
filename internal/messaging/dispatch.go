@@ -810,9 +810,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	case send != nil && send.progress == sendUnsent:
 		// The target is this account's message whose send has not gone out,
 		// so the platform has no message to react to yet. Sending would name
-		// a message nobody has (on Google the phone may refuse it, on
-		// WhatsApp the reaction would address an ID the send never uses), so
-		// the reaction waits, uncalled, until the send is next due.
+		// a message nobody has, so the reaction waits, uncalled, until the send is next due.
 		if err := s.markPreCallFailure(
 			ctx,
 			item,
@@ -1102,11 +1100,21 @@ func (s *MessageService) targetRefForLease(
 	if err != nil {
 		return bridge.MessageRef{}, nil, "load_target", err
 	}
+	remoteID, underRequestID := target.RemoteMessageID, send != nil
+	if send != nil && send.row.ResultRemoteID != nil {
+		// The send row can hold the platform's ID before the message does:
+		// storing the result failed, or the send was confirmed after the
+		// message was read above.
+		if result := *send.row.ResultRemoteID; strings.TrimSpace(result) != "" && result != remoteID {
+			remoteID, underRequestID, provisional = result, false, false
+		}
+	}
 	return bridge.MessageRef{
-		RemoteID:            target.RemoteMessageID,
+		RemoteID:            remoteID,
 		AuthorID:            authorID,
 		Outgoing:            target.Direction == sqlite.MessageDirectionOutgoing,
 		ProvisionalRemoteID: provisional,
+		UnderRequestID:      underRequestID,
 		SentAt:              time.UnixMilli(target.OccurredAtMS),
 	}, send, "", nil
 }
