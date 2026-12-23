@@ -182,6 +182,7 @@ var mediaSendClientFor = func(cli *client.Client) mediaSendClient {
 // wrapped as ErrPhoneNotResponding so lookups stay DispatchNotCalled and close
 // phoneSilence; HTTP 401, 5xx retry timeouts, stalled bodies, *url.Error, and
 // *libgm.ResponsePayloadError are never misclassified as ErrPhoneNotResponding.
+// It never returns a nil conversation without an error (errNoLookupData).
 func (a *Adapter) getConversationBounded(
 	callCtx context.Context,
 	parentCtx context.Context,
@@ -191,6 +192,9 @@ func (a *Adapter) getConversationBounded(
 	conversation, err := getConv(callCtx, conversationID)
 	if isPhoneWaitDeadline(callCtx, parentCtx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 		return nil, fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
+	}
+	if err == nil && conversation == nil {
+		return nil, errNoLookupData
 	}
 	return conversation, err
 }
@@ -355,14 +359,6 @@ func (a *Adapter) SendText(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchTextError("google_text_context_done", err)
 	}
-	if conversation == nil {
-		failure := a.classifyTextTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
-	}
 	if refused := a.refuseMovedThread("send_text", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
@@ -470,14 +466,6 @@ func (a *Adapter) SendReaction(
 		// The dispatcher or whole-call bound expired while the lookup ran:
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchReactionError("google_reaction_context_done", err)
-	}
-	if conversation == nil {
-		failure := a.classifyReactionTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
 	}
 	if refused := a.refuseMovedThread("send_reaction", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
@@ -807,14 +795,6 @@ func (a *Adapter) SendMedia(
 	} else {
 		a.phoneAnswered(req.RequestID)
 	}
-	if conversation == nil {
-		failure := a.classifyMediaTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
-	}
 	if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
@@ -877,14 +857,6 @@ func (a *Adapter) SendMedia(
 			return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 		}
 		a.phoneAnswered(req.RequestID)
-		if refreshed == nil {
-			failure := a.classifyMediaTransportError(
-				errors.New("recheck Google conversation after media upload: transport returned no conversation"),
-				"google_conversation_get_failed",
-				bridge.DispatchNotCalled,
-			)
-			return bridge.SendResult{}, failure
-		}
 		if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
 			return bridge.SendResult{}, *refused
 		}
@@ -969,16 +941,6 @@ func (a *Adapter) SendMedia(
 				return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 			}
 			a.phoneAnswered("")
-			if refreshed == nil {
-				failure := a.classifyMediaTransportError(
-					errors.New("recheck Google conversation before media caption: transport returned no conversation"),
-					"google_caption_conversation_get_failed",
-					bridge.DispatchUncertain,
-				)
-				failure.Operation = "send_media_caption_not_sent"
-				failure.Dispatch = bridge.DispatchUncertain
-				return bridge.SendResult{}, failure
-			}
 			if refused := a.refuseMovedThreadForCaption(req.AccountID, req.Conversation, refreshed); refused != nil {
 				return bridge.SendResult{}, *refused
 			}

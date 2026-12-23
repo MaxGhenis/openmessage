@@ -238,6 +238,10 @@ adapter therefore holds its intents while the phone is silent
   window while everything else goes through. Its sixth such lookup refuses
   the intent (`rejected`, class `unsupported`; nothing was sent), rather than
   retrying it for ever.
+- A lookup that comes back without a conversation (see "Pulls that return
+  nothing" below) holds only its own intent. It is retried after 30 s, then
+  1, 2, 4 and 5 minutes, and the sixth refuses it the same way. The stored
+  error text then begins `google_conversation_get_no_data:`.
 - An answer to a send-path request (a lookup, send, reaction or read receipt)
   ends the hold. So do libgm's pinger reporting the phone responding again
   (`Phone responding again` in the log) and a new Google generation (a
@@ -2434,6 +2438,8 @@ account pairing, please log in to continue using SMS/RCS").
   backfill counts them in `errors`. Lookups on the legacy send and
   new-conversation paths fail after the answer delay plus the 10 s grace
   with "Google Messages on your phone switched to Google-account pairing…".
+  A queued send is retried less and less often and refused after six tries,
+  about 13 minutes; it can be retried by hand once the pairing is fixed.
   These errors deliberately do not count toward `needs_repair`: that would
   park the transport, and push is the only delivery still working in this
   state.
