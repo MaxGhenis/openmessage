@@ -241,7 +241,9 @@ adapter therefore holds its intents while the phone is silent
 - A lookup that comes back without a conversation (see "Pulls that return
   nothing" below) holds only its own intent. It is retried after 30 s, then
   1, 2, 4 and 5 minutes, and the sixth refuses it the same way. The stored
-  error text then begins `google_conversation_get_no_data:`.
+  error text then begins `google_conversation_get_no_data:`. Both kinds of
+  failed lookup add to one count per intent. With more than 256 intents
+  counted at once, the oldest starts again.
 - An answer to a send-path request (a lookup, send, reaction or read receipt)
   ends the hold. So do libgm's pinger reporting the phone responding again
   (`Phone responding again` in the log) and a new Google generation (a

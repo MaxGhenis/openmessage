@@ -343,7 +343,7 @@ func (a *Adapter) classifyLookup(failure bridge.OpError, err error, requestID st
 			failure.Class = bridge.FailureUnsupported
 			failure.Fingerprint = "google_conversation_get_no_data"
 			failure.Cause = fmt.Errorf(
-				"google_conversation_get_no_data: this conversation's lookup came back without data %d times; nothing was sent: %w",
+				"google_conversation_get_no_data: looking this conversation up failed %d times, the last time without data; nothing was sent: %w",
 				phoneSilenceMaxStuck, failure.Cause,
 			)
 		}
@@ -359,7 +359,7 @@ func (a *Adapter) classifyLookup(failure bridge.OpError, err error, requestID st
 		failure.Class = bridge.FailureUnsupported
 		failure.Fingerprint = "google_conversation_get_never_answered"
 		failure.Cause = fmt.Errorf(
-			"google_conversation_get_never_answered: the phone answered other requests but left this conversation's lookup unanswered %d times; nothing was sent: %w",
+			"google_conversation_get_never_answered: looking this conversation up failed %d times, and the phone left the last lookup unanswered though it answered other requests; nothing was sent: %w",
 			phoneSilenceMaxStuck, failure.Cause,
 		)
 		return failure

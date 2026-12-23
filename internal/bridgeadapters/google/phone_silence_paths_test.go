@@ -251,6 +251,55 @@ func TestEverySendPathBacksOffALookupWithoutData(t *testing.T) {
 	}
 }
 
+// A message's unanswered and empty lookups count together, and apart from any
+// other message's. The refusal names only how the last one failed.
+func TestLookupsThatFailBothWaysCountPerMessage(t *testing.T) {
+	empty := fmt.Errorf("lookup: %w", &libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION})
+	silent := unanswered(gmproto.ActionType_GET_CONVERSATION)
+	for _, tc := range []struct {
+		name, fingerprint, reason string
+		answers                   []error
+	}{
+		{"empty last", "google_conversation_get_no_data", "failed 6 times, the last time without data",
+			[]error{silent, empty, empty, empty, empty, empty}},
+		{"unanswered last", "google_conversation_get_never_answered", "failed 6 times, and the phone left the last lookup unanswered",
+			[]error{empty, empty, empty, empty, empty, silent}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, clock := newPathAdapter(t)
+			try := func(requestID string, answer error) bridge.OpError {
+				t.Helper()
+				err, counts := sendPaths[0].run(t, a, context.Background(), requestID, answer, nil, nil)
+				failure, ok := asOpError(err)
+				if !ok || failure.Dispatch != bridge.DispatchNotCalled || counts != (pathCounts{lookups: 1}) {
+					t.Fatalf("%s: failure = %v (%+v), transport = %+v, want one lookup and nothing sent", requestID, err, failure, counts)
+				}
+				return failure
+			}
+			for i, answer := range tc.answers {
+				failure := try("mixed", answer)
+				// The phone answers something else, which also ends its silence.
+				a.phoneAnswered("answered")
+				if i == len(tc.answers)-1 {
+					if failure.Class != bridge.FailureUnsupported || failure.Fingerprint != tc.fingerprint ||
+						!strings.Contains(failure.Error(), tc.reason) {
+						t.Fatalf("last try: failure = %+v, want it refused with %q", failure, tc.reason)
+					}
+					break
+				}
+				if failure.Class != bridge.FailureTransient {
+					t.Fatalf("try %d: failure = %+v, want a retry", i+1, failure)
+				}
+				other := try("other", empty)
+				if want := clock.Now().Add(wantBackoff(i + 1)); other.Class != bridge.FailureTransient || !other.RetryAt.Equal(want) {
+					t.Fatalf("other message, try %d: failure = %+v, want a retry at %s", i+1, other, want)
+				}
+				clock.Advance(5 * time.Minute)
+			}
+		})
+	}
+}
+
 // The second lookup of a media send, after its upload, counts too. The answer
 // to the first one doesn't start the count over.
 func TestMediaRecheckWithoutDataIsRefusedInTheEnd(t *testing.T) {
