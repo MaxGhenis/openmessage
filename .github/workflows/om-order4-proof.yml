@@ -1,0 +1,93 @@
+name: The message order tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/web
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/ui.spec.js e2e/queued-send-storage.spec.js --retries=0 --reporter=line --grep 'later text waits|holds no later|later text goes|waits for an earlier one|transient Google send|reconnected|waits for a reconnect|queue limit|photo that could not be saved|the text after an unsaved file|two photos sent together|photo queued|two tabs hold|photo with text' || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          web~e2e/ui.spec.js~a later text waits for an earlier one that is tried again~internal/web/static/index.html~s/ \&\& !queuedSendWaitsForEarlierRetry(item);/;/
+          web~e2e/ui.spec.js~a later text waits for an earlier one that is tried again~internal/web/static/index.html~s/candidate\.conversation_id === item\.conversation_id$/true/
+          web~e2e/ui.spec.js~a text that waits for a reconnect holds no later one back~internal/web/static/index.html~s/^      \&\& candidate\.next_attempt_at > 0$//
+          web~e2e/ui.spec.js~a later text goes once the earlier one has failed for good~internal/web/static/index.html~s/^      \&\& candidate\.status === 'pending'$//
+          web~e2e/ui.spec.js~a part that waits for the first part of its send holds no later text back~internal/web/static/index.html~s/^      \&\& !queuedSendBlockedByEarlierItem(candidate));/);/
+          web~e2e/ui.spec.js~Retry says that a text waits for an earlier one~internal/web/static/index.html~s/if (queuedSendWaitsForEarlierRetry(updated)) {/if (false) {/
+          web~e2e/queued-send-storage.spec.js~a photo that could not be saved goes at once~internal/web/static/index.html~s/^    if (parts\.some(part => part\.status === 'pending' && unsavedPendingSendFiles\.has(part\.id))) return false;$//
+          web~e2e/queued-send-storage.spec.js~two photos sent together go in order~internal/web/static/index.html~s/^    const parts = item\.batch_id ? .*$/    const parts = [item];/
+          web~e2e/ui.spec.js~a later text goes once the earlier one has failed for good~internal/web/static/index.html~s/ \&\& !queuedSendWaitsForEarlierRetry(item);/;/
+          web~e2e/queued-send-storage.spec.js~a photo that could not be saved goes at once~internal/web/static/index.html~s/ \&\& !queuedSendWaitsForEarlierRetry(item);/;/
+          web~e2e/queued-send-storage.spec.js~the text after an unsaved file~internal/web/static/index.html~s/part\.status === 'pending' && unsaved/unsaved/
+          web~e2e/queued-send-storage.spec.js~the text after an unsaved file~internal/web/static/index.html~s/^    if (parts\.some(part => part\.status/    if (parts.length > 1 || parts.some(part => part.status/
+          web~e2e/queued-send-storage.spec.js~two photos sent together go in order~internal/web/static/index.html~s/ && !queuedSendBlockedByEarlierItem(item) && !queuedSendWaits/ \&\& !queuedSendWaits/
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
