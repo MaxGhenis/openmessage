@@ -1,0 +1,39 @@
+name: The Mac alert tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Mac alert proof
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests pass
+        run: swift test --package-path macos/OpenMessage --filter PlatformAttentionTests
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          file=macos/OpenMessage/Sources/PlatformAttention.swift
+          broken() {
+            name=$1; from=$2; to=$3; run=$4
+            cp "$file" /tmp/kept
+            FROM="$from" TO="$to" perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if swift test --package-path macos/OpenMessage --filter "PlatformAttentionTests/$run" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif ! grep -q 'XCTAssert' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep 'XCTAssert' out.txt | head -4
+            fi
+            cp /tmp/kept "$file"
+          }
+          broken 'a drop is not a repair' 'if paired && !connected && !needsReauth && platform.key != "google" {' 'if false {' testDroppedWhatsAppOrSignalIsNotARepair
+          broken 'a try in progress is a reconnect' ' || ((p["connecting"] as? Bool) ?? false)' '' testDroppedWhatsAppOrSignalIsNotARepair
+          broken 'an old signal-cli has its own words' '(p["upgrade_required"] as? Bool) ?? false' 'false' testDroppedWhatsAppOrSignalIsNotARepair
+          broken 'an ended Signal link still asks' 'if paired && !connected && !needsReauth && platform' 'if paired && !connected && platform' testDroppedWhatsAppOrSignalIsNotARepair
+          broken 'Google still asks' ' && platform.key != "google"' '' testRepairAndSilenceCombine
+          exit $bad
