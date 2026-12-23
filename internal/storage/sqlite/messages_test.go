@@ -640,6 +640,42 @@ func TestProjectMessageIsIdempotentByRemoteID(t *testing.T) {
 	}
 }
 
+func TestProjectMessageCanLeaveItsInboxOpen(t *testing.T) {
+	ctx := context.Background()
+	store, repository := openMessageTestRepository(
+		t,
+		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
+	)
+	seedMessageProjectionGraph(t, store)
+	inbox := messageTestInbox("inbox-open", "account-a", "event-open", []byte("frame"))
+	if _, err := repository.AppendInbox(ctx, inbox); err != nil {
+		t.Fatalf("AppendInbox(): %v", err)
+	}
+	projection := MessageProjection{
+		InboxID:        inbox.InboxID,
+		Message:        messageTestMessage("message-open", "conversation-a", "account-a", "remote-open", pointer("identity-a")),
+		LeaveInboxOpen: true,
+	}
+	for _, attempt := range []string{"first", "again"} {
+		if err := repository.ProjectMessage(ctx, projection); err != nil {
+			t.Fatalf("ProjectMessage(%s): %v", attempt, err)
+		}
+		assertRowCount(t, store.db, "messages", 1)
+		pending, err := repository.Unprocessed(ctx)
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("pending frames after %s = %d (%v), want 1", attempt, len(pending), err)
+		}
+	}
+
+	if err := repository.MarkInboxProcessed(ctx, inbox.InboxID, "account-a"); err != nil {
+		t.Fatalf("MarkInboxProcessed(): %v", err)
+	}
+	projection.Message.Body = "different content"
+	if err := repository.ProjectMessage(ctx, projection); !errors.Is(err, ErrInboxProjectionConflict) {
+		t.Fatalf("ProjectMessage(changed, after the mark) error = %v, want %v", err, ErrInboxProjectionConflict)
+	}
+}
+
 func TestProcessedInboxReplayStillValidatesMessage(t *testing.T) {
 	store, repository := openMessageTestRepository(
 		t,

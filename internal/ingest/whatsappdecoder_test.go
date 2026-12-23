@@ -888,6 +888,12 @@ type whatsAppWorkerHarness struct {
 
 func newWhatsAppWorkerHarness(t *testing.T) *whatsAppWorkerHarness {
 	t.Helper()
+	path, store, messages := openWhatsAppWorkerStore(t)
+	return newWhatsAppWorkerHarnessForStore(t, path, store, messages)
+}
+
+func openWhatsAppWorkerStore(t *testing.T) (string, *sqlite.Store, *sqlite.MessageRepository) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "whatsapp-ingest.sqlite3")
 	store, err := sqlite.Open(path)
 	if err != nil {
@@ -915,10 +921,17 @@ func newWhatsAppWorkerHarness(t *testing.T) *whatsAppWorkerHarness {
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)
 	}
-	return newWhatsAppWorkerHarnessForStore(t, path, store, messages)
+	return path, store, messages
 }
 
 func newWhatsAppWorkerHarnessForStore(t *testing.T, path string, store *sqlite.Store, messages *sqlite.MessageRepository) *whatsAppWorkerHarness {
+	t.Helper()
+	harness := newStoppedWhatsAppWorkerHarness(t, path, store, messages)
+	i01StartWorker(t, harness.worker)
+	return harness
+}
+
+func newStoppedWhatsAppWorkerHarness(t *testing.T, path string, store *sqlite.Store, messages *sqlite.MessageRepository) *whatsAppWorkerHarness {
 	t.Helper()
 	now := func() time.Time { return waWorkerNow }
 	reactions, err := sqlite.NewReactionRepository(store, now)
@@ -939,7 +952,6 @@ func newWhatsAppWorkerHarnessForStore(t *testing.T, path string, store *sqlite.S
 		t.Fatalf("NewWorker(): %v", err)
 	}
 	sink := i01NewSink(t, messages, worker, counters, "whatsapp-inbox")
-	i01StartWorker(t, worker)
 	return &whatsAppWorkerHarness{
 		path:      path,
 		store:     store,

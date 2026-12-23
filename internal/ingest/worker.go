@@ -727,7 +727,6 @@ func (w *Worker) applyEvents(
 	}
 
 	messageCount := 0
-	projected := false
 	for _, event := range events {
 		if event.Kind != bridge.EventMessage {
 			continue
@@ -792,10 +791,15 @@ func (w *Worker) applyEvents(
 				continue
 			}
 			if messageCount == 0 {
+				// A frame can hold more than this message, and a restart reads
+				// only frames that aren't marked. So the mark comes last, below.
+				projection.LeaveInboxOpen = true
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
 				}
-				projected = true
+				if err := w.faultAt("message-projected"); err != nil {
+					return false, err
+				}
 				w.counters.account(accountID).projected.Add(1)
 			} else {
 				if err := w.messages.ImportMessage(ctx, projection); err != nil {
@@ -1029,12 +1033,13 @@ func (w *Worker) applyEvents(
 		}
 	}
 
-	if !projected {
-		if err := w.messages.MarkInboxProcessed(ctx, inboxID, accountID); err != nil {
-			return false, err
-		}
+	// Everything in the frame is stored, so a failure from here on still
+	// reports the change.
+	err := w.faultAt("frame-applied")
+	if err == nil {
+		err = w.messages.MarkInboxProcessed(ctx, inboxID, accountID)
 	}
-	return changed, nil
+	return changed, err
 }
 
 func (w *Worker) refreshConversation(

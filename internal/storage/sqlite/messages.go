@@ -79,6 +79,9 @@ type MessageProjection struct {
 	InboxID     string
 	Message     Message
 	Attachments []MessageAttachment
+	// LeaveInboxOpen stores the message without marking its frame processed.
+	// The caller marks it once everything else in the frame is stored.
+	LeaveInboxOpen bool
 }
 
 // MessageRepository owns durable inbox ingestion and normalized projection.
@@ -707,8 +710,9 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	return true, nil
 }
 
-// ProjectMessage atomically upserts a normalized message by remote ID and
-// marks its source inbox row processed. A replay of an already-processed inbox
+// ProjectMessage atomically upserts a normalized message by remote ID and,
+// unless the projection leaves it open, marks its source inbox row processed.
+// A replay of an already-processed inbox
 // row returns without writing either timestamp. A frame with no text leaves a
 // sent image's caption and quote alone (keepSentCaption).
 func (r *MessageRepository) ProjectMessage(
@@ -816,44 +820,46 @@ func (r *MessageRepository) ProjectMessage(
 		return err
 	}
 
-	result, err := tx.ExecContext(ctx, `
+	if !projection.LeaveInboxOpen {
+		result, err := tx.ExecContext(ctx, `
 		UPDATE inbox
 		SET processed_at_ms = ?
 		WHERE inbox_id = ? AND account_id = ? AND processed_at_ms IS NULL
 	`, nowMS, projection.InboxID, message.AccountID)
-	if err != nil {
-		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(
-				nil,
-				err,
-				"mark source inbox %q processed at %d after receipt at %d",
+		if err != nil {
+			if isSQLiteConstraint(err) {
+				return invalidMessageConstraintError(
+					nil,
+					err,
+					"mark source inbox %q processed at %d after receipt at %d",
+					projection.InboxID,
+					nowMS,
+					receivedAtMS,
+				)
+			}
+			return fmt.Errorf(
+				"project message %q: mark inbox %q processed: %w",
+				message.MessageID,
 				projection.InboxID,
-				nowMS,
-				receivedAtMS,
+				err,
 			)
 		}
-		return fmt.Errorf(
-			"project message %q: mark inbox %q processed: %w",
-			message.MessageID,
-			projection.InboxID,
-			err,
-		)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf(
-			"project message %q: read processed inbox rows affected: %w",
-			message.MessageID,
-			err,
-		)
-	}
-	if affected != 1 {
-		return fmt.Errorf(
-			"project message %q: mark inbox %q processed: affected %d rows, want 1",
-			message.MessageID,
-			projection.InboxID,
-			affected,
-		)
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf(
+				"project message %q: read processed inbox rows affected: %w",
+				message.MessageID,
+				err,
+			)
+		}
+		if affected != 1 {
+			return fmt.Errorf(
+				"project message %q: mark inbox %q processed: affected %d rows, want 1",
+				message.MessageID,
+				projection.InboxID,
+				affected,
+			)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
