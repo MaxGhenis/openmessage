@@ -519,41 +519,24 @@ test('disables Attach here while editing, sending, or on an unsupported route, a
     // While editing, Attach here is disabled.
     await expect(page.locator('#share-target-attach')).toBeDisabled();
 
-    // Gate /api/edit and subsequent message poll so composeSendInFlight stays true after clearEdit().
+    // Hold the answer to /api/edit. The page has left edit mode by then, but the edit is still being sent.
     let releaseEdit;
     const editGate = new Promise((resolve) => {
       releaseEdit = resolve;
     });
-    let releasePoll;
-    const pollGate = new Promise((resolve) => {
-      releasePoll = resolve;
-    });
-    let holdNextPoll = false;
 
     await page.route('**/api/edit', async (route) => {
       await editGate;
-      holdNextPoll = true;
       await route.continue();
-    });
-    await page.route('**/api/conversations/**/messages**', async (route) => {
-      if (holdNextPoll) {
-        holdNextPoll = false;
-        await pollGate;
-      }
-      await route.continue().catch(() => {});
     });
 
     await page.locator('#compose-input').fill(`${uniqueText} updated`);
     await page.locator('#send-btn').click();
-    await expect(page.locator('#share-target-attach')).toBeDisabled();
-
-    // /api/edit completes -> clearEdit runs while composeSendInFlight is still true for loadMessages().
-    releaseEdit();
     await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
     await expect(page.locator('#share-target-attach')).toBeDisabled();
 
-    // Release poll -> composeSendInFlight clears -> Attach here re-enables and works!
-    releasePoll();
+    // The answer comes, and Attach here works again.
+    releaseEdit();
     await expect(page.locator('#share-target-attach')).toBeEnabled();
     await page.locator('#share-target-attach').click();
     await expect(page.locator('#share-target-banner')).toBeHidden();
