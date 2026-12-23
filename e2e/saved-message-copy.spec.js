@@ -131,6 +131,22 @@ test('700 and saved:700 both show when the server sends both, even with the same
   await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
 });
 
+test('700 also shows when the page had only saved:700 and the server then sends both', async ({ page }) => {
+  const ts = 1_700_000_000_000;
+  const savedID = 'saved:700:0123456789abcdef';
+  const messages = [
+    makeSMSMessage(savedID, 'Same words', ts),
+    makeSMSMessage('701', 'Companion message', ts + 60_000),
+  ];
+  await openSarahThread(page, { latest: () => messages });
+  await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+
+  messages.push(makeSMSMessage('700', 'Same words', ts));
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
+  await expect(area(page).locator('.msg[data-msg-id="700"]')).toHaveCount(1);
+  await expect(area(page).locator(`.msg[data-msg-id="${savedID}"]`)).toHaveCount(1);
+});
+
 async function expectOlderPageReplaces700(page, { duringRefresh = false, reused = false } = {}) {
   const baseTS = 1_700_000_000_000;
   const oldBody = 'Old cached message replaced on older page';
