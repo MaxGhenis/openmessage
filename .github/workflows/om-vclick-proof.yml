@@ -1,0 +1,31 @@
+name: What a click on a video hits (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: What the clicks hit
+        run: |
+          cp .forced/old.js e2e/ui.spec.js
+          for k in 1 2 3 4 5; do
+            NOTICE=1 npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep 'fullscreen modal traps focus' || true
+          done
