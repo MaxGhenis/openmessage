@@ -28,8 +28,10 @@ type SeedConversationRequest struct {
 	RosterAwareRebind    bool
 	RequireVerifiedPeers bool
 	RosterIncomplete     bool
-	Identities           []Identity
-	MintConversationID   func(salt int) string
+	// PeerWithoutAddress: the phone listed somebody it gave no address for.
+	PeerWithoutAddress bool
+	Identities         []Identity
+	MintConversationID func(salt int) string
 }
 
 // EnsureSeededConversation atomically ensures the account, current local device
@@ -211,10 +213,11 @@ func (s *Store) EnsureSeededConversation(
 // canAddFirstPersonTx reports whether a stored Google chat with nobody in it can
 // take the one person the phone names for it. A new chat's first message can be
 // Google's own line, which names no sender, so the chat is stored with nobody.
-// The chat must be private on both sides and the phone's roster complete, and
-// nothing in the chat may be about anybody else: no other title, no message from
-// another person, and no send still open that doesn't say who it is for. A send
-// that says so is checked against the chat's people before it goes out.
+// The chat must be private on both sides and the phone's list complete, and
+// nothing in the chat may be about anybody else: no other title, nobody who left,
+// no message from another person, and no send that could still go out, by itself
+// or by hand, without saying who it is for. A send that says so is checked
+// against the chat's people before it goes out.
 func canAddFirstPersonTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -222,7 +225,8 @@ func canAddFirstPersonTx(
 	existing Conversation,
 	personID string,
 ) (bool, error) {
-	if existing.Kind != ConversationKindDirect || req.Kind != ConversationKindDirect || req.RosterIncomplete {
+	if existing.Kind != ConversationKindDirect || req.Kind != ConversationKindDirect ||
+		req.RosterIncomplete || req.PeerWithoutAddress {
 		return false, nil
 	}
 	if title := strings.TrimSpace(existing.Title); title != "" && title != strings.TrimSpace(req.Title) {
@@ -237,16 +241,42 @@ func canAddFirstPersonTx(
 			  AND sender_identity_id IS NOT NULL
 			  AND sender_identity_id <> ?
 		) OR EXISTS (
-			SELECT 1 FROM outbox
+			SELECT 1 FROM conversation_participants
 			WHERE conversation_id = ?
-			  AND kind IN ('text', 'media', 'reaction')
-			  AND state IN ('queued', 'not_dispatched', 'dispatching', 'uncertain')
-			  AND expected_target_json IS NULL
+			  AND is_active = 0
 		)
 	`, existing.ConversationID, personID, existing.ConversationID).Scan(&elsewhere); err != nil {
 		return false, fmt.Errorf("check empty conversation %q: %w", existing.ConversationID, err)
 	}
-	return !elsewhere, nil
+	if elsewhere {
+		return false, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT state, IFNULL(error_class, ''), IFNULL(error_code, '')
+		FROM outbox
+		WHERE conversation_id = ?
+		  AND kind IN ('text', 'media', 'reaction')
+		  AND state NOT IN ('confirmed', 'store_failed', 'canceled')
+		  AND expected_target_json IS NULL
+	`, existing.ConversationID)
+	if err != nil {
+		return false, fmt.Errorf("check sends of empty conversation %q: %w", existing.ConversationID, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state OutboxState
+		var class, code string
+		if err := rows.Scan(&state, &class, &code); err != nil {
+			return false, fmt.Errorf("check sends of empty conversation %q: %w", existing.ConversationID, err)
+		}
+		if state != OutboxRejected || !RefusedOverRecipients(class, code) {
+			return false, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("check sends of empty conversation %q: %w", existing.ConversationID, err)
+	}
+	return true, nil
 }
 
 func ensureAccountIfAbsentTx(

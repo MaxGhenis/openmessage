@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -870,6 +871,11 @@ func TestNewConversationV2PrimaryAddsThePersonToAChatStoredWithNobody(t *testing
 	}
 
 	lookupErr = nil
+	// Somebody the phone gives no address for may be the chat's real person.
+	alex := phone.Participants
+	phone.Participants = append(slices.Clone(alex), &gmproto.Participant{FullName: "Sam"})
+	assertA3Status(t, newConversation(), http.StatusConflict)
+	phone.Participants = alex
 	retry := newConversation()
 	assertA3Status(t, retry, http.StatusOK)
 	created := decodeA3JSON[map[string]string](t, retry.body)

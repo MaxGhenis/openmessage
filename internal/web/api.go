@@ -2966,6 +2966,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasProviderPeer := false
 		ambiguousPeer := false
+		peerWithoutAddress := false
 		// Match live Google ingest's exact wire-field precedence (raw ID.Number
 		// != "" before FormattedNumber) and fail closed on any ambiguous
 		// local-format non-self participant or whitespace ID so seeded keys
@@ -2993,8 +2994,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				wireRaw = rawFormatted
 			}
 			if wireRaw == "" {
-				if !p.GetIsMe() && conv.GetIsGroupChat() {
-					ambiguousPeer = true
+				if !p.GetIsMe() {
+					peerWithoutAddress = true
+					ambiguousPeer = ambiguousPeer || conv.GetIsGroupChat()
 				}
 				continue
 			}
@@ -3046,6 +3048,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
 				RosterIncomplete:     !hasProviderPeer,
+				PeerWithoutAddress:   peerWithoutAddress,
 				Participants:         seedParticipants,
 			})
 			if err != nil {
