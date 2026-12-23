@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -908,10 +907,8 @@ func (s *MessageService) SendAgain(
 		return Submission{}, fmt.Errorf("send again: parse prior expected target: %w", err)
 	}
 	if item.State == sqlite.OutboxRejected &&
-		stringValue(item.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
 		!expectedTarget.NamesPeople() &&
-		// Only older rows have google_missing_peer_roster.
-		slices.Contains([]string{"google_roster_changed", "google_missing_peer_roster", textOperation, mediaOperation}, stringValue(item.ErrorCode)) {
+		sqlite.RefusedOverRecipients(stringValue(item.ErrorClass), stringValue(item.ErrorCode)) {
 		return Submission{}, fmt.Errorf(
 			"%w: cannot send again outbox item %q rejected for %s without fresh recipient verification",
 			ErrInvalidState,

@@ -2966,6 +2966,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasProviderPeer := false
 		ambiguousPeer := false
+		peerWithoutAddress := false
 		// Match live Google ingest's exact wire-field precedence (raw ID.Number
 		// != "" before FormattedNumber) and fail closed on any ambiguous
 		// local-format non-self participant or whitespace ID so seeded keys
@@ -2993,8 +2994,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				wireRaw = rawFormatted
 			}
 			if wireRaw == "" {
-				if !p.GetIsMe() && conv.GetIsGroupChat() {
-					ambiguousPeer = true
+				if !p.GetIsMe() {
+					peerWithoutAddress = true
+					ambiguousPeer = ambiguousPeer || conv.GetIsGroupChat()
 				}
 				continue
 			}
@@ -3018,7 +3020,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// When Google returns no usable peer participants (and no ambiguous
 		// local-format peer), fall back to the caller's recipient only if it
 		// normalizes to canonical E.164. Caller fallback marks the seed
-		// incomplete so it can never reactivate a displaced binding.
+		// incomplete so it can never reactivate a displaced binding or become
+		// the person of a chat stored with nobody.
 		hasPeerParticipant := hasProviderPeer
 		if !hasPeerParticipant && !ambiguousPeer {
 			if canonicalFallback, ok := canonicalGoogleE164(rawRecipient); ok {
@@ -3045,6 +3048,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
 				RosterIncomplete:     !hasProviderPeer,
+				PeerWithoutAddress:   peerWithoutAddress,
 				Participants:         seedParticipants,
 			})
 			if err != nil {

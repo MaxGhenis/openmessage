@@ -2510,6 +2510,17 @@ const (
 	RetryBlockedRecipients RetryBlock = "recipients"
 )
 
+// RefusedOverRecipients reports whether a send was refused over who its Google
+// chat is with. One that doesn't say who it was for can't be sent again then.
+func RefusedOverRecipients(errorClass, errorCode string) bool {
+	switch errorCode {
+	// Only older rows have google_missing_peer_roster.
+	case "google_roster_changed", "google_missing_peer_roster", "send_text", "send_media":
+		return errorClass == string(bridge.FailureRecipientMismatch)
+	}
+	return false
+}
+
 // RetryBlocked reports what stops the send from being retried now.
 func (r *OutboxRepository) RetryBlocked(ctx context.Context, outboxID string) (RetryBlock, error) {
 	// A writable transaction would take the write lock for this read.

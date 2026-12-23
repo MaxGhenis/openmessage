@@ -4,13 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -238,6 +243,261 @@ func TestEnsureConversationGoogleEmptyExistingRosterRejectsNewPeerWrite(t *testi
 	}
 	if len(peers) != 0 {
 		t.Fatalf("expected 0 peers written to empty-roster existing binding, got %+v", peers)
+	}
+}
+
+const (
+	emptyChatSelf  = "+15550009999"
+	emptyChatAlice = "+15550001111"
+	emptyChatBob   = "+15550002222"
+)
+
+// askForAlice is what starting a chat with Alice does once the phone answers.
+func (f *googleChatFixture) askForAlice(change func(*ConversationSeed)) (sqlite.Conversation, error) {
+	seed := ConversationSeed{
+		Platform: "sms", RemoteConversationID: f.remoteID("chat"), Title: "Alice",
+		Participants: []ParticipantSeed{{Raw: emptyChatSelf, IsSelf: true}, {Raw: emptyChatAlice, Name: "Alice"}},
+	}
+	if change != nil {
+		change(&seed)
+	}
+	return EnsureConversation(f.store, seed)
+}
+
+func (f *googleChatFixture) receiveFrom(messageID, address string) {
+	f.t.Helper()
+	sender := "identity-" + address
+	projectV2TestMessage(f.t, f.store, sqlite.Message{
+		MessageID: messageID, ConversationID: "chat", AccountID: googleAccountID, SenderIdentityID: &sender,
+		RemoteMessageID: "remote-" + messageID, Direction: sqlite.MessageDirectionIncoming,
+		Body: "hello", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_000_000,
+	})
+}
+
+func (f *googleChatFixture) people() []string {
+	f.t.Helper()
+	peers, err := f.store.ListConversationPeerIdentities(googleAccountID, "chat")
+	if err != nil {
+		f.t.Fatalf("ListConversationPeerIdentities(): %v", err)
+	}
+	var people []string
+	for _, peer := range peers {
+		people = append(people, peer.CanonicalValue)
+	}
+	return people
+}
+
+// Google's own line can be the first message of a new chat. It names no sender,
+// so the chat is stored with nobody. Once the phone names the chat's one person
+// they are added, and nothing else changes.
+func TestEnsureConversationGoogleAddsTheFirstPersonToAChatStoredWithNobody(t *testing.T) {
+	for name, prepare := range map[string]func(*googleChatFixture){
+		"no title":               func(f *googleChatFixture) { f.save(googleChat{id: "chat"}) },
+		"already named for them": func(f *googleChatFixture) { f.save(googleChat{id: "chat", title: "Alice"}) },
+		"an earlier text of theirs": func(f *googleChatFixture) {
+			f.save(googleChat{id: "chat", people: []string{emptyChatAlice}})
+			f.receiveFrom("theirs", emptyChatAlice)
+			f.save(googleChat{id: "chat"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			prepare(f)
+			f.receive("chat", "message-chat")
+			if people := f.people(); len(people) != 0 {
+				t.Fatalf("people before = %v, want nobody", people)
+			}
+			before, err := f.store.GetConversation("chat")
+			if err != nil {
+				t.Fatalf("GetConversation(): %v", err)
+			}
+			stored := f.stored("chat")
+
+			got, err := f.askForAlice(nil)
+			if err != nil {
+				t.Fatalf("EnsureConversation(): %v", err)
+			}
+			if !reflect.DeepEqual(got, before) {
+				t.Errorf("returned chat = %+v, want the stored one %+v", got, before)
+			}
+			if people := f.people(); !reflect.DeepEqual(people, []string{emptyChatAlice}) {
+				t.Errorf("people = %v, want only Alice", people)
+			}
+			if after, err := f.store.GetConversation("chat"); err != nil || !reflect.DeepEqual(after, before) {
+				t.Errorf("chat after = %+v, %v; want it unchanged from %+v", after, err, before)
+			}
+			if after := f.stored("chat"); after != stored {
+				t.Errorf("rows, messages, files = %v, want %v", after, stored)
+			}
+			if _, err := f.submit("text", "chat", "key", f.recipients("chat")); err != nil {
+				t.Fatalf("submit to the chat: %v", err)
+			}
+			if err := f.lastChecks(1)[0]; err != nil {
+				t.Errorf("the last check before the send = %v, want it to pass", err)
+			}
+		})
+	}
+}
+
+// Anything that leaves a doubt about whose chat it is stays a conflict, and
+// nobody is added.
+func TestEnsureConversationGoogleKeepsTheConflictWhenTheChatMayBeSomebodyElses(t *testing.T) {
+	stored := func(chat googleChat) func(*googleChatFixture) {
+		chat.id = "chat"
+		return func(f *googleChatFixture) { f.save(chat) }
+	}
+	type testCase struct {
+		prepare func(*googleChatFixture)
+		change  func(*ConversationSeed)
+	}
+	cases := map[string]testCase{
+		"another title":                  {prepare: stored(googleChat{title: "Bob"})},
+		"a group here":                   {prepare: stored(googleChat{group: true})},
+		"a group on the phone":           {prepare: stored(googleChat{}), change: func(s *ConversationSeed) { s.IsGroup = true }},
+		"a person the phone didn't name": {prepare: stored(googleChat{}), change: func(s *ConversationSeed) { s.RosterIncomplete = true }},
+		"somebody the app can't read":    {prepare: stored(googleChat{}), change: func(s *ConversationSeed) { s.Participants = append(s.Participants, ParticipantSeed{Raw: " "}) }},
+		"somebody without an address":    {prepare: stored(googleChat{}), change: func(s *ConversationSeed) { s.PeerWithoutAddress = true }},
+		"somebody who left": {prepare: func(f *googleChatFixture) {
+			f.save(googleChat{id: "chat", people: []string{emptyChatAlice}})
+			if err := f.store.ReplaceConversationParticipants("chat", []sqlite.ConversationParticipant{
+				{IdentityID: "identity-" + emptyChatSelf, Role: sqlite.ParticipantRoleMember, IsActive: true},
+				{IdentityID: "identity-" + emptyChatAlice, Role: sqlite.ParticipantRoleMember, IsActive: false},
+			}); err != nil {
+				f.t.Fatalf("ReplaceConversationParticipants(): %v", err)
+			}
+		}},
+		"two people": {prepare: stored(googleChat{}), change: func(s *ConversationSeed) { s.Participants = append(s.Participants, ParticipantSeed{Raw: emptyChatBob}) }},
+		"an earlier text of somebody else's": {prepare: func(f *googleChatFixture) {
+			f.save(googleChat{id: "chat", people: []string{emptyChatBob}})
+			f.receiveFrom("theirs", emptyChatBob)
+			f.save(googleChat{id: "chat"})
+		}},
+	}
+	for _, kind := range submissionKinds {
+		cases["a waiting "+kind+" for nobody in particular"] = testCase{prepare: func(f *googleChatFixture) {
+			f.save(googleChat{id: "chat"})
+			f.receive("chat", "message-chat")
+			if _, err := f.submit(kind, "chat", "key", ""); err != nil {
+				f.t.Fatalf("submit: %v", err)
+			}
+		}}
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			tc.prepare(f)
+			if _, err := f.askForAlice(tc.change); !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+				t.Errorf("EnsureConversation() = %v, want ErrConversationBindingConflict", err)
+			}
+			if people := f.people(); len(people) != 0 {
+				t.Errorf("people = %v, want nobody", people)
+			}
+		})
+	}
+}
+
+// However a send that doesn't say who it is for ended up, adding the chat's first
+// person never lets it go out, by itself or by hand. Either nobody is added, or
+// the send can only be written again.
+func TestEnsureConversationGoogleSendsNothingWrittenBeforeTheFirstPerson(t *testing.T) {
+	ctx := context.Background()
+	type outcome struct {
+		name  string
+		added bool
+		end   func(*googleChatFixture, messaging.Submission) error
+	}
+	token := func(f *googleChatFixture, s messaging.Submission) string { return *f.row(s).LeaseToken }
+	outcomes := []outcome{
+		{"about to go out", false, func(*googleChatFixture, messaging.Submission) error { return nil }},
+		{"to be tried again", false, func(f *googleChatFixture, s messaging.Submission) error {
+			return f.outbox.MarkCalledNotDispatched(ctx, s.OutboxID, token(f, s), "transient", "send_text", "no answer", time.Now().Add(time.Hour))
+		}},
+		{"may have gone out", false, func(f *googleChatFixture, s messaging.Submission) error {
+			return f.outbox.MarkUncertain(ctx, s.OutboxID, token(f, s), "transient", "send_text", "no answer")
+		}},
+	}
+	for _, class := range []bridge.FailureClass{
+		bridge.FailureTransient, bridge.FailureRateLimited, bridge.FailureCredentialsExpired, bridge.FailureUnpaired,
+		bridge.FailureReauthRequired, bridge.FailureUpgradeRequired, bridge.FailureMisconfigured, bridge.FailureUnsupported,
+		bridge.FailureRecipientMismatch,
+	} {
+		codes := []string{"send_text"}
+		if class == bridge.FailureRecipientMismatch {
+			codes = []string{"google_roster_changed", "google_missing_peer_roster", "send_text", "send_media", "another_code"}
+		}
+		for _, code := range codes {
+			added := class == bridge.FailureRecipientMismatch && code != "another_code"
+			outcomes = append(outcomes, outcome{fmt.Sprintf("refused, %s, %s", class, code), added, func(f *googleChatFixture, s messaging.Submission) error {
+				return f.outbox.Reject(ctx, s.OutboxID, token(f, s), string(class), code, "refused")
+			}})
+		}
+	}
+	for _, kind := range submissionKinds {
+		for _, tc := range outcomes {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				f := newGoogleChatFixture(t)
+				f.save(googleChat{id: "chat"})
+				f.receive("chat", "message-chat")
+				submission, err := f.submit(kind, "chat", "key", "")
+				if err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				if f.row(submission).ExpectedTargetJSON != nil {
+					t.Fatal("the send says who it is for, want one that doesn't")
+				}
+				if err := f.lastChecks(1)[0]; err != nil {
+					t.Fatalf("the last check before the send: %v", err)
+				}
+				if err := tc.end(f, submission); err != nil {
+					t.Fatalf("end the send: %v", err)
+				}
+				_, err = f.askForAlice(nil)
+				if !tc.added {
+					if !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+						t.Errorf("EnsureConversation() = %v, want ErrConversationBindingConflict", err)
+					}
+					if people := f.people(); len(people) != 0 {
+						t.Errorf("people = %v, want nobody", people)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("EnsureConversation(): %v", err)
+				}
+				if people := f.people(); !reflect.DeepEqual(people, []string{emptyChatAlice}) {
+					t.Fatalf("people = %v, want only Alice", people)
+				}
+				stored := f.stored("chat")
+				if _, err := f.deps.Service.Retry(ctx, submission.OutboxID); err == nil {
+					t.Error("Retry() = nil, want it refused")
+				}
+				if _, err := f.deps.Service.SendAgain(ctx, submission.OutboxID, "again"); !errors.Is(err, messaging.ErrInvalidState) {
+					t.Errorf("SendAgain() = %v, want ErrInvalidState", err)
+				}
+				if state := f.row(submission).State; state != sqlite.OutboxRejected {
+					t.Errorf("the send is %s, want it rejected", state)
+				}
+				if after := f.stored("chat"); after != stored {
+					t.Errorf("rows, messages, files = %v, want %v", after, stored)
+				}
+			})
+		}
+	}
+	for _, kind := range submissionKinds {
+		t.Run("a waiting "+kind+" for nobody", func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			f.save(googleChat{id: "chat"})
+			f.receive("chat", "message-chat")
+			if _, err := f.submit(kind, "chat", "key", f.recipients("chat")); err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			if _, err := f.askForAlice(nil); err != nil {
+				t.Fatalf("EnsureConversation(): %v", err)
+			}
+			if err := f.lastChecks(1)[0]; !errors.Is(err, sqlite.ErrExpectedTargetChanged) {
+				t.Errorf("the last check before the send = %v, want ErrExpectedTargetChanged", err)
+			}
+		})
 	}
 }
 

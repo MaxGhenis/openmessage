@@ -423,6 +423,7 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
 	providerPeerSet := make(map[string]struct{}, len(conv.GetParticipants()))
 	hasProviderPeer := false
+	peerWithoutAddress := false
 	// Match live Google ingest's exact wire-field precedence (raw ID.Number != ""
 	// before FormattedNumber) and fail closed on any ambiguous local-format phone
 	// number, whitespace ID, or incomplete group roster so seeded keys always
@@ -445,8 +446,11 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 			wireRaw = rawFormatted
 		}
 		if wireRaw == "" {
-			if !p.GetIsMe() && conv.GetIsGroupChat() {
-				return "", fmt.Errorf("Google Messages returned an incomplete group participant roster")
+			if !p.GetIsMe() {
+				if conv.GetIsGroupChat() {
+					return "", fmt.Errorf("Google Messages returned an incomplete group participant roster")
+				}
+				peerWithoutAddress = true
 			}
 			continue
 		}
@@ -507,9 +511,11 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
 		IsGroup:              conv.GetIsGroupChat(),
-		// Never let an unverified caller fallback reactivate a displaced thread.
-		RosterIncomplete: !hasProviderPeer,
-		Participants:     participants,
+		// Never let an unverified caller fallback reactivate a displaced thread or
+		// become the person of a chat stored with nobody.
+		RosterIncomplete:   !hasProviderPeer,
+		PeerWithoutAddress: peerWithoutAddress,
+		Participants:       participants,
 	})
 	if err != nil {
 		return "", err
