@@ -17871,14 +17871,16 @@ test.describe('a refused send', () => {
       await route.abort('failed');
     });
 
-    await message.locator('.msg-retry-send').click();
+    const retry = await message.locator('.msg-retry-send').elementHandle();
+    await retry.click();
     await expect.poll(() => loads.length).toBeGreaterThan(0);
     await openConversation(page, 'Sarah Chen');
     const before = loads.splice(0);
     await openConversation(page, 'Taylor Price');
     await expect.poll(() => loads.length).toBeGreaterThan(0);
     for (const route of before) await route.abort('failed').catch(() => {});
-    await page.waitForTimeout(300);
+    // The page turns the old button back on as it decides whether to say something.
+    await expect.poll(() => retry.evaluate(button => button.disabled)).toBe(false);
     expect(await page.locator('#thread-feedback').textContent()).toBe('');
 
     await page.unroute(isLoad);
