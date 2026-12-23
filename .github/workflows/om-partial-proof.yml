@@ -1,0 +1,48 @@
+name: The first-person tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: First person proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/bridgeadapters/... ./internal/ingest ./internal/messaging ./internal/migration ./internal/storage/... ./internal/tools ./internal/v2read ./internal/v2wire ./internal/web ./cmd/...
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          t() { go test "$1" -run "$2" -count=1; }
+          broken "history waits for its last message" internal/ingest/worker.go 's/projection.LeaveInboxOpen = true/projection.LeaveInboxOpen = false/' t ./internal/ingest 'TestWhatsAppHistoryFinishesAfterAQuitPartway'
+          broken "a live message waits for its reactions" internal/ingest/worker.go 's/projection.LeaveInboxOpen = true/projection.LeaveInboxOpen = false/' t ./internal/ingest 'TestGoogleMessageFinishesAfterAQuitPartway'
+          broken "a stored message is shown" internal/ingest/worker.go '/MarkInboxProcessed(ctx, inboxID, accountID)/,/^}/s/return changed, err/return false, err/' t ./internal/ingest 'TestAStoredMessageShowsWhileItsFrameWaits'
+          broken "a retry keeps the change" internal/ingest/worker.go 's/changed = changed || attemptChanged/changed = attemptChanged/' t ./internal/ingest 'TestAReactionStoredBeforeARetryIsShown'
+          broken "the frame stays open" internal/storage/sqlite/messages.go 's/if !projection.LeaveInboxOpen {/if true || !projection.LeaveInboxOpen {/' t ./internal/storage/sqlite 'TestProjectMessageCanLeaveItsInboxOpen'
+          broken "a marked frame keeps its check" internal/storage/sqlite/messages.go 's/if processedAtMS.Valid {/if processedAtMS.Valid \&\& !projection.LeaveInboxOpen {/' t ./internal/storage/sqlite 'TestProjectMessageCanLeaveItsInboxOpen'
+          broken "older reactions lose" internal/storage/sqlite/reactions.go 's/ sourceSeqMS < storedSourceSeqMS.Int64 {/ false \&\& sourceSeqMS < storedSourceSeqMS.Int64 {/' t ./internal/ingest 'TestAFrameThatFinishesLateKeepsNewerReactions'
+          exit $bad
