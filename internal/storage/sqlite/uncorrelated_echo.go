@@ -534,7 +534,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 ) (bool, error) {
 	if pair.intent.captionOf == "" {
 		if pair.intent.awaitsCaption() {
-			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, ReconciliationSourceContentFallback)
 		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
@@ -545,7 +545,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
 			ConfirmedAtMS:      confirmedAtMS,
-		})
+		}, ReconciliationSourceContentFallback)
 		if err != nil {
 			return false, err
 		}
@@ -581,6 +581,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	accountID string,
 	transportRequestID string,
 	remoteID string,
+	source ReconciliationSource,
 ) (bool, error) {
 	nowMS, err := r.nowMS("bind uncertain media send")
 	if err != nil {
@@ -591,6 +592,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	err = tx.QueryRowContext(ctx, `
 		UPDATE outbox
 		SET result_remote_id = ?,
+			reconciliation_source = ?,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE account_id = ?
 		  AND transport_request_id = ?
@@ -598,7 +600,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 		  AND state = 'uncertain'
 		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
 		RETURNING outbox_id, local_message_id
-	`, remoteID, nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
+	`, remoteID, string(source), nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

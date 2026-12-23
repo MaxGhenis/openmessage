@@ -32,6 +32,7 @@ const (
 	migration0016Checksum = "4ce579ca3b7c0b1f02dd36bf30167a8c5143d4eec649864910e1470f599db9d8"
 	migration0017Checksum = "6877e972460ec6dea817aaf732f12dcde72f2ff4fd149a9f836ca50060238737"
 	migration0018Checksum = "836a8727e5af6b2c3846fd2268d96961572b5d0d50771fa2f69e661d166b556f"
+	migration0019Checksum = "cfa14853390612c3627d570733d5c1144e5285f9daa5650960569e3bf1fa3621"
 )
 
 func checkpointAndSyncSQLite(ctx context.Context, path string) error {
@@ -170,7 +171,7 @@ func validateTarget(
 	countsMatched := countsMatch(dataset, state, report, actualHistory, actualScheduled, actualHistoryByPlatform)
 	report.Validation.CountsMatched = countsMatched
 	report.Validation.Passed = quick == "ok" &&
-		report.Target.SchemaVersion == 18 && len(report.Target.MigrationChecksums) == 18 &&
+		report.Target.SchemaVersion == 19 && len(report.Target.MigrationChecksums) == 19 &&
 		report.Target.MigrationChecksums[10] == migration0011Checksum &&
 		report.Target.MigrationChecksums[11] == migration0012Checksum &&
 		report.Target.MigrationChecksums[12] == migration0013Checksum &&
@@ -179,6 +180,7 @@ func validateTarget(
 		report.Target.MigrationChecksums[15] == migration0016Checksum &&
 		report.Target.MigrationChecksums[16] == migration0017Checksum &&
 		report.Target.MigrationChecksums[17] == migration0018Checksum &&
+		report.Target.MigrationChecksums[18] == migration0019Checksum &&
 		len(fkViolations) == 0 && orphanTotal(orphans) == 0 &&
 		countsMatched && report.Validation.SampledHashesMatched &&
 		report.Validation.BlobReferencesValid && report.Validation.SourceUnchanged &&
