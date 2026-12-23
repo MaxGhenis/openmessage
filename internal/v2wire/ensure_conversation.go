@@ -51,11 +51,12 @@ func EnsureConversation(
 // participants within a single SQLite write transaction.
 //
 // Existing conversation metadata is never overwritten. For Google Messages,
-// verified peer participants are required, a new private chat stored with nobody
-// takes the one person a complete roster names, any other contradicting or
-// empty-roster binding returns sqlite.ErrConversationBindingConflict without
-// mutating the stored row, and only previously displaced 1:1 direct rows may be
-// rebound by sole peer.
+// verified peer participants are required, a private chat stored with nobody
+// takes the one person a complete roster names if nothing stored in it could be
+// for anybody else (sqlite.Store.EnsureSeededConversation has the conditions),
+// any other contradicting or empty-roster binding returns
+// sqlite.ErrConversationBindingConflict without mutating the stored row, and
+// only previously displaced 1:1 direct rows may be rebound by sole peer.
 func EnsureConversationContext(
 	ctx context.Context,
 	v2 *sqlite.Store,
