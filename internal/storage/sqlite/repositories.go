@@ -1068,8 +1068,9 @@ func (s *Store) ListConversationsByRecencyAllAccounts(limit int) ([]Conversation
 
 // SearchConversationsByName returns conversations whose title, or whose
 // participants' display names or canonical addresses, contain query as a
-// case-insensitive substring — newest first, at most limit rows. It is the
-// bounded v2 counterpart of the legacy metadata search: the match runs in SQL
+// case-insensitive substring — newest first, at most limit rows. The account
+// owner is in every conversation, so they count only in one that holds nobody
+// else (a note to self). It is the bounded v2 counterpart of the legacy metadata search: the match runs in SQL
 // so callers map only the hits instead of every conversation.
 func (s *Store) SearchConversationsByName(query string, limit int) ([]Conversation, error) {
 	if limit <= 0 || strings.TrimSpace(query) == "" {
@@ -1085,9 +1086,15 @@ func (s *Store) SearchConversationsByName(query string, limit int) ([]Conversati
 		        SELECT cp.conversation_id
 		        FROM conversation_participants cp
 		        JOIN identities i ON i.identity_id = cp.identity_id
-		        WHERE cp.display_name LIKE ? ESCAPE '\'
+		        WHERE (cp.display_name LIKE ? ESCAPE '\'
 		           OR i.display_name LIKE ? ESCAPE '\'
-		           OR i.canonical_value LIKE ? ESCAPE '\'
+		           OR i.canonical_value LIKE ? ESCAPE '\')
+		          AND (i.is_self = 0 OR NOT EXISTS (
+		              SELECT 1
+		              FROM conversation_participants other
+		              JOIN identities oi ON oi.identity_id = other.identity_id
+		              WHERE other.conversation_id = cp.conversation_id AND oi.is_self = 0
+		          ))
 		    )
 		 ORDER BY last_message_at_ms DESC, conversation_id
 		 LIMIT ?`,
