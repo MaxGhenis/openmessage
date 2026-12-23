@@ -13043,13 +13043,14 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // A message that is tried again on a timer keeps its place: later ones in its
-  // chat wait until it is sent or fails, after about two minutes of waiting at
-  // most. They don't wait for one that needs a reconnect, which may never come.
-  // A send with a file that couldn't be saved doesn't wait at all, since a reload
-  // would lose the file, and its parts go in order.
+  // chat wait until it is sent or fails. The waits between its tries add up to
+  // about two minutes. They don't wait for one that needs a reconnect, which may
+  // never come. A send skips this wait while a file of its own that couldn't be
+  // saved is still to go, since a reload would lose the file. Its parts still go
+  // in order.
   function queuedSendWaitsForEarlierRetry(item) {
     const parts = item.batch_id ? pendingSendQueue.filter(part => part.batch_id === item.batch_id) : [item];
-    if (parts.some(part => unsavedPendingSendFiles.has(part.id))) return false;
+    if (parts.some(part => part.status === 'pending' && unsavedPendingSendFiles.has(part.id))) return false;
     const earlier = pendingSendQueue.slice(0, pendingSendQueue.indexOf(item));
     return earlier.some(candidate => candidate.conversation_id === item.conversation_id
       && candidate.status === 'pending'

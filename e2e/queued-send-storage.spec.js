@@ -743,7 +743,8 @@ test('a photo that could not be saved goes at once, and a saved one waits for an
   await expect.poll(() => savedTexts(page)).toEqual([]);
 });
 
-test('two photos sent together both go at once when only the second could not be saved', async ({ page }) => {
+test('two photos sent together go in order, past an earlier text, when only the second could not be saved', async ({ page }) => {
+  test.setTimeout(60_000);
   const text = unique('tried again');
   const [first, second] = [newPhoto(), newPhoto()];
   await page.addInitScript(() => {
@@ -757,6 +758,13 @@ test('two photos sent together both go at once when only the second could not be
     };
   });
   await page.route(SEND_TEXT, route => route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } }));
+  // The first photo needs a second try, so the other has a chance to go before it.
+  let uploads = 0;
+  await page.route(SEND_FILE, route => {
+    uploads += 1;
+    if (uploads === 1) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    return route.continue();
+  });
   const threadID = await openThread(page);
   await queueText(page, text);
   await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
@@ -766,8 +774,40 @@ test('two photos sent together both go at once when only the second could not be
     { name: 'second.png', mimeType: 'image/png', buffer: second },
   ]);
   await page.locator('#send-btn').click();
-  await expect.poll(() => hasAttachment(page, threadID, first)).toBe(true);
-  await expect.poll(() => hasAttachment(page, threadID, second)).toBe(true);
+  await expect.poll(() => hasAttachment(page, threadID, second), { timeout: 20_000 }).toBe(true);
+  expect(await hasAttachment(page, threadID, first)).toBe(true);
+  expect(uploads).toBe(3);
   expect(await page.evaluate(() => window.__saves)).toEqual(['first.png', 'second.png']);
   await expect.poll(() => savedTexts(page)).toEqual([text]);
+});
+
+test('the text after an unsaved file that failed for good waits for an earlier text', async ({ page }) => {
+  test.setTimeout(60_000);
+  const [earlier, later] = [unique('tried again'), unique('after the file')];
+  await page.addInitScript(() => {
+    IDBFactory.prototype.open = function () { throw new DOMException('broken', 'UnknownError'); };
+  });
+  let busy = true;
+  const tried = [];
+  await page.route(SEND_TEXT, route => {
+    tried.push(route.request().postData().includes(later) ? 'later' : 'earlier');
+    if (busy) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    return route.continue();
+  });
+  await page.route(SEND_FILE, route => route.fulfill({ status: 413, json: { error: 'too large' } }));
+  const threadID = await openThread(page);
+  await queueText(page, earlier);
+  await expect.poll(async () => (await saved(page))[0]?.attempts).toBe(1);
+
+  await page.locator('#file-input').setInputFiles({ name: 'plan.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4') });
+  await page.locator('#compose-input').fill(later);
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg-retry-send')).toHaveCount(1);
+  await expect(bubble(page, later)).toHaveCount(1);
+  await page.waitForTimeout(500);
+  expect(tried).not.toContain('later');
+
+  busy = false;
+  await expect.poll(() => delivered(page, threadID, [earlier, later]), { timeout: 20_000 }).toEqual([1, 1]);
+  expect(tried.slice(-2)).toEqual(['earlier', 'later']);
 });
