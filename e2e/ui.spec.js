@@ -16171,6 +16171,40 @@ test.describe('typing while an edit is being sent', () => {
     await compose.fill('');
   });
 
+  test('an edit that fails while another chat is open opens again when you go back', async ({ page, request }) => {
+    let fail = true;
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => (fail
+      ? route.fulfill({ status: 502, json: { error: 'The edit was refused' } })
+      : route.continue()));
+    await openConversation(page, 'David Kim');
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('');
+
+    // It opens only in its own chat, not in the next one you open.
+    await openConversation(page, 'Sarah Chen');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+
+    await openConversation(page, 'Mia Torres');
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(compose).toHaveValue(edited);
+    await expect(page.locator('#thread-feedback')).toContainText('The edit was refused');
+    fail = false;
+    await compose.press('Enter');
+    await expect(message).toContainText(edited);
+    await expect(compose).toHaveValue('Lunch');
+    expect(sent).toEqual([edited, edited]);
+
+    // It opens again only once.
+    await openConversation(page, 'David Kim');
+    await openConversation(page, 'Mia Torres');
+    await expect(compose).toHaveValue('Lunch');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await compose.fill('');
+  });
+
   test('a reply you pick meanwhile is kept if the edit fails because the connection is gone', async ({ page, request }) => {
     const status = await (await request.get('/api/status')).json();
     await page.route('**/api/status', route => route.fulfill({ json: status }));
