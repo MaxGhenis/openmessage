@@ -6385,6 +6385,18 @@ html[data-theme="light"] .theme-icon-moon {
 }
 
 @media (max-width: 768px) {
+  html {
+    font-size: 100%;
+  }
+
+  @supports (font: -apple-system-body) and (-webkit-touch-callout: none) {
+    html {
+      font: -apple-system-body;
+      font-family: var(--font-sans);
+      line-height: 1.5;
+    }
+  }
+
   html, body {
     height: 100%;
     overflow: hidden;
@@ -6393,6 +6405,9 @@ html[data-theme="light"] .theme-icon-moon {
 
   body {
     padding: 0;
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    line-height: 1.5;
   }
 
   body::before,
@@ -6530,6 +6545,82 @@ html[data-theme="light"] .theme-icon-moon {
 
   .empty-state-notes {
     gap: 6px;
+  }
+
+  .convo-name {
+    font-size: 1rem;
+  }
+
+  .convo-preview {
+    font-size: 0.875rem;
+  }
+
+  .convo-time {
+    font-size: 0.75rem;
+  }
+
+  .msg {
+    font-size: 1rem;
+    line-height: 1.4;
+  }
+
+  .msg-body {
+    line-height: 1.4;
+  }
+
+  .msg-sender {
+    font-size: 0.75rem;
+  }
+
+  .msg-time,
+  .msg.sent .msg-time {
+    font-size: 0.75rem;
+    line-height: 1.35;
+  }
+
+  .msg-status {
+    font-size: 0.75rem;
+    width: 1.25rem;
+    height: 1rem;
+    line-height: 1;
+  }
+
+  .msg-status.status-sending,
+  .msg-status.status-failed {
+    font-size: 0.6875rem;
+  }
+
+  .msg-retry-send,
+  .msg-send-error {
+    font-size: 0.75rem;
+  }
+
+  .msg-reply-preview .reply-author {
+    font-size: 0.75rem;
+  }
+
+  .msg-reply-preview .reply-body {
+    font-size: 0.8125rem;
+  }
+
+  .msg-transcript {
+    font-size: 0.875rem;
+  }
+
+  .msg-link-preview-site {
+    font-size: 0.6875rem;
+  }
+
+  .msg-link-preview-title {
+    font-size: 0.9375rem;
+  }
+
+  .msg-link-preview-desc {
+    font-size: 0.8125rem;
+  }
+
+  .reply-indicator .reply-preview {
+    font-size: 0.875rem;
   }
 }
 
@@ -6780,8 +6871,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 }
 
-@media (max-width: 500px), (hover: none) and (pointer: coarse) {
-  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs,
+     while scaling up with rem when OS Dynamic Type exceeds 16px. */
   .compose-input,
   .draft-banner textarea.draft-text,
   .draft-text,
@@ -6792,8 +6884,14 @@ html[data-theme="light"] .theme-icon-moon {
   .emoji-full-panel .emoji-search input,
   .gif-search input,
   .forward-search,
-  #contacts-search-input {
-    font-size: 16px;
+  #contacts-search-input,
+  .auth-form input,
+  .wa-pair-code-input,
+  .schedule-custom input,
+  .sidebar-tab-input,
+  .cd-tag-input,
+  .cd-tickler input {
+    font-size: max(16px, 1rem);
   }
 }
 
