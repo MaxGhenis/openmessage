@@ -487,10 +487,14 @@ test('chat-pane 580px breakpoint resize re-measures compose and draft even when 
   const narrowComposeWidth = await input.evaluate(el => el.offsetWidth);
   await page.setViewportSize({ width: 1200, height: 800 });
   await expect.poll(() => page.evaluate(() => document.querySelector('.chat-pane').offsetWidth)).toBeGreaterThan(580);
-  const matchedWideViewport = await page.evaluate((targetInputWidth) => {
-    const inputEl = document.getElementById('compose-input');
-    return 1200 + (targetInputWidth - inputEl.offsetWidth);
-  }, narrowComposeWidth);
+  // The first measurement can come before the layout has settled, so correct it until it holds.
+  let matchedWideViewport = 1200;
+  await expect(async () => {
+    matchedWideViewport += narrowComposeWidth - await input.evaluate(el => el.offsetWidth);
+    await page.setViewportSize({ width: matchedWideViewport, height: 800 });
+    await waitAnimationFrames(page, 2);
+    expect(await input.evaluate(el => el.offsetWidth)).toBe(narrowComposeWidth);
+  }).toPass({ timeout: 10_000 });
 
   // Build a compose line that stays on 1 line at 540px (padding 10px 12px) and wraps when
   // widened to matchedWideViewport (padding 12px 14px) with identical border-box width.
