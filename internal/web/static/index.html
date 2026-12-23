@@ -16638,6 +16638,8 @@ html[data-theme="light"] .theme-icon-moon {
       const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
       if (idx >= 0) {
         loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
+        // A refresh that started before the answer can still bring the old text, so drop it.
+        activeThreadCommittedGeneration = latestThreadFetchGeneration;
         renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
       }
       await loadMessages(sendConvoId, { poll: true });

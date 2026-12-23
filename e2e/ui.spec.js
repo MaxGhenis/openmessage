@@ -15695,6 +15695,50 @@ test.describe('typing while an edit is being sent', () => {
     expect(sent).toEqual([edited]);
   });
 
+  test('a refresh from before a second edit does not bring the first text back', async ({ page, request }) => {
+    const { edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    let answerOld;
+    const old = new Promise(resolve => { answerOld = resolve; });
+    let answerNew;
+    const fresh = new Promise(resolve => { answerNew = resolve; });
+    let secondAnswered = false;
+    let oldReads = 0;
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      if (secondAnswered) {
+        await fresh;
+        return route.continue();
+      }
+      const response = await route.fetch();
+      oldReads += 1;
+      await old;
+      return route.fulfill({ response });
+    });
+    release();
+    await expect(message).toContainText(edited);
+    await expect.poll(() => oldReads).toBeGreaterThan(0);
+
+    const twice = `${edited}, twice`;
+    await page.unroute('**/api/edit');
+    await page.route('**/api/edit', async route => {
+      const response = await route.fetch();
+      secondAnswered = true;
+      await route.fulfill({ response });
+    });
+    await message.hover();
+    await message.locator('.action-edit').click();
+    await expect(compose).toHaveValue(edited);
+    await compose.fill(twice);
+    await compose.press('Enter');
+    await expect(message).toContainText(twice);
+
+    answerOld();
+    await page.waitForTimeout(700);
+    await expect(message).toContainText(twice);
+    answerNew();
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: twice })).toHaveCount(1);
+    await compose.fill('');
+  });
+
   test('an edit that fails opens again, and what you typed comes back after it', async ({ page, request }) => {
     let fail = true;
     const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => (fail
@@ -15729,7 +15773,8 @@ test.describe('typing while an edit is being sent', () => {
     await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
 
     status.whatsapp = { ...status.whatsapp, connected: false, paired: true };
-    await page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+    // The page asks for the status again, and redraws the box when the connection has changed.
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
     release();
     await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
