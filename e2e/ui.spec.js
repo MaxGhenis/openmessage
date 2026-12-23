@@ -15549,10 +15549,11 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   }
 
   // Canceling edit via Escape when #compose-accessories is scrollable (due to #scheduled-strip) restores replyToMsg and resets scrollTop so #reply-close stays clickable.
+  const replyTarget = `Reply target before edit ${Date.now()}`;
   await request.post('/_e2e/messages', {
     data: {
       conversation_id: 'wa3',
-      body: 'Reply target before edit',
+      body: replyTarget,
       is_from_me: false,
       sender_name: 'Mia Torres',
       timestamp_ms: Date.now(),
@@ -15578,7 +15579,7 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await openConversation(page, 'Sarah Chen');
   await openConversation(page, 'Mia Torres');
   await expect(page.locator('#scheduled-strip .scheduled-item')).toBeVisible();
-  const replySeedMsg = page.locator('#messages-area .msg.received').filter({ hasText: 'Reply target before edit' });
+  const replySeedMsg = page.locator('#messages-area .msg.received').filter({ hasText: replyTarget });
   await expect(replySeedMsg).toBeVisible();
   await page.setViewportSize({ width: 340, height: 360 });
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
@@ -15632,6 +15633,113 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await ssePatchedMsg.hover();
   await expect(ssePatchedMsg.locator('.action-edit')).toBeVisible();
+});
+
+test.describe('typing while an edit is being sent', () => {
+  // Opens a new message of mine for editing, over an unsent draft, and holds the answer.
+  async function sendHeldEdit(page, request, answer) {
+    const body = `Edit me ${Date.now()}`;
+    const edited = `${body} again`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    await openConversation(page, 'Mia Torres');
+    const compose = page.locator('#compose-input');
+    await compose.fill('Lunch');
+    const message = page.locator('#messages-area .msg.sent').filter({ hasText: body });
+    await message.hover();
+    await message.locator('.action-edit').click();
+    await expect(compose).toHaveValue(body);
+    const sent = [];
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/edit', async route => {
+      sent.push(route.request().postDataJSON().body);
+      await held;
+      await answer(route);
+    });
+    await compose.fill(edited);
+    await compose.press('Enter');
+    await expect.poll(() => sent).toEqual([edited]);
+    return { body, edited, compose, message, sent, release };
+  }
+
+  test('what you type goes in your next message', async ({ page, request }) => {
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => route.continue());
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('Lunch');
+    const typed = ` at ${Date.now()}?`;
+    await compose.press('End');
+    await compose.pressSequentially(typed);
+
+    // The page asks for the chat again after the answer. The box works before that comes.
+    let reload;
+    const reloading = new Promise(resolve => { reload = resolve; });
+    await page.route(/\/api\/conversations(\/[^/]+\/messages)?\?/, async route => {
+      await reloading;
+      await route.fallback();
+    });
+    release();
+    await expect(message.locator('.msg-edited')).toHaveText('Edited');
+    await expect(message).toContainText(edited);
+    await expect(page.locator('#send-btn')).toBeEnabled();
+    await expect(compose).toHaveValue(`Lunch${typed}`);
+    await compose.press('Enter');
+    await expect(compose).toHaveValue('');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: `Lunch${typed}` })).toHaveCount(1);
+    reload();
+    const next = page.locator('#messages-area .msg.sent:not([data-msg-id^="tmp_"]):not([data-msg-id^="pending-"])').filter({ hasText: `Lunch${typed}` });
+    await expect(next).toHaveCount(1);
+    await expect(page.locator('#messages-area .msg').filter({ hasText: `Lunch${typed}` })).toHaveCount(1);
+    await expect(message).toContainText(edited);
+    expect(sent).toEqual([edited]);
+  });
+
+  test('an edit that fails opens again, and what you typed comes back after it', async ({ page, request }) => {
+    let fail = true;
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => (fail
+      ? route.fulfill({ status: 502, json: { error: 'The edit was refused' } })
+      : route.continue()));
+    await compose.fill('Dinner instead?');
+    await compose.press('Escape');
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+    release();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#thread-feedback')).toContainText('The edit was refused');
+    await expect(compose).toHaveValue(edited);
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+
+    fail = false;
+    await compose.press('Enter');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('Dinner instead?');
+    await expect(message).toContainText(edited);
+    expect(sent).toEqual([edited, edited]);
+    await compose.fill('');
+  });
+
+  test('a reply you pick meanwhile is kept if the edit fails because the connection is gone', async ({ page, request }) => {
+    const status = await (await request.get('/api/status')).json();
+    await page.route('**/api/status', route => route.fulfill({ json: status }));
+    const { compose, message, release } = await sendHeldEdit(page, request, route => (
+      route.fulfill({ status: 503, json: { error: 'WhatsApp is not connected' } })));
+    await message.hover();
+    await message.locator('.action-reply').click();
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+
+    status.whatsapp = { ...status.whatsapp, connected: false, paired: true };
+    await page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+    release();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+    await page.locator('#edit-close').click();
+    await expect(compose).toHaveValue('Lunch');
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+    await compose.fill('');
+  });
 });
 
 test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {

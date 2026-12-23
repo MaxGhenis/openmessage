@@ -7510,6 +7510,7 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingSharePayload = null; // { id: string, files: File[], text: string, createdAt: number }
   let pendingShareError = '';
   let composeSendInFlight = false;
+  let editSendingIn = ''; // the chat whose edit is being sent
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
   const PENDING_SENDS_DB_STORE = 'files';
@@ -16584,6 +16585,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   // ─── Send Message ───
+  // The box goes back to what it held before the edit at once, so what is typed
+  // from then on isn't part of the edit. If the edit fails it opens again, and
+  // what was typed meanwhile comes back after it.
   async function submitEditedMessage() {
     if (!editingMsg || composeSendInFlight || !activeConversation) return;
     const targetMsg = editingMsg;
@@ -16597,18 +16601,17 @@ html[data-theme="light"] .theme-icon-moon {
       showThreadFeedback('Message editing is unavailable on this route right now.', 'send');
       return;
     }
-    if (newBody === String(targetMsg.Body || '').trim()) {
-      closeComposeEmojiPanel();
-      clearEdit({ restoreCompose: true });
-      $composeInput.focus();
-      return;
-    }
+    closeComposeEmojiPanel();
+    clearEdit({ restoreCompose: true });
+    $composeInput.focus();
+    if (newBody === String(targetMsg.Body || '').trim()) return;
 
     composeSendInFlight = true;
+    editSendingIn = sendConvoId;
     clearThreadFeedback();
-    closeComposeEmojiPanel();
     refreshComposeRouteUI();
     autoResize();
+    let failure = null;
     try {
       const resp = await postJSON('/api/edit', {
         conversation_id: sendConvoId,
@@ -16618,32 +16621,28 @@ html[data-theme="light"] .theme-icon-moon {
       if (!resp || resp.success === false) {
         throw new Error((resp && resp.error) || 'Failed to edit message.');
       }
-      if (activeConvoId === sendConvoId) {
-        if (editingMsg === targetMsg) {
-          clearEdit({ restoreCompose: true });
-        }
-        const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
-        if (idx >= 0) {
-          loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
-          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
-        }
-        if (!$composeEmojiPanel ||
-            (!$composeEmojiPanel.classList.contains('show') && !$composeEmojiPanel.contains(document.activeElement))) {
-          $composeInput.focus();
-        }
-        await loadMessages(sendConvoId, { poll: true });
-      }
-      await loadConversations();
     } catch (err) {
-      if (activeConvoId === sendConvoId) {
-        showThreadFeedback(err.message || 'Failed to edit message.', 'send');
-      }
+      failure = err;
       console.error('Failed to edit message:', err);
-    } finally {
-      composeSendInFlight = false;
-      refreshComposeRouteUI();
-      autoResize();
     }
+    composeSendInFlight = false;
+    editSendingIn = '';
+    refreshComposeRouteUI();
+    autoResize();
+    if (activeConvoId === sendConvoId) {
+      if (failure) {
+        openEdit(targetMsg, newBody);
+        showThreadFeedback(failure.message || 'Failed to edit message.', 'send');
+        return;
+      }
+      const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
+      if (idx >= 0) {
+        loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
+        renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
+      }
+      await loadMessages(sendConvoId, { poll: true });
+    }
+    if (!failure) await loadConversations();
   }
 
   async function sendMessage() {
@@ -18167,7 +18166,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function insertComposeEmoji(emoji) {
-    if (!emoji || !$composeInput || $composeInput.disabled || (composeSendInFlight && editingMsg)) return;
+    if (!emoji || !$composeInput || $composeInput.disabled) return;
     insertingComposeEmoji = true;
     try {
       const start = $composeInput.selectionStart ?? $composeInput.value.length;
@@ -21331,9 +21330,6 @@ html[data-theme="light"] .theme-icon-moon {
 
   // ─── Reply ───
   function setReplyTo(msg) {
-    if (composeSendInFlight && editingMsg) {
-      return;
-    }
     // SMS attachments are queued separately without a reply ID.
     if (messageIDString(msg).startsWith('saved:')) {
       showThreadFeedback("This message was kept from before a phone change and can't be replied to.", 'send');
@@ -21369,6 +21365,14 @@ html[data-theme="light"] .theme-icon-moon {
     if (composeSendInFlight || !isMessageEditable(msg, activeConversation)) {
       return;
     }
+    closeComposePopovers();
+    openEdit(msg, msg.Body || '');
+    $composeInput.focus();
+    const len = $composeInput.value.length;
+    $composeInput.setSelectionRange(len, len);
+  }
+
+  function openEdit(msg, text) {
     if (!editingMsg) {
       editingComposeRestoreText = $composeInput.value;
       editingComposeRestoreReply = replyToMsg;
@@ -21380,19 +21384,15 @@ html[data-theme="light"] .theme-icon-moon {
     if (pendingFiles.length) {
       clearAttachments();
     }
-    closeComposePopovers();
     editingMsg = msg;
     $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
     $editIndicator.classList.add('show');
     if ($composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
       $composeAccessories.scrollTop = 0;
     }
-    $composeInput.value = msg.Body || '';
+    $composeInput.value = text;
     refreshComposeRouteUI();
     autoResize();
-    $composeInput.focus();
-    const len = $composeInput.value.length;
-    $composeInput.setSelectionRange(len, len);
   }
 
   function clearEdit({ restoreCompose = true } = {}) {
@@ -21409,7 +21409,7 @@ html[data-theme="light"] .theme-icon-moon {
     let restoredReply = false;
     if (restoreCompose) {
       $composeInput.value = restoreText;
-      if (restoreReply && !replyToMsg && conversationSupportsOutbound(activeConversation)) {
+      if (restoreReply && !replyToMsg && conversationCanQueueOutbound(activeConversation)) {
         replyToMsg = restoreReply;
         $replyToName.textContent = restoreReply.SenderName || 'You';
         $replyToText.textContent = (restoreReply.Body || 'Media').substring(0, 80);
@@ -21450,7 +21450,6 @@ html[data-theme="light"] .theme-icon-moon {
 
   $replyClose.addEventListener('click', clearReply);
   $editClose.addEventListener('click', () => {
-    if (composeSendInFlight) return;
     clearEdit({ restoreCompose: true });
     $composeInput.focus();
   });
@@ -22780,11 +22779,12 @@ html[data-theme="light"] .theme-icon-moon {
       }
       // Clear edit mode if active
       if (editingMsg) {
-        if (composeSendInFlight) return;
         clearEdit({ restoreCompose: true });
         $composeInput.focus();
         return;
       }
+      // An edit being sent opens again here if it fails, so stay in the chat.
+      if (activeConvoId && editSendingIn === activeConvoId) return;
       // Clear reply indicator if showing
       if (replyToMsg) { clearReply(); return; }
       // Deselect conversation
