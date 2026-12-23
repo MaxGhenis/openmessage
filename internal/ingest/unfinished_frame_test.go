@@ -88,10 +88,10 @@ func TestGoogleMessageFinishesAfterAQuitPartway(t *testing.T) {
 }
 
 // A frame that waited for a busy database can finish after a newer one. Its
-// older reactions must not replace the newer ones.
+// older reactions must not come back.
 func TestAFrameThatFinishesLateKeepsNewerReactions(t *testing.T) {
 	h := newHWTHarness(t, false)
-	h.liveConversation(t, hwtConversation("late", "Karl", false, hwtKarl))
+	h.liveConversation(t, hwtConversation("late", "Weekend", true, hwtKarl, hwtShoshana))
 	h.pump(t)
 	busy, attempts := hpTransientError(t), 0
 	h.worker.fault = func(point string) error {
@@ -107,19 +107,19 @@ func TestAFrameThatFinishesLateKeepsNewerReactions(t *testing.T) {
 		reactions: []hwtReaction{{"👍", hwtKarl}},
 	}
 	h.liveMessage(t, message.proto())
-	message.reactions = []hwtReaction{{"🎉", hwtKarl}}
+	message.reactions = []hwtReaction{{"🎉", hwtShoshana}}
 	h.liveMessage(t, message.proto())
 	h.worker.drain(context.Background())
 
 	stored := h.message(t, "late", "late-1")
-	assertSingleActiveReaction(t, h.reactions, stored.MessageID, "🎉", hwtKarl, false)
+	assertSingleActiveReaction(t, h.reactions, stored.MessageID, "🎉", hwtShoshana, false)
 	pending, err := h.messages.Unprocessed(context.Background())
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending frames = %d (%v), want the older one", len(pending), err)
 	}
 
 	h.pump(t)
-	assertSingleActiveReaction(t, h.reactions, stored.MessageID, "🎉", hwtKarl, false)
+	assertSingleActiveReaction(t, h.reactions, stored.MessageID, "🎉", hwtShoshana, false)
 }
 
 // When only the mark fails, the message is stored, so the screen must show it.
