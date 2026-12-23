@@ -3095,6 +3095,73 @@ func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 	}
 }
 
+// The quote carries the message's text, so a message from another conversation
+// must not reach signal-cli, however its ID is written.
+func TestBridgeSendRefusesAQuoteFromAnotherConversation(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const to = "signal:+15551234567"
+	for id, conversationID := range map[string]string{"signal:here": to, "signal:there": "signal-group:other"} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: id, ConversationID: conversationID, SenderNumber: "+15551234567", Body: "quoted text",
+			TimestampMS: 1700000000123, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bridge := &Bridge{account: "+15551230000", connected: true, configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+	var quotes []any
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		quotes = append(quotes, params["quoteMessage"])
+		return json.RawMessage(`{"timestamp":1700000000999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
+	sends := map[string]func(replyToID string) error{
+		"text": func(replyToID string) error {
+			_, err := bridge.SendText(to, "hello", replyToID)
+			return err
+		},
+		"media": func(replyToID string) error {
+			_, err := bridge.SendMedia(to, []byte("picture"), "photo.png", "image/png", "", replyToID)
+			return err
+		},
+		"outbox": func(replyToID string) error {
+			_, err := bridge.SendTextRequest(to, "hello", ReplyTarget{RemoteID: replyToID})
+			return err
+		},
+		"edit": func(replyToID string) error {
+			sentMS := time.Now().UnixMilli()
+			id := fmt.Sprint("signal:", sentMS)
+			if err := store.UpsertMessage(&db.Message{
+				MessageID: id, ConversationID: to, Body: "hello", TimestampMS: sentMS, Status: "sent",
+				IsFromMe: true, ReplyToID: replyToID, SourcePlatform: "signal",
+			}); err != nil {
+				return err
+			}
+			_, err := bridge.EditMessage(to, id, "hello again")
+			return err
+		},
+	}
+	for kind, send := range sends {
+		t.Run(kind, func(t *testing.T) {
+			quotes = nil
+			for _, id := range []string{"signal:there", "there", " signal:there "} {
+				if err := send(id); !errors.Is(err, db.ErrReplyTargetElsewhere) || IsCommandError(err) {
+					t.Errorf("reply to %q = %v, want ErrReplyTargetElsewhere", id, err)
+				}
+			}
+			if len(quotes) != 0 {
+				t.Fatalf("signal-cli was asked to send, with quotes %v", quotes)
+			}
+			if err := send("signal:here"); err != nil || !reflect.DeepEqual(quotes, []any{"quoted text"}) {
+				t.Fatalf("reply in the same conversation = %v, quotes %v", err, quotes)
+			}
+		})
+	}
+}
+
 func TestLegacySendMediaCharacterizationPreservesTransportAndLocalAttachment(t *testing.T) {
 	bridge := &Bridge{
 		account:   "+15551230000",

@@ -1655,6 +1655,9 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 // transport message ID when requestID is non-empty, or generates one before
 // wire dispatch when requestID is empty.
 func (b *Bridge) SendTextWithID(conversationID, body, replyToID, requestID string) (*db.Message, error) {
+	if err := b.checkReplyConversation(conversationID, replyToID); err != nil {
+		return nil, err
+	}
 	result, err := b.sendTextRequest(conversationID, body, replyToID, watypes.MessageID(strings.TrimSpace(requestID)), true)
 	if err != nil {
 		return nil, err
@@ -1795,6 +1798,9 @@ func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, da
 // transport message ID when requestID is non-empty, or generates one before
 // wire dispatch when requestID is empty.
 func (b *Bridge) SendMediaContextWithID(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (*db.Message, error) {
+	if err := b.checkReplyConversation(conversationID, replyToID); err != nil {
+		return nil, err
+	}
 	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, watypes.MessageID(strings.TrimSpace(requestID)), true)
 	if err != nil {
 		return nil, err
@@ -7006,6 +7012,17 @@ func resolveWhatsAppEditReplyStanzaID(target *db.Message) string {
 		return ""
 	}
 	return strings.TrimPrefix(replyToID, "whatsapp:")
+}
+
+// checkReplyConversation refuses a reply to a message of another conversation.
+// The v2 outbox checks its own replies before it stores them, so
+// SendTextRequest and SendMediaRequest don't call this.
+func (b *Bridge) checkReplyConversation(conversationID, replyToID string) error {
+	replyToID = normalizeReplyToID(replyToID)
+	if replyToID == "" || b.store == nil {
+		return nil
+	}
+	return markSendNotDispatched(b.store.CheckReplyTarget(conversationID, replyToID), true)
 }
 
 func outgoingReplyContext(replyToID string) *waE2E.ContextInfo {

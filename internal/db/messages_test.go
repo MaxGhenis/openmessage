@@ -2484,3 +2484,40 @@ func TestEditPlatformMessageWhatsAppAtomicSnapshotAndDeleteConversationStanzaCle
 		t.Fatalf("GetWhatsAppReplyQuoteStanzaID(surviving convB) = (%q, %v, %v), want (%q, true, nil)", stanzaB, foundB, err, "remote-keep")
 	}
 }
+
+func TestCheckReplyTarget(t *testing.T) {
+	store := newTestStore(t)
+	for _, id := range []string{"here", "there", "old"} {
+		if err := store.UpsertConversation(&Conversation{ConversationID: id, LastMessageTS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&Message{MessageID: "in-" + id, ConversationID: id, Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.MergeConversationIDs("old", "here"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, conversation string
+		ids                []string
+		want               error
+	}{
+		{"no reply", "here", []string{"", " "}, nil},
+		{"same conversation", "here", []string{"in-here"}, nil},
+		{"spaces", " here ", []string{" in-here "}, nil},
+		{"another conversation", "here", []string{"in-there"}, ErrReplyTargetElsewhere},
+		{"not stored", "here", []string{"unknown"}, nil},
+		{"second ID names it", "here", []string{"unknown", "in-there"}, ErrReplyTargetElsewhere},
+		{"first stored ID decides", "here", []string{"in-here", "in-there"}, nil},
+		{"message moved by a merge", "here", []string{"in-old"}, nil},
+		{"sent to the ID before the merge", "old", []string{"in-here"}, nil},
+		{"another conversation, by the ID before the merge", "old", []string{"in-there"}, ErrReplyTargetElsewhere},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.CheckReplyTarget(tc.conversation, tc.ids...); !errors.Is(err, tc.want) {
+				t.Fatalf("CheckReplyTarget(%q, %q) = %v, want %v", tc.conversation, tc.ids, err, tc.want)
+			}
+		})
+	}
+}

@@ -127,15 +127,23 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 
 // replyQuoteSpec builds the quote for a durable send. A target the dispatcher
 // described is quoted from that description and needs no legacy row; any
-// other is looked up in the legacy store by RemoteID.
+// other is looked up in the legacy store by RemoteID, and refused with
+// db.ErrReplyTargetElsewhere when it is a message of another conversation,
+// since the quote carries that message's text. The dispatcher finds the
+// targets it describes in the conversation itself.
 //
 // One described target still quotes from its legacy row: a legacy message ID
 // ("signal:" prefix) the legacy store holds. Of the v2 writers only the
 // legacy-primary mirror (v2wire.MirrorReplyTarget) keys a message that way,
 // and its copy carries no sender or attachment, so the legacy row stays the
 // better source there, exactly as before.
-func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteSpec, error) {
+func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
+		if id := strings.TrimSpace(reply.RemoteID); id != "" && b.store != nil {
+			if err := b.store.CheckReplyTarget(conversationID, id, "signal:"+id); err != nil {
+				return signalQuoteSpec{}, err
+			}
+		}
 		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
 	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)

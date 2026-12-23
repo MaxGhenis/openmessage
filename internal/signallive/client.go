@@ -1150,7 +1150,7 @@ func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply R
 	}
 
 	params := map[string]any{"account": account, "message": body}
-	quoteSpec, err := b.replyQuoteSpec(reply, account)
+	quoteSpec, err := b.replyQuoteSpec(conversationID, reply, account)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1282,7 +1282,7 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 		"editTimestamp": targetTS,
 	}
 	if strings.TrimSpace(quote.RemoteID) != "" || !quote.SentAt.IsZero() {
-		quoteSpec, quoteErr := b.replyQuoteSpec(quote, account)
+		quoteSpec, quoteErr := b.replyQuoteSpec(conversationID, quote, account)
 		if quoteErr != nil {
 			return 0, quoteErr
 		}
@@ -1465,7 +1465,7 @@ func (b *Bridge) sendMediaRequest(
 	if caption = strings.TrimSpace(caption); caption != "" {
 		params["message"] = caption
 	}
-	quoteSpec, err := b.replyQuoteSpec(reply, account)
+	quoteSpec, err := b.replyQuoteSpec(conversationID, reply, account)
 	if err != nil {
 		return result, err
 	}

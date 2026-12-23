@@ -1300,6 +1300,118 @@ func TestSavedMessageCannotBeTargetedOnGoogle(t *testing.T) {
 	}
 }
 
+// Every older send and schedule route refuses a reply to a message of another
+// conversation before it claims the send key, stores or sends anything.
+func TestReplyToAnotherConversationIsRefused(t *testing.T) {
+	sent := 0
+	send := func(conversationID string) (*db.Message, error) {
+		sent++
+		return &db.Message{MessageID: fmt.Sprint(conversationID, "-sent-", sent), ConversationID: conversationID, TimestampMS: 2}, nil
+	}
+	text := func(conversationID, _, _ string) (*db.Message, error) { return send(conversationID) }
+	media := func(conversationID string, _ []byte, _, _, _, _ string) (*db.Message, error) {
+		return send(conversationID)
+	}
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendSignalText: text, SendSignalMedia: media, SendWhatsAppText: text, SendWhatsAppMedia: media,
+	})
+	oldGIFClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Type": []string{"image/gif"}},
+			Body: io.NopCloser(strings.NewReader("GIF89a")),
+		}, nil
+	})}
+	t.Cleanup(func() { gifHTTPClient = oldGIFClient })
+
+	sendAt := fmt.Sprint(time.Now().Add(time.Hour).UnixMilli())
+	conversations := []string{"signal:+15551234567", "whatsapp:15551234567@s.whatsapp.net", "sms-1"}
+	for _, id := range conversations {
+		if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: id, LastMessageTS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: "in-" + id, ConversationID: id, Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(path, key, conversationID, replyToID string) (int, string) {
+		t.Helper()
+		var body bytes.Buffer
+		contentType := "application/json"
+		if strings.HasSuffix(path, "-media") {
+			form := multipart.NewWriter(&body)
+			_ = form.WriteField("conversation_id", conversationID)
+			_ = form.WriteField("idempotency_key", key)
+			_ = form.WriteField("reply_to_id", replyToID)
+			_ = form.WriteField("send_at", sendAt)
+			part, err := form.CreateFormFile("file", "pic.png")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = part.Write([]byte("picture"))
+			_ = form.Close()
+			contentType = form.FormDataContentType()
+		} else if err := json.NewEncoder(&body).Encode(map[string]any{
+			"conversation_id": conversationID, "message": "hi", "body": "hi", "url": "https://media.klipy.com/fake/test.gif",
+			"reply_to_id": replyToID, "idempotency_key": key, "send_at": json.Number(sendAt),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(ts.server.URL+path, contentType, &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		answer, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(answer)
+	}
+	for j, path := range []string{"/api/send", "/api/send-media", "/api/send-gif", "/api/schedule", "/api/schedule-media"} {
+		for i, id := range conversations {
+			t.Run(path+"/"+id, func(t *testing.T) {
+				key := fmt.Sprintf("key-%d-%d", j, i)
+				scheduled := func() int {
+					t.Helper()
+					list, err := ts.store.ListScheduledMessages(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return len(list)
+				}
+				before := sent + scheduled()
+				other := "in-" + conversations[(i+1)%len(conversations)]
+				if code, answer := post(path, key, id, other); code != http.StatusBadRequest || !strings.Contains(answer, db.ErrReplyTargetElsewhere.Error()) {
+					t.Fatalf("reply to another conversation = %d %s, want it refused", code, answer)
+				}
+				if sent+scheduled() != before {
+					t.Fatal("the refused reply was sent or scheduled")
+				}
+				// The same key still works, so the refusal didn't use it up. SMS has
+				// no Google client here, which is asked for only after the check.
+				want := http.StatusOK
+				if id == "sms-1" && strings.HasPrefix(path, "/api/send") {
+					want = http.StatusServiceUnavailable
+				}
+				if code, answer := post(path, key, id, "in-"+id); code != want {
+					t.Fatalf("reply in the same conversation = %d %s, want %d", code, answer, want)
+				}
+			})
+		}
+	}
+
+	// The bridges also find a message by its ID without the platform's prefix.
+	for prefix, id := range map[string]string{"signal:": conversations[0], "whatsapp:": conversations[1]} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: prefix + "77", ConversationID: prefix + "other", Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if code, answer := post("/api/schedule", "", id, "77"); code != http.StatusBadRequest || !strings.Contains(answer, db.ErrReplyTargetElsewhere.Error()) {
+			t.Errorf("reply to %s77 by its short ID = %d %s, want it refused", prefix, code, answer)
+		}
+		if err := ts.store.DeleteMessageByID(prefix + "77"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSendMessage(t *testing.T) {
 	ts := newTestServer(t)
 

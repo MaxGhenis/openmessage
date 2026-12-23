@@ -283,6 +283,22 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return true
 	}
+	// Reject a reply to a message of another conversation at the same point.
+	validReply := func(w http.ResponseWriter, conversationID, id string) bool {
+		if !validTarget(w, id) {
+			return false
+		}
+		// The Signal and WhatsApp bridges also look an ID up with its prefix.
+		switch err := store.CheckReplyTarget(conversationID, id, "signal:"+strings.TrimSpace(id), "whatsapp:"+strings.TrimSpace(id)); {
+		case errors.Is(err, db.ErrReplyTargetElsewhere):
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return false
+		case err != nil:
+			httpError(w, err.Error(), http.StatusInternalServerError)
+			return false
+		}
+		return true
+	}
 	currentConnected := func() bool {
 		connected := getClient() != nil
 		if opts.IsConnected != nil {
@@ -909,7 +925,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
 	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string, sendAgain int64) {
-		if !validTarget(w, replyToID) {
+		if !validReply(w, convID, replyToID) {
 			return
 		}
 		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID, sendAgain)
@@ -1746,7 +1762,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "conversation_id and body are required", 400)
 				return
 			}
-			if !validTarget(w, req.ReplyToID) {
+			if !validReply(w, req.ConversationID, req.ReplyToID) {
 				return
 			}
 			if err := db.ValidateScheduleTime(req.SendAt, time.Now().UnixMilli()); err != nil {
@@ -1834,7 +1850,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		if !validTarget(w, replyToID) {
+		if !validReply(w, convID, replyToID) {
 			return
 		}
 		sendAt, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("send_at")), 10, 64)
@@ -2075,7 +2091,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "conversation_id and message are required", 400)
 			return
 		}
-		if !validTarget(w, req.ReplyToID) {
+		if !validReply(w, req.ConversationID, req.ReplyToID) {
 			return
 		}
 		idempotencyKey, err := normalizeSendIdempotencyKey(req.IdempotencyKey)
@@ -2702,7 +2718,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, err.Error(), http.StatusNotFound)
 			case errors.Is(err, whatsapplive.ErrEditNotEditable), errors.Is(err, signallive.ErrEditNotEditable),
 				errors.Is(err, whatsapplive.ErrEditWindowExpired), errors.Is(err, signallive.ErrEditWindowExpired),
-				errors.Is(err, signallive.ErrReplyTargetNotFound):
+				errors.Is(err, signallive.ErrReplyTargetNotFound), errors.Is(err, db.ErrReplyTargetElsewhere):
 				httpError(w, err.Error(), http.StatusBadRequest)
 			default:
 				httpError(w, "edit message: "+err.Error(), http.StatusBadGateway)
