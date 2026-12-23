@@ -3156,9 +3156,10 @@ tombstones the "self" row. A reaction that ends
 `uncertain`, `rejected`, `not_dispatched` or `canceled` writes nothing, so the
 thread shows only reactions that went out. While a reaction is `queued`,
 `dispatching` or `not_dispatched` it is listed in the web UI's outbox tray
-with a Cancel button. If it then ends `rejected` or `uncertain`, the page that
-sent it shows a notice, once its window is visible. A page reloaded in the
-meantime doesn't know about the reaction and shows none.
+with a Cancel button. If `/api/react` answered 202 and the reaction then ends
+`rejected` or `uncertain`, the page that sent it shows a notice in the open
+chat and keeps the reaction in the tray as failed, with a red count and a
+Dismiss button. Only that page knows about it: a reload forgets it.
 
 **WhatsApp reaction targets.** While a send's outcome is unknown
 (`uncertain`), its message keeps the outbox request ID. WhatsApp knows it by
