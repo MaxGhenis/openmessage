@@ -167,3 +167,41 @@ func TestSearchConversationsByMetadataTreatsLikeMetacharactersLiterally(t *testi
 	}
 	assertConversationIDs(t, got, "conversation-percent")
 }
+
+// The account owner is in every chat, so their own name or number must not
+// return every chat. It finds a chat that holds nobody else.
+func TestSearchConversationsByMetadataSkipsTheOwner(t *testing.T) {
+	store, _, source := openSourceTestStore(t)
+	seedSearchFixture(t, store)
+	const ownNumber = "5550009999"
+	got, err := source.SearchConversationsByMetadata(ownNumber, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("the owner's number found %d chats with other people, want none", len(got))
+	}
+
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conversation-note",
+		AccountID:            "search-account",
+		RemoteConversationID: "remote-note",
+		Kind:                 sqlite.ConversationKindDirect,
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      100,
+	})
+	if err := store.ReplaceConversationParticipants("conversation-note", []sqlite.ConversationParticipant{{
+		AccountID:      "search-account",
+		ConversationID: "conversation-note",
+		IdentityID:     "identity-self",
+		Role:           sqlite.ParticipantRoleMember,
+		IsActive:       true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = source.SearchConversationsByMetadata(ownNumber, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertConversationIDs(t, got, "conversation-note")
+}
