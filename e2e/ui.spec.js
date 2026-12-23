@@ -15364,8 +15364,9 @@ test.describe('ArrowUp while a message is on its way', () => {
       await route.fulfill({
         response,
         json: sent ? [
-          { ...sent, MessageID: 'never-confirmed', Body: 'Never confirmed', Status: 'sending', TimestampMS: at, sent_at_ms: at },
-          { ...sent, TimestampMS: at - 60_000, sent_at_ms: at - 60_000 },
+          // The time it was sent counts, as it does for editing.
+          { ...sent, MessageID: 'never-confirmed', Body: `Never confirmed ${minutesAgo}`, Status: 'sending', TimestampMS: at - 150_000, sent_at_ms: at },
+          { ...sent, TimestampMS: at - 240_000, sent_at_ms: at - 240_000 },
         ] : [],
       });
     });
@@ -15374,12 +15375,17 @@ test.describe('ArrowUp while a message is on its way', () => {
       data: { conversation_id: 'wa3', body: earlier, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
     });
     const compose = page.locator('#compose-input');
-    for (const [age, opens] of [[1, ''], [3, earlier]]) {
+    // The last one is five minutes ahead of this computer's clock.
+    for (const [age, opens] of [[1, ''], [3, earlier], [-5, earlier]]) {
       minutesAgo = age;
       await openConversation(page, 'Mia Torres');
       await expect(page.locator('#messages-area .msg.sent')).toHaveCount(2);
+      await expect(page.locator('#messages-area .msg.sent').last()).toContainText(`Never confirmed ${age}`);
+      await expect(compose).toHaveValue('');
       await compose.press('ArrowUp');
       await expect(compose).toHaveValue(opens);
+      // Leave the edit, so that the next round starts with an empty box.
+      if (opens) await compose.press('Escape');
     }
   });
 });
