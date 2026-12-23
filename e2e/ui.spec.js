@@ -860,6 +860,7 @@ test('says what went wrong when you leave a WhatsApp group', async ({ page }) =>
 
 test.describe('while the page cannot read the app status', () => {
   const askAgain = page => page.evaluate(() => window.dispatchEvent(new Event('online')));
+  const inPage = (page, ms) => page.evaluate(ms => new Promise(done => setTimeout(done, ms)), ms);
   let answer; // changes the server's answer, or null when there is none
   let pending;
 
@@ -883,6 +884,7 @@ test.describe('while the page cannot read the app status', () => {
 
   async function loseStatus(page) {
     await expect.poll(() => pending).toBe(0); // an earlier answer would end the outage
+    await inPage(page, 100); // the page uses the last one
     answer = null;
     await askAgain(page);
     await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
@@ -938,6 +940,7 @@ test.describe('while the page cannot read the app status', () => {
     const failed = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/status'));
     await askAgain(page);
     await failed;
+    await inPage(page, 400); // it looks 250 ms after the answer
     expect(sends).toBe(0);
     await findStatus(page);
     await expect(waiting).toHaveCount(0);
