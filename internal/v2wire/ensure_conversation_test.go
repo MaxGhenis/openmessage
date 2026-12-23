@@ -415,6 +415,18 @@ func TestEnsureConversationGoogleSendsNothingWrittenBeforeTheFirstPerson(t *test
 		{"may have gone out", false, func(f *googleChatFixture, s messaging.Submission) error {
 			return f.outbox.MarkUncertain(ctx, s.OutboxID, token(f, s), "transient", "send_text", "no answer")
 		}},
+		{"sent", true, func(f *googleChatFixture, s messaging.Submission) error {
+			return f.outbox.ConfirmWithoutResult(ctx, s.OutboxID, token(f, s))
+		}},
+		{"sent, not stored", true, func(f *googleChatFixture, s messaging.Submission) error {
+			return f.outbox.MarkStoreFailed(ctx, s.OutboxID, token(f, s), "remote-result", "disk full")
+		}},
+		{"canceled", true, func(f *googleChatFixture, s messaging.Submission) error {
+			if err := f.outbox.MarkCalledNotDispatched(ctx, s.OutboxID, token(f, s), "transient", "send_text", "no answer", time.Now().Add(time.Hour)); err != nil {
+				return err
+			}
+			return f.outbox.Cancel(ctx, s.OutboxID)
+		}},
 	}
 	for _, class := range []bridge.FailureClass{
 		bridge.FailureTransient, bridge.FailureRateLimited, bridge.FailureCredentialsExpired, bridge.FailureUnpaired,
@@ -451,6 +463,7 @@ func TestEnsureConversationGoogleSendsNothingWrittenBeforeTheFirstPerson(t *test
 				if err := tc.end(f, submission); err != nil {
 					t.Fatalf("end the send: %v", err)
 				}
+				ended := f.row(submission).State
 				_, err = f.askForAlice(nil)
 				if !tc.added {
 					if !errors.Is(err, sqlite.ErrConversationBindingConflict) {
@@ -474,14 +487,39 @@ func TestEnsureConversationGoogleSendsNothingWrittenBeforeTheFirstPerson(t *test
 				if _, err := f.deps.Service.SendAgain(ctx, submission.OutboxID, "again"); !errors.Is(err, messaging.ErrInvalidState) {
 					t.Errorf("SendAgain() = %v, want ErrInvalidState", err)
 				}
-				if state := f.row(submission).State; state != sqlite.OutboxRejected {
-					t.Errorf("the send is %s, want it rejected", state)
+				if state := f.row(submission).State; state != ended {
+					t.Errorf("the send is %s, want it still %s", state, ended)
 				}
 				if after := f.stored("chat"); after != stored {
 					t.Errorf("rows, messages, files = %v, want %v", after, stored)
 				}
 			})
 		}
+	}
+	mismatch, signedOut := string(bridge.FailureRecipientMismatch), string(bridge.FailureCredentialsExpired)
+	for _, classes := range [][]string{{mismatch, signedOut}, {signedOut, mismatch}} {
+		t.Run("two refused, "+strings.Join(classes, " then "), func(t *testing.T) {
+			f := newGoogleChatFixture(t)
+			f.save(googleChat{id: "chat"})
+			for _, class := range classes {
+				submission, err := f.submit("text", "chat", class, "")
+				if err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				if err := f.lastChecks(1)[0]; err != nil {
+					t.Fatalf("the last check before the send: %v", err)
+				}
+				if err := f.outbox.Reject(ctx, submission.OutboxID, token(f, submission), class, "send_text", "refused"); err != nil {
+					t.Fatalf("Reject(): %v", err)
+				}
+			}
+			if _, err := f.askForAlice(nil); !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+				t.Errorf("EnsureConversation() = %v, want ErrConversationBindingConflict", err)
+			}
+			if people := f.people(); len(people) != 0 {
+				t.Errorf("people = %v, want nobody", people)
+			}
+		})
 	}
 	for _, kind := range submissionKinds {
 		t.Run("a waiting "+kind+" for nobody", func(t *testing.T) {
