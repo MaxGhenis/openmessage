@@ -867,11 +867,17 @@ func TestTargetSendProgressForEveryStateOfItsSend(t *testing.T) {
 	})
 }
 
-// The platform accepted the send, but storing its result failed, so only the
-// send row has the platform's ID. A reaction uses that ID.
+// Only the send row has the platform's ID: storing the result failed, or the
+// send was confirmed after the message was read. A reaction uses that ID.
 func TestReactionUsesTheIDItsSendRowKept(t *testing.T) {
+	for _, state := range []sqlite.OutboxState{sqlite.OutboxStoreFailed, sqlite.OutboxConfirmed} {
+		t.Run(string(state), func(t *testing.T) { testReactionUsesSendRowID(t, state) })
+	}
+}
+
+func testReactionUsesSendRowID(t *testing.T, state sqlite.OutboxState) {
 	clock := newManualClock(messagingTestTime)
-	store := openMessagingTestStore(t, clock.Now())
+	store, raw := openReconcileTestStore(t, clock.Now())
 	sender := &scriptedReactionSender{}
 	registry := newScriptedRegistry("result-kept", &scriptedTextSender{})
 	registry.setReactionSender(sender)
@@ -884,8 +890,21 @@ func TestReactionUsesTheIDItsSendRowKept(t *testing.T) {
 	sent := mustSendText(t, service, SendTextCommand{CommonCommand: testCommonCommand("kept-send"), Body: "own message"})
 	row := mustOutboxItem(t, service, sent.OutboxID)
 	token := mustMarkCalledAt(t, outbox, row, clock.Now())
-	if err := outbox.MarkStoreFailed(context.Background(), row.OutboxID, token, "platform-message-id", "scripted"); err != nil {
-		t.Fatalf("MarkStoreFailed(): %v", err)
+	if state == sqlite.OutboxStoreFailed {
+		if err := outbox.MarkStoreFailed(context.Background(), row.OutboxID, token, "platform-message-id", "scripted"); err != nil {
+			t.Fatalf("MarkStoreFailed(): %v", err)
+		}
+	} else {
+		if err := outbox.Confirm(context.Background(), sqlite.Confirmation{OutboxID: row.OutboxID, LeaseToken: token, ResultRemoteID: "platform-message-id"}); err != nil {
+			t.Fatalf("Confirm(): %v", err)
+		}
+		// Confirming renames the message too. Put back the name an earlier read saw.
+		if _, err := raw.Exec(`UPDATE messages SET remote_message_id = ? WHERE message_id = ?`, row.TransportRequestID, sent.LocalMessageID); err != nil {
+			t.Fatalf("put back the request ID: %v", err)
+		}
+	}
+	if got := mustOutboxItem(t, service, sent.OutboxID).State; got != state {
+		t.Fatalf("send state = %s, want %s", got, state)
 	}
 	message, err := service.messages.GetMessage(context.Background(), sent.LocalMessageID)
 	if err != nil || message.RemoteMessageID != row.TransportRequestID {

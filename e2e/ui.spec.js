@@ -3639,6 +3639,60 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   }
 });
 
+for (const [state, notice] of [
+  ['rejected', "Sarah Chen: your 👍 reaction couldn't be sent."],
+  ['uncertain', 'Sarah Chen: your 👍 reaction may not have gone out.'],
+]) {
+  test(`says so once, when the window is visible, if a queued reaction ends ${state}`, async ({ page }) => {
+    let current = 'not_dispatched';
+    let lookups = 0;
+    await page.route('**/api/react', route => route.fulfill({
+      status: 202, json: { success: true, queued: true, outbox_id: 'late-reaction', state: 'not_dispatched' },
+    }));
+    // The real outbox never lists this reaction, like a list read before it was stored.
+    await page.route('**/api/v1/outbox/late-reaction', route => {
+      lookups += 1;
+      return route.fulfill({ json: { outbox_id: 'late-reaction', state: current } });
+    });
+    const setHidden = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    // A round trip, so that lookups already on their way are counted.
+    const settle = () => page.evaluate(() => fetch('/api/v1/outbox?limit=1').then(response => response.text()));
+    // Opening the tray reads the outbox again.
+    const readOutbox = async () => {
+      const read = page.waitForResponse(response => response.url().includes('/api/v1/outbox?'));
+      await page.locator('#outbox-toggle-btn').click();
+      await read;
+      await settle();
+      await page.locator('#outbox-tray-close').click();
+    };
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg.received').last();
+    await message.evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+    const feedback = page.locator('#thread-feedback');
+    await expect.poll(() => lookups).toBeGreaterThan(0);
+    await expect(feedback).toContainText('Reaction not sent yet');
+
+    await setHidden(true);
+    await settle();
+    const before = lookups;
+    current = state;
+    await readOutbox();
+    expect(lookups).toBe(before);
+
+    await setHidden(false);
+    await expect(feedback).toHaveText(notice);
+    await expect(message.locator('.reaction-pill-pending')).toHaveCount(0);
+    await settle();
+    const after = lookups;
+    await readOutbox();
+    expect(lookups).toBe(after);
+  });
+}
+
 // Use Alex's seeded conv8 message. Only this page sees the test's stored counts.
 async function openReactionThread(page, stored = []) {
   const name = 'Alex Thompson';

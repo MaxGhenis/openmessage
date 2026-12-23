@@ -3156,7 +3156,9 @@ tombstones the "self" row. A reaction that ends
 `uncertain`, `rejected`, `not_dispatched` or `canceled` writes nothing, so the
 thread shows only reactions that went out. While a reaction is `queued`,
 `dispatching` or `not_dispatched` it is listed in the web UI's outbox tray
-with a Cancel button.
+with a Cancel button. If it then ends `rejected` or `uncertain`, the page that
+sent it shows a notice, once its window is visible. A page reloaded in the
+meantime doesn't know about the reaction and shows none.
 
 **WhatsApp reaction targets.** While a send's outcome is unknown
 (`uncertain`), its message keeps the outbox request ID. WhatsApp knows it by
@@ -3224,9 +3226,9 @@ when the send is confirmed. Until then the message is still named by the
 request ID itself, an ID WhatsApp never sees. So a reaction to a WhatsApp
 message of yours that has not been sent yet is held, and one to a message
 whose send was canceled or rejected is rejected (see "Reactions stuck
-retrying" below), rather than addressed to that ID. One sent but `uncertain` or `store_failed`
-is still named by the request ID, and a reaction to it is still addressed to
-that ID, which no WhatsApp message has.
+retrying" below), rather than addressed to that ID. A message whose send is
+`uncertain` or `store_failed` is still named by the request ID, but a reaction
+to it is addressed to WhatsApp's ID (see "WhatsApp reaction targets" above).
 
 **WhatsApp read-receipt senders.** A WhatsApp read receipt names the messages
 it covers by their chat and IDs, and in a group by their sender too:

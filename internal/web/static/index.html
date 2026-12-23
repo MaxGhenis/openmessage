@@ -7408,7 +7408,7 @@ html[data-theme="light"] .theme-icon-moon {
   const OUTBOX_VISIBLE_STATES = new Set(['queued', 'dispatching', 'not_dispatched', 'uncertain', 'store_failed']);
   const OUTBOX_TRAY_KINDS = new Set(['text', 'media', 'reaction']);
   // A reaction is listed only while the app is still sending it. It has no
-  // "send again", so one that ends unresolved is reported when it is sent.
+  // "send again", so one that fails is reported in a notice.
   const OUTBOX_REACTION_STATES = new Set(['queued', 'dispatching', 'not_dispatched']);
   let activeConvoId = null;
   let chatOpened = false; // whether this page has had a chat open yet
@@ -7457,6 +7457,8 @@ html[data-theme="light"] .theme-icon-moon {
   let outboxRefreshFailures = 0;
   let outboxRetryUntil = 0;
   let outboxRows = [];
+  // Reactions this page sent that were stored but not yet sent on, by outbox ID.
+  const queuedReactions = new Map();
   const scheduledV2IntentKeys = new Map();
   const sendAgainKeys = new Map();
   let eventSource = null;
@@ -18021,6 +18023,7 @@ html[data-theme="light"] .theme-icon-moon {
       }
       setOutboxStatus('');
       renderOutboxTray();
+      reportFailedReactions();
       return outboxRows;
     } catch (err) {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
@@ -18091,6 +18094,7 @@ html[data-theme="light"] .theme-icon-moon {
       outboxRetryUntil = 0;
       outboxRequestID++;
       outboxRows = [];
+      queuedReactions.clear();
       scheduledV2IntentKeys.clear();
       sendAgainKeys.clear();
       closeOutboxTray();
@@ -21249,6 +21253,32 @@ html[data-theme="light"] .theme-icon-moon {
   // replays the same intent instead of storing a second one.
   const unresolvedReactionKeys = new Map();
 
+  // The outbox lists only what is still being sent, so a queued reaction that
+  // is missing from it has probably ended. Say so if it failed.
+  async function reportFailedReactions() {
+    // The notice fades, so wait until someone can see it.
+    if (document.hidden) return;
+    const listed = new Set(outboxRows.map(row => row && row.outbox_id));
+    const notices = [];
+    for (const [outboxID, { conversationId, emoji, pending }] of [...queuedReactions]) {
+      if (listed.has(outboxID)) continue;
+      const delivery = await fetchJSON(`/api/v1/outbox/${encodeURIComponent(outboxID)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }).catch(() => null);
+      // The list can be older than the reaction. A failed lookup is tried again
+      // on the next refresh.
+      if (!delivery || OUTBOX_REACTION_STATES.has(delivery.state)) continue;
+      if (!queuedReactions.delete(outboxID)) continue;
+      const outcome = { rejected: "couldn't be sent", uncertain: 'may not have gone out' }[delivery.state];
+      if (!outcome) continue;
+      removePendingReaction(pending);
+      const conversation = conversationByID(conversationId);
+      notices.push(`${conversation && conversation.Name || 'A chat'}: your ${emoji} reaction ${outcome}.`);
+    }
+    if (notices.length) showThreadFeedback(notices.join(' '), 'send');
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && queuedReactions.size) scheduleOutboxRefresh(0);
+  });
+
   window.sendReaction = async function(messageId, emoji) {
     // Close pickers
     closeMessageAndComposePopovers();
@@ -21288,6 +21318,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
       if (response.status === 202 || (result && result.queued)) {
+        if (result && result.outbox_id) queuedReactions.set(result.outbox_id, { conversationId, emoji, pending });
         showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
       } else if (result === null || result.success === false) {
