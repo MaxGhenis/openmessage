@@ -15395,6 +15395,100 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
 
+test.describe('ArrowUp while a message is on its way', () => {
+  async function openWithEarlierText(page, request) {
+    const earlier = `Earlier text ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body: earlier, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    await openConversation(page, 'Mia Torres');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: earlier })).toBeVisible();
+    return earlier;
+  }
+
+  async function holdSends(page, pattern) {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route(pattern, async route => {
+      await held;
+      await route.continue();
+    });
+    return release;
+  }
+
+  test('it does not open an older text for the one just sent', async ({ page, request }) => {
+    await openWithEarlierText(page, request);
+    const release = await holdSends(page, /\/api\/(send|v1\/outbox\/messages)$/);
+    const justSent = `Just sent ${Date.now()}`;
+    const compose = page.locator('#compose-input');
+    await compose.fill(justSent);
+    await compose.press('Enter');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: justSent })).toBeVisible();
+    await compose.press('ArrowUp');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('');
+
+    // Once it is sent, the same key opens it.
+    release();
+    await expect(async () => {
+      await compose.press('ArrowUp');
+      await expect(compose).toHaveValue(justSent, { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
+    await compose.press('Escape');
+    await expect(compose).toHaveValue('');
+  });
+
+  test('it still opens the text before a photo', async ({ page, request }) => {
+    const earlier = await openWithEarlierText(page, request);
+    const release = await holdSends(page, /\/api\/(send-media|v1\/outbox\/media)$/);
+    await page.locator('#file-input').setInputFiles({ name: 'on-its-way.png', mimeType: 'image/png', buffer: makeSolidPNG(40, 30) });
+    await page.locator('#send-btn').click();
+    const photo = page.locator('#messages-area .msg.sent').last();
+    await expect(photo.locator('.status-sending')).toHaveCount(1);
+    const compose = page.locator('#compose-input');
+    await compose.press('ArrowUp');
+    await expect(compose).toHaveValue(earlier);
+    await compose.press('Escape');
+    release();
+    await expect(photo.locator('.status-sending')).toHaveCount(0);
+  });
+
+  test('it opens the older text again once a send has been unconfirmed for two minutes', async ({ page, request }) => {
+    let minutesAgo = 1;
+    let earlier = '';
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      const response = await route.fetch();
+      const sent = (await response.json()).find(m => m.Body === earlier);
+      const at = Date.now() - minutesAgo * 60_000;
+      await route.fulfill({
+        response,
+        json: sent ? [
+          // The time it was sent counts, as it does for editing.
+          { ...sent, MessageID: 'never-confirmed', Body: `Never confirmed ${minutesAgo}`, Status: 'sending', TimestampMS: at - 150_000, sent_at_ms: at },
+          { ...sent, TimestampMS: at - 240_000, sent_at_ms: at - 240_000 },
+        ] : [],
+      });
+    });
+    earlier = `Earlier text ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body: earlier, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    const compose = page.locator('#compose-input');
+    // The last one is five minutes ahead of this computer's clock.
+    for (const [age, opens] of [[1, ''], [3, earlier], [-5, earlier]]) {
+      minutesAgo = age;
+      await openConversation(page, 'Mia Torres');
+      await expect(page.locator('#messages-area .msg.sent')).toHaveCount(2);
+      await expect(page.locator('#messages-area .msg.sent').last()).toContainText(`Never confirmed ${age}`);
+      await expect(compose).toHaveValue('');
+      await compose.press('ArrowUp');
+      await expect(compose).toHaveValue(opens);
+      // Leave the edit, so that the next round starts with an empty box.
+      if (opens) await compose.press('Escape');
+    }
+  });
+});
+
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
   // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
   const originalBody = `WhatsApp draft typo ${Date.now()}`;
