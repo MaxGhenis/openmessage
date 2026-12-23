@@ -1,0 +1,71 @@
+name: Three unstable tests, forced and fixed (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The suspected causes, forced on the old tests and the new
+        run: |
+          cp e2e/ui.spec.js /tmp/new.js
+          show() { grep -aE 'FORCED|Expected|Received|Error:|^ +> |[0-9]+ (passed|failed)' out.txt | head -12 || true; }
+          try() { # name, file, grep, settings
+            cp ".forced/$2.js" e2e/ui.spec.js; echo "FORCED RUN $1"
+            env $4 npx playwright test e2e/ui.spec.js --retries=0 --reporter=line --grep "$3" > out.txt 2>&1 && echo "FORCED RESULT $1: passed" || echo "FORCED RESULT $1: failed"
+            show
+          }
+          for k in 1 2; do
+            try "A old test, no notice" old 'fullscreen modal traps focus' "NOTICE="
+            try "A old test, a notice leaves" old 'fullscreen modal traps focus' "NOTICE=1"
+            try "B old, slow store" old 'supports ArrowUp edit on Signal' "DELAY=1"
+            try "B old, slow store and a stray refresh" old 'supports ArrowUp edit on Signal' "DELAY=1 STRAY=1"
+            try "B new, slow store and a stray refresh" new 'supports ArrowUp edit on Signal' "DELAY=1 STRAY=1"
+          done
+          cp /tmp/new.js e2e/ui.spec.js
+      - name: The three tests pass fifteen times, each on a fresh server
+        run: |
+          for i in $(seq 15); do
+            npx playwright test e2e/ui.spec.js e2e/compose-scrollbar.spec.js --retries=0 --reporter=line --grep 'fullscreen modal traps focus|supports ArrowUp edit on Signal|chat-pane 580px breakpoint'
+          done
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
