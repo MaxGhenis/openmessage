@@ -214,7 +214,7 @@ To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web
 | `get_status` | Google Messages, WhatsApp, and Signal connection status |
 | `download_media` | Resolve an attachment (message ID or `v2msg:<id>:<n>` media_id) to its local API URL and metadata; `save=true` also writes a private copy under the export directory |
 | `draft_message` | Save a draft for the local app to review/send later |
-| `import_messages` | Import Google Chat, iMessage, WhatsApp export, or Signal Desktop history |
+| `import_messages` | Import Google Chat, iMessage, WhatsApp export, or Signal Desktop history (not on a v2-primary install, whose message reads would not show the import) |
 | `get_person_messages` | Load messages for conversations matching a person's name |
 | `get_person_messages_range` | Load a bounded time range of messages matching a person's name |
 | `conversation_stats` | Summarize conversation counts, cadence, and activity |

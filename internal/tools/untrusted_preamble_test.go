@@ -108,8 +108,7 @@ var preambleLegacyLocalSuccess = map[string]string{
 
 // The local tools that still serve on v2-primary.
 var preambleV2LocalSuccess = map[string]string{
-	"import_messages": "Messages imported: 1",
-	"draft_message":   "Draft created.",
+	"draft_message": "Draft created.",
 }
 
 // Success text of the legacy send handlers over the stubbed Google transport.
@@ -198,8 +197,8 @@ var preambleModes = []preambleMode{
 	},
 	{
 		// Reads come from the v2 store. With no v2 dependencies the sends
-		// keep their legacy handlers, and the reaction, transcript and media
-		// tools refuse.
+		// keep their legacy handlers, and the reaction, transcript, import and
+		// media tools refuse.
 		name:          "v2-primary",
 		setup:         v2PrimaryPreambleSetup(func(*testing.T) Options { return Options{} }),
 		carriers:      preambleReadTools,
