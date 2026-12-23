@@ -435,8 +435,9 @@ func (w *Worker) handleRecord(
 	// One progress record spans every retry of this frame.
 	progress := &historyFrameProgress{}
 	err := retryTransient(ctx, func() error {
-		var err error
-		changed, err = w.processRecordAttempt(ctx, inboxID, record, progress)
+		attemptChanged, err := w.processRecordAttempt(ctx, inboxID, record, progress)
+		// A retry finds what an earlier attempt stored and reports no change.
+		changed = changed || attemptChanged
 		return err
 	})
 	if err == nil || ctx.Err() != nil {

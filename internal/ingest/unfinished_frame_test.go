@@ -6,6 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
@@ -122,6 +126,46 @@ func TestAFrameThatFinishesLateKeepsNewerReactions(t *testing.T) {
 	assertSingleActiveReaction(t, h.reactions, stored.MessageID, "🎉", hwtShoshana, false)
 }
 
+// The first attempt stores the reaction and only its mark fails. The retry finds
+// the reaction already there, and the screen must still show it.
+func TestAReactionStoredBeforeARetryIsShown(t *testing.T) {
+	path, store, messages := openWhatsAppWorkerStore(t)
+	h := newStoppedWhatsAppWorkerHarness(t, path, store, messages)
+	receive := func(id string, message *waE2E.Message) {
+		t.Helper()
+		envelope := waBaseMessageEnvelope()
+		envelope.MessageID = id
+		record, protoBytes := waMessageRecord(t, envelope, message)
+		record.AccountID = waWorkerAccountID
+		record.DedupeKey = id + ":" + waHash8(protoBytes)
+		record.ReceivedAt = waWorkerNow
+		i01MustAppend(t, h.sink, record)
+	}
+	receive("target", &waE2E.Message{Conversation: proto.String("react to this")})
+	h.worker.drain(context.Background())
+
+	busy, attempts := hpTransientError(t), 0
+	h.worker.fault = func(point string) error {
+		if point == "frame-applied" {
+			if attempts++; attempts == 1 {
+				return busy
+			}
+		}
+		return nil
+	}
+	changes := h.worker.Changes()
+	receive("reaction", &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+		Key:  &waCommon.MessageKey{ID: proto.String("target")},
+		Text: proto.String("👍"),
+	}})
+	h.worker.drain(context.Background())
+	if attempts != 2 || h.counters.Snapshot(waWorkerAccountID).ReactionsApplied != 1 {
+		t.Fatalf("attempts = %d, counters = %+v; want two attempts and one applied reaction", attempts, h.counters.Snapshot(waWorkerAccountID))
+	}
+	assertWorkerChangeClosed(t, changes, "a reaction stored before a retry")
+	i01AssertNoPending(t, messages)
+}
+
 // When only the mark fails, the message is stored, so the screen must show it.
 func TestAStoredMessageShowsWhileItsFrameWaits(t *testing.T) {
 	h := newHWTHarness(t, false)
@@ -141,6 +185,9 @@ func TestAStoredMessageShowsWhileItsFrameWaits(t *testing.T) {
 	h.worker.drain(context.Background())
 	h.message(t, "mark", "mark-1")
 	assertWorkerChangeClosed(t, changes, "a stored message whose frame couldn't be marked")
+	if pending, err := h.messages.Unprocessed(context.Background()); err != nil || len(pending) != 1 {
+		t.Fatalf("pending frames = %d (%v), want the one that couldn't be marked", len(pending), err)
+	}
 
 	h.worker.fault = nil
 	h.pump(t)
