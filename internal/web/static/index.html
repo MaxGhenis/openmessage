@@ -16189,6 +16189,7 @@ html[data-theme="light"] .theme-icon-moon {
           }
           return true;
         });
+        keepNewerEdits(survivingOlderMsgs, editCountAtStart);
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
         let mergedOlder = mergeMessages(survivingLoadedMsgs, survivingOlderMsgs, olderIsFresher);
         if (lastLatestThreadMessages.length) {

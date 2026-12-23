@@ -15963,6 +15963,42 @@ test.describe('typing while an edit is being sent', () => {
     await compose.fill('');
   });
 
+  test('older messages asked for before the edit was accepted have the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    // The jump shows a later message only, so the edited one comes with the older messages.
+    let mine;
+    await page.route('**/messages-around?**', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      mine = { ...rows.find(m => String(m.Body).startsWith(body)), Body: body };
+      const later = { ...mine, MessageID: 'whatsapp:later', Body: 'Later message', TimestampMS: mine.TimestampMS + 1000 };
+      await route.fulfill({ response, json: [later] });
+    });
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let reads = 0;
+    await page.route('**/messages?before=**', async route => {
+      reads += 1;
+      await shown;
+      await route.fulfill({ json: [mine] });
+    });
+    await page.locator('#thread-search-input').fill(body);
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect(page.locator('#messages-area')).toContainText('Later message');
+    await expect(message).toHaveCount(0);
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => reads).toBe(1);
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    await compose.fill('');
+  });
+
   test('a chat opened again before the edit was accepted shows the new text', async ({ page, request }) => {
     const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
     let show;
