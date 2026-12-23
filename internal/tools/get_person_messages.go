@@ -21,7 +21,7 @@ const personNumberLookupLimit = 100
 // person name by combining:
 //  1. Substring matches against Name and Participants (keeping group chats only
 //     when includeGroups is true, matching existing behavior). The account
-//     owner is a participant of every chat, so see participantsMatch.
+//     owner is in nearly every chat, so see participantsMatch.
 //  2. Direct (non-group) conversations whose non-self participant matches a
 //     number associated with name in the legacy store (address book, thread
 //     participants, and sender names), never matching group chats or thread-ID

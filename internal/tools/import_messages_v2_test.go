@@ -42,7 +42,14 @@ func TestImportMessagesRefusesWhereReadsWouldNotShowIt(t *testing.T) {
 			continue
 		}
 		if result.IsError || !strings.Contains(text, "Messages imported: 1") || len(stored) != 1 {
-			t.Errorf("legacy serving: result = %q (error %t) with %d chats, want one imported message", text, result.IsError, len(stored))
+			t.Fatalf("legacy serving: result = %q (error %t) with %d chats, want one imported message", text, result.IsError, len(stored))
+		}
+		messages, err := a.Store.GetMessagesByConversation(stored[0].ConversationID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(messages) != 1 || messages[0].Body != "hello" {
+			t.Errorf("legacy serving: stored messages = %+v, want the imported one", messages)
 		}
 	}
 }

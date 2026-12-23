@@ -1,6 +1,10 @@
 package tools
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/maxghenis/openmessage/internal/db"
+)
 
 func TestParticipantsMatchSkipsTheOwner(t *testing.T) {
 	const (
@@ -28,5 +32,32 @@ func TestParticipantsMatchSkipsTheOwner(t *testing.T) {
 		if got := participantsMatch(tc.participants, tc.query); got != tc.want {
 			t.Errorf("%s: participantsMatch(%s, %q) = %t, want %t", tc.name, tc.participants, tc.query, got, tc.want)
 		}
+	}
+}
+
+// The lookup behind the person tools leaves out a chat that only the owner's
+// name matches, and keeps one with somebody else of that name.
+func TestFindPersonConversationsSkipsTheOwner(t *testing.T) {
+	a := testApp(t)
+	const owner = `{"name":"Sam Owner","number":"+15550009999","is_me":true}`
+	for id, other := range map[string]string{
+		"with-alice": `{"name":"Alice Example","number":"+15550000001"}`,
+		"with-sam":   `{"name":"Sam Friend","number":"+15550000002"}`,
+	} {
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Participants:   "[" + owner + "," + other + "]",
+			LastMessageTS:  1,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := findPersonConversationsForName(a.Store, nil, "sam", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ConversationID != "with-sam" {
+		t.Fatalf("found %d chats (%+v), want only with-sam", len(got), got)
 	}
 }

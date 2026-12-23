@@ -234,7 +234,7 @@ To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web
 - React to a message: `react_to_message(conversation_id="signal-group:abc123", message_id="signal:...", emoji="🔥")`
 - Resolve a person's available routes before sending: `resolve_contact_routes(query="Taylor")`
 - Review one person's cross-platform history: `get_person_messages(name="Taylor", limit=50)`
-- Import Signal Desktop history: `import_messages(source="signal", path="$HOME/Library/Application Support/Signal", name="Your Name", address="+15551230000")`
+- Import Signal Desktop history (not on a v2-primary install): `import_messages(source="signal", path="$HOME/Library/Application Support/Signal", name="Your Name", address="+15551230000")`
 
 ## Web UI
 
@@ -273,7 +273,7 @@ The macOS app target lives under `OpenMessage/`.
 | `OPENMESSAGES_HOST` | `127.0.0.1` | Host/interface to bind the local web server to |
 | `OPENMESSAGES_MY_NAME` | system user name | Display name for outgoing imported iMessage/WhatsApp messages |
 | `OPENMESSAGES_STARTUP_BACKFILL` | `auto` | Startup history sync mode: `auto`, `shallow`, `deep`, or `off` |
-| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` and MCP `import_messages` remain available. |
+| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` remains available, and so does MCP `import_messages` except on a v2-primary install. |
 | `OPENMESSAGES_BACKFILL_DISCOVER_ORPHANS` | `0` | Opt in to deep backfill's Phase C (contact-based orphan discovery). **Off by default** because it creates an empty SMS thread on your phone for each contact without prior message history. Enable with `1`/`true`/`yes`/`on` only if you understand the side effect. |
 | `OPENMESSAGES_KLIPY_API_KEY` | unset | Optional Klipy API key for the web compose GIF picker. GIF search is unavailable until this is set. `KLIPY_API_KEY` is also accepted as a fallback. |
 | `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional override command run before reconnect when Google session cookies expire. When unset, macOS and Linux builds refresh directly from a local Chromium browser profile if available; otherwise OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
