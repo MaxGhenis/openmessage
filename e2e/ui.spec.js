@@ -16183,6 +16183,10 @@ test.describe('typing while an edit is being sent', () => {
     await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
     await expect(compose).toHaveValue('');
 
+    // It opens only in its own chat, not in the next one you open.
+    await openConversation(page, 'Sarah Chen');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+
     await openConversation(page, 'Mia Torres');
     await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
     await expect(compose).toHaveValue(edited);
