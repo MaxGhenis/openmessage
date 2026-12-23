@@ -7511,6 +7511,7 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingShareError = '';
   let composeSendInFlight = false;
   let editSendingIn = ''; // the chat whose edit is being sent
+  const failedEdits = new Map(); // chat ID -> { msg, text, reason }, for edits that failed while the chat wasn't open
   let acceptedEditCount = 0;
   const acceptedEdits = new Map(); // message ID -> { count, body }
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
@@ -14167,6 +14168,12 @@ html[data-theme="light"] .theme-icon-moon {
     }
     refreshConversationChrome();
     resetLoadedThreadState();
+    const failedEdit = failedEdits.get(convo.ConversationID);
+    if (failedEdit) {
+      failedEdits.delete(convo.ConversationID);
+      openEdit(failedEdit.msg, failedEdit.text);
+      showThreadFeedback(failedEdit.reason, 'send');
+    }
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading messages...');
     await loadMessages(convo.ConversationID, {reset: true});
@@ -16681,12 +16688,17 @@ html[data-theme="light"] .theme-icon-moon {
     editSendingIn = '';
     refreshComposeRouteUI();
     autoResize();
-    if (activeConvoId === sendConvoId) {
-      if (failure) {
+    if (failure) {
+      const reason = failure.message || 'Failed to edit message.';
+      if (activeConvoId === sendConvoId) {
         openEdit(targetMsg, newBody);
-        showThreadFeedback(failure.message || 'Failed to edit message.', 'send');
-        return;
+        showThreadFeedback(reason, 'send');
+      } else {
+        failedEdits.set(sendConvoId, { msg: targetMsg, text: newBody, reason });
       }
+      return;
+    }
+    if (activeConvoId === sendConvoId) {
       const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
       if (idx >= 0) {
         loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
@@ -16694,7 +16706,7 @@ html[data-theme="light"] .theme-icon-moon {
       }
       await loadMessages(sendConvoId, { poll: true });
     }
-    if (!failure) await loadConversations();
+    await loadConversations();
   }
 
   async function sendMessage() {
