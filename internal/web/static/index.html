@@ -7523,6 +7523,7 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingSendsDBPromise = null;
   let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
+  const unsavedPendingSendFiles = new Set();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
   const settlingQueuedSends = new Map();
@@ -12629,12 +12630,14 @@ html[data-theme="light"] .theme-icon-moon {
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
     } catch (err) {
+      unsavedPendingSendFiles.add(id);
       console.warn('Pending attachment will retry only while this page stays open:', err);
     }
   }
 
   function forgetPendingSendFileInMemory(id) {
     pendingSendFiles.delete(id);
+    unsavedPendingSendFiles.delete(id);
     forgetPendingSendObjectURL(id);
   }
 
@@ -13040,8 +13043,24 @@ html[data-theme="light"] .theme-icon-moon {
       && platformReadyForQueuedSend(item.platform);
   }
 
+  // A message that is tried again on a timer keeps its place: later ones in its
+  // chat wait until it is sent or fails. The waits between its tries add up to
+  // about two minutes. They don't wait for one that needs a reconnect, which may
+  // never come. A send skips this wait while a file of its own that couldn't be
+  // saved is still to go, since a reload would lose the file. Its parts still go
+  // in order.
+  function queuedSendWaitsForEarlierRetry(item) {
+    const parts = item.batch_id ? pendingSendQueue.filter(part => part.batch_id === item.batch_id) : [item];
+    if (parts.some(part => part.status === 'pending' && unsavedPendingSendFiles.has(part.id))) return false;
+    const earlier = pendingSendQueue.slice(0, pendingSendQueue.indexOf(item));
+    return earlier.some(candidate => candidate.conversation_id === item.conversation_id
+      && candidate.status === 'pending'
+      && candidate.next_attempt_at > 0
+      && !queuedSendBlockedByEarlierItem(candidate));
+  }
+
   function queuedSendCanFlush(item) {
-    return queuedSendIsReady(item) && !queuedSendBlockedByEarlierItem(item);
+    return queuedSendIsReady(item) && !queuedSendBlockedByEarlierItem(item) && !queuedSendWaitsForEarlierRetry(item);
   }
 
   function resetQueuedSendsWaitingForReconnect(platform, shouldWake = () => true) {
@@ -13305,13 +13324,14 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     }
+    // Read these first: one that comes due while this looks is then found below.
+    const retryTimes = pendingSendQueue
+      .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
+      .map(item => item.next_attempt_at);
     if (pendingSendQueue.some(queuedSendCanFlush)) {
       scheduleQueuedSendFlush(0);
-    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
-      const nextAttempt = Math.min(...pendingSendQueue
-        .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
-        .map(item => item.next_attempt_at));
-      scheduleQueuedSendFlush(Math.max(500, nextAttempt - Date.now()));
+    } else if (retryTimes.length) {
+      scheduleQueuedSendFlush(Math.max(500, Math.min(...retryTimes) - Date.now()));
     }
   }
 
@@ -13354,6 +13374,10 @@ html[data-theme="light"] .theme-icon-moon {
     }
     if (queuedSendBlockedByEarlierItem(updated)) {
       showThreadFeedback('Waiting for an earlier item in this send to finish.', 'send');
+      return;
+    }
+    if (queuedSendWaitsForEarlierRetry(updated)) {
+      showThreadFeedback('Waiting for an earlier message in this chat to finish.', 'send');
       return;
     }
     showThreadFeedback('Retrying message...', 'send', 'info');
