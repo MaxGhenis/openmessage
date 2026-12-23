@@ -6562,6 +6562,15 @@ html[data-theme="light"] .theme-icon-moon {
     font-size: calc(var(--phone-text) * 0.75);
   }
 
+  /* While you choose chats, the checkbox takes its room from the date, not from the name. */
+  .convo-item.selecting .convo-time {
+    font-size: min(12px, calc(var(--phone-text) * 0.75));
+  }
+
+  .convo-select-box {
+    margin-right: 0;
+  }
+
   .msg {
     font-size: var(--phone-text);
     line-height: 1.4;
