@@ -226,6 +226,17 @@ func (a *Adapter) SendReaction(
 		req.Emoji,
 		string(req.Action),
 	)
+	if errors.Is(err, signallive.ErrReactionTargetAuthorUnavailable) ||
+		errors.Is(err, signallive.ErrReactionTargetTimestampUnavailable) {
+		// Nothing was sent, and sending again can't name the target either.
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "send_reaction",
+			Fingerprint: "signal_reaction_target_unavailable",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
 	if err != nil {
 		a.ReportError(err)
 		failure := bridge.OpError{

@@ -120,7 +120,13 @@ type MessageRef struct {
 	// one to a message whose send never will, before the transport call, so a
 	// reaction ref with this set always names a message that went out.
 	ProvisionalRemoteID bool
-	SentAt              time.Time
+	// UnderRequestID is set for this account's own message while RemoteID is
+	// the request ID its send was given and the store has no ID from the
+	// platform. Unlike ProvisionalRemoteID it has no time limit: a send whose
+	// outcome is unknown can stay this way for good. An adapter whose platform
+	// knows the message by another ID translates it or refuses the target.
+	UnderRequestID bool
+	SentAt         time.Time
 	// Text, HasAttachment and AttachmentMIME are filled for reply targets
 	// only. Text is the stored body. HasAttachment reports whether the message
 	// carries an attachment, and AttachmentMIME is the first attachment's MIME

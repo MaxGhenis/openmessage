@@ -1959,6 +1959,13 @@ func NewWebMessageID() (string, error) {
 	return whatsmeow.WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(raw[:])), nil
 }
 
+// MessageIDForRequest returns the WhatsApp ID of a message this account sent
+// under an outbox request ID. The send derives its ID the same way, so it is
+// known even when the send's outcome isn't.
+func MessageIDForRequest(requestID string) string {
+	return string(deriveWebMessageID(requestID))
+}
+
 func deriveWebMessageID(requestID string) watypes.MessageID {
 	digest := sha256.Sum256([]byte(requestID))
 	return whatsmeow.WebMessageIDPrefix + strings.ToUpper(hex.EncodeToString(digest[:9]))

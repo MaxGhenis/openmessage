@@ -267,9 +267,13 @@ func (a *Adapter) SendReaction(ctx context.Context, req bridge.ReactionRequest) 
 		return bridge.SendResult{}, whatsappReactionPreCallFailure("whatsapp_reaction_context_done", err)
 	}
 
+	targetRemoteID := req.Target.RemoteID
+	if req.Target.UnderRequestID {
+		targetRemoteID = whatsapplive.MessageIDForRequest(targetRemoteID)
+	}
 	sentAt, err := a.sendReactionRequest(
 		req.Conversation.RemoteID,
-		req.Target.RemoteID,
+		targetRemoteID,
 		req.Target.AuthorID,
 		req.Target.Outgoing,
 		req.Emoji,

@@ -2915,10 +2915,12 @@ vouches for both halves of that name:
   quote rule above, because a quote carries the quoted text with it and a
   reaction carries nothing but the name.
 
-Anything else stops before signal-cli runs. The row goes `not_dispatched`
-(`error_class: transient`, `error_code: send_reaction` on
-`GET /api/v1/outbox/<id>`) and retries every 5 s with no cap. The reason is in
-the `error_detail` column of the `outbox` table in the v2 store:
+Anything else stops before signal-cli runs. The row ends `rejected`
+(`error_class: unsupported`, `error_code: send_reaction` on
+`GET /api/v1/outbox/<id>`), because trying again can't name the message
+either. Before, it went `not_dispatched` and retried every 5 s with no cap.
+The reason is in the `error_detail` column of the `outbox` table in the v2
+store:
 
 - `signal reaction target timestamp is unavailable`, for this account's own
   message: its remote ID is not a Signal timestamp.
@@ -2928,11 +2930,10 @@ the `error_detail` column of the `outbox` table in the v2 store:
     "Reactions stuck retrying" below), and it goes out once the send is
     confirmed under its timestamp. A canceled or rejected send never gets
     this far either: the dispatcher rejects the reaction
-    (`reaction_target_never_sent`). An uncertain one: not while it is
-    unresolved. Also a send Signal accepted
-    whose local confirm failed (`store_failed`): the outbox row holds the
-    timestamp as its result, but the message is not moved to it until that
-    confirm is repaired (`RepairStoreFailed`).
+    (`reaction_target_never_sent`). An `uncertain` one is refused here: only
+    signal-cli's answer brings the timestamp. A send Signal accepted whose
+    local confirm failed (`store_failed`) can be named, because the
+    dispatcher takes the timestamp from the outbox row's result.
   - *A migrated `local:<sha1>` message.* The legacy `SendText` stamped its row
     with the wall clock after signal-cli returned, not with Signal's
     timestamp. The phone's own sends were stored under the same alias with the
@@ -2950,9 +2951,6 @@ the `error_detail` column of the `outbox` table in the v2 store:
   with no sender. The legacy receiver stored a group message with no source
   that way, and the legacy-primary mirror (`v2wire.MirrorReplyTarget`) records
   none.
-
-A reaction that can never be named keeps retrying until it is canceled
-(`POST /api/v1/outbox/<id>/cancel`).
 
 One gap remains that nothing can mark. Before the importer marked them, a
 Signal Desktop row with no sent time was stored under a plain SHA-1 of its
@@ -3158,7 +3156,14 @@ thread shows only reactions that went out. While a reaction is `queued`,
 `dispatching` or `not_dispatched` it is listed in the web UI's outbox tray
 with a Cancel button.
 
-**WhatsApp reaction targets.** WhatsApp names the message a reaction targets
+**WhatsApp reaction targets.** While a send's outcome is unknown
+(`uncertain`), its message keeps the outbox request ID. WhatsApp knows it by
+the ID the send derived from that (`whatsapplive.MessageIDForRequest`), so the
+adapter names it that way when `bridge.MessageRef.UnderRequestID` is set.
+Before, the reaction named an ID nobody had. If the send never arrived, the
+reaction still reaches nothing.
+
+WhatsApp names the message a reaction targets
 by its chat, its ID, whether it is this account's own, and in a group its
 sender (whatsmeow's `BuildMessageKey`, which reads an empty sender as this
 account). The dispatcher passes the target's direction
@@ -3170,9 +3175,9 @@ sender did). An incoming group message with no stored sender cannot be
 named, so nothing is sent: the row ends `rejected` (`error_class:
 unsupported`, `error_detail` `send_reaction: unsupported: whatsapp reaction
 target author is unavailable`). Before, both went out with an empty sender
-and addressed a message of this account's that does not exist. Unlike a Signal
-reaction whose target cannot be named (above), which keeps retrying, this one
-is not retried: if the message is later stored with its sender, react again.
+and addressed a message of this account's that does not exist. Like a Signal
+reaction whose target cannot be named (above), it is not retried: if the
+message is later stored with its sender, react again.
 In a group, a stored sender that is neither a sender's JID (on the
 phone-number, LID, hosted or bot server) nor a phone number (digits, with or
 without a leading `+`) is refused the same way; that includes the group's own
@@ -3260,9 +3265,8 @@ path queues a v2 read receipt: nothing outside tests calls
 cursor. So none of this has reached a live install yet.
 
 **Reactions stuck retrying.** A reaction the transport cannot deliver yet goes
-`not_dispatched` and retries (every 5 s by default) with no cap; a Signal
-reaction whose target can never be named (above) stays there until it is
-canceled. A refusal is not among them: when Google's phone answers a reaction
+`not_dispatched` and retries (every 5 s by default) with no cap. A target
+that can't be named (above) is not among them, and neither is a refusal: when Google's phone answers a reaction
 with `success: false`, the row ends `rejected` after one attempt
 (`error_class: unsupported`, `error_code: send_reaction`, `error_detail`
 `send_reaction: unsupported: Google Messages refused the reaction`), because a

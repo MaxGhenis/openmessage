@@ -20,6 +20,14 @@ type ReactionTarget struct {
 	SentAt   time.Time
 }
 
+// ErrReactionTargetAuthorUnavailable and ErrReactionTargetTimestampUnavailable
+// report a message the store can't name to Signal. Nothing is sent, and trying
+// again can't name it either.
+var (
+	ErrReactionTargetAuthorUnavailable    = errors.New("signal reaction target author is unavailable")
+	ErrReactionTargetTimestampUnavailable = errors.New("signal reaction target timestamp is unavailable")
+)
+
 // ReactionTargetArgs builds signal-cli sendReaction's target arguments,
 // "-a <author> -t <sent timestamp>", for a reaction sent from account (the
 // same target identity also passed via JSON-RPC targetAuthor / targetTimestamp).
@@ -70,10 +78,10 @@ func resolveReactionTarget(target ReactionTarget, account string) (string, int64
 		timestampMS = target.SentAt.UnixMilli()
 	}
 	if author == "" {
-		return "", 0, errors.New("signal reaction target author is unavailable")
+		return "", 0, ErrReactionTargetAuthorUnavailable
 	}
 	if timestampMS <= 0 {
-		return "", 0, errors.New("signal reaction target timestamp is unavailable")
+		return "", 0, ErrReactionTargetTimestampUnavailable
 	}
 	return author, timestampMS, nil
 }
