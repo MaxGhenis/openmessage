@@ -137,8 +137,8 @@ final class PlatformAttentionTests: XCTestCase {
         XCTAssertEqual(PlatformAttention.evaluate(status: parked).map(\.reason), [.needsRepair])
     }
 
-    // A dropped connection isn't an ended link. WhatsApp and Signal say when the
-    // link ended; without that, the alert must not ask for a new one.
+    // A dropped connection alone doesn't call for a new link. The backend says
+    // when one is needed; until then, the alert must not ask for it.
     func testDroppedWhatsAppOrSignalIsNotARepair() {
         func alert(_ json: String) -> String? {
             PlatformAttention.alertText(for: PlatformAttention.evaluate(status: status(json)))
@@ -156,9 +156,13 @@ final class PlatformAttentionTests: XCTestCase {
         }
         XCTAssertEqual(
             alert("{\"signal\": {\"connected\": false, \"paired\": true, \"upgrade_required\": true}}"),
-            "Signal has stopped syncing until signal-cli is updated. Open Platforms for details."
+            "Signal has stopped syncing. signal-cli may need an update. Open Platforms for details."
         )
-        // An ended link still asks for a new one, even while a try is running.
+        // Once the backend says so, the alert asks, even while a try is running.
+        XCTAssertEqual(
+            alert("{\"whatsapp\": {\"connected\": false, \"connecting\": true, \"paired\": true, \"logged_out\": true}}"),
+            "WhatsApp was logged out. Open OpenMessage to scan the QR code and reconnect."
+        )
         XCTAssertEqual(
             alert("{\"signal\": {\"connected\": false, \"connecting\": true, \"paired\": true, \"needs_reauth\": true}}"),
             "Signal needs re-pairing — it has stopped syncing."

@@ -9,13 +9,15 @@ struct PlatformAttention: Equatable {
         /// Re-pair or reauth needed, Google is disconnected and not recovering,
         /// or a platform's newest message trails the others by days.
         case needsRepair
-        /// WhatsApp or Signal is paired but disconnected, and nothing says the
-        /// link itself ended. Both report that separately (`logged_out`,
-        /// `needs_reauth`). Between two tries neither reports `connecting`.
+        /// WhatsApp or Signal is paired but disconnected, and the backend
+        /// hasn't said that a new link is needed (`logged_out`,
+        /// `needs_reauth`). Signal can take three failed checks in a row to
+        /// say so. Between two tries neither reports `connecting`.
         case disconnected
-        /// Signal stays disconnected until signal-cli is updated
-        /// (`upgrade_required`). Pairing again wouldn't help.
-        case needsSignalUpdate
+        /// Signal has stopped over signal-cli (`upgrade_required`): it is too
+        /// old, its version can't be read, or it keeps failing on one message.
+        /// Pairing again wouldn't help. Platforms shows which.
+        case signalToolProblem
         /// The link was ended from the phone or by the platform (`logged_out`).
         /// The old device can still read as paired while the backend deletes
         /// it, or longer if deleting fails. A platform that was never linked,
@@ -89,9 +91,9 @@ struct PlatformAttention: Equatable {
                 )
             }
             if paired && !connected && !needsReauth && platform.key != "google" {
-                let needsUpdate = (p["upgrade_required"] as? Bool) ?? false
+                let toolProblem = (p["upgrade_required"] as? Bool) ?? false
                 return PlatformAttention(
-                    key: platform.key, name: platform.name, reason: needsUpdate ? .needsSignalUpdate : .disconnected
+                    key: platform.key, name: platform.name, reason: toolProblem ? .signalToolProblem : .disconnected
                 )
             }
             if needsPairing || needsReauth || (paired && !connected) {
@@ -158,8 +160,8 @@ struct PlatformAttention: Equatable {
                     : "\(item.name) is reconnecting.")
             case .disconnected:
                 sentences.append("\(item.name) is disconnected. If it stays that way, open Platforms to see why.")
-            case .needsSignalUpdate:
-                sentences.append("Signal has stopped syncing until signal-cli is updated. Open Platforms for details.")
+            case .signalToolProblem:
+                sentences.append("Signal has stopped syncing. signal-cli may need an update. Open Platforms for details.")
             case .signInRefreshFailing:
                 sentences.append("\(item.name) can't refresh its Google sign-in from Chrome. "
                     + "Make sure Chrome is signed in to your Google account; OpenMessage keeps retrying.")
