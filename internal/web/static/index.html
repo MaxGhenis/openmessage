@@ -20792,7 +20792,15 @@ html[data-theme="light"] .theme-icon-moon {
       }
     } catch {
       browserOnline = browserReportsOnline();
-      applyAppStatus({ connected: false });
+      // Not getting an answer doesn't unpair anything, so keep what was known. The message box then
+      // keeps its files and reply, and a new message waits in the queue.
+      applyAppStatus({
+        ...appStatus,
+        connected: false,
+        google: { ...googleStatus, connected: false },
+        whatsapp: { ...whatsAppStatus, connected: false },
+        signal: { ...signalStatus, connected: false },
+      });
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();

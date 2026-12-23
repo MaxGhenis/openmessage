@@ -858,6 +858,63 @@ test('says what went wrong when you leave a WhatsApp group', async ({ page }) =>
   await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
 });
 
+test.describe('while the page cannot read the app status', () => {
+  const askAgain = page => page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  async function loseStatus(page) {
+    await page.route('**/api/status', route => route.abort());
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+  }
+
+  async function findStatus(page) {
+    await page.unroute('**/api/status');
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).not.toHaveClass(/is-queueing-route/);
+  }
+
+  for (const [platform, name] of [['Google Messages', 'David Kim'], ['WhatsApp', 'Mia Torres'], ['Signal', 'Priya Shah']]) {
+    test(`the message box keeps its file, reply and text on ${platform}`, async ({ page }) => {
+      await openConversation(page, name);
+      const compose = page.locator('#compose-input');
+      const theirs = page.locator('#messages-area .msg.received').last();
+      await theirs.hover();
+      await theirs.locator('.action-reply').click();
+      await page.locator('#file-input').setInputFiles({ name: 'kept.png', mimeType: 'image/png', buffer: makeSolidPNG(40, 30) });
+      await compose.fill('Still here');
+      const kept = async () => {
+        await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+        await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+        await expect(compose).toBeEnabled();
+        await expect(compose).toHaveValue('Still here');
+      };
+      await kept();
+      await loseStatus(page);
+      await expect(page.locator('#connection-banner')).toBeVisible();
+      await expect(page.locator('#connection-banner')).toContainText('Google Messages sync is paused');
+      await kept();
+      await findStatus(page);
+      await kept();
+    });
+  }
+
+  test('a new message waits, and goes once the status is back', async ({ page }) => {
+    await openConversation(page, 'Mia Torres');
+    await loseStatus(page);
+    const text = `Sent meanwhile ${Date.now()}`;
+    const compose = page.locator('#compose-input');
+    await compose.fill(text);
+    await compose.press('Enter');
+    await expect(compose).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).toHaveText('Message queued. It will send when WhatsApp reconnects.');
+    const waiting = page.locator('#messages-area .msg.sent[data-msg-id^="tmp_"]').filter({ hasText: text });
+    await expect(waiting).toHaveCount(1);
+    await findStatus(page);
+    await expect(waiting).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: text })).toHaveCount(1);
+  });
+});
+
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
   await page.locator('#search-input').fill('Jordan');
 
