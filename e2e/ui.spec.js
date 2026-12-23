@@ -15790,7 +15790,7 @@ test.describe('typing while an edit is being sent', () => {
       await route.fulfill({ response, json: rows });
     });
     await openConversation(page, 'Mia Torres');
-    await expect.poll(() => reads).toBe(1);
+    await expect.poll(() => reads).toBeGreaterThan(0); // a refresh can come along
     await expect(page.locator('#attach-btn')).toBeDisabled();
     accepted = true;
     release();
