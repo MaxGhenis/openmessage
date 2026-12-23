@@ -532,7 +532,9 @@ v2-primary daemon:
     only `SignalStatus().Paired`, which means signal-cli has an account, so
     the app runs it even while signal-cli has no connection.
   - MCP `import_messages` (every MCP server registers it, the stdio client
-    included) and `openmessage import` import into the legacy store.
+    included) and `openmessage import` import into the legacy store. On
+    v2-primary `import_messages` refuses, because v2 reads would never show the
+    import; the command still runs there.
 - **Other legacy-only writes.**
   - Drafts and the `contacts` table live only in legacy. The cutover
     migration turned `contacts` rows into v2 identities and
@@ -1295,8 +1297,8 @@ running app:
   in `send_blocked_reason`. Fix the data directory or restart the MCP server.
 - **Transcripts save through the daemon too** (`/api/transcript`), so
   `set_message_transcript` never writes the live `messages.db` from the
-  client. `draft_message` and `import_messages` still write it from the
-  client. On a v2-primary install `set_message_transcript` refuses, in the
+  client. `draft_message` still writes it from the client, and so does
+  `import_messages` on a legacy-primary install. On a v2-primary install `set_message_transcript` refuses, in the
   client and in the app: transcripts live only in the legacy store (the v2
   store has no place for them, and `migrate` counts and drops them), and the
   message reads that show transcripts, the read tools and the web UI's

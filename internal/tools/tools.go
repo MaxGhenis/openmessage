@@ -107,7 +107,7 @@ func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 	}
 	s.AddTool(draftMessageTool(), draftMessageHandler(a))
 	s.AddTool(downloadMediaTool(), downloadMediaHandler(a, options))
-	s.AddTool(importMessagesTool(), importMessagesHandler(a))
+	s.AddTool(importMessagesTool(), importMessagesHandler(a, options))
 	s.AddTool(getPersonMessagesTool(), getPersonMessagesHandler(a, options))
 	s.AddTool(getPersonMessagesRangeTool(), getPersonMessagesRangeHandler(a, options))
 	s.AddTool(conversationStatsTool(), unavailableInV2Primary(v2Primary, conversationStatsHandler(a)))
