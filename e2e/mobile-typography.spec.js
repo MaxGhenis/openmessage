@@ -62,7 +62,11 @@ async function readTypographyMetrics(page) {
 }
 
 test.describe('Mobile native typography and OS root font scaling', () => {
-  test('uses native-scaled rem typography on mobile, scales with root font-size while clamping inputs >= 16px, and preserves desktop density', async ({ page }) => {
+  test('uses native-scaled typography on mobile, scales with root font-size while clamping inputs >= 16px, and preserves desktop density', async ({ page, request }) => {
+    // Chromium drops the system font line, so read it from the page's source.
+    const source = await (await request.get('/')).text();
+    expect(source).toMatch(/@supports \(font: -apple-system-body\) and \(-webkit-touch-callout: none\) \{\s*html \{\s*font: -apple-system-body;/);
+
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
 
@@ -161,6 +165,16 @@ test.describe('Mobile native typography and OS root font scaling', () => {
     expect(scaledUp.replyAuthor.fontSize).toBe('15px');
     expect(scaledUp.replyBody.fontSize).toBe('16.25px');
     expect(scaledUp.composeInput.fontSize).toBe('20px');
+    expect(scaledUp.searchInput.fontSize).toBe('16px');
+
+    // The largest accessibility size stops at the largest ordinary one.
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '53px';
+    });
+    const largest = await readTypographyMetrics(page);
+    expect(largest.receivedBody.fontSize).toBe('23px');
+    expect(largest.receivedTime.fontSize).toBe('17.25px');
+    expect(largest.composeInput.fontSize).toBe('23px');
 
     // Simulating smaller OS root font size (14px) scales bubbles down while clamping inputs at 16px to prevent iOS focus zoom.
     await page.evaluate(() => {
@@ -187,5 +201,67 @@ test.describe('Mobile native typography and OS root font scaling', () => {
     expect(parseFloat(desktop.receivedBody.lineHeight)).toBeCloseTo(22.475, 2);
     expect(desktop.receivedTime.fontSize).toBe('10px');
     expect(desktop.sentTime.fontSize).toBe('10px');
+  });
+
+  test('the largest text size leaves room for names, long sender names and a line of text', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.goto('/');
+    const row = page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first();
+    await expect(row).toBeVisible();
+    // Set the date and measure in one step: the list can redraw at any time.
+    const list = await row.evaluate((el) => {
+      document.documentElement.style.fontSize = '53px';
+      el.querySelector('.convo-time').textContent = 'Yesterday';
+      if (!el.querySelector('.convo-unread')) {
+        const badge = document.createElement('div');
+        badge.className = 'convo-unread';
+        badge.textContent = '3';
+        el.append(badge);
+      }
+      return { name: el.querySelector('.convo-name').clientWidth, row: el.clientWidth, rowText: el.scrollWidth };
+    });
+    expect(list.name).toBeGreaterThan(70);
+    expect(list.rowText).toBeLessThanOrEqual(list.row);
+
+    await row.click();
+    const received = page.locator('#messages-area .msg.received').first();
+    await expect(received).toBeVisible();
+    const sender = await received.evaluate((el) => {
+      const label = document.createElement('div');
+      label.className = 'msg-sender';
+      label.textContent = 'Averylongsinglewordnamewithoutanyspaces';
+      el.prepend(label);
+      return { width: label.clientWidth, text: label.scrollWidth };
+    });
+    expect(sender.width).toBeGreaterThan(0);
+    expect(sender.text).toBeLessThanOrEqual(sender.width);
+
+    await page.setViewportSize({ width: 568, height: 320 });
+    const compose = page.locator('#compose-input');
+    await compose.fill('One line');
+    await expect.poll(() => compose.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+  });
+
+  test('changing the text size with a chat open resizes the message box and a draft', async ({ page }) => {
+    const text = 'This is long enough to need more lines when the text gets bigger, so both boxes have to grow.';
+    await page.route('**/api/drafts?*', route => route.fulfill({
+      json: [{ DraftID: 'draft-text-size', ConversationID: new URL(route.request().url()).searchParams.get('conversation_id'), Body: text, CreatedAt: Date.now() }],
+    }));
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.goto('/');
+    await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
+    const compose = page.locator('#compose-input');
+    const draft = page.locator('#messages-area textarea.draft-text');
+    await expect(draft).toBeVisible();
+    await compose.fill(text);
+    const size = el => ({ height: el.clientHeight, hidden: Math.max(0, el.scrollHeight - el.clientHeight) });
+    // Let the resizing that follows opening the chat finish.
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)))));
+    const before = { compose: await compose.evaluate(size), draft: await draft.evaluate(size) };
+    expect([before.compose.hidden, before.draft.hidden]).toEqual([0, 0]);
+
+    await page.evaluate(() => { document.documentElement.style.fontSize = '20px'; });
+    await expect.poll(() => compose.evaluate(size).then(s => s.hidden === 0 && s.height > before.compose.height)).toBe(true);
+    await expect.poll(() => draft.evaluate(size).then(s => s.hidden === 0 && s.height > before.draft.height)).toBe(true);
   });
 });
