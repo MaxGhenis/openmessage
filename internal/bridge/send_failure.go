@@ -37,7 +37,8 @@ func DescribeSendFailure(bridgeKey, class, code, detail string) (words string, r
 	case FailureUnsupported:
 		switch {
 		case google && fromSend:
-			// Only a chat whose lookup the phone keeps leaving unanswered.
+			// Only a chat whose lookup the phone keeps leaving unanswered, or
+			// keeps answering without data.
 			return "Not sent. Your phone didn't answer for this chat.", true
 		case whatsApp && code == "send_media", code == "media_send_unsupported":
 			return "Not sent. This file can't be sent here.", false
