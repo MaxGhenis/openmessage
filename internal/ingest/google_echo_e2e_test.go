@@ -487,11 +487,9 @@ func TestGoogleDecoderPanicIsQuarantinedAndWorkerContinues(t *testing.T) {
 	harness.waitFor(t, "projection after decoder panic", func(snapshot CounterSnapshot) bool {
 		return snapshot.Projected == 1
 	})
-	if pending, err := harness.messages.Unprocessed(context.Background()); err != nil {
-		t.Fatalf("Unprocessed(): %v", err)
-	} else if len(pending) != 0 {
-		t.Fatalf("unprocessed frames = %+v, want panic quarantined and valid frame processed", pending)
-	}
+	// The panic is quarantined, and the valid frame is marked a moment after
+	// its message is counted.
+	harness.waitDrained(t)
 }
 
 type googleEchoHarness struct {
