@@ -7511,6 +7511,8 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingShareError = '';
   let composeSendInFlight = false;
   let editSendingIn = ''; // the chat whose edit is being sent
+  let acceptedEditCount = 0;
+  const acceptedEdits = new Map(); // message ID -> { count, body }
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
   const PENDING_SENDS_DB_STORE = 'files';
@@ -14451,6 +14453,14 @@ html[data-theme="light"] .theme-icon-moon {
     });
   }
 
+  // Messages asked for before an edit was accepted can still have the old text. Give them the new one.
+  function keepNewerEdits(messages, editCountAtStart) {
+    messages.forEach((m, i) => {
+      const edit = acceptedEdits.get(messageIDString(m));
+      if (edit && edit.count > editCountAtStart) messages[i] = { ...m, Body: edit.body, edited: true };
+    });
+  }
+
   function mergeMessages(existing, incoming, incomingIsFresher = true) {
     // After a phone change, a new message can take an old one's number, and the server keeps
     // the old text under a saved ID. A numbered row whose saved copy is only in the other list
@@ -16014,6 +16024,7 @@ html[data-theme="light"] .theme-icon-moon {
     const threadToken = activeThreadToken;
     const fetchGeneration = older ? 0 : ++latestThreadFetchGeneration;
     const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
+    const editCountAtStart = acceptedEditCount;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
@@ -16067,6 +16078,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
         const queuedSendLockState = hasStoredSendingQueuedSends() ? await queryLiveQueuedSendLockState() : { liveIDs: new Set(), checkedIDs: new Map() };
         if (!canCommitThreadFetch(fetchGeneration)) return;
+        keepNewerEdits(msgs, editCountAtStart);
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId, queuedSendLockState);
         loadedDrafts = drafts;
@@ -16215,6 +16227,7 @@ html[data-theme="light"] .theme-icon-moon {
           threadMessagesInvalidated = false;
         }
         const hadCommitted = activeThreadHasCommitted;
+        keepNewerEdits(latestMsgs, editCountAtStart);
         clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
         // Prune against the raw latestMsgs page so filtering a confirmed-deleted
         // row out of a full 100-row page does not drop valid older placeholders.
@@ -16436,6 +16449,7 @@ html[data-theme="light"] .theme-icon-moon {
     const threadToken = activeThreadToken;
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading search result...');
+    const editCountAtStart = acceptedEditCount;
     try {
       const params = new URLSearchParams({
         message_id: messageID,
@@ -16445,6 +16459,7 @@ html[data-theme="light"] .theme-icon-moon {
       const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/messages-around?${params.toString()}`);
       if (threadToken !== activeThreadToken) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
+      keepNewerEdits(loadedMessages, editCountAtStart);
       const drafts = await fetchDrafts(activeConvoId, threadToken);
       if (threadToken !== activeThreadToken) return;
       loadedDrafts = drafts;
@@ -16621,6 +16636,8 @@ html[data-theme="light"] .theme-icon-moon {
       if (!resp || resp.success === false) {
         throw new Error((resp && resp.error) || 'Failed to edit message.');
       }
+      acceptedEditCount += 1;
+      acceptedEdits.set(String(targetMsg.MessageID || ''), { count: acceptedEditCount, body: newBody });
     } catch (err) {
       failure = err;
       console.error('Failed to edit message:', err);
@@ -16638,8 +16655,6 @@ html[data-theme="light"] .theme-icon-moon {
       const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
       if (idx >= 0) {
         loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
-        // A refresh that started before the answer can still bring the old text, so drop it.
-        activeThreadCommittedGeneration = latestThreadFetchGeneration;
         renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
       }
       await loadMessages(sendConvoId, { poll: true });

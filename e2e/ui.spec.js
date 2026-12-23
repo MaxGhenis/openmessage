@@ -15696,7 +15696,8 @@ test.describe('typing while an edit is being sent', () => {
   });
 
   test('a refresh from before a second edit does not bring the first text back', async ({ page, request }) => {
-    const { edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    const twice = `${edited}, twice`;
     let answerOld;
     const old = new Promise(resolve => { answerOld = resolve; });
     let answerNew;
@@ -15704,20 +15705,25 @@ test.describe('typing while an edit is being sent', () => {
     let secondAnswered = false;
     let oldReads = 0;
     await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
-      if (secondAnswered) {
-        await fresh;
-        return route.continue();
-      }
+      const isOld = !secondAnswered;
       const response = await route.fetch();
-      oldReads += 1;
-      await old;
-      return route.fulfill({ response });
+      const rows = await response.json();
+      const mine = rows.find(m => String(m.Body).startsWith(body));
+      if (isOld) {
+        oldReads += 1;
+        mine.Body = edited;
+        rows.push({ ...mine, MessageID: 'whatsapp:old-read', Body: 'Only in the old answer' });
+        await old;
+      } else {
+        mine.Body = `${twice}, as stored`;
+        await fresh;
+      }
+      return route.fulfill({ response, json: rows });
     });
     release();
     await expect(message).toContainText(edited);
     await expect.poll(() => oldReads).toBeGreaterThan(0);
 
-    const twice = `${edited}, twice`;
     await page.unroute('**/api/edit');
     await page.route('**/api/edit', async route => {
       const response = await route.fetch();
@@ -15732,10 +15738,66 @@ test.describe('typing while an edit is being sent', () => {
     await expect(message).toContainText(twice);
 
     answerOld();
-    await page.waitForTimeout(700);
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Only in the old answer' })).toHaveCount(1);
     await expect(message).toContainText(twice);
+    // What the server says after the edit counts again.
     answerNew();
-    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: twice })).toHaveCount(1);
+    await expect(message).toContainText(`${twice}, as stored`);
+    await compose.fill('');
+  });
+
+  test('a search result asked for before the edit was accepted shows the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let reads = 0;
+    await page.route('**/messages-around?**', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      rows.find(m => String(m.Body).startsWith(body)).Body = body;
+      reads += 1;
+      await shown;
+      await route.fulfill({ response, json: rows });
+    });
+    await page.locator('#thread-search-input').fill(body);
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect.poll(() => reads).toBe(1);
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    await compose.fill('');
+  });
+
+  test('a chat opened again before the edit was accepted shows the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let showLater;
+    const shownLater = new Promise(resolve => { showLater = resolve; });
+    let accepted = false;
+    let reads = 0;
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      const early = !accepted;
+      const response = await route.fetch();
+      const rows = await response.json();
+      if (early) {
+        rows.find(m => String(m.Body).startsWith(body)).Body = body;
+        reads += 1;
+      }
+      await (early ? shown : shownLater);
+      await route.fulfill({ response, json: rows });
+    });
+    await openConversation(page, 'Mia Torres');
+    await expect.poll(() => reads).toBe(1);
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    accepted = true;
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    showLater();
     await compose.fill('');
   });
 
