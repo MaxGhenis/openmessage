@@ -6385,6 +6385,21 @@ html[data-theme="light"] .theme-icon-moon {
 }
 
 @media (max-width: 768px) {
+  html {
+    font-size: 100%;
+    /* The phone's text size, up to the largest ordinary one on iPhone. The accessibility
+       sizes go past 50px, where a date leaves no room for the name in the chat list. */
+    --phone-text: min(1rem, 23px);
+  }
+
+  @supports (font: -apple-system-body) and (-webkit-touch-callout: none) {
+    html {
+      font: -apple-system-body;
+      font-family: var(--font-sans);
+      line-height: 1.5;
+    }
+  }
+
   html, body {
     height: 100%;
     overflow: hidden;
@@ -6393,6 +6408,9 @@ html[data-theme="light"] .theme-icon-moon {
 
   body {
     padding: 0;
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
   }
 
   body::before,
@@ -6530,6 +6548,92 @@ html[data-theme="light"] .theme-icon-moon {
 
   .empty-state-notes {
     gap: 6px;
+  }
+
+  .convo-name {
+    font-size: var(--phone-text);
+  }
+
+  .convo-preview {
+    font-size: calc(var(--phone-text) * 0.875);
+  }
+
+  .convo-time {
+    font-size: calc(var(--phone-text) * 0.75);
+  }
+
+  /* While you choose chats, the checkbox takes its room from the date, not from the name. */
+  .convo-item.selecting .convo-time {
+    font-size: min(12px, calc(var(--phone-text) * 0.75));
+  }
+
+  .convo-select-box {
+    margin-right: 0;
+  }
+
+  .msg {
+    font-size: var(--phone-text);
+    line-height: 1.4;
+  }
+
+  .msg-body {
+    line-height: 1.4;
+  }
+
+  .msg-sender {
+    overflow-wrap: anywhere;
+    font-size: calc(var(--phone-text) * 0.75);
+  }
+
+  .msg-time,
+  .msg.sent .msg-time {
+    font-size: calc(var(--phone-text) * 0.75);
+    line-height: 1.35;
+  }
+
+  .msg-status {
+    font-size: calc(var(--phone-text) * 0.75);
+    width: calc(var(--phone-text) * 1.25);
+    height: var(--phone-text);
+    line-height: 1;
+  }
+
+  .msg-status.status-sending,
+  .msg-status.status-failed {
+    font-size: calc(var(--phone-text) * 0.6875);
+  }
+
+  .msg-retry-send,
+  .msg-send-error {
+    font-size: calc(var(--phone-text) * 0.75);
+  }
+
+  .msg-reply-preview .reply-author {
+    font-size: calc(var(--phone-text) * 0.75);
+  }
+
+  .msg-reply-preview .reply-body {
+    font-size: calc(var(--phone-text) * 0.8125);
+  }
+
+  .msg-transcript {
+    font-size: calc(var(--phone-text) * 0.875);
+  }
+
+  .msg-link-preview-site {
+    font-size: calc(var(--phone-text) * 0.6875);
+  }
+
+  .msg-link-preview-title {
+    font-size: calc(var(--phone-text) * 0.9375);
+  }
+
+  .msg-link-preview-desc {
+    font-size: calc(var(--phone-text) * 0.8125);
+  }
+
+  .reply-indicator .reply-preview {
+    font-size: calc(var(--phone-text) * 0.875);
   }
 }
 
@@ -6780,7 +6884,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 }
 
-@media (max-width: 500px), (hover: none) and (pointer: coarse) {
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
   /* Prevent iOS Safari forced auto-zoom when focusing < 16px text inputs */
   .compose-input,
   .draft-banner textarea.draft-text,
@@ -6792,9 +6896,38 @@ html[data-theme="light"] .theme-icon-moon {
   .emoji-full-panel .emoji-search input,
   .gif-search input,
   .forward-search,
-  #contacts-search-input {
+  #contacts-search-input,
+  .auth-form input,
+  .wa-pair-code-input,
+  .schedule-custom input,
+  .sidebar-tab-input,
+  .cd-tag-input,
+  .cd-tickler input {
     font-size: 16px;
   }
+
+  .sidebar-tab-input {
+    padding-top: 4px;
+    padding-bottom: 4px;
+    line-height: 1.2;
+  }
+}
+
+@media (max-width: 768px) {
+  /* The boxes you write messages in grow with the phone's text size. The others have fixed heights. */
+  .compose-input,
+  .draft-banner textarea.draft-text,
+  .draft-text {
+    font-size: max(16px, var(--phone-text));
+  }
+}
+
+/* As wide as the phone's text size, so a change of size can be observed. */
+#phone-text-probe {
+  position: absolute;
+  width: var(--phone-text, 0);
+  height: 0;
+  visibility: hidden;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -6826,6 +6959,7 @@ html[data-theme="light"] .theme-icon-moon {
   </div>
 </div>
 
+<div id="phone-text-probe" aria-hidden="true"></div>
 <div class="app" id="app">
   <div class="share-target-banner" id="share-target-banner" role="status" aria-live="polite" hidden>
     <span class="share-target-copy" id="share-target-copy"></span>
@@ -17171,6 +17305,12 @@ html[data-theme="light"] .theme-icon-moon {
   }, 'border-box', false);
 
   observeWidthResize($messagesArea, scheduleDraftResize, 'content-box', false);
+
+  // A new text size changes neither box's width.
+  observeWidthResize(document.getElementById('phone-text-probe'), () => {
+    scheduleComposeResize();
+    scheduleDraftResize();
+  }, 'border-box', false);
 
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
     document.fonts.ready.then(() => {
