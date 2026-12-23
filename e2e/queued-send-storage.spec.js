@@ -759,10 +759,10 @@ test('two photos sent together go in order, past an earlier text, when only the 
   });
   await page.route(SEND_TEXT, route => route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } }));
   // The first photo needs a second try, so the other has a chance to go before it.
-  let uploads = 0;
+  const uploads = [];
   await page.route(SEND_FILE, route => {
-    uploads += 1;
-    if (uploads === 1) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
+    uploads.push(route.request().postDataBuffer().includes('first.png') ? 'first' : 'second');
+    if (uploads.length === 1) return route.fulfill({ status: 504, json: { error: 'upstream gateway busy' } });
     return route.continue();
   });
   const threadID = await openThread(page);
@@ -776,7 +776,7 @@ test('two photos sent together go in order, past an earlier text, when only the 
   await page.locator('#send-btn').click();
   await expect.poll(() => hasAttachment(page, threadID, second), { timeout: 20_000 }).toBe(true);
   expect(await hasAttachment(page, threadID, first)).toBe(true);
-  expect(uploads).toBe(3);
+  expect(uploads).toEqual(['first', 'first', 'second']);
   expect(await page.evaluate(() => window.__saves)).toEqual(['first.png', 'second.png']);
   await expect.poll(() => savedTexts(page)).toEqual([text]);
 });

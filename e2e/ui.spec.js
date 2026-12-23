@@ -10841,6 +10841,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   await page.keyboard.press('Escape');
   await expect(overlay).toHaveCount(0);
 
+  // The notice about the reaction goes away after six seconds. A test click at that moment can
+  // get lost before it reaches the page, so wait for that first.
+  await expect(page.locator('#thread-feedback')).toBeHidden({ timeout: 10_000 });
+
   // Video lightbox: opens near the inline 0.25s playhead, Space/Enter on video shadow controls
   // toggle playback while keeping lightbox open, Tab/Shift+Tab wraps cleanly in both directions,
   // dragging along the bottom scrub bar seeks playback and releasing onto the backdrop keeps the
@@ -15834,7 +15838,7 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       body: latestTailMsg,
       is_from_me: true,
       sender_name: 'Me',
-      timestamp_ms: nowMS + 5_000,
+      timestamp_ms: nowMS,
       status: 'sent',
     },
   });
@@ -15860,7 +15864,6 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
 
   // 5. Centered search ArrowUp re-picks from the reloaded tail if a newer message arrived before reload completes.
   const newerDuringReloadMsg = `Signal even newer tail ${Date.now()}`;
-  let tailFetchCount = 0;
   await page.route('**/messages-around?**', async route => {
     const resp = await route.fetch();
     const list = await resp.json();
@@ -15869,18 +15872,29 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       : list;
     await route.fulfill({ response: resp, json: filtered });
   });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: latestTailMsg })).toHaveCount(0);
+  await page.unroute('**/messages-around?**');
+
+  // The page doesn't refresh the thread while it shows a search result, so the
+  // first read from here on is the one ArrowUp makes.
+  let tailFetchCount = 0;
+  let stored = null;
   await page.route('**/messages?limit=*', async route => {
     tailFetchCount += 1;
     if (tailFetchCount === 1) {
       const resp = await route.fetch();
       // Store the newer message before the page gets this older answer, so the reload finds it.
-      await request.post('/_e2e/messages', {
+      stored = await request.post('/_e2e/messages', {
         data: {
           conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
           body: newerDuringReloadMsg,
           is_from_me: true,
           sender_name: 'Me',
-          timestamp_ms: nowMS + 10_000,
+          timestamp_ms: nowMS + 1,
           status: 'sent',
         },
       });
@@ -15889,15 +15903,12 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
     }
     await route.continue();
   });
-  await page.locator('#thread-search-input').fill(olderSearchHit);
-  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
-  await page.locator('#thread-search-results .thread-search-result').first().click();
-  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
-  await page.unroute('**/messages-around?**');
   await compose.click();
   await compose.fill('');
   await compose.press('ArrowUp');
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  expect(stored?.ok()).toBe(true);
+  expect(tailFetchCount).toBeGreaterThan(1);
   await expect(compose).toHaveValue(newerDuringReloadMsg);
   await page.unroute('**/messages?limit=*');
   await compose.press('Escape');
