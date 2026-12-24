@@ -73,6 +73,11 @@ final class WebViewDownloadTests: XCTestCase {
     private var offeredNames: [String] = []
     private var failures = 0
     private var cancels = false
+    private var hasTrash = true
+    /// The name that the user types in the save panel, if not the offered one.
+    private var rename: String?
+    private var trashed: [URL] = []
+    private var beforeMove: (URL) throws -> Void = { _ in }
 
     override func setUp() async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("saved-\(UUID().uuidString)")
@@ -91,7 +96,17 @@ final class WebViewDownloadTests: XCTestCase {
         let port = try XCTUnwrap(Int(line.trimmingCharacters(in: .whitespacesAndNewlines)))
 
         let downloads = WebViewDownloadDelegate(panels: .init(
-            chooseDestination: { name, _ in self.offeredNames.append(name); return self.cancels ? nil : self.folder.appendingPathComponent(name) },
+            moveToTrash: { file in
+                guard self.hasTrash else { throw CocoaError(.featureUnsupported) }
+                var place: NSURL?
+                try FileManager.default.trashItem(at: file, resultingItemURL: &place)
+                self.trashed.append(try XCTUnwrap(place as URL?))
+            },
+            moveFile: { from, to in
+                try self.beforeMove(to)
+                try FileManager.default.moveItem(at: from, to: to)
+            },
+            chooseDestination: { name, _ in self.offeredNames.append(name); return self.cancels ? nil : self.folder.appendingPathComponent(self.rename ?? name) },
             showFailure: { _ in self.failures += 1 }
         ))
         navigation = Navigation(downloads)
@@ -104,11 +119,13 @@ final class WebViewDownloadTests: XCTestCase {
 
     override func tearDown() async throws {
         backend?.terminate()
-        try? FileManager.default.removeItem(at: folder)
+        for file in [folder!] + trashed { try? FileManager.default.removeItem(at: file) }
     }
 
+    /// This process's own folders. Others use the same place.
     private var staged: Set<String> {
-        Set((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [])
+        let own = "_\(ProcessInfo.processInfo.processName)_"
+        return Set(((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []).filter { $0.contains(own) })
     }
 
     private func click(_ link: String) async throws {
@@ -123,7 +140,11 @@ final class WebViewDownloadTests: XCTestCase {
     /// Starts a download that stops halfway, once it is really being written.
     private func startHalfway(_ link: String) async throws {
         try await click(link)
-        try await wait(for: "a temporary folder") { self.staged.count > self.stagedBefore.count }
+        try await wait(for: "an unfinished file") {
+            self.staged.subtracting(self.stagedBefore).contains {
+                FileManager.default.fileExists(atPath: self.staging.appendingPathComponent($0).appendingPathComponent("attachment.docx").path)
+            }
+        }
     }
 
     private func releaseTheRest() async throws {
@@ -163,12 +184,35 @@ final class WebViewDownloadTests: XCTestCase {
         try await click("file")
         try await wait(for: "a marked file") { self.isMarkedAsReceived(self.saved) }
         XCTAssertEqual(text(saved), "the document")
+        XCTAssertEqual(trashed.map(text), ["my own file"])
         XCTAssertEqual(savedNames, ["attachment.docx"])
         XCTAssertEqual(failures, 0)
         XCTAssertEqual(staged, stagedBefore)
     }
 
+    func testWithoutATrashTheOldFileStays() async throws {
+        hasTrash = false
+        try putAnOldFile()
+        let other = folder.appendingPathComponent("attachment 2.docx")
+        try await click("file")
+        try await wait(for: "the download") { self.isMarkedAsReceived(other) }
+        XCTAssertEqual(text(saved), "my own file")
+        XCTAssertEqual(text(other), "the document")
+        XCTAssertEqual(failures, 0)
+    }
+
+    func testTwoDownloadsThatReplaceOneFileBothSurvive() async throws {
+        try putAnOldFile()
+        try await twoDownloadsWithOneNameBothSurvive()
+        XCTAssertEqual(trashed.map(text), ["my own file"])
+    }
+
     func testTwoDownloadsWithOneNameBothSurvive() async throws {
+        try await twoDownloadsWithOneNameBothSurvive()
+        XCTAssertEqual(trashed, [])
+    }
+
+    private func twoDownloadsWithOneNameBothSurvive() async throws {
         try await startHalfway("slow")
         try await click("file")
         try await wait(for: "the second download") { self.isMarkedAsReceived(self.saved) }
@@ -185,12 +229,46 @@ final class WebViewDownloadTests: XCTestCase {
     func testAFileEditedDuringTheDownloadIsNotReplaced() async throws {
         try putAnOldFile()
         try await startHalfway("slow")
-        try Data("my edited file".utf8).write(to: saved)
+        // The same size, so only the time tells them apart.
+        try Data("my new file".utf8).write(to: saved)
         try await releaseTheRest()
         let other = folder.appendingPathComponent("attachment 2.docx")
-        try await wait(for: "the download") { self.isMarkedAsReceived(other) || self.text(self.saved) != "my edited file" }
-        XCTAssertEqual(text(saved), "my edited file")
+        try await wait(for: "the download") { self.isMarkedAsReceived(other) || self.text(self.saved) != "my new file" }
+        XCTAssertEqual(text(saved), "my new file")
         XCTAssertEqual(savedNames, ["attachment 2.docx", "attachment.docx"])
+    }
+
+    func testANameTakenAtTheLastMomentIsLeftAlone() async throws {
+        beforeMove = { place in
+            self.beforeMove = { _ in }
+            try Data("someone else's file".utf8).write(to: place)
+        }
+        let other = folder.appendingPathComponent("attachment 2.docx")
+        try await click("file")
+        try await wait(for: "the download") { self.isMarkedAsReceived(other) || self.failures > 0 }
+        XCTAssertEqual(text(saved), "someone else's file")
+        XCTAssertEqual(text(other), "the document")
+        XCTAssertEqual(failures, 0)
+    }
+
+    func testAFileThatCannotBePutInPlaceSaysSo() async throws {
+        beforeMove = { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        try await click("file")
+        try await wait(for: "the alert") { self.failures > 0 }
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(savedNames, [])
+        XCTAssertEqual(staged, stagedBefore)
+    }
+
+    func testALongNameStillGetsANumber() async throws {
+        let long = String(repeating: "a", count: 250) + ".docx"
+        rename = long
+        try Data("my own file".utf8).write(to: folder.appendingPathComponent(long))
+        hasTrash = false
+        try await click("file")
+        try await wait(for: "the download") { self.savedNames.count == 2 }
+        XCTAssertEqual(savedNames, [String(repeating: "a", count: 60) + " 2.docx", long])
+        XCTAssertEqual(failures, 0)
     }
 
     func testADownloadThatBreaksOffKeepsTheOldFileAndSaysSo() async throws {

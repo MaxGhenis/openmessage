@@ -355,8 +355,10 @@ struct WebViewContainer: NSViewRepresentable {
 
 @MainActor
 final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
-    /// What the user sees. Tests replace these.
+    /// What reaches the user. Tests replace these.
     struct Panels {
+        var moveToTrash: @MainActor (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+        var moveFile: @MainActor (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
         var chooseDestination: @MainActor (String, NSWindow?) async -> URL? = WebViewDownloadDelegate.showSavePanel
         var showFailure: @MainActor (NSWindow?) -> Void = WebViewDownloadDelegate.showFailureAlert
     }
@@ -367,7 +369,7 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
         /// Where the download is written until it is complete.
         let partial: URL
         let chosen: URL
-        /// The file at `chosen` that the user agreed to replace, if any.
+        /// The file at `chosen` when the user agreed to replace it, if any.
         let replaced: FileVersion?
     }
 
@@ -425,22 +427,34 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
         do {
             try Self.markAsReceived(file.partial)
             if let replaced = file.replaced, replaced == FileVersion(file.chosen) {
-                // The new file keeps its own mark, not the old file's.
-                _ = try FileManager.default.replaceItemAt(file.chosen, withItemAt: file.partial, options: .usingNewMetadataOnly)
-            } else {
-                // Another download or the user may have put a file here since.
-                // moveItem never replaces one.
-                try FileManager.default.moveItem(at: file.partial, to: Self.unusedName(file.chosen))
+                do {
+                    try panels.moveToTrash(file.chosen)
+                } catch {
+                    // Not every disk has a Trash. The new file gets another name.
+                    NSLog("OpenMessage could not move a replaced file to the Trash: %@", error.localizedDescription)
+                }
             }
+            try move(file.partial, to: file.chosen)
         } catch {
             NSLog("OpenMessage could not save a download: %@", error.localizedDescription)
             panels.showFailure(webView?.window ?? NSApp?.keyWindow)
         }
     }
 
+    /// Moves to `chosen` or, if something is there by now, to the next free
+    /// name. moveItem never replaces a file.
+    private func move(_ partial: URL, to chosen: URL, tries: Int = 5) throws {
+        do {
+            try panels.moveFile(partial, Self.unusedName(chosen))
+        } catch let error as CocoaError where error.code == .fileWriteFileExists && tries > 1 {
+            try move(partial, to: chosen, tries: tries - 1)
+        }
+    }
+
     private static func unusedName(_ chosen: URL) -> URL {
         let folder = chosen.deletingLastPathComponent()
-        let name = chosen.deletingPathExtension().lastPathComponent
+        // Shortened, so the number fits in the 255 that a file name may have.
+        let name = chosen.deletingPathExtension().lastPathComponent.prefix(60)
         let ending = chosen.pathExtension.isEmpty ? "" : ".\(chosen.pathExtension)"
         var candidate = chosen, number = 2
         while FileVersion(candidate) != nil {
@@ -495,10 +509,11 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
         NSLog("OpenMessage download failed: %@", error.localizedDescription)
         if let file = running.removeValue(forKey: ObjectIdentifier(download)) {
             try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent())
+        } else if (error as? URLError)?.code == .cancelled {
+            // No destination was given: the user closed the save panel, or
+            // already saw why it failed.
+            return
         }
-        // WebKit reports this when no destination was given: the user closed
-        // the save panel, or already saw why it failed.
-        if (error as? URLError)?.code == .cancelled { return }
         panels.showFailure(webView?.window ?? NSApp?.keyWindow)
     }
 }
