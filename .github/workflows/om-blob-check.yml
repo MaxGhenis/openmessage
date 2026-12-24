@@ -1,0 +1,45 @@
+name: A file made by the page can be saved (temporary)
+on:
+  push:
+    branches: ['test/om-dialogs-small']
+permissions:
+  contents: read
+jobs:
+  blob:
+    name: Mac page file check
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add the test and run it, three times
+        run: |
+          f=macos/OpenMessage/Tests/OpenMessageTests/WebViewDownloadTests.swift
+          python3 - "$f" <<'PY'
+          import sys
+          p = sys.argv[1]; t = open(p).read()
+          mark = "    func testAWebLinkStillOpensInTheBrowser()"
+          assert t.count(mark) == 1
+          new = '''    func testAFileMadeByThePageIsSaved() async throws {
+                  _ = try await webView.evaluateJavaScript("""
+                      (() => {
+                        const url = URL.createObjectURL(new Blob(['{"ok":true}'], { type: 'application/json' }));
+                        const link = document.createElement('a');
+                        link.href = url; link.download = 'diagnostics.json';
+                        document.body.appendChild(link); link.click(); link.remove();
+                        setTimeout(() => URL.revokeObjectURL(url), 0);
+                        return true;
+                      })()
+                      """)
+                  let file = folder.appendingPathComponent("diagnostics.json")
+                  try await wait(for: "the page's file") { self.isMarkedAsReceived(file) || self.failures > 0 }
+                  XCTAssertEqual(offeredNames, ["diagnostics.json"])
+                  XCTAssertEqual(text(file), "{\\"ok\\":true}")
+                  XCTAssertEqual(failures, 0)
+                  XCTAssertEqual(navigation.openedExternally, [])
+              }
+
+          '''
+          open(p, 'w').write(t.replace(mark, new + mark))
+          PY
+          for i in 1 2 3; do swift test --package-path macos/OpenMessage --filter "WebViewDownloadTests/testAFileMadeByThePageIsSaved" > out.txt 2>&1 || { grep -E "error|failed" out.txt | head -20; echo "PROOF FAILED: the page's own file"; exit 1; }; done
+          grep -E "Executed 1 test" out.txt | head -1; echo "PROOF OK: the page's own file"
