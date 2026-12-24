@@ -3155,8 +3155,8 @@ frame that lists it, the same gap the other order has, where that frame
 tombstones the "self" row. A reaction that ends
 `uncertain`, `rejected`, `not_dispatched` or `canceled` writes nothing, so the
 thread shows only reactions that went out. While a reaction is `queued`,
-`dispatching` or `not_dispatched` it is listed in the web UI's outbox tray
-with a Cancel button. If `/api/react` answered 202 and the reaction then ends
+`dispatching` or `not_dispatched` it is listed in the web UI's outbox tray,
+with a Cancel button unless it is `dispatching`. If `/api/react` answered 202 and the reaction then ends
 `rejected` or `uncertain`, the page that sent it shows a notice in the open
 chat and keeps the reaction in the tray as failed, with a red count and a
 Dismiss button. Only that page knows about it: a reload forgets it.

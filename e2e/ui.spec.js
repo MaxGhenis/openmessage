@@ -3710,14 +3710,19 @@ test('looks a later reaction up again after a failed lookup, and lists only the 
     status: 202, json: { success: true, queued: true, outbox_id: ids.shift(), state: 'not_dispatched' },
   }));
   let lookups = 0;
+  let sentLookups = 0;
+  // Once both are being looked up, the list never answers again.
+  await page.route(/\/api\/v1\/outbox\?/, route => lookups && sentLookups ? undefined : route.fulfill({ json: [] }));
   await page.route('**/api/v1/outbox/later-refused', route => {
     lookups += 1;
     return lookups <= 3
       ? route.fulfill({ status: 500, json: { error: 'internal error' } })
       : route.fulfill({ json: { outbox_id: 'later-refused', state: 'rejected', error_code: 'reaction_target_never_sent' } });
   });
-  await page.route('**/api/v1/outbox/later-sent', route =>
-    route.fulfill({ json: { outbox_id: 'later-sent', state: 'confirmed' } }));
+  await page.route('**/api/v1/outbox/later-sent', route => {
+    sentLookups += 1;
+    return route.fulfill({ json: { outbox_id: 'later-sent', state: 'confirmed' } });
+  });
   await openConversation(page, 'Sarah Chen');
   const message = page.locator('#messages-area .msg.received').last();
   for (const emoji of ['👍', '🎉']) {
@@ -3728,6 +3733,61 @@ test('looks a later reaction up again after a failed lookup, and lists only the 
   await expect(outboxReactions(page)).toHaveCount(1);
   await expect(outboxReactions(page)).toContainText('Reaction 👍');
   await expect(outboxReactions(page)).toContainText('The message it reacts to was never sent.');
+});
+
+test('shows the outbox list while a later reaction is still being looked up', async ({ page }) => {
+  let reacted = false;
+  await page.route('**/api/react', route => {
+    reacted = true;
+    return route.fulfill({ status: 202, json: { success: true, queued: true, outbox_id: 'later-slow', state: 'not_dispatched' } });
+  });
+  let lookups = 0;
+  await page.route('**/api/v1/outbox/later-slow', () => { lookups += 1; });
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: reacted
+    ? [{ outbox_id: 'waiting-text', kind: 'text', state: 'queued', summary: 'a waiting text', conversation_id: 'conv1' }]
+    : [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+  // The refresh that starts the lookup shows the list. The next one would hide a wait.
+  await expect(page.locator('#outbox-count')).toHaveText('1', { timeout: 3000 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(page.locator('#outbox-tray')).toContainText('a waiting text');
+  // The refreshes don't look it up again meanwhile.
+  await page.waitForTimeout(500);
+  expect(lookups).toBe(1);
+});
+
+test('keeps a dismissed reaction dismissed when a second quick tap is answered late', async ({ page }) => {
+  const keys = [];
+  let answerSecond;
+  const answer = { status: 202, json: { success: true, queued: true, outbox_id: 'later-twice', state: 'not_dispatched' } };
+  await page.route('**/api/react', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 2) await new Promise(resolve => { answerSecond = resolve; });
+    await route.fulfill(answer);
+  });
+  await page.route('**/api/v1/outbox/later-twice', route => route.fulfill({ json: { outbox_id: 'later-twice', state: 'rejected' } }));
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => {
+    window.sendReaction(el.dataset.msgId, '👍');
+    window.secondTap = window.sendReaction(el.dataset.msgId, '👍');
+  });
+  const row = outboxReactions(page);
+  await expect(page.locator('#outbox-count')).toHaveClass(/\bfailed\b/);
+  await page.locator('#outbox-toggle-btn').click();
+  await row.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(row).toHaveCount(0);
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/outbox');
+  answerSecond();
+  await page.evaluate(() => window.secondTap);
+  await refreshed;
+  await page.waitForTimeout(1000);
+  await expect(row).toHaveCount(0);
+  await expect(page.locator('#outbox-count')).not.toHaveClass(/\bfailed\b/);
 });
 
 test('removes the translucent reaction when it fails later', async ({ page }) => {

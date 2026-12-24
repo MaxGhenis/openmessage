@@ -17895,28 +17895,42 @@ html[data-theme="light"] .theme-icon-moon {
     return outboxRows.filter(row => {
       const kind = String(row && row.kind || '').trim().toLowerCase();
       return OUTBOX_TRAY_KINDS.has(kind) && outboxRowView(row).visible;
-    }).concat([...laterReactions.values()].filter(reaction => reaction.failed));
+    }).concat([...laterReactions.values()].filter(reaction => reaction.failed && !reaction.dismissed));
   }
 
   // The outbox list leaves out rejected sends, so a later reaction that isn't
-  // in it is looked up. A lookup that fails is returned as an error.
-  async function laterReactionStates(rows) {
-    const waiting = [...laterReactions.values()].filter(reaction => !reaction.failed);
-    return Promise.all(waiting.map(async reaction => {
-      const id = reaction.outbox_id;
-      const listed = rows.find(row => row && row.outbox_id === id);
-      if (listed) return { reaction, state: listed.state };
-      try {
-        const delivery = await fetchJSON(`/api/v1/outbox/${encodeURIComponent(id)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
-        return { reaction, state: delivery.state, errorCode: delivery.error_code };
-      } catch (error) {
-        return { reaction, error };
-      }
-    }));
+  // in it is looked up.
+  function checkLaterReactions(rows) {
+    for (const reaction of laterReactions.values()) {
+      if (reaction.failed) continue;
+      const listed = rows.find(row => row && row.outbox_id === reaction.outbox_id);
+      if (listed) applyLaterReactionState(reaction, listed.state);
+      else lookUpLaterReaction(reaction);
+    }
   }
 
-  function applyLaterReactionState({ reaction, state, errorCode, error }) {
-    if (error || OUTBOX_REACTION_STATES.has(state)) return;
+  // The list doesn't wait for this. A lookup that fails is tried again soon, as
+  // a failed list is.
+  async function lookUpLaterReaction(reaction) {
+    if (reaction.lookingUp) return;
+    reaction.lookingUp = true;
+    const waiting = () => laterReactions.get(reaction.outbox_id) === reaction && !reaction.failed;
+    let delivery = null;
+    for (let failures = 1; !delivery && waiting(); failures += 1) {
+      try {
+        delivery = await fetchJSON(`/api/v1/outbox/${encodeURIComponent(reaction.outbox_id)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      } catch (error) {
+        await new Promise(resolve => setTimeout(resolve, refreshRetryDelayMs(failures)));
+      }
+    }
+    reaction.lookingUp = false;
+    if (!waiting()) return;
+    applyLaterReactionState(reaction, delivery.state, delivery.error_code);
+    renderOutboxTray();
+  }
+
+  function applyLaterReactionState(reaction, state, errorCode) {
+    if (OUTBOX_REACTION_STATES.has(state)) return;
     if (state === 'rejected' || state === 'uncertain') {
       reaction.state = state;
       reaction.error_code = errorCode;
@@ -18065,19 +18079,16 @@ html[data-theme="light"] .theme-icon-moon {
     }
     try {
       const response = await fetchJSON('/api/v1/outbox?limit=500', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
-      const rows = Array.isArray(response) ? response : [];
-      const laterStates = await laterReactionStates(rows);
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
-      outboxRows = rows;
-      laterStates.forEach(applyLaterReactionState);
-      const failedLookup = laterStates.find(later => later.error);
+      outboxRows = Array.isArray(response) ? response : [];
+      checkLaterReactions(outboxRows);
       for (const [id, minRequestID] of outboxSettledPendingActions.entries()) {
         if (requestID > minRequestID) {
           outboxPendingActions.delete(id);
           outboxSettledPendingActions.delete(id);
         }
       }
-      if (!failedLookup && requestID >= outboxFailedGen) {
+      if (requestID >= outboxFailedGen) {
         outboxRefreshFailures = 0;
         outboxRetryUntil = 0;
         outboxFailedGen = 0;
@@ -18092,8 +18103,6 @@ html[data-theme="light"] .theme-icon-moon {
       }
       setOutboxStatus('');
       renderOutboxTray();
-      // Try again soon, as after a failed list.
-      if (failedLookup) throw failedLookup.error;
       return outboxRows;
     } catch (err) {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
@@ -18176,7 +18185,8 @@ html[data-theme="light"] .theme-icon-moon {
 
   async function performOutboxAction(outboxID, action, button) {
     if (action === 'dismiss') {
-      laterReactions.delete(outboxID);
+      const reaction = laterReactions.get(outboxID);
+      if (reaction) reaction.dismissed = true;
       renderOutboxTray();
       setOutboxStatus('Dismissed.');
       // Drawing the list again removed the button that had the focus.
@@ -21369,18 +21379,27 @@ html[data-theme="light"] .theme-icon-moon {
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
       if (response.status === 202 || (result && result.queued)) {
-        if (result && result.outbox_id) {
-          laterReactions.set(result.outbox_id, {
-            outbox_id: result.outbox_id,
-            kind: 'reaction',
-            conversation_id: conversationId,
-            summary: emoji,
-            state: 'queued',
-            failed: false,
-            pending,
-          });
+        const id = result && result.outbox_id;
+        const known = laterReactions.get(id);
+        if (known && known.failed) {
+          // Two quick taps share one reaction. It failed before this answer came.
+          removePendingReaction(pending);
+        } else {
+          if (known) {
+            known.pending = pending;
+          } else if (id) {
+            laterReactions.set(id, {
+              outbox_id: id,
+              kind: 'reaction',
+              conversation_id: conversationId,
+              summary: emoji,
+              state: 'queued',
+              failed: false,
+              pending,
+            });
+          }
+          showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         }
-        showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
       } else if (result === null || result.success === false) {
         removePendingReaction(pending);
