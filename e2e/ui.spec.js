@@ -3639,6 +3639,172 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   }
 });
 
+// /api/react answers 202 once the first try is refused. The app tries again 5
+// seconds later.
+async function reactThenFailLater(page, request, lastResult) {
+  for (const next_result of ['not_connected', lastResult]) {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result } });
+  }
+  const { response, emoji } = await reactToLastReceivedMessage(page);
+  expect(response.status()).toBe(202);
+  return emoji;
+}
+
+const outboxReactions = page => page.locator('#outbox-tray .outbox-row').filter({ hasText: 'Reaction' });
+
+test('keeps a reaction that is refused later in the outbox until it is dismissed, also from the list on a phone', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  try {
+    const emoji = await reactThenFailLater(page, request, 'rejected');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#chat-back-btn').click();
+    const count = page.locator('#outbox-count');
+    await expect(count).toHaveClass(/\bfailed\b/, { timeout: 15_000 });
+    await expect(count).toBeVisible();
+    await expect(page.locator('#outbox-toggle-btn')).toHaveAttribute('aria-label', /, 1 failed$/);
+
+    // Two refreshes of the list don't remove it.
+    for (let i = 0; i < 2; i++) {
+      const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/outbox');
+      await page.locator('#outbox-toggle-btn').click();
+      await refreshed;
+      if (i === 0) await page.locator('#outbox-tray-close').click();
+    }
+    const row = outboxReactions(page);
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(`Reaction ${emoji}`);
+    await expect(row).toContainText('Sarah Chen');
+    await expect(row).toContainText('Not sent');
+    await row.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(row).toHaveCount(0);
+    await expect(page.locator('#outbox-tray-close')).toBeFocused();
+    await expect(count).not.toHaveClass(/\bfailed\b/);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('says in the open chat on a phone, and in the outbox, that a reaction whose later try got no answer may not have gone out', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  try {
+    await reactThenFailLater(page, request, 'uncertain');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const feedback = page.locator('#thread-feedback');
+    await expect(feedback).toContainText('A reaction may not have gone out', { timeout: 15_000 });
+    await expect(feedback).toBeVisible();
+    await page.locator('#chat-back-btn').click();
+    await page.locator('#outbox-toggle-btn').click();
+    const row = outboxReactions(page);
+    await expect(row).toContainText('May not have gone out');
+    await expect(row).toHaveCount(1);
+    await row.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(row).toHaveCount(0);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('looks a later reaction up again after a failed lookup, and lists only the one that failed', async ({ page }) => {
+  const ids = ['later-refused', 'later-sent'];
+  await page.route('**/api/react', route => route.fulfill({
+    status: 202, json: { success: true, queued: true, outbox_id: ids.shift(), state: 'not_dispatched' },
+  }));
+  let lookups = 0;
+  let sentLookups = 0;
+  // Once both are being looked up, the list never answers again.
+  await page.route(/\/api\/v1\/outbox\?/, route => lookups && sentLookups ? undefined : route.fulfill({ json: [] }));
+  await page.route('**/api/v1/outbox/later-refused', route => {
+    lookups += 1;
+    return lookups <= 3
+      ? route.fulfill({ status: 500, json: { error: 'internal error' } })
+      : route.fulfill({ json: { outbox_id: 'later-refused', state: 'rejected', error_code: 'reaction_target_never_sent' } });
+  });
+  await page.route('**/api/v1/outbox/later-sent', route => {
+    sentLookups += 1;
+    return route.fulfill({ json: { outbox_id: 'later-sent', state: 'confirmed' } });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const message = page.locator('#messages-area .msg.received').last();
+  for (const emoji of ['👍', '🎉']) {
+    await message.evaluate((el, emoji) => window.sendReaction(el.dataset.msgId, emoji), emoji);
+  }
+  await expect(page.locator('#outbox-count')).toHaveClass(/\bfailed\b/, { timeout: 20_000 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(outboxReactions(page)).toHaveCount(1);
+  await expect(outboxReactions(page)).toContainText('Reaction 👍');
+  await expect(outboxReactions(page)).toContainText('The message it reacts to was never sent.');
+});
+
+test('shows the outbox list while a later reaction is still being looked up', async ({ page }) => {
+  let reacted = false;
+  await page.route('**/api/react', route => {
+    reacted = true;
+    return route.fulfill({ status: 202, json: { success: true, queued: true, outbox_id: 'later-slow', state: 'not_dispatched' } });
+  });
+  let lookups = 0;
+  await page.route('**/api/v1/outbox/later-slow', () => { lookups += 1; });
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: reacted
+    ? [{ outbox_id: 'waiting-text', kind: 'text', state: 'queued', summary: 'a waiting text', conversation_id: 'conv1' }]
+    : [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+  // The refresh that starts the lookup shows the list. The next one would hide a wait.
+  await expect(page.locator('#outbox-count')).toHaveText('1', { timeout: 3000 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(page.locator('#outbox-tray')).toContainText('a waiting text');
+  // The refreshes don't look it up again meanwhile.
+  await page.waitForTimeout(500);
+  expect(lookups).toBe(1);
+});
+
+test('keeps a dismissed reaction dismissed when a second quick tap is answered late', async ({ page }) => {
+  const keys = [];
+  let answerSecond;
+  const answer = { status: 202, json: { success: true, queued: true, outbox_id: 'later-twice', state: 'not_dispatched' } };
+  await page.route('**/api/react', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 2) await new Promise(resolve => { answerSecond = resolve; });
+    await route.fulfill(answer);
+  });
+  await page.route('**/api/v1/outbox/later-twice', route => route.fulfill({ json: { outbox_id: 'later-twice', state: 'rejected' } }));
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => {
+    window.sendReaction(el.dataset.msgId, '👍');
+    window.secondTap = window.sendReaction(el.dataset.msgId, '👍');
+  });
+  const row = outboxReactions(page);
+  await expect(page.locator('#outbox-count')).toHaveClass(/\bfailed\b/);
+  await page.locator('#outbox-toggle-btn').click();
+  await row.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(row).toHaveCount(0);
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/outbox');
+  answerSecond();
+  await page.evaluate(() => window.secondTap);
+  await refreshed;
+  await page.waitForTimeout(1000);
+  await expect(row).toHaveCount(0);
+  await expect(page.locator('#outbox-count')).not.toHaveClass(/\bfailed\b/);
+});
+
+test('removes the translucent reaction when it fails later', async ({ page }) => {
+  let state = 'not_dispatched';
+  await page.route('**/api/react', route => route.fulfill({
+    status: 202, json: { success: true, queued: true, outbox_id: 'later-pill', state },
+  }));
+  await page.route('**/api/v1/outbox/later-pill', route => route.fulfill({ json: { outbox_id: 'later-pill', state } }));
+  const { message, pending } = await openReactionThread(page);
+  await message.evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+  await expect(pending).toHaveCount(1);
+  state = 'rejected';
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(outboxReactions(page)).toContainText('Not sent');
+  await expect(pending).toHaveCount(0, { timeout: 1000 });
+});
+
 // Use Alex's seeded conv8 message. Only this page sees the test's stored counts.
 async function openReactionThread(page, stored = []) {
   const name = 'Alex Thompson';
