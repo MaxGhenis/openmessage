@@ -1180,6 +1180,7 @@ func writeBlobMediaReaderResponse(
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
+		filename = media.AttachmentFilename(filename, declaredMIME)
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
 		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)

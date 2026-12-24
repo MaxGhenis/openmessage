@@ -4557,6 +4557,48 @@ func TestNewConversationPlatformValidation(t *testing.T) {
 	}
 }
 
+// A saved Word file named just "attachment" doesn't open on a double-click.
+// The page and the Mac app link to the plain address, without ?download=1.
+func TestUnnamedDocumentsGetAnEnding(t *testing.T) {
+	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := blobs.Put(context.Background(), strings.NewReader("PK\x03\x04"), docx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := newTestServerWithOptions(t, APIOptions{
+		V2: &V2Options{Blobs: blobs},
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			return []byte("PK\x03\x04"), "", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "A", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, mediaID, mime, want string }{
+		{"doc", "wa:1", docx, "attachment.docx"},
+		{"zip", "wa:2", "application/zip; charset=binary", "attachment.zip"},
+		{"html", "wa:3", "text/html", "attachment"},
+		{"program", "wa:4", "application/x-sh", "attachment"},
+		{"stored", "v2blob:" + ref.Hash, docx, "attachment.docx"},
+	} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: tc.id, ConversationID: "c1", MediaID: tc.mediaID, SourcePlatform: "whatsapp", MimeType: tc.mime, TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(ts.server.URL + "/api/media/" + tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got, want := resp.Header.Get("Content-Disposition"), `attachment; filename="`+tc.want+`"`; resp.StatusCode != 200 || got != want {
+			t.Errorf("%s: %d %q, want %q", tc.id, resp.StatusCode, got, want)
+		}
+	}
+}
+
 // TestMediaResponseHardening verifies /api/media/ never serves sender-controlled
 // active content (HTML/SVG, or a payload spoofed as an image) in a way that can
 // execute script on the API origin. Passive media stays inline. (F5)
