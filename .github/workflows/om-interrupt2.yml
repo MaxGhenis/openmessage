@@ -1,0 +1,55 @@
+name: An upgrade that is cut off, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-up030-small']
+permissions:
+  contents: read
+jobs:
+  cutoff:
+    name: Stop the first start partway and run it again
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && gh release download v0.2.9 -p openmessage-linux-amd64.tar.gz -O - | tar -xz -C old
+          CGO_ENABLED=0 go build -o new .
+      - name: Every cut-off upgrade ends like an undisturbed one
+        run: |
+          export OPENMESSAGES_MACOS_NOTIFICATIONS=0; r="$RUNNER_TEMP"; bad=0
+          launch() { OPENMESSAGES_DATA_DIR=$2 OPENMESSAGES_PORT=$3 "$1" serve $4 >> "$2.log" 2>&1 < /dev/null & pid=$!; }
+          ready() { for i in $(seq 1 1200); do curl -fs -o /dev/null "http://127.0.0.1:$1/$2" && return 0; kill -0 $pid 2>/dev/null || { echo "stopped by itself"; tail -20 "$3.log"; return 1; }; sleep 0.05; done; echo "never ready"; return 1; }
+          stop() { kill $pid; wait $pid || true; }
+          mkdir "$r/seed"; launch old/openmessage "$r/seed" 7301; ready 7301 api/status "$r/seed"; stop
+          sqlite3 "$r/seed/messages.db" <<'SQL'
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO conversations(conversation_id,name,last_message_ts) SELECT 'c'||i,'Chat '||i,1700000000000 FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60000) INSERT INTO messages(message_id,conversation_id,sender_number,body,timestamp_ms,status,source_platform) SELECT 'm'||i,'c'||(i%200+1),'+15551234567','message number '||i||' with a few more words in it',1600000000000+i*1000,'INCOMING_COMPLETE','sms' FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 59701 UNION ALL SELECT i+1 FROM n WHERE i<60000) INSERT INTO messages(message_id,conversation_id,sender_number,body,timestamp_ms,status,source_platform) SELECT 'r'||i,'c'||(i%200+1),'+15551234567','Loved "message number '||i||' with a few more words in it"',1600000000500+i*1000,'INCOMING_COMPLETE','sms' FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 59851 UNION ALL SELECT i+1 FROM n WHERE i<60000) INSERT INTO messages(message_id,conversation_id,sender_number,body,timestamp_ms,status,source_platform) SELECT 'u'||i,'c'||(i%200+1),'+15551234567','Removed a heart from "message number '||i||' with a few more words in it"',1600000000700+i*1000,'INCOMING_COMPLETE','sms' FROM n;
+          INSERT INTO messages(message_id,conversation_id,mime_type,timestamp_ms,status,source_platform) VALUES('pic','c1','image/jpeg',1600000100000,'INCOMING_COMPLETE','sms');
+          INSERT INTO messages(message_id,conversation_id,timestamp_ms,status,source_platform) VALUES('empty','c1',1600000100001,'INCOMING_COMPLETE','sms');
+          SQL
+          launch old/openmessage "$r/seed" 7302; ready 7302 api/status "$r/seed"; stop
+          sqlite3 "$r/seed/messages.db" 'PRAGMA wal_checkpoint(TRUNCATE)' > /dev/null
+          state() { sqlite3 "$1/messages.db" "PRAGMA integrity_check; SELECT message_id,conversation_id,body,timestamp_ms,is_from_me,status,mime_type,reactions FROM messages ORDER BY message_id; SELECT conversation_id,name,last_message_ts FROM conversations ORDER BY conversation_id; SELECT 'found', COUNT(*) FROM messages_fts_v2 WHERE messages_fts_v2 MATCH 'number'" | sha256sum | cut -c1-16; }
+          cp -r "$r/seed" "$r/whole"; t0=$(date +%s%N); launch ./new "$r/whole" 7303 --web; ready 7303 healthz "$r/whole"; took=$(( ($(date +%s%N)-t0)/1000000 )); stop
+          want=$(state "$r/whole"); echo "undisturbed: $took ms, state $want"
+          sqlite3 "$r/whole/messages.db" "SELECT COUNT(*), SUM(reactions<>''), SUM(message_id='pic'), SUM(message_id='empty') FROM messages"
+          [ "$(sqlite3 "$r/whole/messages.db" "SELECT COUNT(*)||' '||SUM(reactions<>'') FROM messages")" = "60001 150" ] || bad=1
+          port=7310
+          for pct in 3 8 15 22 30 38 46 54 62 70 78 86 94; do
+            d="$r/cut$pct"; cp -r "$r/seed" "$d"; port=$((port+2)); ms=$((took*pct/100))
+            launch ./new "$d" $port --web; sleep "$(printf '%d.%03d' $((ms/1000)) $((ms%1000)))"; kill -9 $pid; wait $pid 2>/dev/null || true
+            half=$(sqlite3 "file:$d/messages.db?mode=ro" "SELECT COUNT(*)||' messages, '||SUM(reactions<>'')||' with reactions' FROM messages" 2>&1 | head -1)
+            launch ./new "$d" $((port+1)) --web; ready $((port+1)) healthz "$d" || bad=1; stop; got=$(state "$d")
+            echo "cut at $ms ms ($half): $got"; [ "$got" = "$want" ] || { echo "DIFFERENT"; bad=1; }
+          done
+          launch old/openmessage "$r/whole" 7390; ready 7390 api/status "$r/whole" || bad=1; stop
+          echo "back on v0.2.9: $(sqlite3 "$r/whole/messages.db" 'SELECT COUNT(*) FROM messages; PRAGMA integrity_check' | tr '\n' ' ')"
+          [ $bad = 0 ] && echo "REHEARSAL OK: a cut-off upgrade loses nothing"; exit $bad

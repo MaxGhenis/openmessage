@@ -1,0 +1,29 @@
+name: The Mac app replaces a plain server (temporary)
+on:
+  push:
+    branches: ['test/om-up030-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Mac server choice proof
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests pass
+        run: swift test --package-path macos/OpenMessage --filter 'BackendCommandMatcherTests|AdoptedBackend'
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0; f=macos/OpenMessage/Sources/BackendLauncherCore.swift; cp $f /tmp/kept
+          broken() {
+            sed -i '' "$2" $f
+            if cmp -s $f /tmp/kept; then echo "PROOF BROKEN: $1: the edit changed nothing"; bad=1; return; fi
+            if swift test --package-path macos/OpenMessage --filter BackendCommandMatcherTests > out.txt 2>&1; then echo "PROOF FAILED: $1"; bad=1
+            elif grep -q 'testPlainServeIsReplacedNotReused.*error:' out.txt || grep -qE 'error: .*testPlainServeIsReplacedNotReused' out.txt; then echo "PROOF OK: $1"; grep 'error:' out.txt | head -3
+            else echo "PROOF BROKEN: $1: another reason"; tail -30 out.txt; bad=1; fi
+            cp /tmp/kept $f
+          }
+          broken "plain serve is not reused" 's/command\.contains("\\(binaryPath) serve --web")/command.contains("\\(binaryPath) serve")/'
+          broken "plain serve is recognized" 's/if normalized\.contains("\\(binaryPath) serve") {/if normalized.contains("\\(binaryPath) serve --web") {/'
+          exit $bad

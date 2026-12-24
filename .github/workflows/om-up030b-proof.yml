@@ -1,0 +1,53 @@
+name: The upgrade tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Upgrade proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./...
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          t() { go test "$1" -run "$2" -count=1; }
+          broken "a pipe gets MCP" cmd/serve.go '/^func (o \*serveOptions) answerPipedStdin(/,/^}/s/o\.mcpStdio = true/o.mcpStdio = o.mcpStdio/' t ./cmd 'TestPlainServeAnswersMCPOnAPipe/pipe'
+          broken "a socket gets MCP" cmd/serve.go 's/(os\.ModeNamedPipe|os\.ModeSocket) != 0/os.ModeNamedPipe != 0/' t ./cmd 'TestPlainServeAnswersMCPOnAPipe/socket'
+          broken "chosen transports stay" cmd/serve.go 's/if !o\.transportFlags \&\& err == nil/if err == nil/' t ./cmd 'TestPlainServeAnswersMCPOnAPipe/the_Mac_app'
+          broken "no input, no MCP" cmd/serve.go 's/info\.Mode()\&(os\.ModeNamedPipe|os\.ModeSocket) != 0/info != nil/' t ./cmd 'TestPlainServeAnswersMCPOnAPipe/no_input'
+          broken "reactions in order" internal/db/tapback.go 's/^		ORDER BY timestamp_ms, rowid$//' t ./internal/db 'TestRepairTapbacks$'
+          broken "a restart counts nobody twice" internal/db/tapback.go 's/if indexOfString(reactions\[i\]\.Actors, actor) < 0 {/if true {/' t ./internal/db 'TestRepairTapbacksAfterACutOffStart'
+          broken "a text goes once it is applied" internal/db/tapback.go 's/if err := s\.deleteMessageByID(m\.MessageID, false); err == nil {/if err := error(nil); err == nil {/' t ./internal/db 'TestRepairTapbacks$'
+          broken "the old search table is cleaned" internal/db/tapback.go 's/return count, s\.cleanOldSearchTable()/return count, nil/' t ./internal/db 'TestRepairTapbacks$'
+          broken "a single deletion still cleans it" internal/db/messages.go 's/return s\.deleteMessageByID(messageID, true)/return s.deleteMessageByID(messageID, false)/' t ./internal/db 'TestSearchOpenSucceedsWithDamagedLegacyFTS'
+          broken "a deletion is remembered" internal/db/messages.go '/^func (s \*Store) deleteMessageByID(/,/^}/s/trimmed != "" \&\&/trimmed == "" \&\&/' t ./internal/db 'TestRepairTapbacks$'
+          broken "serve asks what its input is" cmd/serve.go 's/^	opts\.answerPipedStdin(os\.Stdin)$//' t ./cmd 'TestBuiltBinaryPlainServeAnswersMCP'
+          broken "a picture without an ID stays" internal/db/stub.go "s/ AND TRIM(COALESCE(mime_type,'')) = '' \`\$/\`/" t ./internal/db 'TestRepairEmptyStubMessages'
+          exit $bad
