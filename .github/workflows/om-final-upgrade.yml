@@ -1,0 +1,87 @@
+name: Upgrade rehearsal, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-final-small']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    name: Upgrade from v0.2.9
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: A v0.2.9 data folder opens in the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && gh release download v0.2.9 -p openmessage-linux-amd64.tar.gz -O - | tar -xz -C old
+          CGO_ENABLED=0 go build -o new .
+          export OPENMESSAGES_DATA_DIR="$RUNNER_TEMP/data" OPENMESSAGES_MACOS_NOTIFICATIONS=0; mkdir -p "$OPENMESSAGES_DATA_DIR"
+          up() { "$1" serve $4 > "$3" 2>&1 & pid=$!; for i in $(seq 1 40); do curl -fs -o /dev/null "http://127.0.0.1:$2/$5" 2>/dev/null && return 0; sleep 1; done; echo "did not start"; tail -30 "$3"; return 1; }
+          down() { kill "$pid"; wait "$pid" || true; }
+          OPENMESSAGES_PORT=7101 up old/openmessage 7101 old.log "" api/status; down
+          db=$(find "$OPENMESSAGES_DATA_DIR" -name messages.db); echo "$db"; sqlite3 "$db" .tables
+          sqlite3 "$db" <<'SQL'
+          INSERT INTO conversations(conversation_id,name,last_message_ts) VALUES('c1','Mia Torres',1700000300000),('signal:+15551234567','David Kim',1700000200000);
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms) SELECT 'm'||i,'c1','Mia Torres','hello '||i,1700000000000+i*1000 FROM n;
+          INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms,is_from_me) VALUES('signal:1700000200000','signal:+15551234567','Me','lunch friday',1700000200000,1);
+          SQL
+          OPENMESSAGES_PORT=7102 up ./new 7102 new.log --web healthz
+          get() { printf 'Authorization: Bearer %s\n' "$(cat "$OPENMESSAGES_DATA_DIR/control.token")" | curl -fsS -H @- "$1"; }
+          u=http://127.0.0.1:7102
+          get "$u/api/conversations" | tee chats.json | head -c 700; echo; grep -q 'Mia Torres' chats.json; grep -q 'David Kim' chats.json
+          get "$u/api/conversations/c1/messages?limit=5" | tee msgs.json | head -c 500; echo; grep -q 'hello 300' msgs.json
+          get "$u/api/search/messages?q=lunch" | tee found.json | head -c 400; echo; grep -q 'lunch friday' found.json
+          code=$(curl -s -o refused.txt -w '%{http_code}' -H 'Origin: https://example.com' -H 'Content-Type: text/plain' -d '{"conversation_id":"c1","message":"x"}' "$u/api/send"); echo "send from a web page: $code $(cat refused.txt)"; case "$code" in 401|403) ;; *) exit 1;; esac
+          code=$(curl -s -o refused.txt -w '%{http_code}' -H 'Host: example.com' "$u/api/conversations"); echo "read under another host name: $code"; case "$code" in 401|403|421) ;; *) exit 1;; esac
+          down; [ "$(sqlite3 "$db" 'PRAGMA integrity_check')" = ok ]; [ "$(sqlite3 "$db" 'SELECT COUNT(*) FROM messages')" = 301 ]
+          grep -iE '"level":"(error|fatal)"|panic| ERR ' new.log && exit 1; echo "REHEARSAL OK: all 301 messages kept"
+  setup:
+    name: The v0.2.9 MCP setup and a large store
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && gh release download v0.2.9 -p openmessage-linux-amd64.tar.gz -O - | tar -xz -C old
+          export CGO_ENABLED=0; go build -o new .
+          git fetch -q --depth 1 origin 870120705d3cc3a4ed1360803525e726f9eb7bf9 && git worktree add -q ../main FETCH_HEAD && (cd ../main && go build -o "$GITHUB_WORKSPACE/main-build" .)
+      - name: Plain serve, as in the v0.2.9 instructions, answers MCP
+        run: |
+          cat > ask.py <<'P'
+          import json, os, select, subprocess, sys, tempfile
+          env = dict(os.environ, OPENMESSAGES_DATA_DIR=tempfile.mkdtemp(), OPENMESSAGES_PORT=sys.argv[2])
+          p = subprocess.Popen([sys.argv[1], 'serve'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+          p.stdin.write((json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05', 'capabilities': {}, 'clientInfo': {'name': 'check', 'version': '1'}}}) + '\n').encode()); p.stdin.flush()
+          ready = select.select([p.stdout], [], [], 15)[0]
+          print(sys.argv[1], 'answered:', p.stdout.readline()[:160] if ready else None); p.kill(); sys.exit(0 if ready else 1)
+          P
+          python3 ask.py old/openmessage 7201
+          python3 ask.py ./main-build 7202 && { echo "main already answers, so this proves nothing"; exit 1; }
+          python3 ask.py ./new 7203; echo "REHEARSAL OK: the old MCP setup works"
+      - name: A large store with many reaction texts starts in time
+        run: |
+          export OPENMESSAGES_MACOS_NOTIFICATIONS=0
+          start() { s=$(date +%s%N); OPENMESSAGES_DATA_DIR=$3 OPENMESSAGES_PORT=$2 "$1" serve $5 > "$3.log" 2>&1 < /dev/null & pid=$!; for i in $(seq 1 2400); do curl -fs -o /dev/null "http://127.0.0.1:$2/$4" && break; sleep 0.25; done; echo "$1 ready after $(( ($(date +%s%N)-s)/1000000 )) ms"; kill $pid; wait $pid || true; }
+          d="$RUNNER_TEMP/big"; mkdir -p "$d"; start old/openmessage 7211 "$d" api/status
+          sqlite3 "$d/messages.db" <<'SQL'
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO conversations(conversation_id,name,last_message_ts) SELECT 'c'||i,'Chat '||i,1700000000000 FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300000) INSERT INTO messages(message_id,conversation_id,sender_number,body,timestamp_ms,status,source_platform) SELECT 'm'||i,'c'||(i%1000+1),'+15551234567','message number '||i||' with a few more words in it',1600000000000+i*1000,'INCOMING_COMPLETE','sms' FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 299401 UNION ALL SELECT i+1 FROM n WHERE i<300000) INSERT INTO messages(message_id,conversation_id,sender_number,body,timestamp_ms,status,source_platform) SELECT 'r'||i,'c'||(i%1000+1),'+15551234567','Loved "message number '||i||' with a few more words in it"',1600000000500+i*1000,'INCOMING_COMPLETE','sms' FROM n;
+          SQL
+          start old/openmessage 7212 "$d" api/status; du -m "$d/messages.db"
+          cp -r "$d" "$d-main"; start ./main-build 7213 "$d-main" healthz --web
+          start ./new 7214 "$d" healthz --web | tee took.txt
+          for x in "$d-main" "$d"; do sqlite3 "$x/messages.db" "SELECT COUNT(*), SUM(reactions<>''), SUM(message_id LIKE 'r%') FROM messages; PRAGMA integrity_check"; done
+          [ "$(sqlite3 "$d/messages.db" "SELECT COUNT(*)||' '||SUM(reactions<>'') FROM messages")" = "300000 600" ]
+          ms=$(grep -oE '[0-9]+ ms' took.txt | cut -d' ' -f1); [ "$ms" -lt 30000 ]; echo "REHEARSAL OK: large store"

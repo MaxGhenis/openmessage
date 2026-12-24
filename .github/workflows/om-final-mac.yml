@@ -1,0 +1,79 @@
+name: Release rehearsal without Apple, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-final-small']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: Signed Mac build
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Import the signing certificate
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          k="$RUNNER_TEMP/build.keychain-db"; p="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$p" "$k"
+          security set-keychain-settings -lut 21600 "$k"
+          security unlock-keychain -p "$p" "$k"
+          security list-keychains -d user -s "$k" $(security list-keychains -d user | tr -d '"')
+          security import "$RUNNER_TEMP/cert.p12" -k "$k" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$p" "$k" > /dev/null
+          security find-identity -v -p codesigning "$k"
+      - name: Build and sign
+        env:
+          RELEASE: "1"
+          VERSION: v0.3.0-rehearsal
+          DEVELOPER_ID: ${{ secrets.DEVELOPER_ID }}
+        run: bash macos/build.sh
+      - name: The app starts on a clean Mac and stays up
+        run: |
+          codesign --verify --deep --strict macos/build/OpenMessage.app && cp -R macos/build/OpenMessage.app /Applications/ && open /Applications/OpenMessage.app
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:7007/healthz && break; sleep 2; done
+          status() { printf 'Authorization: Bearer %s\n' "$(cat "$HOME/Library/Application Support/OpenMessage/control.token")" | curl -fsS -H @- http://127.0.0.1:7007/api/status; }
+          status | head -c 600; echo
+          sleep 20; pgrep -x OpenMessage; status > /dev/null; echo "REHEARSAL OK: the app is up"
+  upgrade:
+    name: Upgrade from v0.2.9
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: A v0.2.9 data folder opens in the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && gh release download v0.2.9 -p openmessage-linux-amd64.tar.gz -O - | tar -xz -C old
+          CGO_ENABLED=0 go build -o new .
+          export OPENMESSAGES_DATA_DIR="$RUNNER_TEMP/data" OPENMESSAGES_MACOS_NOTIFICATIONS=0; mkdir -p "$OPENMESSAGES_DATA_DIR"
+          up() { "$1" serve $4 > "$3" 2>&1 & pid=$!; for i in $(seq 1 40); do curl -fs -o /dev/null "http://127.0.0.1:$2/$5" 2>/dev/null && return 0; sleep 1; done; echo "did not start"; tail -30 "$3"; return 1; }
+          down() { kill "$pid"; wait "$pid" || true; }
+          OPENMESSAGES_PORT=7101 up old/openmessage 7101 old.log "" api/status; down
+          db=$(find "$OPENMESSAGES_DATA_DIR" -name messages.db); echo "$db"; sqlite3 "$db" .tables
+          sqlite3 "$db" <<'SQL'
+          INSERT INTO conversations(conversation_id,name,last_message_ts) VALUES('c1','Mia Torres',1700000300000),('signal:+15551234567','David Kim',1700000200000);
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms) SELECT 'm'||i,'c1','Mia Torres','hello '||i,1700000000000+i*1000 FROM n;
+          INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms,is_from_me) VALUES('signal:1700000200000','signal:+15551234567','Me','lunch friday',1700000200000,1);
+          SQL
+          OPENMESSAGES_PORT=7102 up ./new 7102 new.log --web healthz
+          get() { printf 'Authorization: Bearer %s\n' "$(cat "$OPENMESSAGES_DATA_DIR/control.token")" | curl -fsS -H @- "$1"; }
+          u=http://127.0.0.1:7102
+          get "$u/api/conversations" | tee chats.json | head -c 700; echo; grep -q 'Mia Torres' chats.json; grep -q 'David Kim' chats.json
+          get "$u/api/conversations/c1/messages?limit=5" | tee msgs.json | head -c 500; echo; grep -q 'hello 300' msgs.json
+          get "$u/api/search/messages?q=lunch" | tee found.json | head -c 400; echo; grep -q 'lunch friday' found.json
+          code=$(curl -s -o refused.txt -w '%{http_code}' -H 'Origin: https://example.com' -H 'Content-Type: text/plain' -d '{"conversation_id":"c1","message":"x"}' "$u/api/send"); echo "send from a web page: $code $(cat refused.txt)"; case "$code" in 401|403) ;; *) exit 1;; esac
+          code=$(curl -s -o refused.txt -w '%{http_code}' -H 'Host: example.com' "$u/api/conversations"); echo "read under another host name: $code"; case "$code" in 401|403|421) ;; *) exit 1;; esac
+          down; [ "$(sqlite3 "$db" 'PRAGMA integrity_check')" = ok ]; [ "$(sqlite3 "$db" 'SELECT COUNT(*) FROM messages')" = 301 ]
+          grep -iE '"level":"(error|fatal)"|panic| ERR ' new.log && exit 1; echo "REHEARSAL OK: all 301 messages kept"

@@ -1,0 +1,56 @@
+name: The upgrade from the 20 December build, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-final-small']
+permissions:
+  contents: read
+jobs:
+  v2:
+    name: Newer store, 20 December build to this one
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build both
+        run: |
+          export CGO_ENABLED=0; go build -o new .
+          git fetch -q --depth 1 origin 05dba3aba45a7bf434fbfcc00fc78ed4d6afb70c && git worktree add -q ../dec20 FETCH_HEAD && (cd ../dec20 && go build -o "$GITHUB_WORKSPACE/dec20" .)
+      - name: Every upgrade keeps every message
+        run: |
+          export OPENMESSAGES_MACOS_NOTIFICATIONS=0; r="$RUNNER_TEMP"; bad=0
+          launch() { OPENMESSAGES_V2_PRIMARY=${4:-} OPENMESSAGES_DATA_DIR=$2 OPENMESSAGES_PORT=$3 "$1" serve --web >> "$2.log" 2>&1 < /dev/null & pid=$!; }
+          ready() { for i in $(seq 1 1200); do curl -fs -o /dev/null "http://127.0.0.1:$1/healthz" && return 0; kill -0 $pid 2>/dev/null || { echo "stopped by itself"; tail -20 "$2.log"; return 1; }; sleep 0.05; done; echo "never ready"; tail -20 "$2.log"; return 1; }
+          stop() { kill $pid; wait $pid || true; }
+          mkdir "$r/seed"; launch ./dec20 "$r/seed" 7301; ready 7301 "$r/seed"; stop
+          sqlite3 "$r/seed/messages.db" <<'SQL'
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO conversations(conversation_id,name,last_message_ts,participants,source_platform) SELECT CASE i%3 WHEN 0 THEN 'c'||i WHEN 1 THEN 'signal:+1555'||printf('%07d',i) ELSE 'whatsapp:1555'||printf('%07d',i)||'@s.whatsapp.net' END,'Chat '||i,1700000000000,'[{"name":"Chat '||i||'","number":"+1555'||printf('%07d',i)||'"}]',CASE i%3 WHEN 0 THEN 'sms' WHEN 1 THEN 'signal' ELSE 'whatsapp' END FROM n;
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40000) INSERT INTO messages(message_id,conversation_id,sender_name,sender_number,body,timestamp_ms,status,is_from_me,source_platform,source_id)
+          SELECT CASE c.source_platform WHEN 'sms' THEN ''||(500000+i) WHEN 'signal' THEN 'signal:'||(1600000000000+i*1000) ELSE 'whatsapp:3EB0'||printf('%012X',i) END, c.conversation_id, c.name, '+1555'||printf('%07d',(i%200)+1), 'message number '||i, 1600000000000+i*1000, CASE WHEN i%5=0 THEN 'OUTGOING_COMPLETE' ELSE 'INCOMING_COMPLETE' END, i%5=0, c.source_platform, ''||(1600000000000+i*1000)
+          FROM n JOIN conversations c ON c.name='Chat '||((i%200)+1);
+          SQL
+          OPENMESSAGES_DATA_DIR="$r/seed" ./dec20 migrate > migrate.txt 2>&1 || { tail -40 migrate.txt; exit 1; }
+          tail -5 migrate.txt | cut -c1-300
+          launch ./dec20 "$r/seed" 7302 1; ready 7302 "$r/seed"; stop
+          for f in messages.db v2/store.sqlite3; do sqlite3 "$r/seed/$f" 'PRAGMA wal_checkpoint(TRUNCATE)' > /dev/null; done
+          msgs() { sqlite3 "$1/v2/store.sqlite3" "SELECT message_id,conversation_id,remote_message_id,body,occurred_at_ms,direction FROM messages ORDER BY message_id; SELECT conversation_id,remote_conversation_id,title FROM conversations ORDER BY conversation_id" | sha256sum | cut -c1-16; }
+          rest() { sqlite3 "$1/v2/store.sqlite3" "PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT MAX(version) FROM schema_migrations; SELECT conversation_id,last_read_at_ms FROM read_cursors ORDER BY conversation_id" | sha256sum | cut -c1-16; }
+          before=$(msgs "$r/seed"); echo "20 December build: $(sqlite3 "$r/seed/v2/store.sqlite3" 'SELECT COUNT(*) FROM messages') messages, $before"
+          sqlite3 "$r/seed/v2/store.sqlite3" ".tables" | tr -s ' \n' ' '; echo
+          cp -r "$r/seed" "$r/whole"; t0=$(date +%s%N); launch ./new "$r/whole" 7303 1; ready 7303 "$r/whole"; took=$(( ($(date +%s%N)-t0)/1000000 )); sleep 2; stop
+          want=$(msgs "$r/whole")/$(rest "$r/whole"); echo "undisturbed: $took ms, $want"; [ "$(msgs "$r/whole")" = "$before" ] || { echo "MESSAGES CHANGED"; bad=1; }
+          sqlite3 "$r/whole/v2/store.sqlite3" "PRAGMA integrity_check; SELECT MAX(version) FROM schema_migrations"
+          grep -E ' (ERR|FTL) ' "$r/whole.log" | cut -c1-200 | head -8 || true
+          port=7310
+          for pct in 5 15 25 35 45 55 65 75 85 95; do
+            d="$r/cut$pct"; cp -r "$r/seed" "$d"; port=$((port+2)); ms=$((took*pct/100))
+            launch ./new "$d" $port 1; sleep "$(printf '%d.%03d' $((ms/1000)) $((ms%1000)))"; kill -9 $pid; wait $pid 2>/dev/null || true
+            at=$(sqlite3 "file:$d/v2/store.sqlite3?mode=ro" "SELECT MAX(version) FROM schema_migrations" 2>&1 | head -1)
+            launch ./new "$d" $((port+1)) 1; ready $((port+1)) "$d" || bad=1; sleep 1; stop; got=$(msgs "$d")/$(rest "$d")
+            echo "cut at $ms ms (store at step $at): $got"; [ "$got" = "$want" ] || { echo "DIFFERENT"; bad=1; }
+          done
+          cp -r "$r/whole" "$r/back"; launch ./dec20 "$r/back" 7390 1; if ready 7390 "$r/back" > back.txt 2>&1; then echo "the 20 December build opens the new store"; stop; else echo "the 20 December build refuses the new store:"; grep -iE 'newer|version' "$r/back.log" | tail -2 | cut -c1-220; fi
+          cp -r "$r/seed" "$r/restored"; launch ./dec20 "$r/restored" 7391 1; ready 7391 "$r/restored" || bad=1; stop; [ "$(msgs "$r/restored")" = "$before" ] && echo "restoring the copy works" || { echo "RESTORE FAILED"; bad=1; }
+          [ $bad = 0 ] && echo "REHEARSAL OK: the upgrade keeps every message"; exit $bad
