@@ -316,6 +316,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// the legacy Connected flag remains a UI projection only.
 	if !isDemo && transports {
 		googleLifecycle = googleadapter.New(googleAccountID, a, canRefreshGoogleCookies)
+		if profile := proactiveGoogleCookieProfile(logger, googlecookies.NativeSupported); profile != "" {
+			googleLifecycle.SetCookieRefreshProfile(profile)
+		}
 		a.SetGoogleLifecycleNotifier(googleLifecycle)
 		if v2Send || v2Ingest {
 			stack, err = newV2Stack(v2StackDeps{
@@ -1374,6 +1377,24 @@ func publicHost(host string) string {
 	default:
 		return host
 	}
+}
+
+func proactiveGoogleCookieProfile(logger zerolog.Logger, nativeSupported func() bool) string {
+	if os.Getenv("OPENMESSAGE_GOOGLE_PROACTIVE_COOKIE_REFRESH") != "1" {
+		return ""
+	}
+	profile := strings.TrimSpace(os.Getenv("OPENMESSAGE_CHROME_PROFILE"))
+	switch {
+	case runtimeGOOS() != "linux":
+		logger.Warn().Msg("Proactive Google cookie refresh is available on Linux only")
+	case profile == "" || !nativeSupported():
+		logger.Warn().Msg("Proactive Google cookie refresh needs a readable OPENMESSAGE_CHROME_PROFILE")
+	case strings.TrimSpace(os.Getenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT")) != "":
+		logger.Warn().Msg("Proactive Google cookie refresh is unavailable with a custom refresh script")
+	default:
+		return profile
+	}
+	return ""
 }
 
 var runtimeGOOS = func() string {
