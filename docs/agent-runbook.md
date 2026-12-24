@@ -21,10 +21,9 @@ Consequences:
   Querying `~/.local/share/openmessage/messages.db` shows a different
   (usually older) message history — do not trust it for "what did the user
   just receive/send."
-- `BackendManager.migrateOldDataIfNeeded()` copies `session.json` (+ db files)
-  from `~/.local/share/openmessage` → App Support **only when App Support has
-  no `session.json`**. So to force the app unpaired you must clear the session
-  in **both** dirs (see re-pairing below), or the migration restores it.
+- The app never copies files from `~/.local/share/openmessage`. v0.2.9 had code
+  for it that never ran. Running it could put the CLI store's `-wal` next to
+  the app's own `messages.db`, which would damage that store.
 
 ## Reading the user's live messages
 

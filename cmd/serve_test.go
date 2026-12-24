@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -840,6 +841,52 @@ func TestRefreshGoogleSessionCookiesDeadlineAndWaitDelay(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("refreshGoogleSessionCookies took %v on pipe-holding grandchild, WaitDelay failed", elapsed)
+	}
+}
+
+func TestPlainServeAnswersMCPOnAPipe(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	// Node, which runs several MCP clients, gives a child a socket.
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, peer := os.NewFile(uintptr(pair[0]), "socket"), os.NewFile(uintptr(pair[1]), "peer")
+	defer socket.Close()
+	defer peer.Close()
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		stdin *os.File
+		stdio bool
+	}{
+		{"pipe", nil, reader, true},
+		{"socket", nil, socket, true},
+		{"no input", nil, null, false},
+		{"the Mac app", []string{"--web"}, reader, false},
+		{"MCP over HTTP only", []string{"--mcp-sse"}, reader, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := parseServeOptions(tc.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			web := opts.web
+			opts.answerPipedStdin(tc.stdin)
+			if opts.mcpStdio != tc.stdio || opts.web != web {
+				t.Fatalf("options = %+v, want mcpStdio %v and web %v", opts, tc.stdio, web)
+			}
+		})
 	}
 }
 

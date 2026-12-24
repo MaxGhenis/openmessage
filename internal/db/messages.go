@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -1332,22 +1333,36 @@ func (s *Store) DeleteTmpMessages(conversationID string) (int64, error) {
 }
 
 func (s *Store) DeleteMessageByID(messageID string) error {
+	return s.deleteMessagesByID([]string{messageID})
+}
+
+// deleteMessagesByID deletes the messages in one transaction. A deletion reads
+// all of v0.2.9's search index, so many messages cost one pass this way.
+func (s *Store) deleteMessagesByID(ids []string) error {
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if _, err := s.deleteMessages(tx, `message_id = ?`, messageID); err != nil {
+	if _, err := s.deleteMessages(tx, `message_id IN (SELECT value FROM json_each(?))`, string(list)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
-		return err
-	}
-	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
-		!strings.HasPrefix(trimmed, "tmp_") &&
-		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
-		!strings.HasPrefix(trimmed, "signal:tmp_") {
+	for _, id := range ids {
+		if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, id); err != nil {
+			return err
+		}
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "tmp_") ||
+			strings.HasPrefix(trimmed, "whatsapp:tmp_") ||
+			strings.HasPrefix(trimmed, "signal:tmp_") {
+			continue
+		}
 		if _, err := tx.Exec(`
 			INSERT INTO deleted_message_tombstones (message_id, deleted_at_ms)
 			VALUES (?, ?)
