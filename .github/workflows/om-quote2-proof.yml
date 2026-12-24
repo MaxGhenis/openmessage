@@ -1,0 +1,64 @@
+name: The reply conversation tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Reply conversation proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The Go packages this touches pass
+        run: go vet ./... && go test ./internal/db ./internal/app ./internal/signallive ./internal/whatsapplive ./internal/web ./internal/tools ./internal/v2wire ./internal/bridgeadapters/... ./cmd/...
+      - name: Each rule taken out makes its own test fail
+        run: |
+          bad=0
+          # broken <name> <file> <sed script> <command...>: the command must fail once the script has edited the file
+          broken() {
+            name=$1; file=$2; script=$3; shift 3
+            cp "$file" /tmp/kept
+            sed -i "$script" "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; return; fi
+            if "$@" > out.txt 2>&1; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif grep -qE 'build failed|syntax error|SyntaxError|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build or start"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8
+            fi
+            cp /tmp/kept "$file"
+          }
+          web() { npx playwright test "$1" --retries=0 --reporter=line --grep "$2"; }
+
+          t() { go test "$1" -run "$2" -count=1; }
+          broken "another conversation" internal/db/messages.go 's/if from != to {/if false \&\& from != to {/' t ./internal/db 'TestCheckReplyTarget/another_conversation'
+          broken "a merged chat" internal/db/messages.go '/^func (s \*Store) mergedConversation/,/^}/s/if merged != "" {/if merged == "-" {/' t ./internal/db 'TestCheckReplyTarget/sent_to_the_ID_before_the_merge'
+          broken "the second ID" internal/db/messages.go '/^func (s \*Store) CheckReplyTarget/,/^}/s/range ids {/range ids[:min(1, len(ids))] {/' t ./internal/db 'TestCheckReplyTarget/second_ID_names_it'
+          broken "Signal quotes" internal/signallive/reply_quote.go 's/b\.store\.CheckReplyTarget(conversationID, id, "signal:"+id)/error(nil)/' t ./internal/signallive 'TestBridgeSendRefusesAQuoteFromAnotherConversation'
+          broken "Signal ID without its prefix" internal/signallive/reply_quote.go 's/b\.store\.CheckReplyTarget(conversationID, id, "signal:"+id)/b.store.CheckReplyTarget(conversationID, id)/' t ./internal/signallive 'TestBridgeSendRefusesAQuoteFromAnotherConversation'
+          broken "Signal edits name their chat" internal/signallive/client.go 's/b\.replyQuoteSpec(conversationID, quote, account)/b.replyQuoteSpec("signal-group:other", quote, account)/' t ./internal/signallive 'TestBridgeSendRefusesAQuoteFromAnotherConversation/edit'
+          broken "the outbox gives up at once" internal/bridgeadapters/signal/signal.go 's/if errors\.Is(err, db\.ErrReplyTargetElsewhere) {/if false \&\& errors.Is(err, db.ErrReplyTargetElsewhere) {/' t ./internal/bridgeadapters/signal 'TestAReplyToAnotherConversationIsNotTriedAgain'
+          broken "a short Signal ID" internal/web/api.go 's/return \[\]string{id, "signal:" + id}/return []string{id}/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "a short WhatsApp ID" internal/web/api.go 's/return \[\]string{"whatsapp:" + strings\.TrimPrefix(id, "whatsapp:"), id}/return []string{id}/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "the WhatsApp ID comes first" internal/web/api.go 's/return \[\]string{"whatsapp:" + strings\.TrimPrefix(id, "whatsapp:"), id}/return []string{id, "whatsapp:" + strings.TrimPrefix(id, "whatsapp:")}/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "SMS has no short IDs" internal/web/api.go '/^func replyTargetIDs(/,/^}/s/^	return \[\]string{id}$/	return []string{id, "signal:" + id}/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "a message stored after the merge" internal/db/messages.go 's/s\.mergedConversation(target\.ConversationID)/target.ConversationID, error(nil)/' t ./internal/db 'TestCheckReplyTarget/stored_under_the_old_ID'
+          broken "edits say why" internal/web/api.go 's/ErrReplyTargetNotFound), errors\.Is(err, db\.ErrReplyTargetElsewhere):/ErrReplyTargetNotFound):/' t ./internal/web 'TestLegacyEdit'
+          broken "WhatsApp text" internal/whatsapplive/client.go '/^func (b \*Bridge) SendTextWithID(/,/^}/s/b\.checkReplyConversation(conversationID, replyToID)/error(nil)/' t ./internal/whatsapplive 'TestBridgeSendRefusesAReplyToAnotherConversation/text'
+          broken "WhatsApp media" internal/whatsapplive/client.go '/^func (b \*Bridge) SendMediaContextWithID(/,/^}/s/b\.checkReplyConversation(conversationID, replyToID)/error(nil)/' t ./internal/whatsapplive 'TestBridgeSendRefusesAReplyToAnotherConversation/media'
+          broken "WhatsApp says nothing went out" internal/whatsapplive/client.go 's/CheckReplyTarget(conversationID, replyToID), true)/CheckReplyTarget(conversationID, replyToID), false)/' t ./internal/whatsapplive 'TestBridgeSendRefusesAReplyToAnotherConversation'
+          broken "scheduled SMS text" internal/app/scheduler.go '/^func (a \*App) sendSMSText(/,/^}/s/a\.Store\.CheckReplyTarget(conversationID, replyToID)/error(nil)/' t ./internal/app 'TestScheduledReplyToAnotherConversationFailsBeforeGoogle/text'
+          broken "scheduled SMS media" internal/app/scheduler.go '/^func (a \*App) sendSMSMedia(/,/^}/s/a\.Store\.CheckReplyTarget(conversationID, replyToID)/error(nil)/' t ./internal/app 'TestScheduledReplyToAnotherConversationFailsBeforeGoogle/media'
+          broken "it is not tried again" internal/app/scheduler.go 's/ || errors\.Is(err, db\.ErrReplyTargetElsewhere) ||$/ ||/' t ./internal/app 'TestScheduledReplyToAnotherConversationFailsBeforeGoogle'
+          broken "/api/send" internal/web/api.go 's/^\t\tif !validReply(w, req\.ConversationID, req\.ReplyToID) {/\t\tif !validTarget(w, req.ReplyToID) {/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "/api/schedule" internal/web/api.go 's/^\t\t\tif !validReply(w, req\.ConversationID, req\.ReplyToID) {/\t\t\tif !validTarget(w, req.ReplyToID) {/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "sent files" internal/web/api.go '/sendMediaBytes := func(/,/^\t}/s/validReply(w, convID, replyToID)/validTarget(w, replyToID)/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          broken "scheduled files" internal/web/api.go '/HandleFunc("\/api\/schedule-media"/,/^\t})/s/validReply(w, convID, replyToID)/validTarget(w, replyToID)/' t ./internal/web 'TestReplyToAnotherConversationIsRefused'
+          exit $bad
