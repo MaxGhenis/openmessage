@@ -256,6 +256,21 @@ func APIHandler(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpH
 	})
 }
 
+// replyTargetIDs lists the IDs a reply's target can be stored under, in the
+// order in which the platform's bridge looks them up.
+func replyTargetIDs(conversationID, id string) []string {
+	id = strings.TrimSpace(id)
+	switch {
+	case id == "":
+		return nil
+	case strings.HasPrefix(conversationID, "whatsapp:"):
+		return []string{"whatsapp:" + strings.TrimPrefix(id, "whatsapp:"), id}
+	case strings.HasPrefix(conversationID, "signal:"), strings.HasPrefix(conversationID, "signal-group:"):
+		return []string{id, "signal:" + id}
+	}
+	return []string{id}
+}
+
 func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpHandler http.Handler, opts APIOptions) http.Handler {
 	mux := http.NewServeMux()
 	reads := opts.Reads
@@ -288,8 +303,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !validTarget(w, id) {
 			return false
 		}
-		// The Signal and WhatsApp bridges also look an ID up with its prefix.
-		switch err := store.CheckReplyTarget(conversationID, id, "signal:"+strings.TrimSpace(id), "whatsapp:"+strings.TrimSpace(id)); {
+		switch err := store.CheckReplyTarget(conversationID, replyTargetIDs(conversationID, id)...); {
 		case errors.Is(err, db.ErrReplyTargetElsewhere):
 			httpError(w, err.Error(), http.StatusBadRequest)
 			return false

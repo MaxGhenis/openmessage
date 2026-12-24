@@ -2498,6 +2498,9 @@ func TestCheckReplyTarget(t *testing.T) {
 	if err := store.MergeConversationIDs("old", "here"); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.UpsertMessage(&Message{MessageID: "late-old", ConversationID: "old", Body: "text", TimestampMS: 2}); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, conversation string
 		ids                []string
@@ -2511,6 +2514,7 @@ func TestCheckReplyTarget(t *testing.T) {
 		{"second ID names it", "here", []string{"unknown", "in-there"}, ErrReplyTargetElsewhere},
 		{"first stored ID decides", "here", []string{"in-here", "in-there"}, nil},
 		{"message moved by a merge", "here", []string{"in-old"}, nil},
+		{"stored under the old ID after the merge", "here", []string{"late-old"}, nil},
 		{"sent to the ID before the merge", "old", []string{"in-here"}, nil},
 		{"another conversation, by the ID before the merge", "old", []string{"in-there"}, ErrReplyTargetElsewhere},
 	} {

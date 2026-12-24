@@ -1410,6 +1410,17 @@ func TestReplyToAnotherConversationIsRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Another platform's message can have the same ID.
+	for id, conversationID := range map[string]string{"88": "sms-1", "whatsapp:88": conversations[1], "signal:99": conversations[0]} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: id, ConversationID: conversationID, Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, conversationID := range map[string]string{"88": conversations[1], "99": "sms-1"} {
+		if code, answer := post("/api/schedule", "", conversationID, id); code != http.StatusOK {
+			t.Errorf("reply to %s in %s = %d %s, want it scheduled", id, conversationID, code, answer)
+		}
+	}
 }
 
 func TestSendMessage(t *testing.T) {
