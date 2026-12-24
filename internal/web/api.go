@@ -4943,6 +4943,7 @@ func resolveDownloadDisposition(
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
 func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
+	filename = media.AttachmentFilename(filename, declaredMIME)
 	contentType, disposition := media.ResolveServing(declaredMIME, data)
 	disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)

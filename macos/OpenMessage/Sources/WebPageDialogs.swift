@@ -1,8 +1,9 @@
 import AppKit
 import WebKit
 
-/// Shows the file picker, questions and name boxes that the page asks for.
-/// Without a UI delegate, WebKit answers each of them as if it was cancelled.
+/// Shows the file picker, questions and name boxes that the page asks for, and
+/// opens its new windows in the browser. Without a UI delegate, WebKit answers
+/// each of them as if it was cancelled.
 @MainActor
 final class WebPageDialogs: NSObject, WKUIDelegate {
     /// What the user sees. Tests replace these.
@@ -10,6 +11,7 @@ final class WebPageDialogs: NSObject, WKUIDelegate {
         var confirm: @MainActor (String, NSWindow?) async -> Bool = WebPageDialogs.showConfirm
         var prompt: @MainActor (String, String, NSWindow?) async -> String? = WebPageDialogs.showPrompt
         var chooseFiles: @MainActor (Bool, NSWindow?) async -> [URL]? = WebPageDialogs.showFilePicker
+        var openInBrowser: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
     }
 
     private let panels: Panels
@@ -39,6 +41,16 @@ final class WebPageDialogs: NSObject, WKUIDelegate {
         let window = webView.window
         let multiple = parameters.allowsMultipleSelection
         Task { completionHandler(await panels.chooseFiles(multiple, window)) }
+    }
+
+    /// window.open. A clicked link never gets here: the navigation policy
+    /// answers it first.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.sourceFrame.isMainFrame, let url = navigationAction.request.url,
+           ["http", "https"].contains(url.scheme?.lowercased()) {
+            panels.openInBrowser(url)
+        }
+        return nil
     }
 
     private static func showConfirm(_ message: String, in window: NSWindow?) async -> Bool {

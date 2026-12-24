@@ -29,7 +29,8 @@ final class WebPageDialogsTests: XCTestCase {
         WebPageDialogs(panels: .init(
             confirm: { message, _ in self.asked.append(message); return confirm },
             prompt: { message, text, _ in self.asked.append("\(message)|\(text)"); return prompt },
-            chooseFiles: { multiple, _ in self.asked.append(multiple ? "many" : "one"); return files }
+            chooseFiles: { multiple, _ in self.asked.append(multiple ? "many" : "one"); return files },
+            openInBrowser: { self.asked.append($0.absoluteString) }
         ))
     }
 
@@ -73,6 +74,16 @@ final class WebPageDialogsTests: XCTestCase {
             XCTAssertEqual(name, file.lastPathComponent)
             XCTAssertEqual(asked, [input])
         }
+    }
+
+    func testANewWindowOpensInTheBrowser() async throws {
+        let dialogs = answering()
+        let webView = await page(dialogs)
+        _ = try await webView.evaluateJavaScript("window.open('https://example.com/a', '_blank', 'noopener'); true")
+        _ = try await webView.evaluateJavaScript("window.open('file:///etc/hosts', '_blank', 'noopener'); true")
+        for _ in 0..<40 where asked.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(asked, ["https://example.com/a"])
     }
 
     func testAFrameInsideThePageCannotAsk() async throws {

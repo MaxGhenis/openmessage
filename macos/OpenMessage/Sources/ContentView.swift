@@ -260,12 +260,7 @@ struct WebViewContainer: NSViewRepresentable {
 
         @MainActor
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            switch WebViewDownloadPolicy.navigationActionDecision(
-                shouldPerformDownload: navigationAction.shouldPerformDownload,
-                isLinkActivated: navigationAction.navigationType == .linkActivated,
-                hasTargetFrame: navigationAction.targetFrame != nil,
-                url: navigationAction.request.url
-            ) {
+            switch WebViewDownloadPolicy.decision(for: navigationAction, in: webView) {
             case .download:
                 decisionHandler(.download)
             case .openExternally(let targetURL):
@@ -360,25 +355,75 @@ struct WebViewContainer: NSViewRepresentable {
 
 @MainActor
 final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
+    /// What the user sees. Tests replace these.
+    struct Panels {
+        var chooseDestination: @MainActor (String, NSWindow?) async -> URL? = WebViewDownloadDelegate.showSavePanel
+        var showFailure: @MainActor (NSWindow?) -> Void = WebViewDownloadDelegate.showFailureAlert
+    }
+
     weak var webView: WKWebView?
+    private let panels: Panels
+    private var destinations: [ObjectIdentifier: URL] = [:]
+
+    init(panels: Panels = Panels()) {
+        self.panels = panels
+        super.init()
+    }
 
     func download(
         _ download: WKDownload,
         decideDestinationUsing response: URLResponse,
         suggestedFilename: String
     ) async -> URL? {
+        let window = webView?.window ?? NSApp?.keyWindow
+        if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
+            // The body is the backend's error text, not the file.
+            panels.showFailure(window)
+            return nil
+        }
         let resolvedName = WebViewDownloadPolicy.sanitizedFilename(
             suggestedFilename: suggestedFilename,
             mimeType: response.mimeType
         )
+        guard let destinationURL = await panels.chooseDestination(resolvedName, window) else { return nil }
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        destinations[ObjectIdentifier(download)] = destinationURL
+        return destinationURL
+    }
+
+    /// Marks the file as coming from someone else, so macOS checks it before
+    /// it runs, as it does for a browser's downloads.
+    func downloadDidFinish(_ download: WKDownload) {
+        guard var file = destinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "OpenMessage",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeInstantMessageAttachment as String,
+        ]
+        do {
+            try file.setResourceValues(values)
+        } catch {
+            NSLog("OpenMessage could not mark a download as received: %@", error.localizedDescription)
+        }
+    }
+
+    private static func showFailureAlert(in window: NSWindow?) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn't get this file"
+        alert.informativeText = "Check that the account is connected, then try again. If it still fails, ask the sender to send it again."
+        if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+    }
+
+    private static func showSavePanel(_ name: String, in window: NSWindow?) async -> URL? {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = resolvedName
+        panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         if let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
             panel.directoryURL = downloadsURL
         }
-        let window = webView?.window ?? NSApp.keyWindow
         let modalResponse: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
             if let window {
                 panel.beginSheetModal(for: window) { result in
@@ -390,16 +435,11 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
                 }
             }
         }
-        guard modalResponse == .OK, let destinationURL = panel.url else {
-            return nil
-        }
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try? FileManager.default.removeItem(at: destinationURL)
-        }
-        return destinationURL
+        return modalResponse == .OK ? panel.url : nil
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        destinations[ObjectIdentifier(download)] = nil
         NSLog("OpenMessage download failed: %@", error.localizedDescription)
     }
 }
