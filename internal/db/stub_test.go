@@ -62,6 +62,10 @@ func TestRepairEmptyStubMessages(t *testing.T) {
 	seedConv("c4", 6000)
 	must(&Message{MessageID: "c4-ph", ConversationID: "c4", Body: "", TimestampMS: 6000, Status: "INCOMING_AUTO_DOWNLOADING"})
 
+	// c5: a picture whose ID never came — kept.
+	seedConv("c5", 7000)
+	must(&Message{MessageID: "c5-pic", ConversationID: "c5", MimeType: "image/jpeg", TimestampMS: 7000, Status: "INCOMING_COMPLETE"})
+
 	n, err := store.RepairEmptyStubMessages()
 	if err != nil {
 		t.Fatalf("repair: %v", err)
@@ -76,14 +80,14 @@ func TestRepairEmptyStubMessages(t *testing.T) {
 			t.Errorf("%s should be deleted", gone)
 		}
 	}
-	for _, kept := range []string{"c1-real", "c3-real", "c4-ph"} {
+	for _, kept := range []string{"c1-real", "c3-real", "c4-ph", "c5-pic"} {
 		if m, _ := store.GetMessageByID(kept); m == nil {
 			t.Errorf("%s should be kept", kept)
 		}
 	}
 
 	// Recency recomputed for affected conversations.
-	want := map[string]int64{"c1": 1000, "c2": 0, "c3": 4000, "c4": 6000}
+	want := map[string]int64{"c1": 1000, "c2": 0, "c3": 4000, "c4": 6000, "c5": 7000}
 	for id, exp := range want {
 		c, _ := store.GetConversation(id)
 		if c == nil || c.LastMessageTS != exp {

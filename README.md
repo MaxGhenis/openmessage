@@ -62,9 +62,9 @@ The native macOS app offers Google sign-in and an advanced cookie-paste method. 
 ./openmessage serve
 ```
 
-This starts the **Web UI** at [http://127.0.0.1:7007](http://127.0.0.1:7007). A bare `serve` is web-only.
+This starts the **Web UI** at [http://127.0.0.1:7007](http://127.0.0.1:7007). A bare `serve` starts only that, unless another program starts it with a pipe or a socket as its input. Then it also answers MCP over stdio, so MCP clients set up for v0.2.9 keep working.
 
-MCP transports require an explicit opt-in:
+For new setups, choose the MCP transport:
 
 - `./openmessage serve --mcp-sse` starts MCP Streamable HTTP and SSE without the web UI.
 - `./openmessage serve --web --mcp-sse` starts the web UI and both HTTP MCP endpoints.

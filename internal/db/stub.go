@@ -55,13 +55,17 @@ const emptyStubSQLPredicate = `
 	AND upper(status) NOT LIKE '%RESENDING%' AND upper(status) NOT LIKE '%QUEUED%'
 `
 
+// repairableStubSQL leaves out a stored row that names a media type. v0.2.9 kept
+// those for a picture whose ID never came, and they show that one was sent.
+const repairableStubSQL = emptyStubSQLPredicate + ` AND TRIM(COALESCE(mime_type,'')) = '' `
+
 // RepairEmptyStubMessages deletes existing empty-stub messages (in a single
 // batched statement) and recomputes the recency of conversations they were
 // inflating. Conversations whose last_message_ts sits above the deleted stubs
 // (e.g. legitimately ahead from metadata) are left alone. Returns the count.
 func (s *Store) RepairEmptyStubMessages() (int, error) {
 	// Affected conversations and the newest stub timestamp in each, BEFORE delete.
-	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
+	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE ` + repairableStubSQL + ` GROUP BY conversation_id`)
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +90,7 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	}
 	defer tx.Rollback()
 
-	res, err := s.deleteMessages(tx, emptyStubSQLPredicate)
+	res, err := s.deleteMessages(tx, repairableStubSQL)
 	if err != nil {
 		return 0, err
 	}

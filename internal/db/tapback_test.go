@@ -127,25 +127,46 @@ func TestRepairTapbacks(t *testing.T) {
 	must(&Message{MessageID: "a", ConversationID: "c1", Body: "great idea", TimestampMS: 1000, IsFromMe: true})
 	must(&Message{MessageID: "b", ConversationID: "c1", SenderNumber: "+1555", Body: `Loved "great idea"`, TimestampMS: 2000})
 	must(&Message{MessageID: "c", ConversationID: "c1", Body: "a normal reply", TimestampMS: 3000})
-	must(&Message{MessageID: "d", ConversationID: "c1", SenderNumber: "+1555", Body: `Liked "no such message"`, TimestampMS: 4000}) // no target
+	must(&Message{MessageID: "d", ConversationID: "c1", SenderNumber: "+1555", Body: `Liked "no such message"`, TimestampMS: 4000})         // no target
+	must(&Message{MessageID: "g", ConversationID: "c1", SenderNumber: "+1777", Body: `Laughed at "Loved "great idea""`, TimestampMS: 2500}) // a reaction to a reaction
+	// Stored out of order: the like came first, and was taken back.
+	must(&Message{MessageID: "e", ConversationID: "c1", SenderNumber: "+1555", Body: `Removed a like from "great idea"`, TimestampMS: 6000})
+	must(&Message{MessageID: "f", ConversationID: "c1", SenderNumber: "+1555", Body: `Liked "great idea"`, TimestampMS: 5000})
+
+	// v0.2.9's search table holds a copy of every text.
+	if _, err := store.db.Exec(`CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, body); INSERT INTO messages_fts(message_id, body) SELECT message_id, body FROM messages`); err != nil {
+		t.Fatal(err)
+	}
 
 	n, err := store.RepairTapbacks()
 	if err != nil {
 		t.Fatalf("repair: %v", err)
 	}
-	if n != 1 {
-		t.Errorf("repaired = %d, want 1", n)
+	var kept, stale int
+	if err := store.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(message_id IN ('b', 'e', 'f')), 0) FROM messages_fts`).Scan(&kept, &stale); err != nil || kept != 4 || stale != 0 {
+		t.Errorf("old search table holds %d texts, %d of them deleted, %v; want 4 and 0", kept, stale, err)
 	}
-	// The matched tapback row is gone, its reaction lives on the target.
-	if got, _ := store.GetMessageByID("b"); got != nil {
-		t.Error("converted tapback message should be deleted")
+	if n != 3 {
+		t.Errorf("repaired = %d, want 3", n)
 	}
-	if target, _ := store.GetMessageByID("a"); target == nil || !strings.Contains(target.Reactions, "❤️") {
-		t.Error("expected ❤️ reaction on the target message")
+	// The matched tapback rows are gone, and their reactions live on the target.
+	for _, id := range []string{"b", "e", "f"} {
+		if got, _ := store.GetMessageByID(id); got != nil {
+			t.Errorf("converted tapback message %s should be deleted", id)
+		}
+		var remembered int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM deleted_message_tombstones WHERE message_id = ?`, id).Scan(&remembered); err != nil || remembered != 1 {
+			t.Errorf("deletion of %s is remembered %d times, %v", id, remembered, err)
+		}
 	}
-	// The unmatched tapback and normal messages are untouched.
-	if got, _ := store.GetMessageByID("d"); got == nil {
-		t.Error("unmatched tapback should be kept as a normal message")
+	if target, _ := store.GetMessageByID("a"); target == nil || !strings.Contains(target.Reactions, "❤️") || strings.Contains(target.Reactions, "👍") {
+		t.Errorf("reactions = %+v, want only ❤️", target)
+	}
+	// The unmatched tapbacks and normal messages are untouched.
+	for _, id := range []string{"c", "d", "g"} {
+		if got, _ := store.GetMessageByID(id); got == nil {
+			t.Errorf("%s should be kept as a normal message", id)
+		}
 	}
 }
 
@@ -199,5 +220,66 @@ func TestTapbacksSkipSignalAndWhatsAppLiteralTexts(t *testing.T) {
 				t.Fatalf("%s target message unexpectedly gained reactions: %+v, err=%v", platform, target, err)
 			}
 		})
+	}
+}
+
+// The first start after v0.2.9 can be cut off after the reactions are stored
+// and before the texts are deleted. The next start must end up the same.
+func TestRepairTapbacksAfterACutOffStart(t *testing.T) {
+	seed := func(t *testing.T) *Store {
+		store := newTestStore(t)
+		for i, m := range []*Message{
+			{MessageID: "a", Body: "great idea", IsFromMe: true},
+			{MessageID: "like-back", SenderNumber: "+1555", Body: `Removed a like from "great idea"`, TimestampMS: 6000},
+			{MessageID: "like", SenderNumber: "+1555", Body: `Liked "great idea"`, TimestampMS: 5000},
+			{MessageID: "love", SenderNumber: "+1555", Body: `Loved "great idea"`, TimestampMS: 2000},
+			{MessageID: "love-2", SenderNumber: "+1777", Body: `Loved "great idea"`, TimestampMS: 3000},
+			{MessageID: "plain", SenderNumber: "+1555", Body: "see you then", TimestampMS: 4000},
+		} {
+			m.ConversationID = "c1"
+			if m.TimestampMS == 0 {
+				m.TimestampMS = int64(1000 + i)
+			}
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return store
+	}
+	state := func(t *testing.T, store *Store) string {
+		messages, err := store.GetMessagesByConversation("c1", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []string
+		for _, m := range messages {
+			rows = append(rows, m.MessageID+" "+m.Body+" "+m.Reactions)
+		}
+		return strings.Join(rows, "; ")
+	}
+	whole := seed(t)
+	if n, err := whole.RepairTapbacks(); err != nil || n != 4 {
+		t.Fatalf("undisturbed repair = %d, %v, want 4", n, err)
+	}
+	want := state(t, whole)
+
+	cut := seed(t)
+	if _, err := cut.db.Exec(`CREATE TRIGGER cut_off BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'cut off'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := cut.RepairTapbacks(); err != nil || n != 0 {
+		t.Fatalf("cut-off repair = %d, %v, want nothing finished", n, err)
+	}
+	if got := state(t, cut); !strings.Contains(got, "great idea [{") || !strings.Contains(got, "Loved") {
+		t.Fatalf("cut-off state = %q, want the reactions stored and the texts still there", got)
+	}
+	if _, err := cut.db.Exec(`DROP TRIGGER cut_off`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := cut.RepairTapbacks(); err != nil || n != 4 {
+		t.Fatalf("next repair = %d, %v, want 4", n, err)
+	}
+	if got := state(t, cut); got != want {
+		t.Fatalf("after a cut-off start:\n%q\nundisturbed:\n%q", got, want)
 	}
 }

@@ -47,12 +47,25 @@ type serveOptions struct {
 	mcpSSE   bool
 	mcpStdio bool
 
+	// transportFlags records that a flag chose the web or MCP transports.
+	transportFlags bool
+
 	// transportsSet/transportsOn record an explicit --transports or
 	// --no-transports override. When unset, transports follow the serve
 	// shape: any daemon-like shape runs them, the MCP-stdio-only client
 	// shape does not.
 	transportsSet bool
 	transportsOn  bool
+}
+
+// answerPipedStdin adds MCP over stdio to a plain "serve" that another program
+// started with a pipe or a socket as its input. v0.2.9's instructions set MCP
+// clients up that way.
+func (o *serveOptions) answerPipedStdin(stdin *os.File) {
+	info, err := stdin.Stat()
+	if !o.transportFlags && err == nil && info.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0 {
+		o.mcpStdio = true
+	}
 }
 
 // mcpClientShape reports the per-session MCP spawn shape: stdio as the only
@@ -175,6 +188,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	if err != nil {
 		return err
 	}
+	opts.answerPipedStdin(os.Stdin)
 	restoreEnv := configureServeEnv(opts)
 	defer restoreEnv()
 
@@ -1123,12 +1137,11 @@ func RunDemo(logger zerolog.Logger) error {
 
 func parseServeOptions(args []string) (serveOptions, error) {
 	opts := serveOptions{web: true}
-	transportFlagsSeen := false
 	enableExplicitTransportMode := func() {
-		if transportFlagsSeen {
+		if opts.transportFlags {
 			return
 		}
-		transportFlagsSeen = true
+		opts.transportFlags = true
 		opts.web = false
 		opts.mcpSSE = false
 		opts.mcpStdio = false

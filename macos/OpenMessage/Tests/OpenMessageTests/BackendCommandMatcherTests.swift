@@ -14,6 +14,13 @@ final class BackendCommandMatcherTests: XCTestCase {
         XCTAssertFalse(matcher.isOpenMessageBackendCommand("\(rootBinary) pair"))
     }
 
+    func testPlainServeIsReplacedNotReused() {
+        let matcher = BackendCommandMatcher(binaryPath: rootBinary)
+
+        XCTAssertFalse(matcher.isReusableBackendCommand("\(rootBinary) serve"))
+        XCTAssertTrue(matcher.isOpenMessageBackendCommand("\(rootBinary) serve"))
+    }
+
     func testOnlyTheResolvedHelperPathIsReusable() {
         let matcher = BackendCommandMatcher(binaryPath: rootBinary)
 
