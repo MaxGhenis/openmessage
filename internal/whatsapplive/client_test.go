@@ -507,6 +507,70 @@ func TestBridgeSendTextBuildsOutgoingWhatsAppMessage(t *testing.T) {
 	}
 }
 
+func TestBridgeSendRefusesAReplyToAnotherConversation(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const to = "whatsapp:15551234567@s.whatsapp.net"
+	for id, conversationID := range map[string]string{"whatsapp:here": to, "whatsapp:there": "whatsapp:15557654321@s.whatsapp.net"} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: id, ConversationID: conversationID, Body: "text", TimestampMS: 1, SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
+	bridge := &Bridge{connected: true, store: store, client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}}}
+
+	originalSend, originalUpload, originalIsConnected := sendTextMessage, uploadMedia, clientIsConnected
+	defer func() {
+		sendTextMessage, uploadMedia, clientIsConnected = originalSend, originalUpload, originalIsConnected
+	}()
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
+	uploads, sent := 0, 0
+	uploadMedia = func(_ *whatsmeow.Client, _ context.Context, _ []byte, _ whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		uploads++
+		return whatsmeow.UploadResponse{}, nil
+	}
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		sent++
+		return whatsmeow.SendResponse{ID: "sent", Timestamp: time.UnixMilli(2)}, nil
+	}
+	sends := map[string]func(replyToID string) error{
+		"text": func(replyToID string) error {
+			_, err := bridge.SendText(to, "hello", replyToID)
+			return err
+		},
+		"media": func(replyToID string) error {
+			_, err := bridge.SendMedia(to, []byte("picture"), "photo.png", "image/png", "", replyToID)
+			return err
+		},
+	}
+	for kind, send := range sends {
+		t.Run(kind, func(t *testing.T) {
+			uploads, sent = 0, 0
+			for _, id := range []string{"whatsapp:there", "there"} {
+				if err := send(id); !errors.Is(err, db.ErrReplyTargetElsewhere) || !errors.Is(err, ErrSendNotDispatched) {
+					t.Errorf("reply to %q = %v, want ErrReplyTargetElsewhere, not dispatched", id, err)
+				}
+			}
+			if uploads != 0 || sent != 0 {
+				t.Fatalf("uploads = %d, sends = %d, want none", uploads, sent)
+			}
+			for _, id := range []string{"whatsapp:here", "whatsapp:not-stored"} {
+				if err := send(id); err != nil {
+					t.Fatalf("reply to %q = %v, want it sent", id, err)
+				}
+			}
+			if sent != 2 {
+				t.Fatalf("sends = %d, want 2", sent)
+			}
+		})
+	}
+}
+
 func TestBridgeSendTextNotifiesSupervisorForStaleClient(t *testing.T) {
 	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
 	bridge := &Bridge{

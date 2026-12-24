@@ -79,6 +79,37 @@ func TestScheduledReplyToSavedMessageFailsBeforeGoogle(t *testing.T) {
 	}
 }
 
+func TestScheduledReplyToAnotherConversationFailsBeforeGoogle(t *testing.T) {
+	for _, kind := range []string{"text", "media"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newSchedulerTestApp(t)
+			fake := &fakeGoogleSend{}
+			installFakeGoogleSend(t, fake)
+			if err := a.Store.UpsertMessage(&db.Message{MessageID: "m2", ConversationID: "c2", Body: "text", TimestampMS: 1}); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UnixMilli()
+			sm := &db.ScheduledMessage{ID: "s1", ConversationID: "c1", Body: "reply", ReplyToID: "m2", SendAt: now - 1000, CreatedAt: now}
+			if kind == "media" {
+				sm.MediaData, sm.MediaFilename, sm.MediaMime = []byte("picture"), "pic.png", "image/png"
+			}
+			if err := a.Store.CreateScheduledMessage(sm); err != nil {
+				t.Fatal(err)
+			}
+
+			// It fails on the first try. Trying again can't help.
+			a.processDueScheduledMessages()
+			got, err := a.Store.GetScheduledMessage(sm.ID)
+			if err != nil || got == nil || got.Status != db.ScheduleStatusFailed || got.LastError != db.ErrReplyTargetElsewhere.Error() {
+				t.Fatalf("scheduled reply = %+v, err = %v, want it failed for good", got, err)
+			}
+			if fake.lookups != 0 || fake.uploads != 0 || fake.sends != 0 {
+				t.Fatalf("unexpected Google calls: %+v", fake)
+			}
+		})
+	}
+}
+
 func seedDueMedia(t *testing.T, a *App, id string) {
 	t.Helper()
 	now := time.Now().UnixMilli()

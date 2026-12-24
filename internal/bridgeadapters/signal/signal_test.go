@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
 )
 
@@ -2277,3 +2278,23 @@ var (
 	_ bridge.Timer          = (*manualTimer)(nil)
 	_ bridge.Random         = midpointRandom{}
 )
+
+// The outbox tries a transient failure again, and a refused reply would never pass.
+func TestAReplyToAnotherConversationIsNotTriedAgain(t *testing.T) {
+	poller := &fakePoller{
+		status:  signallive.StatusSnapshot{Connected: true, Account: "+15551230000"},
+		textErr: db.ErrReplyTargetElsewhere, mediaErr: db.ErrReplyTargetElsewhere,
+	}
+	adapter := &Adapter{accountID: "signal-primary", poller: poller, now: func() time.Time { return signalAdapterTestEpoch }}
+	to, reply := bridge.ConversationRef{RemoteID: "signal:+15551234567"}, &bridge.MessageRef{RemoteID: "1700000000500"}
+
+	_, err := adapter.SendText(context.Background(), bridge.TextRequest{Conversation: to, Body: "text", ReplyTo: reply})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_send_text_failed")
+	_, err = adapter.SendMedia(context.Background(), bridge.MediaRequest{Conversation: to, Reader: strings.NewReader("picture"), Size: 7, Filename: "a.png", MIME: "image/png", ReplyTo: reply})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_send_media_failed")
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		Conversation: to, Body: "text", ReplyTo: reply,
+		Target: bridge.MessageRef{RemoteID: "1700000001000", Outgoing: true, SentAt: signalAdapterTestEpoch.Add(-time.Minute)},
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_failed")
+}

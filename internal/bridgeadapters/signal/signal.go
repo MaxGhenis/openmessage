@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/signallive"
 )
@@ -137,7 +138,7 @@ func (a *Adapter) SendText(
 	if err != nil {
 		a.ReportError(err)
 		failure := bridge.OpError{
-			Class:       bridge.FailureTransient,
+			Class:       sendFailureClass(err),
 			Operation:   "send_text",
 			Fingerprint: "signal_send_text_failed",
 			Cause:       err,
@@ -152,6 +153,15 @@ func (a *Adapter) SendText(
 		RemoteMessageID: strconv.FormatInt(timestampMS, 10),
 		EchoExpected:    false,
 	}, nil
+}
+
+// sendFailureClass is final for a reply to a message of another conversation,
+// since sending it again can't help. Any other failure may pass.
+func sendFailureClass(err error) bridge.FailureClass {
+	if errors.Is(err, db.ErrReplyTargetElsewhere) {
+		return bridge.FailureUnsupported
+	}
+	return bridge.FailureTransient
 }
 
 // ReplyTarget carries a durable reply reference to signallive unchanged. The
@@ -335,7 +345,7 @@ func (a *Adapter) EditMessage(
 	if err != nil {
 		a.ReportError(err)
 		failure := bridge.OpError{
-			Class:       bridge.FailureTransient,
+			Class:       sendFailureClass(err),
 			Operation:   "edit_message",
 			Fingerprint: "signal_edit_failed",
 			Cause:       err,
@@ -401,7 +411,7 @@ func (a *Adapter) SendMedia(
 	if err != nil {
 		a.ReportError(err)
 		failure := bridge.OpError{
-			Class:       bridge.FailureTransient,
+			Class:       sendFailureClass(err),
 			Operation:   "send_media",
 			Fingerprint: "signal_send_media_failed",
 			Cause:       err,

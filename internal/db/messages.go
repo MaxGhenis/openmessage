@@ -19,6 +19,10 @@ const messageColumns = `message_id, conversation_id, sender_name, sender_number,
 var ErrMessageNotFound = errors.New("message not found")
 var ErrSavedMessageTarget = errors.New("This message was kept from before a phone change and can't be replied to or reacted to.")
 
+// ErrReplyTargetElsewhere refuses a reply that names a message of another
+// conversation. Sending it could show one conversation's text to the other.
+var ErrReplyTargetElsewhere = errors.New("The message being replied to is in another conversation, so nothing was sent.")
+
 const (
 	MaxTranscriptBytes      = 64 << 10
 	MaxTranscriptModelBytes = 128
@@ -128,6 +132,52 @@ func ValidateGoogleMessageTarget(id string) error {
 		return ErrSavedMessageTarget
 	}
 	return nil
+}
+
+// CheckReplyTarget returns ErrReplyTargetElsewhere when the message being
+// replied to is stored in another conversation than conversationID. A
+// conversation that was merged into another counts as that one. ids names the
+// message in the order the send looks it up, and the first one stored decides.
+// A message that isn't stored passes, since there is no text to show.
+func (s *Store) CheckReplyTarget(conversationID string, ids ...string) error {
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		target, err := s.GetMessageByID(id)
+		if err != nil {
+			return fmt.Errorf("load the message being replied to: %w", err)
+		}
+		if target == nil {
+			continue
+		}
+		from, err := s.mergedConversation(target.ConversationID)
+		if err != nil {
+			return err
+		}
+		to, err := s.mergedConversation(conversationID)
+		if err != nil {
+			return err
+		}
+		if from != to {
+			return ErrReplyTargetElsewhere
+		}
+		return nil
+	}
+	return nil
+}
+
+// mergedConversation returns the conversation that id was merged into, or id.
+func (s *Store) mergedConversation(id string) (string, error) {
+	merged, err := s.ResolveMergedConversationID(id)
+	if err != nil {
+		return "", fmt.Errorf("look up merged conversation: %w", err)
+	}
+	if merged != "" {
+		return merged, nil
+	}
+	return strings.TrimSpace(id), nil
 }
 
 func savedMessageID(m *Message) string {
