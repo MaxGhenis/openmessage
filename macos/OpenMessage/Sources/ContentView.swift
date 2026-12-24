@@ -363,8 +363,26 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
 
     weak var webView: WKWebView?
     private let panels: Panels
-    /// Where each running download is written, and where it goes once complete.
-    private var running: [ObjectIdentifier: (partial: URL, chosen: URL)] = [:]
+    private struct Running {
+        /// Where the download is written until it is complete.
+        let partial: URL
+        let chosen: URL
+        /// The file at `chosen` that the user agreed to replace, if any.
+        let replaced: FileVersion?
+    }
+
+    private struct FileVersion: Equatable {
+        let number: Int?, size: Int?, modified: Date?
+
+        init?(_ url: URL) {
+            guard let found = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+            number = found[.systemFileNumber] as? Int
+            size = found[.size] as? Int
+            modified = found[.modificationDate] as? Date
+        }
+    }
+
+    private var running: [ObjectIdentifier: Running] = [:]
 
     init(panels: Panels = Panels()) {
         self.panels = panels
@@ -392,7 +410,7 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
             // new one is complete. This folder is on the same disk.
             let folder = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: chosen, create: true)
             let partial = folder.appendingPathComponent(chosen.lastPathComponent)
-            running[ObjectIdentifier(download)] = (partial, chosen)
+            running[ObjectIdentifier(download)] = Running(partial: partial, chosen: chosen, replaced: FileVersion(chosen))
             return partial
         } catch {
             NSLog("OpenMessage could not prepare a download: %@", error.localizedDescription)
@@ -406,16 +424,30 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
         defer { try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent()) }
         do {
             try Self.markAsReceived(file.partial)
-            if FileManager.default.fileExists(atPath: file.chosen.path) {
+            if let replaced = file.replaced, replaced == FileVersion(file.chosen) {
                 // The new file keeps its own mark, not the old file's.
                 _ = try FileManager.default.replaceItemAt(file.chosen, withItemAt: file.partial, options: .usingNewMetadataOnly)
             } else {
-                try FileManager.default.moveItem(at: file.partial, to: file.chosen)
+                // Another download or the user may have put a file here since.
+                // moveItem never replaces one.
+                try FileManager.default.moveItem(at: file.partial, to: Self.unusedName(file.chosen))
             }
         } catch {
             NSLog("OpenMessage could not save a download: %@", error.localizedDescription)
             panels.showFailure(webView?.window ?? NSApp?.keyWindow)
         }
+    }
+
+    private static func unusedName(_ chosen: URL) -> URL {
+        let folder = chosen.deletingLastPathComponent()
+        let name = chosen.deletingPathExtension().lastPathComponent
+        let ending = chosen.pathExtension.isEmpty ? "" : ".\(chosen.pathExtension)"
+        var candidate = chosen, number = 2
+        while FileVersion(candidate) != nil {
+            candidate = folder.appendingPathComponent("\(name) \(number)\(ending)")
+            number += 1
+        }
+        return candidate
     }
 
     /// Marks the file as coming from someone else, so macOS checks it before
@@ -461,10 +493,12 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         NSLog("OpenMessage download failed: %@", error.localizedDescription)
-        // Also called after a cancelled save panel or an error answer, which
-        // leave nothing running.
-        guard let file = running.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent())
+        if let file = running.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent())
+        }
+        // WebKit reports this when no destination was given: the user closed
+        // the save panel, or already saw why it failed.
+        if (error as? URLError)?.code == .cancelled { return }
         panels.showFailure(webView?.window ?? NSApp?.keyWindow)
     }
 }
