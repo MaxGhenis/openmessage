@@ -55,6 +55,7 @@ final class WebPageDialogsTests: XCTestCase {
         webView.uiDelegate = cancelled
         let isNull = try await webView.evaluateJavaScript("prompt('Rename tab', 'Work') === null") as? Bool
         XCTAssertEqual(isNull, true)
+        XCTAssertEqual(asked, ["Rename tab|Work", "Rename tab|Work"])
     }
 
     func testAttachPutsTheChosenFilesInThePage() async throws {

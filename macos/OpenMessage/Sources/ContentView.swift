@@ -363,7 +363,8 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
 
     weak var webView: WKWebView?
     private let panels: Panels
-    private var destinations: [ObjectIdentifier: URL] = [:]
+    /// Where each running download is written, and where it goes once complete.
+    private var running: [ObjectIdentifier: (partial: URL, chosen: URL)] = [:]
 
     init(panels: Panels = Panels()) {
         self.panels = panels
@@ -385,34 +386,54 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
             suggestedFilename: suggestedFilename,
             mimeType: response.mimeType
         )
-        guard let destinationURL = await panels.chooseDestination(resolvedName, window) else { return nil }
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try? FileManager.default.removeItem(at: destinationURL)
+        guard let chosen = await panels.chooseDestination(resolvedName, window) else { return nil }
+        do {
+            // A download can still fail, so a file it replaces stays until the
+            // new one is complete. This folder is on the same disk.
+            let folder = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: chosen, create: true)
+            let partial = folder.appendingPathComponent(chosen.lastPathComponent)
+            running[ObjectIdentifier(download)] = (partial, chosen)
+            return partial
+        } catch {
+            NSLog("OpenMessage could not prepare a download: %@", error.localizedDescription)
+            panels.showFailure(window)
+            return nil
         }
-        destinations[ObjectIdentifier(download)] = destinationURL
-        return destinationURL
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = running.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        defer { try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent()) }
+        do {
+            try Self.markAsReceived(file.partial)
+            if FileManager.default.fileExists(atPath: file.chosen.path) {
+                // The new file keeps its own mark, not the old file's.
+                _ = try FileManager.default.replaceItemAt(file.chosen, withItemAt: file.partial, options: .usingNewMetadataOnly)
+            } else {
+                try FileManager.default.moveItem(at: file.partial, to: file.chosen)
+            }
+        } catch {
+            NSLog("OpenMessage could not save a download: %@", error.localizedDescription)
+            panels.showFailure(webView?.window ?? NSApp?.keyWindow)
+        }
     }
 
     /// Marks the file as coming from someone else, so macOS checks it before
     /// it runs, as it does for a browser's downloads.
-    func downloadDidFinish(_ download: WKDownload) {
-        guard var file = destinations.removeValue(forKey: ObjectIdentifier(download)) else { return }
+    private static func markAsReceived(_ url: URL) throws {
+        var file = url
         var values = URLResourceValues()
         values.quarantineProperties = [
             kLSQuarantineAgentNameKey as String: "OpenMessage",
             kLSQuarantineTypeKey as String: kLSQuarantineTypeInstantMessageAttachment as String,
         ]
-        do {
-            try file.setResourceValues(values)
-        } catch {
-            NSLog("OpenMessage could not mark a download as received: %@", error.localizedDescription)
-        }
+        try file.setResourceValues(values)
     }
 
     private static func showFailureAlert(in window: NSWindow?) {
         let alert = NSAlert()
-        alert.messageText = "Couldn't get this file"
-        alert.informativeText = "Check that the account is connected, then try again. If it still fails, ask the sender to send it again."
+        alert.messageText = "Couldn't save this file"
+        alert.informativeText = "Check that the account is connected and the disk has room, then try again. If it still fails, ask the sender to send it again."
         if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
     }
 
@@ -439,7 +460,11 @@ final class WebViewDownloadDelegate: NSObject, WKDownloadDelegate {
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        destinations[ObjectIdentifier(download)] = nil
         NSLog("OpenMessage download failed: %@", error.localizedDescription)
+        // Also called after a cancelled save panel or an error answer, which
+        // leave nothing running.
+        guard let file = running.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        try? FileManager.default.removeItem(at: file.partial.deletingLastPathComponent())
+        panels.showFailure(webView?.window ?? NSApp?.keyWindow)
     }
 }

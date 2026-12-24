@@ -13,16 +13,18 @@ final class WebViewDownloadTests: XCTestCase {
             def do_GET(self):
                 if self.path == '/':
                     links = ''.join(f'<a id="{i}" href="{h}" target="_blank" rel="noopener noreferrer">x</a>' for i, h in
-                        [('file', '/api/media/file'), ('gone', '/api/media/gone'), ('web', 'https://example.com/')])
+                        [('file', '/api/media/file'), ('gone', '/api/media/gone'), ('cut', '/api/media/cut'), ('web', 'https://example.com/')])
                     return self.answer(200, 'text/html', links, [('Set-Cookie', 'om_control=yes; Path=/; HttpOnly; SameSite=Strict')])
                 if 'om_control=yes' not in (self.headers.get('Cookie') or ''):
                     return self.answer(401, 'application/json', '{"error":"unauthorized"}')
                 if self.path == '/api/media/file':
                     return self.answer(200, 'application/octet-stream', 'the document', [('Content-Disposition', 'attachment; filename="attachment.docx"')])
+                if self.path == '/api/media/cut':
+                    return self.answer(200, 'application/octet-stream', 'the doc', [('Content-Disposition', 'attachment; filename="attachment.docx"')], 100000)
                 self.answer(502, 'application/json', '{"error":"not available"}')
-            def answer(self, status, kind, body, headers=()):
+            def answer(self, status, kind, body, headers=(), size=None):
                 self.send_response(status)
-                for name, value in [('Content-Type', kind), ('Content-Length', str(len(body))), *headers]: self.send_header(name, value)
+                for name, value in [('Content-Type', kind), ('Content-Length', str(size or len(body))), *headers]: self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body.encode())
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -55,6 +57,7 @@ final class WebViewDownloadTests: XCTestCase {
     private var folder: URL!
     private var offeredNames: [String] = []
     private var failures = 0
+    private var cancels = false
 
     override func setUp() async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("saved-\(UUID().uuidString)")
@@ -69,7 +72,7 @@ final class WebViewDownloadTests: XCTestCase {
         let port = try XCTUnwrap(Int(line.trimmingCharacters(in: .whitespacesAndNewlines)))
 
         let downloads = WebViewDownloadDelegate(panels: .init(
-            chooseDestination: { name, _ in self.offeredNames.append(name); return self.folder.appendingPathComponent(name) },
+            chooseDestination: { name, _ in self.offeredNames.append(name); return self.cancels ? nil : self.folder.appendingPathComponent(name) },
             showFailure: { _ in self.failures += 1 }
         ))
         navigation = Navigation(downloads)
@@ -104,6 +107,42 @@ final class WebViewDownloadTests: XCTestCase {
         XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "the document")
         XCTAssertTrue(isMarkedAsReceived(file))
         XCTAssertEqual(navigation.openedExternally, [])
+        XCTAssertEqual(failures, 0)
+    }
+
+    private func putAnOldFile() throws -> URL {
+        var file = folder.appendingPathComponent("attachment.docx")
+        try Data("my own file".utf8).write(to: file)
+        var values = URLResourceValues()
+        values.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Another app"]
+        try file.setResourceValues(values)
+        return file
+    }
+
+    func testSavingOverAFileReplacesItAndMarksTheNewOne() async throws {
+        let file = try putAnOldFile()
+        try await click("file") { self.isMarkedAsReceived(file) }
+        XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "the document")
+        XCTAssertTrue(isMarkedAsReceived(file))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["attachment.docx"])
+        XCTAssertEqual(failures, 0)
+    }
+
+    func testADownloadThatBreaksOffKeepsTheOldFileAndSaysSo() async throws {
+        let file = try putAnOldFile()
+        try await click("cut") { self.failures > 0 }
+        XCTAssertEqual(offeredNames, ["attachment.docx"])
+        XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "my own file")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["attachment.docx"])
+        XCTAssertEqual(failures, 1)
+    }
+
+    func testCancellingTheSavePanelIsNotAFailure() async throws {
+        cancels = true
+        let file = try putAnOldFile()
+        try await click("file") { !self.offeredNames.isEmpty }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "my own file")
         XCTAssertEqual(failures, 0)
     }
 

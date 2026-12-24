@@ -21,7 +21,7 @@ final class WebPageDialogs: NSObject, WKUIDelegate {
         super.init()
     }
 
-    // Only the app's own page may ask. A frame inside it gets the same answer
+    // Only the page itself may ask. A frame inside it gets the same answer
     // as before: cancelled.
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {

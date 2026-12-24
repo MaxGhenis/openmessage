@@ -100,8 +100,9 @@ func isActiveMIME(mimeType string) bool {
 	return false
 }
 
-// documentExtensions covers the documents people send. Types that run or render
-// as code are left out on purpose.
+// documentExtensions covers the documents people send. Programs, scripts and web
+// pages are left out on purpose. A document can still hold macros or formulas,
+// which the app that opens it has to guard against.
 var documentExtensions = map[string]string{
 	"application/epub+zip":                            ".epub",
 	"application/msword":                              ".doc",
@@ -123,8 +124,8 @@ var documentExtensions = map[string]string{
 	"text/x-vcard":                                                              ".vcf",
 }
 
-// AttachmentFilename is SanitizeFilename, except that a document without a name
-// gets the ending of its declared type, so a saved copy opens in the right app.
+// AttachmentFilename is SanitizeFilename, except that a document without a name,
+// or named just "attachment", gets the ending of its declared type, so a saved copy opens in the right app.
 func AttachmentFilename(name, declaredMIME string) string {
 	name = SanitizeFilename(name)
 	if name == "attachment" {
