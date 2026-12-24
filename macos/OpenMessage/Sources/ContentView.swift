@@ -111,6 +111,7 @@ struct WebViewContainer: NSViewRepresentable {
         context.coordinator.webView = webView
         WebViewBridge.shared.webView = webView
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator.dialogs
         context.coordinator.pageLoader.show(url)
         return webView
     }
@@ -186,6 +187,8 @@ struct WebViewContainer: NSViewRepresentable {
         weak var webView: WKWebView?
         var loadTask: Task<Void, Never>?
         @MainActor private var downloadDelegate: WebViewDownloadDelegate?
+        // The web view doesn't keep its UI delegate alive.
+        @MainActor lazy var dialogs = WebPageDialogs()
         lazy var pageLoader = BackendPageLoader { [weak self] request in
             guard let self, let baseURL = request.url else { return }
             self.loadUI(baseURL)
