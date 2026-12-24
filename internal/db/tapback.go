@@ -247,7 +247,7 @@ func (s *Store) RepairTapbacks() (int, error) {
 		  AND (body LIKE 'Loved %' OR body LIKE 'Liked %' OR body LIKE 'Disliked %'
 		       OR body LIKE 'Laughed at %' OR body LIKE 'Emphasized %' OR body LIKE 'Questioned %'
 		       OR body LIKE 'Removed a %' OR body LIKE 'Reacted %')
-		ORDER BY timestamp_ms, message_id
+		ORDER BY timestamp_ms, rowid
 	`)
 	if err != nil {
 		return 0, err
@@ -265,21 +265,23 @@ func (s *Store) RepairTapbacks() (int, error) {
 	}
 	rows.Close()
 
-	// If the app stops before the rows are deleted, the next start applies the
-	// same reactions again, in the same order, and ends up the same.
-	var applied []string
+	// Each text goes as soon as it is applied, so a later reaction can't be put
+	// on it and vanish with it. If the app stops in between, the next start
+	// applies the same reaction again, which changes nothing.
+	count := 0
 	for _, m := range candidates {
-		if ok, err := s.ApplyTapback(m); err == nil && ok {
-			applied = append(applied, m.MessageID)
+		applied, err := s.ApplyTapback(m)
+		if err != nil || !applied {
+			continue
+		}
+		if err := s.deleteMessageByID(m.MessageID, false); err == nil {
+			count++
 		}
 	}
-	if len(applied) == 0 {
+	if count == 0 {
 		return 0, nil
 	}
-	if err := s.deleteMessagesByID(applied); err != nil {
-		return 0, err
-	}
-	return len(applied), nil
+	return count, s.cleanOldSearchTable()
 }
 
 func indexOfString(list []string, v string) int {

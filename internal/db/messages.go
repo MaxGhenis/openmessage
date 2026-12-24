@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -1333,36 +1332,29 @@ func (s *Store) DeleteTmpMessages(conversationID string) (int64, error) {
 }
 
 func (s *Store) DeleteMessageByID(messageID string) error {
-	return s.deleteMessagesByID([]string{messageID})
+	return s.deleteMessageByID(messageID, true)
 }
 
-// deleteMessagesByID deletes the messages in one transaction. A deletion reads
-// all of v0.2.9's search index, so many messages cost one pass this way.
-func (s *Store) deleteMessagesByID(ids []string) error {
-	list, err := json.Marshal(ids)
-	if err != nil {
-		return err
-	}
+// deleteMessageByID deletes one message. Cleaning v0.2.9's search table reads
+// all of it, so a caller that deletes many messages leaves it out each time and
+// calls cleanOldSearchTable once.
+func (s *Store) deleteMessageByID(messageID string, cleanOldSearch bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if _, err := s.deleteMessages(tx, `message_id IN (SELECT value FROM json_each(?))`, string(list)); err != nil {
+	if _, err := s.deleteMessagesTx(tx, cleanOldSearch, `message_id = ?`, messageID); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, id); err != nil {
-			return err
-		}
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" ||
-			strings.HasPrefix(trimmed, "tmp_") ||
-			strings.HasPrefix(trimmed, "whatsapp:tmp_") ||
-			strings.HasPrefix(trimmed, "signal:tmp_") {
-			continue
-		}
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	if trimmed := strings.TrimSpace(messageID); trimmed != "" &&
+		!strings.HasPrefix(trimmed, "tmp_") &&
+		!strings.HasPrefix(trimmed, "whatsapp:tmp_") &&
+		!strings.HasPrefix(trimmed, "signal:tmp_") {
 		if _, err := tx.Exec(`
 			INSERT INTO deleted_message_tombstones (message_id, deleted_at_ms)
 			VALUES (?, ?)
@@ -1371,6 +1363,18 @@ func (s *Store) deleteMessagesByID(ids []string) error {
 			return err
 		}
 	}
+	return tx.Commit()
+}
+
+// cleanOldSearchTable removes text that no message has any more from v0.2.9's
+// search table.
+func (s *Store) cleanOldSearchTable() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	scrubLegacyFTSOrphansTx(tx)
 	return tx.Commit()
 }
 
@@ -1747,6 +1751,10 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, 
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	return s.deleteMessagesTx(tx, true, where, args...)
+}
+
+func (s *Store) deleteMessagesTx(tx *sql.Tx, cleanOldSearch bool, where string, args ...any) (sql.Result, error) {
 	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 		return nil, err
 	}
@@ -1774,7 +1782,9 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 				return nil, err
 			}
 		}
-		scrubLegacyFTSByWhereTx(tx, where, args...)
+		if cleanOldSearch {
+			scrubLegacyFTSByWhereTx(tx, where, args...)
+		}
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
 	if err != nil {

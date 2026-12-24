@@ -1367,7 +1367,7 @@ page`), even after the old process exits. Quitting the app does not stop MCP
 servers, so swap the file by rename (below). A path already broken this way is
 repaired by renaming a fresh copy over it.
 
-**Never** configure MCP to run `serve --web`, `serve --mcp-sse`, or
+**Never** configure MCP to run plain `serve`, `serve --web`, `serve --mcp-sse`, or
 `serve ... --transports` alongside the app: those are daemon shapes and will
 fight the app for the WhatsApp/Signal sessions exactly as described above.
 
