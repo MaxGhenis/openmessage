@@ -1,0 +1,17 @@
+name: Does Apple accept submissions (temporary)
+on:
+  push:
+    branches: ['test/om-notary-small']
+permissions:
+  contents: read
+jobs:
+  ask:
+    name: Ask Apple
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          AC_USERNAME: ${{ secrets.AC_USERNAME }}
+          AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
+          AC_TEAM_ID: ${{ secrets.AC_TEAM_ID }}
+        run: xcrun notarytool history --apple-id "$AC_USERNAME" --password "$AC_PASSWORD" --team-id "$AC_TEAM_ID" > /dev/null && echo "APPLE OK"
