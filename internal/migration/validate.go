@@ -66,7 +66,9 @@ func checkpointAndSyncSQLite(ctx context.Context, path string) error {
 	if err := os.Chmod(path, 0o600); err != nil {
 		return err
 	}
-	file, err := os.Open(path)
+	// Opened for writing: Windows refuses to flush a read-only handle
+	// (FlushFileBuffers needs write access), while Unix fsyncs either.
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}

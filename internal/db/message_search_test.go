@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -617,7 +618,12 @@ func sqliteFileURI(path string) string {
 
 func TestSQLiteFileURIKeepsReservedCharactersInPath(t *testing.T) {
 	root := t.TempDir()
-	dir := filepath.Join(root, "route?x=1#y%3F")
+	name := "route?x=1#y%3F"
+	if runtime.GOOS == "windows" {
+		// Windows forbids '?' in file names; '#' and '%' still need escaping.
+		name = "route#y%3F"
+	}
+	dir := filepath.Join(root, name)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}

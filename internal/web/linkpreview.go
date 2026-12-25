@@ -41,7 +41,11 @@ type LinkPreviewImageFetcher func(ctx context.Context, rawURL string) ([]byte, s
 type linkPreviewCacheEntry struct {
 	preview   *LinkPreview
 	expiresAt time.Time
-	touchedAt time.Time
+	// lastUse orders entries for LRU eviction. It is a counter, not a
+	// time: Windows' monotonic clock ticks every 0.5-15.6 ms, so entries
+	// touched in a row shared a timestamp and eviction picked among them
+	// at random.
+	lastUse uint64
 }
 
 type LinkPreviewService struct {
@@ -51,8 +55,9 @@ type LinkPreviewService struct {
 	maxEntries        int
 	allowPrivateHosts bool
 
-	mu    sync.Mutex
-	cache map[string]linkPreviewCacheEntry
+	mu      sync.Mutex
+	cache   map[string]linkPreviewCacheEntry
+	useTick uint64 // last lastUse handed out; guarded by mu
 }
 
 func NewLinkPreviewService(logger zerolog.Logger) *LinkPreviewService {
@@ -269,7 +274,8 @@ func (s *LinkPreviewService) cached(rawURL string) *LinkPreview {
 		delete(s.cache, rawURL)
 		return nil
 	}
-	entry.touchedAt = time.Now()
+	s.useTick++
+	entry.lastUse = s.useTick
 	s.cache[rawURL] = entry
 	return cloneLinkPreview(entry.preview)
 }
@@ -279,10 +285,11 @@ func (s *LinkPreviewService) store(rawURL string, preview *LinkPreview) {
 	defer s.mu.Unlock()
 	now := time.Now()
 	s.pruneExpiredLocked(now)
+	s.useTick++
 	s.cache[rawURL] = linkPreviewCacheEntry{
 		preview:   cloneLinkPreview(preview),
 		expiresAt: now.Add(s.ttl),
-		touchedAt: now,
+		lastUse:   s.useTick,
 	}
 	s.evictIfNeededLocked()
 }
@@ -301,11 +308,11 @@ func (s *LinkPreviewService) evictIfNeededLocked() {
 	}
 	for len(s.cache) > s.maxEntries {
 		oldestURL := ""
-		var oldestTouched time.Time
+		var oldestUse uint64
 		for rawURL, entry := range s.cache {
-			if oldestURL == "" || entry.touchedAt.Before(oldestTouched) {
+			if oldestURL == "" || entry.lastUse < oldestUse {
 				oldestURL = rawURL
-				oldestTouched = entry.touchedAt
+				oldestUse = entry.lastUse
 			}
 		}
 		if oldestURL == "" {

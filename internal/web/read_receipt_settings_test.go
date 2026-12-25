@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +39,8 @@ func TestReadReceiptSettingsStorePersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat(%s): %v", readReceiptSettingsFilename, err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
+	// Windows keeps no Unix modes (a writable file reads back 0666).
+	if mode := info.Mode().Perm(); runtime.GOOS != "windows" && mode != 0o600 {
 		t.Fatalf("settings db mode = %04o, want 0600", mode)
 	}
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,7 @@ func TestSweepSignalTmpRootRemovesOnlyStaleEntries(t *testing.T) {
 func TestSweepLegacyLibsignalTempFiltersByNameAndAge(t *testing.T) {
 	tempRoot := t.TempDir()
 	t.Setenv("TMPDIR", tempRoot)
+	t.Setenv("TMP", tempRoot) // os.TempDir reads TMP on Windows
 
 	oldLeak := filepath.Join(tempRoot, "libsignal12345")
 	freshLeak := filepath.Join(tempRoot, "libsignal67890")
@@ -175,6 +177,9 @@ func TestSweepRespectsOptOut(t *testing.T) {
 // against a stub executable to prove the subprocess sees the confined
 // TMPDIR/SIGNAL_CLI_OPTS and that the per-run dir is removed afterwards.
 func TestRunSignalCLIConfinesTempAndCleansUp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the signal-cli stub is a shell script")
+	}
 	t.Setenv("TMPDIR", t.TempDir())
 	configDir := t.TempDir()
 	stub := filepath.Join(t.TempDir(), "signal-cli-stub")
