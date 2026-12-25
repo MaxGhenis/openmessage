@@ -1,0 +1,57 @@
+name: Release rehearsal, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-release-small']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: Signed Mac build
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Import the signing certificate
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          k="$RUNNER_TEMP/build.keychain-db"; p="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$p" "$k"
+          security set-keychain-settings -lut 21600 "$k"
+          security unlock-keychain -p "$p" "$k"
+          security list-keychains -d user -s "$k" $(security list-keychains -d user | tr -d '"')
+          security import "$RUNNER_TEMP/cert.p12" -k "$k" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$p" "$k" > /dev/null
+          security find-identity -v -p codesigning "$k"
+      - name: Build, sign and ask Apple
+        env:
+          RELEASE: "1"
+          VERSION: v0.3.0-rehearsal
+          DEVELOPER_ID: ${{ secrets.DEVELOPER_ID }}
+          AC_USERNAME: ${{ secrets.AC_USERNAME }}
+          AC_PASSWORD: ${{ secrets.AC_PASSWORD }}
+          AC_TEAM_ID: ${{ secrets.AC_TEAM_ID }}
+        run: bash macos/build.sh
+      - name: The download passes Apple's checks
+        run: |
+          dmg=macos/build/OpenMessage.dmg
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          hdiutil attach -nobrowse -mountpoint /tmp/om "$dmg" > /dev/null
+          codesign --verify --deep --strict --verbose=2 /tmp/om/OpenMessage.app
+          spctl --assess --type execute --verbose=2 /tmp/om/OpenMessage.app
+          cp -R /tmp/om/OpenMessage.app /Applications/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/OpenMessage.app/Contents/Info.plist
+      - name: The app starts on a clean Mac and stays up
+        run: |
+          open /Applications/OpenMessage.app
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:7007/healthz && break; sleep 2; done
+          status() { printf 'Authorization: Bearer %s\n' "$(cat "$HOME/Library/Application Support/OpenMessage/control.token")" | curl -fsS -H @- http://127.0.0.1:7007/api/status; }
+          status | head -c 600; echo
+          sleep 20; pgrep -x OpenMessage; status > /dev/null; echo "REHEARSAL OK: the app is up"
