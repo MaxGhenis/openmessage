@@ -13,18 +13,19 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/durable"
+	"github.com/maxghenis/openmessage/internal/localapi"
+	"github.com/maxghenis/openmessage/internal/sqlitefile"
 
 	_ "modernc.org/sqlite"
 )
@@ -572,7 +573,7 @@ func probeBackend(ctx context.Context, client *http.Client, probeURL string) (bo
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		if errors.Is(err, syscall.ECONNREFUSED) {
+		if localapi.IsConnectionRefused(err) {
 			return false, nil
 		}
 		return false, err
@@ -609,7 +610,7 @@ func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock,
 // hard links (Nlink > 1), or shares an inode with any entry in avoidInodes
 // (closing rename/alias TOCTOU windows against live database files).
 func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidInodes ...os.FileInfo) (*instanceLock, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	file, err := openInstanceLockFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -624,8 +625,8 @@ func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidI
 	if !info.Mode().IsRegular() {
 		return closeWithError(fmt.Errorf("instance lock path %s is not a regular file", path))
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
-		return closeWithError(fmt.Errorf("instance lock path %s has %d hard links; refusing to overwrite aliased file", path, stat.Nlink))
+	if links := hardLinkCount(info); links > 1 {
+		return closeWithError(fmt.Errorf("instance lock path %s has %d hard links; refusing to overwrite aliased file", path, links))
 	}
 	for _, avoid := range avoidInodes {
 		if avoid != nil && os.SameFile(info, avoid) {
@@ -635,8 +636,8 @@ func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidI
 	if err := file.Chmod(0o600); err != nil {
 		return closeWithError(err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+	if err := lockFileExclusive(file); err != nil {
+		if errors.Is(err, errLockWouldBlock) {
 			return closeWithError(fmt.Errorf("%w: %s", errInstanceLockHeld, path))
 		}
 		return closeWithError(err)
@@ -644,24 +645,24 @@ func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidI
 
 	payload, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(file)
 		return closeWithError(err)
 	}
 	payload = append(payload, '\n')
 	if err := file.Truncate(0); err != nil {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(file)
 		return closeWithError(err)
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(file)
 		return closeWithError(err)
 	}
 	if _, err := file.Write(payload); err != nil {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(file)
 		return closeWithError(err)
 	}
 	if err := file.Sync(); err != nil {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(file)
 		return closeWithError(err)
 	}
 	return &instanceLock{file: file}, nil
@@ -671,23 +672,10 @@ func (l *instanceLock) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	unlockErr := unlockFile(l.file)
 	closeErr := l.file.Close()
 	l.file = nil
 	return errors.Join(unlockErr, closeErr)
-}
-
-func filesystemAvailableBytes(path string) (uint64, error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(path, &stat); err != nil {
-		return 0, err
-	}
-	blockSize := uint64(stat.Bsize)
-	availableBlocks := uint64(stat.Bavail)
-	if blockSize == 0 || availableBlocks > math.MaxUint64/blockSize {
-		return 0, fmt.Errorf("filesystem free-space value overflows uint64")
-	}
-	return availableBlocks * blockSize, nil
 }
 
 func vacuumInto(ctx context.Context, sourcePath, destinationPath string) error {
@@ -707,7 +695,7 @@ func vacuumInto(ctx context.Context, sourcePath, destinationPath string) error {
 }
 
 func sqliteReadOnlyDSN(path string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}).String()
+	return sqlitefile.URI(path, "mode=ro")
 }
 
 func sqliteQuickCheck(path string) (string, error) {
@@ -1012,14 +1000,7 @@ func writeManifestAtomically(path string, manifest backupManifest) (returnErr er
 		return err
 	}
 	renamed = true
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	syncErr := directory.Sync()
-	closeErr := directory.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
+	if err := durable.SyncDir(filepath.Dir(path)); err != nil {
 		_ = os.Remove(path)
 		return err
 	}

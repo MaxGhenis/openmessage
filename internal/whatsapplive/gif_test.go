@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -744,6 +745,9 @@ func TestSendMediaRequestContextHonorsCancellation(t *testing.T) {
 }
 
 func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake ffmpeg binaries are shell scripts")
+	}
 	t.Run("preflight rejects non-GIF and malformed inputs before spawning ffmpeg", func(t *testing.T) {
 		sentinel := filepath.Join(t.TempDir(), "should-not-run-ffmpeg")
 		script := "#!/bin/sh\necho 'ffmpeg should not have been invoked' >&2\nexit 99\n"
@@ -1544,6 +1548,9 @@ func TestStreamDecodeWebPRunEnforcesMaxPixelsAndContextCancellation(t *testing.T
 }
 
 func TestTranscodeAnimatedWebPWithQuotedTMPDIRAndNoFFprobeFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("PATH lookup on Windows does not find a symlink named ffmpeg without .exe")
+	}
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not installed on test host")

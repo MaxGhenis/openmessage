@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -52,8 +53,8 @@ func TestPutAllowsExactLimitAndOpenRoundTrips(t *testing.T) {
 	if info.Size() != int64(len(content)) {
 		t.Fatalf("Stat().Size() = %d, want %d", info.Size(), len(content))
 	}
-	if gotMode := info.Mode().Perm(); gotMode != privateFileMode {
-		t.Fatalf("blob mode = %04o, want %04o", gotMode, privateFileMode)
+	if gotMode := info.Mode().Perm(); gotMode != reportedPrivateFileMode {
+		t.Fatalf("blob mode = %04o, want %04o", gotMode, reportedPrivateFileMode)
 	}
 }
 
@@ -144,7 +145,7 @@ func TestPutDeduplicatesAndUsesPrivateModes(t *testing.T) {
 	}
 	assertMode(t, root, privateDirMode)
 	assertMode(t, filepath.Dir(wantPath), privateDirMode)
-	assertMode(t, wantPath, privateFileMode)
+	assertMode(t, wantPath, reportedPrivateFileMode)
 }
 
 func TestConcurrentIdenticalPutsAcrossStoresLeaveOneFile(t *testing.T) {
@@ -317,6 +318,10 @@ func regularFiles(t *testing.T, root string) []string {
 
 func assertMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
+	if runtime.GOOS == "windows" && want == privateDirMode {
+		// Windows reports every directory as 0777; it has no Unix modes.
+		return
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("Stat(%q): %v", path, err)

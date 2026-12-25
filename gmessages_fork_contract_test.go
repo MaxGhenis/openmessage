@@ -190,6 +190,9 @@ func TestGMessagesForkEventHandling(t *testing.T) {
 // stay green if a rebase kept the exported names but lost the behaviour.
 func runPinnedForkTests(t *testing.T, names []string, patch string) {
 	t.Helper()
+	if cgo, err := exec.Command("go", "env", "CGO_ENABLED").Output(); err == nil && strings.TrimSpace(string(cgo)) != "1" {
+		t.Skip("the fork's tests run with -race, which needs cgo (a C compiler and CGO_ENABLED=1)")
+	}
 	args := []string{"test", "-race", "-count=1", "-v", "-run", "^(" + strings.Join(names, "|") + ")$"}
 	if modfile := os.Getenv("OPENMESSAGE_CONTRACT_MODFILE"); modfile != "" {
 		// Lets a mutation check point the contract at a modified fork copy.

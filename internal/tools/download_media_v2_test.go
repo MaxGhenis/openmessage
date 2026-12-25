@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -176,7 +177,8 @@ func assertPrivateFile(t *testing.T, path string, want []byte) {
 	if err != nil {
 		t.Fatalf("stat saved attachment: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows keeps no Unix modes (a writable file reads back 0666).
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("saved attachment mode = %v, want 0600", info.Mode().Perm())
 	}
 	got, err := os.ReadFile(path)
