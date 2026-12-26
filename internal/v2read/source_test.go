@@ -73,6 +73,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 		Direction:        sqlite.MessageDirectionIncoming,
 		Body:             "body\x00kept byte-for-byte",
 		ReplyToRemoteID:  &replyRemoteID,
+		MentionsMe:       true,
 		State:            sqlite.MessageStateEdited,
 		OccurredAtMS:     200,
 	}
@@ -167,6 +168,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 	gotOutgoing := gotMessages[0]
 	if gotOutgoing.MessageID != outgoing.MessageID ||
 		!gotOutgoing.IsFromMe ||
+		gotOutgoing.MentionsMe ||
 		gotOutgoing.SenderName != "" ||
 		gotOutgoing.SenderNumber != "" ||
 		gotOutgoing.SourcePlatform != "sms" ||
@@ -179,6 +181,7 @@ func TestSourceMapsConversationAndMessagesToLegacyDTOs(t *testing.T) {
 		gotIncoming.Body != incoming.Body ||
 		gotIncoming.TimestampMS != incoming.OccurredAtMS ||
 		gotIncoming.IsFromMe ||
+		!gotIncoming.MentionsMe ||
 		gotIncoming.SenderName != identity.DisplayName ||
 		gotIncoming.SenderNumber != identity.CanonicalValue ||
 		gotIncoming.SourcePlatform != "sms" ||
@@ -331,6 +334,39 @@ func TestSourceCrossAccountRecencyPaginationAndLIKEFilters(t *testing.T) {
 		t.Fatalf("SearchMessagesFiltered(): %v", err)
 	}
 	assertMessageIDs(t, searchResults, "message-new", "message-tie-b")
+}
+
+func TestSourceListConversationsKeepsOldFavorite(t *testing.T) {
+	store, _, source := openSourceTestStore(t)
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	for _, item := range []struct {
+		id         string
+		recency    int64
+		isFavorite bool
+	}{
+		{"conversation-new", 300, false},
+		{"conversation-old", 200, false},
+		{"conversation-favorite", 100, true},
+	} {
+		seedSourceConversation(t, store, sqlite.Conversation{
+			ConversationID:       item.id,
+			AccountID:            "google-account",
+			RemoteConversationID: "remote-" + item.id,
+			Kind:                 sqlite.ConversationKindDirect,
+			NotificationMode:     sqlite.NotificationModeAll,
+			IsFavorite:           item.isFavorite,
+			LastMessageAtMS:      item.recency,
+		})
+	}
+
+	conversations, err := source.ListConversations(1)
+	if err != nil {
+		t.Fatalf("ListConversations(): %v", err)
+	}
+	assertConversationIDs(t, conversations, "conversation-new", "conversation-favorite")
+	if conversations[0].IsFavorite || !conversations[1].IsFavorite {
+		t.Fatalf("favorites = %v, %v; want false, true", conversations[0].IsFavorite, conversations[1].IsFavorite)
+	}
 }
 
 func TestSourceStatsCountsLatestAndPreviewsPageAllMessages(t *testing.T) {

@@ -286,16 +286,20 @@ test('a late 404 cannot hide a photo that loaded on a later visit', async ({ pag
   await page.goto('/');
   let release;
   const held = new Promise(resolve => { release = resolve; });
+  let missing = true;
   let checking = false;
   await servePhotos(page, (n, method) => {
-    if (n !== 3 || checking) return null;
-    if (method !== 'HEAD') return 404;
+    if (n !== 3) return null;
+    if (method !== 'HEAD') return missing ? 404 : null;
     checking = true;
     return held;
   });
   await openThread(page, photoHistory(200, { 10: 1, 198: 2, 199: 3 }));
   await expect.poll(() => checking).toBe(true);
+  // The thread can be redrawn while it opens, so the photo fails for every
+  // thumbnail drawn before this one is picked.
   const old = await inlinePhoto(page, 'photo-3').elementHandle();
+  missing = false;
 
   // Leave the first thumbnail behind, then redraw it with the same media version.
   await inlinePhoto(page, 'photo-2').click();

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +114,17 @@ func TestNewConversationLegacySMSPreservesExistingRow(t *testing.T) {
 		raw, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
 	}
+	var payload struct {
+		ConversationID string   `json:"conversation_id"`
+		IsGroup        *bool    `json:"is_group"`
+		ExpectedPeers  []string `json:"expected_peers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /api/new-conversation response: %v", err)
+	}
+	if payload.ConversationID != "3105" || payload.IsGroup == nil || *payload.IsGroup || len(payload.ExpectedPeers) != 1 || payload.ExpectedPeers[0] != "+15555550101" {
+		t.Fatalf("/api/new-conversation payload = %+v, want conversation_id=3105 is_group=false expected_peers=[+15555550101]", payload)
+	}
 
 	existing, err := ts.store.GetConversation("3105")
 	if err != nil {
@@ -166,7 +179,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 		platform:  bridge.PlatformGoogle,
 		online:    true,
 		text:      &a3TextSender{},
-		media:     a3MediaSender{},
+		media:     &a3MediaSender{},
 	}
 	service, err := messaging.NewMessageService(v2Store, registry, blobs, messaging.SystemClock{}, &a3IDs{})
 	if err != nil {
@@ -794,5 +807,97 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 	}
 	if len(msgs) != 1 || msgs[0].Body != "hello from e164" {
 		t.Fatalf("messages on seeded row = %+v, want 1 live incoming message", msgs)
+	}
+}
+
+// A new number's first attempt can fail after the phone made the chat. Google's
+// own line then arrives and stores the chat with nobody in it. The next attempt
+// must return that chat, and a message to it must go out to the person.
+func TestNewConversationV2PrimaryAddsThePersonToAChatStoredWithNobody(t *testing.T) {
+	h := newA3Harness(t, true)
+	phone := &gmproto.Conversation{
+		ConversationID: "3105",
+		Participants: []*gmproto.Participant{
+			{IsMe: true, ID: &gmproto.SmallInfo{Number: "+15555550199"}},
+			{FullName: "Alex Rivera", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+		},
+	}
+	lookupErr := errors.New("HTTP 401: invalid authentication credentials")
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+	getOrCreateGoogleConversationWeb = func(context.Context, *client.Client, string) (*gmproto.GetOrCreateConversationResponse, error) {
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return &gmproto.GetOrCreateConversationResponse{Conversation: phone}, nil
+	}
+	h.handler = APIHandlerWithOptions(h.legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2Primary: true,
+		V2:        &V2Options{Service: h.service, V2Store: h.v2, Registry: h.registry},
+		Client:    func() *client.Client { return &client.Client{} },
+	})
+	newConversation := func() a3HTTPResponse {
+		t.Helper()
+		return h.request(t, http.MethodPost, "/api/new-conversation", "application/json",
+			[]byte(`{"phone_number":"+15555550101","platform":"sms"}`))
+	}
+
+	assertA3Status(t, newConversation(), http.StatusBadGateway)
+
+	chatID := v2keys.DeriveID("conversation", "google-primary", "3105")
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: chatID, AccountID: "google-primary", RemoteConversationID: "3105",
+		Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+		MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(h.v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := messages.ImportMessage(t.Context(), sqlite.MessageProjection{Message: sqlite.Message{
+		MessageID: "notice", ConversationID: chatID, AccountID: "google-primary", RemoteMessageID: "remote-notice",
+		Direction: sqlite.MessageDirectionIncoming, Body: "Texting with +15555550101 (SMS/MMS)",
+		State: sqlite.MessageStateActive, OccurredAtMS: time.Now().UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	lookupErr = nil
+	// Somebody the phone gives no address for may be the chat's real person.
+	alex := phone.Participants
+	phone.Participants = append(slices.Clone(alex), &gmproto.Participant{FullName: "Sam"})
+	assertA3Status(t, newConversation(), http.StatusConflict)
+	phone.Participants = alex
+	retry := newConversation()
+	assertA3Status(t, retry, http.StatusOK)
+	created := decodeA3JSON[map[string]string](t, retry.body)
+	if created["conversation_id"] != chatID || created["name"] != "Alex Rivera" {
+		t.Fatalf("new-conversation = %v, want the stored chat %q named Alex Rivera", created, chatID)
+	}
+
+	sent := h.postTextToConversation(t, chatID, "first-sms", "hello")
+	assertA3Status(t, sent, http.StatusOK)
+	if processed, err := h.service.DispatchDue(t.Context(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+	}
+	outboxID := decodeA3JSON[v1SubmissionResponse](t, sent.body).OutboxID
+	if delivery := h.getDelivery(t, outboxID); delivery.State != messaging.OutboxConfirmed {
+		t.Fatalf("delivery = %+v, want it confirmed", delivery)
+	}
+	requests := h.sender.snapshotRequests()
+	if len(requests) != 1 {
+		t.Fatalf("texts sent = %d, want 1", len(requests))
+	}
+	// The harness sender takes any text, so apply the Google adapter's check.
+	if check := ingest.CheckGoogleSendTarget("google-primary", requests[0].Conversation, phone); check.Contradicts || check.Shared != 1 {
+		t.Fatalf("CheckGoogleSendTarget() = %+v, want the one person on both sides", check)
 	}
 }

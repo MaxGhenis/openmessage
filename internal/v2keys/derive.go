@@ -37,6 +37,10 @@ func IdentityKey(accountID, platform, raw string) (Identity, error) {
 	kind := "username"
 	canonical := value
 	switch {
+	case strings.Contains(value, "@") && platform != "whatsapp":
+		// Before the "+": +15550000001@x.example is not +15550000001.
+		kind = "email"
+		canonical = strings.ToLower(value)
 	case strings.HasPrefix(value, "+"):
 		var digits strings.Builder
 		for _, character := range value[1:] {
@@ -54,9 +58,6 @@ func IdentityKey(accountID, platform, raw string) (Identity, error) {
 		canonical = strings.ToLower(value)
 	case strings.Contains(value, "@") && platform == "whatsapp":
 		kind = "jid"
-		canonical = strings.ToLower(value)
-	case strings.Contains(value, "@"):
-		kind = "email"
 		canonical = strings.ToLower(value)
 	case strings.HasPrefix(value, "legacy-participant:"):
 		kind = "legacy_participant"

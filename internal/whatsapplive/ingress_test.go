@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,6 +149,44 @@ func TestMessageIngressCaptureExactEnvelopeMentionsAndDedupe(t *testing.T) {
 	}
 }
 
+// The exact payload of a frame without the field is pinned above, by a message
+// that mentions someone else.
+func TestMessageIngressSaysWhenItMentionsTheAccount(t *testing.T) {
+	ownPN := watypes.NewJID("15550000001", watypes.DefaultUserServer)
+	ownLID := watypes.NewJID("134149377675281", watypes.HiddenUserServer)
+	bridge := &Bridge{client: &whatsmeow.Client{Store: &wastore.Device{
+		ID: &ownPN,
+		LIDs: &testLIDStore{
+			NoopStore: wastore.NoopStore{},
+			lidToPN:   map[string]watypes.JID{ownLID.String(): ownPN},
+		},
+	}}}
+	var payload string
+	bridge.ObserveIngress(func(frame IngressFrame) error { payload = string(frame.Payload); return nil }, true)
+	group := watypes.NewJID("120363019999999999", watypes.GroupServer)
+	for _, mentioned := range []watypes.JID{ownPN, ownLID} {
+		payload = ""
+		if _, err := bridge.captureMessageIngress(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat: group, Sender: watypes.NewJID("15550000002", watypes.DefaultUserServer), IsGroup: true,
+				},
+				ID:        "mention",
+				Timestamp: time.UnixMilli(1775002000000),
+			},
+			Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String("look here"),
+				ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{mentioned.String()}},
+			}},
+		}, group); err != nil {
+			t.Fatalf("captureMessageIngress(): %v", err)
+		}
+		if !strings.HasSuffix(payload, `,"mentions_me":true}`) {
+			t.Errorf("frame that mentions %s = %s, want mentions_me", mentioned, payload)
+		}
+	}
+}
+
 func TestMessageIngressCanonicalizesConversationJIDAtCapture(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
@@ -259,25 +298,33 @@ func TestReceiptIngressCaptureUsesWireNamesAndPayloadHash(t *testing.T) {
 	chat := watypes.NewJID("15551234567", watypes.DefaultUserServer)
 	sender := watypes.NewJID("15557654321", watypes.DefaultUserServer)
 	timestamp := time.UnixMilli(1775003000000)
-	for _, receiptType := range []watypes.ReceiptType{
-		watypes.ReceiptTypeDelivered,
-		watypes.ReceiptTypeReadSelf,
+	for _, receipt := range []struct {
+		receiptType watypes.ReceiptType
+		fromMe      bool
+	}{
+		{watypes.ReceiptTypeDelivered, false},
+		{watypes.ReceiptTypeReadSelf, false},
+		{watypes.ReceiptTypeRead, false},
+		{watypes.ReceiptTypeRead, true},
 	} {
 		bridge.handleReceipt(&waevents.Receipt{
-			MessageSource: watypes.MessageSource{Chat: chat, Sender: sender},
+			MessageSource: watypes.MessageSource{Chat: chat, Sender: sender, IsFromMe: receipt.fromMe},
 			MessageIDs:    []watypes.MessageID{"one", "two"},
 			Timestamp:     timestamp,
-			Type:          receiptType,
+			Type:          receipt.receiptType,
 		})
 	}
-	if len(frames) != 2 {
-		t.Fatalf("captured receipt frames = %d, want 2", len(frames))
+	if len(frames) != 4 {
+		t.Fatalf("captured receipt frames = %d, want 4", len(frames))
 	}
-	for index, receiptType := range []string{"delivered", "read_self"} {
+	for index, receiptType := range []string{"delivered", "read_self", "read", "read"} {
 		want := fmt.Sprintf(
 			`{"kind":"receipt","chat_jid":"15551234567@s.whatsapp.net","sender_jid":"15557654321@s.whatsapp.net","receipt_type":%q,"message_ids":["one","two"],"timestamp_ms":1775003000000}`,
 			receiptType,
 		)
+		if index == 3 {
+			want = strings.TrimSuffix(want, "}") + `,"is_from_me":true}`
+		}
 		if got := string(frames[index].Payload); got != want {
 			t.Fatalf("receipt %d payload:\n got: %s\nwant: %s", index, got, want)
 		}

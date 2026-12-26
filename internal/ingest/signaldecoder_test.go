@@ -552,6 +552,28 @@ func TestSignalWALReplayDedupeThroughRealWorker(t *testing.T) {
 	}
 }
 
+func TestSignalMentionOfTheAccountIsStored(t *testing.T) {
+	harness := newSignalWorkerHarness(t, "mentions.sqlite3")
+	harness.start(t)
+	conversationID := v2keys.DeriveID("conversation", signalDecoderAccountID, "signal-group:mention-group")
+	for timestamp, mentioned := range map[int64]string{1_700_000_000_123: signalSelf, 1_700_000_000_456: "+15550000001"} {
+		line := fmt.Sprintf(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","timestamp":%d,"dataMessage":{"timestamp":%d,"message":"look here","mentions":[{"number":%q}],"groupInfo":{"groupId":"mention-group"}}}}`, timestamp, timestamp, mentioned)
+		if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, []byte(line))); err != nil {
+			t.Fatalf("AppendIngress(mention of %s): %v", mentioned, err)
+		}
+		remoteMessageID := v2keys.SignalIncomingSourceID("signal-group:mention-group", "+15551234567", timestamp)
+		var message sqlite.Message
+		waitSignalCondition(t, "Signal mention of "+mentioned, func() bool {
+			var err error
+			message, err = harness.messages.GetMessageByRemote(context.Background(), signalDecoderAccountID, conversationID, remoteMessageID)
+			return err == nil
+		})
+		if want := mentioned == signalSelf; message.MentionsMe != want {
+			t.Errorf("message that mentions %s: mentions me = %v, want %v", mentioned, message.MentionsMe, want)
+		}
+	}
+}
+
 func TestSignalResolutionDriftReplayDedupeThroughRealWorker(t *testing.T) {
 	harness := newSignalWorkerHarness(t, "resolution-drift.sqlite3")
 	line := []byte(`{"account":"+15551230000","envelope":{"sourceServiceId":"11111111-2222-3333-4444-555555555555","timestamp":1700000000123,"dataMessage":{"timestamp":1700000000123,"message":"stable raw replay"}}}`)

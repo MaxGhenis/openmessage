@@ -358,6 +358,8 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 		wantAction string
 		authorID   string
 		outgoing   bool
+		target     bridge.MessageRef // RemoteID and UnderRequestID
+		wantTarget string
 	}{
 		{name: "add", action: bridge.ReactionAdd, wantAction: "add", authorID: "+15557654321"},
 		{name: "remove", action: bridge.ReactionRemove, wantAction: "remove", authorID: "+15557654321"},
@@ -366,10 +368,20 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 		// An own target can carry this account's identity as its author; the
 		// direction, not the author, is what makes it this account's message.
 		{name: "own target", action: bridge.ReactionAdd, wantAction: "add", authorID: "+15550001111", outgoing: true},
+		// WhatsApp knows a message by the ID its send derived, not by the
+		// outbox request ID the store keeps while the outcome is unknown.
+		{
+			name: "own target under its request ID", action: bridge.ReactionAdd, wantAction: "add", outgoing: true,
+			target:     bridge.MessageRef{RemoteID: "outbox-request-123", UnderRequestID: true},
+			wantTarget: "3EB05F7E578787F3196B49",
+		},
 	}
 	sentAt := time.UnixMilli(1_780_000_000_950)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.wantTarget == "" {
+				test.target.RemoteID, test.wantTarget = "target-remote-id", "target-remote-id"
+			}
 			var gotConversationID, gotTargetRemoteID, gotTargetAuthorID, gotEmoji, gotAction, gotRequestID string
 			var gotOutgoing bool
 			a := &Adapter{
@@ -393,9 +405,10 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 					RemoteID: "whatsapp:120363019999999999@g.us",
 				},
 				Target: bridge.MessageRef{
-					RemoteID: "target-remote-id",
-					AuthorID: test.authorID,
-					Outgoing: test.outgoing,
+					RemoteID:       test.target.RemoteID,
+					UnderRequestID: test.target.UnderRequestID,
+					AuthorID:       test.authorID,
+					Outgoing:       test.outgoing,
 				},
 				Emoji:     "🔥",
 				Action:    test.action,
@@ -411,7 +424,7 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 				t.Fatalf("SendReaction() result = %+v, want no remote ID and AcceptedAt %v", result, sentAt)
 			}
 			if gotConversationID != "whatsapp:120363019999999999@g.us" ||
-				gotTargetRemoteID != "target-remote-id" ||
+				gotTargetRemoteID != test.wantTarget ||
 				gotTargetAuthorID != test.authorID ||
 				gotOutgoing != test.outgoing ||
 				gotEmoji != "🔥" ||

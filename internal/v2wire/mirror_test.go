@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,6 +236,124 @@ func TestMirrorReplyTargetReturnsExistingNaturalKeyMessageID(t *testing.T) {
 	}
 }
 
+func TestMirrorReplyTargetSignalBareIDReuse(t *testing.T) {
+	const convID = "signal:+15551230000"
+	const senderID = "identity-signal-peer"
+
+	cases := []struct {
+		name         string
+		seedBare     bool
+		direction    sqlite.MessageDirection
+		withSender   bool
+		wantReused   bool
+		wantRemoteID string
+	}{
+		{
+			name:     "reuses existing outgoing bare-id target",
+			seedBare: true, direction: sqlite.MessageDirectionOutgoing, withSender: false,
+			wantReused: true, wantRemoteID: "1700000000501",
+		},
+		{
+			name:     "reuses existing incoming bare-id target with sender",
+			seedBare: true, direction: sqlite.MessageDirectionIncoming, withSender: true,
+			wantReused: true, wantRemoteID: "1700000000502",
+		},
+		{
+			name:     "keeps signal prefix when incoming bare-id target lacks sender",
+			seedBare: true, direction: sqlite.MessageDirectionIncoming, withSender: false,
+			wantReused: false, wantRemoteID: "signal:1700000000503",
+		},
+		{
+			name:       "keeps signal prefix when no bare-id target exists",
+			seedBare:   false,
+			wantReused: false, wantRemoteID: "signal:1700000000504",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := openLegacyTestStore(t)
+			v2 := openV2TestStore(t)
+			seedLegacyConversation(t, legacy, convID, "signal", false)
+			if _, _, err := MirrorConversation(legacy, v2, convID); err != nil {
+				t.Fatalf("MirrorConversation(): %v", err)
+			}
+			ts := int64(1700000000501 + i)
+			bareID := strconv.FormatInt(ts, 10)
+			legacyMsg := &db.Message{
+				MessageID:      "signal:" + bareID,
+				ConversationID: convID,
+				SourcePlatform: "signal",
+				SourceID:       bareID,
+				IsFromMe:       tc.direction == sqlite.MessageDirectionOutgoing,
+				Body:           "quoted signal text",
+				TimestampMS:    ts,
+			}
+			if err := legacy.UpsertMessage(legacyMsg); err != nil {
+				t.Fatalf("legacy UpsertMessage(): %v", err)
+			}
+			const existingLocalID = "v2-migrated-signal-target"
+			if tc.seedBare {
+				var senderPtr *string
+				if tc.withSender {
+					if err := v2.UpsertIdentity(sqlite.Identity{
+						IdentityID:     senderID,
+						AccountID:      signalAccountID,
+						Kind:           sqlite.IdentityKind("phone"),
+						CanonicalValue: "+15551230000",
+						RawValue:       "+15551230000",
+						DisplayName:    "Peer",
+						MetadataJSON:   "{}",
+						CreatedAtMS:    ts,
+						UpdatedAtMS:    ts,
+					}); err != nil {
+						t.Fatalf("UpsertIdentity(): %v", err)
+					}
+					s := senderID
+					senderPtr = &s
+				}
+				projectV2TestMessage(t, v2, sqlite.Message{
+					MessageID:        existingLocalID,
+					ConversationID:   convID,
+					AccountID:        signalAccountID,
+					RemoteMessageID:  bareID,
+					SenderIdentityID: senderPtr,
+					Direction:        tc.direction,
+					Body:             legacyMsg.Body,
+					State:            sqlite.MessageStateActive,
+					OccurredAtMS:     ts,
+				})
+			}
+
+			gotID, err := MirrorReplyTarget(legacy, v2, legacyMsg.MessageID)
+			if err != nil {
+				t.Fatalf("MirrorReplyTarget(): %v", err)
+			}
+			repo, err := sqlite.NewMessageRepository(v2, time.Now)
+			if err != nil {
+				t.Fatalf("NewMessageRepository(): %v", err)
+			}
+			gotMsg, err := repo.GetMessage(context.Background(), gotID)
+			if err != nil {
+				t.Fatalf("GetMessage(%q): %v", gotID, err)
+			}
+			if tc.wantReused {
+				if gotID != existingLocalID {
+					t.Fatalf("MirrorReplyTarget() = %q, want reused %q", gotID, existingLocalID)
+				}
+				all, err := repo.ListMessagesByConversation(context.Background(), convID, 0, "", 10)
+				if err != nil || len(all) != 1 {
+					t.Fatalf("v2 messages in thread = %d, %v; want 1 (no legacy-reply copy)", len(all), err)
+				}
+			} else {
+				if !strings.HasPrefix(gotID, "legacy-reply-remote:") || gotMsg.RemoteMessageID != tc.wantRemoteID {
+					t.Fatalf("MirrorReplyTarget() = %q (remote %q), want legacy-reply copy with remote %q", gotID, gotMsg.RemoteMessageID, tc.wantRemoteID)
+				}
+			}
+		})
+	}
+}
+
 func openLegacyTestStore(t *testing.T) *db.Store {
 	t.Helper()
 	store, err := db.New(":memory:")
@@ -379,5 +499,117 @@ func TestMirrorReplyTargetResolvesGooglePlaceholders(t *testing.T) {
 	gotDeletedMsg, err := repo.GetMessage(context.Background(), mirroredDeleted)
 	if err != nil || gotDeletedMsg.RemoteMessageID != "canon-reply-deleted" {
 		t.Fatalf("mirrored deleted-tmp target = (%+v, %v), want RemoteMessageID=canon-reply-deleted", gotDeletedMsg, err)
+	}
+}
+
+func TestMirrorReplyTargetGoogleExactEchoUsesCanonicalRowOnAdoptedThread(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const convID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, convID)
+	if err != nil || v2ConvID == convID {
+		t.Fatalf("MirrorConversation(%q) = (%q, %v), want adopted derived v2 ID", convID, v2ConvID, err)
+	}
+
+	const placeholderTS = int64(1_900_000_010_000)
+	const canonicalTS = int64(1_900_000_015_500)
+	if err := legacy.RegisterOutgoingTmpAlias("wire-adopted-echo", "tmp_mx_adopted"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: "canon-adopted-echo", ConversationID: convID, Body: "canonical body",
+		IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: canonicalTS, SourcePlatform: "sms",
+	}, "wire-adopted-echo", false); err != nil {
+		t.Fatal(err)
+	}
+	// Re-insert the placeholder with a distinct timestamp/body so reverting
+	// canon.ConversationID == target.ConversationID falls back to the placeholder row.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_adopted", ConversationID: convID, Body: "placeholder body",
+		IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: placeholderTS, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mirroredID, err := MirrorReplyTarget(legacy, v2, "tmp_mx_adopted")
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(adopted exact echo): %v", err)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.GetMessage(context.Background(), mirroredID)
+	if err != nil {
+		t.Fatalf("GetMessage(%q): %v", mirroredID, err)
+	}
+	if got.ConversationID != v2ConvID || got.RemoteMessageID != "canon-adopted-echo" ||
+		got.OccurredAtMS != canonicalTS || got.Body != "canonical body" {
+		t.Fatalf("mirrored adopted canonical target = %+v, want conv=%q remote=canon-adopted-echo ts=%d body='canonical body'",
+			got, v2ConvID, canonicalTS)
+	}
+}
+
+func TestMirrorReplyTargetGoogleUnquotableWhitespaceSourceID(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const convID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, convID)
+	if err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	const paddedSourceID = " remote-padded-1 "
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "google-padded-msg", ConversationID: convID,
+		Body: "migrated with padded source id", TimestampMS: 1_900_000_020_000,
+		SourcePlatform: "sms", SourceID: paddedSourceID,
+	}); err != nil {
+		t.Fatalf("legacy UpsertMessage(): %v", err)
+	}
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-migrated-padded", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: paddedSourceID, Direction: sqlite.MessageDirectionIncoming,
+		Body: "migrated with padded source id", State: sqlite.MessageStateActive,
+		OccurredAtMS: 1_900_000_020_000,
+	})
+
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := repo.ListMessagesByConversation(context.Background(), v2ConvID, 0, "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MirrorReplyTarget(legacy, v2, "google-padded-msg"); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(padded source id) error = %v, want ErrReplyTargetUnavailable", err)
+	}
+	after, err := repo.ListMessagesByConversation(context.Background(), v2ConvID, 0, "", 50)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("v2 messages after rejected padded source = %d, %v; want unchanged %d", len(after), err, len(before))
+	}
+
+	// Colliding explicit SourceID case: row 101 has SourceID 202 (migrated under
+	// remote id 202), while row 303 has SourceID 101 (migrated under remote id 101).
+	// Replying to legacy message 101 must be rejected as ErrReplyTargetUnavailable
+	// rather than selecting row 303 via direct remote-id lookup on "101".
+	for _, m := range []*db.Message{
+		{MessageID: "101", ConversationID: convID, Body: "row 101", TimestampMS: 1_900_000_021_000, SourcePlatform: "sms", SourceID: "202"},
+		{MessageID: "303", ConversationID: convID, Body: "row 303", TimestampMS: 1_900_000_022_000, SourcePlatform: "sms", SourceID: "101"},
+	} {
+		if err := legacy.UpsertMessage(m); err != nil {
+			t.Fatalf("legacy UpsertMessage(%s): %v", m.MessageID, err)
+		}
+	}
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-row-101", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: "202", Direction: sqlite.MessageDirectionIncoming,
+		Body: "row 101", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_021_000,
+	})
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "v2-row-303", ConversationID: v2ConvID, AccountID: googleAccountID,
+		RemoteMessageID: "101", Direction: sqlite.MessageDirectionIncoming,
+		Body: "row 303", State: sqlite.MessageStateActive, OccurredAtMS: 1_900_000_022_000,
+	})
+	if got, err := MirrorReplyTarget(legacy, v2, "101"); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(colliding source id 101) = (%q, %v), want ErrReplyTargetUnavailable (must not select v2-row-303)", got, err)
 	}
 }

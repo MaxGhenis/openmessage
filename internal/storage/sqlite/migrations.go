@@ -76,6 +76,24 @@ var migration0012SQL string
 //go:embed migrations/0013_edit_window_and_migrated_status.sql
 var migration0013SQL string
 
+//go:embed migrations/0014_outbox_expected_target.sql
+var migration0014SQL string
+
+//go:embed migrations/0015_start_read.sql
+var migration0015SQL string
+
+//go:embed migrations/0016_conversation_favorites.sql
+var migration0016SQL string
+
+//go:embed migrations/0017_message_mentions.sql
+var migration0017SQL string
+
+//go:embed migrations/0018_conversation_tabs.sql
+var migration0018SQL string
+
+//go:embed migrations/0019_outbox_reconciliation_source.sql
+var migration0019SQL string
+
 var embeddedMigrations = []migration{
 	newMigration(1, "storage_shell", migration0001SQL, newStorageShellArguments),
 	newMigration(2, "identity_graph", migration0002SQL, nil),
@@ -90,6 +108,12 @@ var embeddedMigrations = []migration{
 	newMigration(11, "read_path_indexes", migration0011SQL, nil),
 	newMigration(12, "outbox_caption_echo", migration0012SQL, nil),
 	newMigration(13, "edit_window_and_migrated_status", migration0013SQL, nil),
+	newMigration(14, "outbox_expected_target", migration0014SQL, nil),
+	newMigration(15, "start_read", migration0015SQL, nil),
+	newMigration(16, "conversation_favorites", migration0016SQL, nil),
+	newMigration(17, "message_mentions", migration0017SQL, nil),
+	newMigration(18, "conversation_tabs", migration0018SQL, nil),
+	newMigration(19, "outbox_reconciliation_source", migration0019SQL, nil),
 }
 
 func newMigration(

@@ -21,10 +21,9 @@ Consequences:
   Querying `~/.local/share/openmessage/messages.db` shows a different
   (usually older) message history — do not trust it for "what did the user
   just receive/send."
-- `BackendManager.migrateOldDataIfNeeded()` copies `session.json` (+ db files)
-  from `~/.local/share/openmessage` → App Support **only when App Support has
-  no `session.json`**. So to force the app unpaired you must clear the session
-  in **both** dirs (see re-pairing below), or the migration restores it.
+- The app never copies files from `~/.local/share/openmessage`. v0.2.9 had code
+  for it that never ran. Running it could put the CLI store's `-wal` next to
+  the app's own `messages.db`, which would damage that store.
 
 ## Reading the user's live messages
 
@@ -63,6 +62,34 @@ inclusive to end of day), and `limit` (default 50, max 500).
 
 Outgoing message rows carry a `Status`: `OUTGOING_SENDING` → `OUTGOING_SENT`/
 `OUTGOING_DELIVERED`, or `OUTGOING_FAILED:<STATUS>` when a send is rejected.
+
+**A send that failed (v2-primary).** A `rejected` or `canceled` send's message
+has `Status: failed` and `send_error`: why, in words written for the person,
+picked from the account's platform and the row's `error_class` and
+`error_code` (`bridge.DescribeSendFailure`). The stored `error_detail` can hold
+raw transport errors and is never shown. The message also has `retry_outbox_id`,
+and the page a Retry button, only when all of these hold:
+
+- the refusal is one of: signed out before the send (`reauth_required`,
+  `unpaired` or `upgrade_required`, on `send_text` or `send_media`), a Google
+  chat the phone kept leaving unanswered (`unsupported`), or a WhatsApp file
+  that needs ffmpeg (`misconfigured`);
+- its message is still there and wasn't sent again as a new one, and its
+  conversation isn't displaced;
+- on Google, the conversation holds exactly the people the send was stored
+  with (`OutboxRepository.RetryBlocked`).
+
+Retry is `POST /api/v1/outbox/<id>/retry`. It puts the same row back in the
+queue, with the same message, file, reply and request ID, and moves the message
+to now. A second press, from any window, finds the row no longer `rejected`
+(409, unless it is waiting as `not_dispatched`, which it makes due), so one
+refusal never gives two messages. An `uncertain` send is
+never called failed and gets no Retry. Neither does a failed message migrated
+from the older store, which has no outbox row and so no `send_error`.
+
+A Google sign-in error (401) from the send call itself leaves the row
+`uncertain`, because the message may have gone out. Before, it was `rejected`;
+such old rows say the message may have been sent, and get no Retry.
 
 ### Message JSON field names — the epoch-0 trap
 
@@ -210,6 +237,12 @@ adapter therefore holds its intents while the phone is silent
   window while everything else goes through. Its sixth such lookup refuses
   the intent (`rejected`, class `unsupported`; nothing was sent), rather than
   retrying it for ever.
+- A lookup that comes back without a conversation (see "Pulls that return
+  nothing" below) holds only its own intent. It is retried after 30 s, then
+  1, 2, 4 and 5 minutes, and the sixth refuses it the same way. The stored
+  error text then begins `google_conversation_get_no_data:`. Both kinds of
+  failed lookup add to one count per intent. With more than 256 intents
+  counted at once, the oldest starts again.
 - An answer to a send-path request (a lookup, send, reaction or read receipt)
   ends the hold. So do libgm's pinger reporting the phone responding again
   (`Phone responding again` in the log) and a new Google generation (a
@@ -393,6 +426,21 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
+`resolve_contact_routes` takes no Google thread number, alias or not. A phone
+change re-numbers Google threads (issue #177), so a stored thread number can
+name another person's thread. The tool refuses such a query and asks for a
+name or phone number. It also calls a Google route unsendable when its thread
+has no stored peer that the send check could compare with the phone, or when
+another conversation took its thread number (a `displaced:` remote ID, which
+the outbox refuses). The route then carries `not_sendable_because`.
+`send_to_conversation` and `send_media_to_conversation` refuse those
+conversations too. The dispatcher also rejects queued Google sends if the peer
+roster is cleared or replaced before transport is called, or if a private chat
+that had nobody on record when the message was written now has somebody
+(`google_roster_changed`). A Google conversation with no stored peer follows the
+adapter's roster check, whatever its ID (issue #464). Rows from older versions
+can still carry `google_missing_peer_roster`.
+
 Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
@@ -418,15 +466,29 @@ Three more cutover artifacts worth knowing:
 om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
 ```
 
-- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+- **The legacy→v2 mirror adopts unambiguous migrated rows without rewriting them.** A legacy-primary
   daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
   v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
   into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
   reuses the account's migrated local device, whose id is a derived hash
-  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
-  account row alone. A thread the migration already keyed by hash fails with
-  `natural key belongs to v2 conversation <id>`, and the migrated row is left
-  unchanged. Before
+  (`9bcc1343…` for Google), not `local-primary:<account>`, and leaves the
+  account row alone. When a migrated or ingested v2 conversation already owns
+  the legacy thread under the routed account with an exact byte-for-byte
+  matching remote ID and no displaced, rebound, or shadowing row, the mirror
+  adopts that v2 conversation ID without altering its metadata, and the
+  visibility projector maps confirmed sends back into the legacy thread. When
+  no v2 conversation owns a Google thread, the mirror creates one under the
+  legacy ID and, while it has nobody, copies the people in the legacy
+  `participants` who have a usable address, all or none, so the send check below
+  can compare them with the phone. It also stores the numbers marked as yours
+  there as the account's own. Unsafe
+  or ambiguous cases still fail with `ErrConversationIdentityConflict` (HTTP
+  409 on `/api/v1/outbox`; logged on `/api/mark-read`) and leave existing rows
+  untouched: another account or post-migration platform change, a displaced or
+  rebound Google binding (`displaced:…`), a legacy ID whose normalized key
+  collides with a differently keyed owner (such as a Signal ID with stray
+  whitespace alongside a migrated normalized thread), a shadowing legacy-ID
+  row, or multiple candidate owners. Before
   2026-10-09 every mirror call on a migrated store failed with
   `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
   account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a
@@ -444,9 +506,10 @@ sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite
 
 Cutover moved the message-read tools to v2. It did not stop writes to
 `messages.db`, and some readers still use it: the web UI's People view
-(`/api/people`) loads its messages there with no v2-primary gate, and
-`list_contacts` and `resolve_contact_routes` look contacts and conversations
-up there. On a v2-primary daemon:
+(`/api/people`) loads its messages there with no v2-primary gate,
+`list_contacts` looks contacts up there, and `resolve_contact_routes` turns
+names into numbers there before it finds their v2 conversations. On a
+v2-primary daemon:
 
 - **Live transports write both stores.** The Google adapter hands each event
   to v2 ingest (`teeIngress`) and then to the legacy `client.EventHandler`,
@@ -474,7 +537,9 @@ up there. On a v2-primary daemon:
     only `SignalStatus().Paired`, which means signal-cli has an account, so
     the app runs it even while signal-cli has no connection.
   - MCP `import_messages` (every MCP server registers it, the stdio client
-    included) and `openmessage import` import into the legacy store.
+    included) and `openmessage import` import into the legacy store. On
+    v2-primary `import_messages` refuses, because v2 reads would never show the
+    import; the command still runs there.
 - **Other legacy-only writes.**
   - Drafts and the `contacts` table live only in legacy. The cutover
     migration turned `contacts` rows into v2 identities and
@@ -493,19 +558,59 @@ up there. On a v2-primary daemon:
     The stdio client in "MCP config" below writes no such row: it submits
     through the app's outbox API, and the app itself (`serve --web`) serves no
     MCP.
-- **The web UI's per-conversation writes change nothing it shows.** The
-  conversation list on v2-primary carries v2 conversation IDs and reads
-  favorites and notification modes from v2. The favorite, notification-mode,
-  tab, move and mark-read handlers write the legacy row with the ID the UI
-  sends (`internal/web/api.go`). On Max's install no legacy conversation ID
-  matches a v2 one, so favorite answers 404, notification mode and tab answer
-  500, and move and mark-read answer 200 and change nothing. The UI never
-  posts mark-read there anyway, since v2 reads always report an unread count
-  of 0. On v2-primary, `/api/mark-read` writes only to the legacy store.
-  Before PR #217, the v2 mirror rewrote the account's bridge key and display
-  name before failing. That made Google threads read as `google` instead of
-  `sms` and caused the Google echo-duplicate repair
-  (`RepairUncorrelatedEchoDuplicates`) to skip the account.
+- **Favorites, notification modes, Archive and a chat's custom tab are v2-only
+  on v2-primary.** The favorite, notification-mode, tab and move handlers
+  (`v2ConversationState` in `internal/web/conversation_state.go`) write v2 and
+  leave the legacy row alone. They take a v2 or an older remote ID, answer 404
+  for an unknown one, and a bulk move changes every chat or none.
+  - Archiving stores the time of the chat's last message in `archived_at_ms`,
+    and an incoming message later than that brings the chat back. Nothing clears
+    the column then: the v2 reads work it out (`archived` in
+    `internal/v2read/map.go`). A muted or mentions-only chat stays in Archive.
+    Changing the mode leaves a chat where it is, so that setter also updates
+    `archived_at_ms`.
+  - `tab_id` holds the chat's custom tab. Archiving clears it, and filing a chat
+    under a tab clears `archived_at_ms`. The names and order of the tabs stay in
+    legacy. Deleting a tab first puts its chats back in Recent in v2 and then
+    removes it from legacy. The page shows a chat whose tab is gone in Recent
+    (`conversationTabOf`).
+  - Nothing copies chats filed on legacy-primary into v2 at start-up, since after
+    a phone swap the legacy row can belong to another chat. Only `openmessage
+    migrate` carries their tabs over.
+
+  The server's own macOS notifications follow v2's mode. Only the setters in
+  `internal/storage/sqlite/repositories.go` change these four columns on an
+  existing row: `UpsertConversation` sets them when it inserts and keeps them
+  when it updates, since ingest writes back a row it read earlier.
+- **v2 stores whether a message mentions you, in `messages.mentions_me`.** Live
+  WhatsApp and Signal messages set it, and `openmessage migrate` copies it. A
+  Signal mention counts only when it carries your phone number. A later copy of
+  a message can set the flag but never clears it, and an edit leaves it alone.
+  Messages v2 stored before migration 0017, and WhatsApp history, have it at 0.
+  In a mentions-only chat the page and the Mac app notify for a message with the
+  flag or with your name in its text. Each has its own copy of that rule:
+  `messageMentionsIdentity` in `internal/web/static/index.html` and `mentions` in
+  `macos/OpenMessage/Sources/NotificationManager.swift`.
+- **Unread counts come from v2 on v2-primary, and none is stored.** A chat's
+  count is its incoming, undeleted messages newer than both the local device's
+  `read_cursors` row and the newest message you sent, up to 100 (`UnreadCounts` in
+  `internal/storage/sqlite/read_cursors.go`). A scheduled message doesn't count as
+  sent until it goes out. With no `read_cursors` row, the count is the messages
+  newer than the device and the store. The page posts `/api/mark-read` when you open a chat.
+  That moves the cursor to the chat's newest message and leaves the legacy count
+  alone. While the chat is open in a visible, focused window, the page also posts
+  `up_to_ms`, the time of the lowest incoming message on screen, and the cursor
+  moves that far. A message below the view, or one that arrives while the window is
+  hidden, stays counted until you see it or reply. Neither post sends a read receipt,
+  whatever that setting is. The cursor is a time, so a message that arrives later
+  with the same time counts as read too; WhatsApp's times are whole seconds. The
+  legacy store can't clear part of a count, so it answers `up_to_ms` with 409.
+  Google and WhatsApp also move the cursor when you read a chat on the
+  phone: Google to the newest message its snapshot shows, WhatsApp to the newest
+  stored message its receipt names. A receipt that names no stored message moves
+  nothing, and neither does the unread count in WhatsApp's history. Signal sends no
+  such signal. All of these go through `AdvanceReadCursor`, which never moves a
+  cursor back. Migration 0015 started every chat as read.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo
@@ -607,15 +712,42 @@ threads would go to the other person. The adapter already looks the thread up
 before every text, media and reaction send, and now compares the phone's
 participants with the stored thread's roster using the rule history applies to
 stale bindings (`ingest.CheckSendTarget`). The kinds must agree, a direct
-thread's peers must match exactly, and a group must keep at least one member.
-A thread with no stored roster, or a phone answer naming only this account,
-proves nothing and sends. On a contradiction nothing goes out:
+thread's peers must match exactly, and an ordinary group must keep at least one
+member; legacy-adopted Google sends carry `ExactPeers: true`, which requires an
+exact, nonempty, fully keyable peer-set match on the phone even for groups
+(empty, self-only, or partially unkeyable phone rosters are refused, and adopted
+media sends revalidate the phone roster again after `UploadMedia` before
+dispatching the payload). For ordinary (non-`ExactPeers`) sends to a thread with
+stored peers, a phone answer naming only this account proves nothing and sends.
+With no stored peer, a direct thread is refused when the phone names someone
+else with a usable address, and a group when it names anyone else, so a chat with
+yourself or with someone who has no address still sends. After such a refusal,
+start a new message to the person's number (`send_message` to the number does
+the same): if the phone says the thread is private and names that one person,
+the app adds them to the stored chat. It doesn't if the phone lists somebody
+without an address, or if the chat has another title, a message from somebody
+else, somebody who left, or a send that was stored without a target
+(`expected_target_json`) and could still go out or be sent again. Or send from
+the phone: the app learns who the chat is with from their next message or from a
+live update of the thread, and can then send to them. Clearing or
+replacing a Google thread's peer roster while a send is queued rejects the queued
+intent (`google_roster_changed`). On a contradiction:
 
-- the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
+- for pre-send contradictions (before text, reaction, or media payload dispatch),
+  the outbox row ends `rejected`, with `error_class: recipient_mismatch` and
   `error_code` `send_text`, `send_media` or `send_reaction`. The dispatcher
-  never retries it, and the adapter refuses media before uploading it;
+  never retries it; pre-upload contradictions refuse media before uploading, and
+  for adopted (`ExactPeers`) media sends a post-upload contradiction refuses
+  before `SendMessage`;
+- for adopted (`ExactPeers`) captioned media sends whose phone roster changes
+  after the image `SendMessage` has already succeeded, the adapter withholds the
+  separate caption and surfaces `DispatchUncertain` (`error_class:
+  recipient_mismatch`), leaving the outbox row `uncertain` with a diagnostic
+  noting the image went out and the caption was withheld so the image is never
+  automatically resent;
 - the log says `Refused a Google send: the phone's thread for this conversation
-  now names other people`, with counts of each side's people;
+  now names other people` (or the caption-specific refusal message), with counts
+  of each side's people;
 - the refusal leaves the receive lifecycle alone, since the phone answered.
 
 While the app runs, only live traffic moves a thread to its new number. A
@@ -947,10 +1079,11 @@ request waited forever and held the backfill guard until the process restarted.
   scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
   SendMessage error other than an auth rejection or no client (an unanswered
   request, a disconnect, a network or server error) marks it `failed`, noting
-  it may have gone out, instead of re-sending it with a new TmpID. While the
-  phone stays silent, outbox intents are held, so the dispatch loop waits on
-  the phone at most once per window (see "Every send stuck behind one that
-  never returned").
+  it may have gone out, instead of re-sending it with a new TmpID. It does the
+  same for a scheduled WhatsApp send, unless the bridge marks the error
+  `ErrSendNotDispatched`. While the phone stays silent, outbox intents are
+  held, so the dispatch loop waits on the phone at most once per window (see
+  "Every send stuck behind one that never returned").
 - **What you see.**
   - A timed-out INBOX listing shows in `google.pull_health` as
     `last_outcome: error` with `last_error` containing
@@ -1157,10 +1290,20 @@ running app:
   #140, with the same do-not-resend idempotency contract. With the app closed,
   send tools return an actionable "start the OpenMessage app" error — they
   never fall back to opening their own connections.
+- **A conversation send refuses an app that serves another store.** A
+  client pinned by `OPENMESSAGES_DATA_DIR` reads its own store while the app
+  serves another. Migrated stores derive a Google conversation's ID from its
+  thread number, so an ID read here can name another person's thread in the
+  app's store. The client also picks its read store when it starts, so an app
+  that starts or switches stores later reads the other one.
+  `send_to_conversation` and `send_media_to_conversation` compare the app's
+  `auth.data_dir` and `v2_primary` with the client's and refuse a mismatch.
+  `resolve_contact_routes` then calls no route sendable and gives the reason
+  in `send_blocked_reason`. Fix the data directory or restart the MCP server.
 - **Transcripts save through the daemon too** (`/api/transcript`), so
   `set_message_transcript` never writes the live `messages.db` from the
-  client. `draft_message` and `import_messages` still write it from the
-  client. On a v2-primary install `set_message_transcript` refuses, in the
+  client. `draft_message` still writes it from the client, and so does
+  `import_messages` on a legacy-primary install. On a v2-primary install `set_message_transcript` refuses, in the
   client and in the app: transcripts live only in the legacy store (the v2
   store has no place for them, and `migrate` counts and drops them), and the
   message reads that show transcripts, the read tools and the web UI's
@@ -1224,7 +1367,7 @@ page`), even after the old process exits. Quitting the app does not stop MCP
 servers, so swap the file by rename (below). A path already broken this way is
 repaired by renaming a fresh copy over it.
 
-**Never** configure MCP to run `serve --web`, `serve --mcp-sse`, or
+**Never** configure MCP to run plain `serve`, `serve --web`, `serve --mcp-sse`, or
 `serve ... --transports` alongside the app: those are daemon shapes and will
 fight the app for the WhatsApp/Signal sessions exactly as described above.
 
@@ -1602,7 +1745,10 @@ Consequences worth knowing:
   10-08, many of them 6-hourly repeats of one unchanged count. The first
   surfaced three Google conversation snapshots quarantined over
   duplicated self-participants (fixed by deduping in `refreshConversation`,
-  PR #160). The recent ones have no diagnosed cause.
+  PR #160). One cause that remains: a live conversation snapshot that lists
+  anyone without a usable number, even an extra copy of the account itself, is
+  quarantined whole, so the thread misses that update of its title, kind and
+  members. A later snapshot with every number corrects it.
 
 ### health.txt: what the last run saw
 
@@ -1803,12 +1949,42 @@ memory, so a quarantine cause from hours ago is gone. Capture live:
   --predicate 'subsystem == "com.openmessage.app" AND category == "Backend"'
 ```
 
-To reproduce a quarantine offline, copy `v2/store.sqlite3` with its `-wal` and
-`-shm` files, take the account's frames from the window before the alert, and
-feed them through a worker built with that codec's real decoder. Model it on
+**Does the phone send full-size images (#264)?** When a new message names only
+a picture's thumbnail, the backend asks the phone for the original, once per
+connection. Two Info lines tell what came of it:
+
+- `Asked the phone for a full-size image` is logged when the request ends, up
+  to 45 s later, so it can follow the other line. Alone, it means no answer
+  yet. `failed=true` proves nothing: libgm also fails an accepted request.
+- `The phone named a full-size image it was asked for` means that an update of
+  the message named the original, `after` ms later. The phone might have sent
+  that update anyway. A reconnect in between loses it.
+
+No line at all proves nothing either way: the picture may have come with its
+original, from the backlog, more than 24 hours late or without the ID that a
+request needs. Test with one new picture at a time, and wait a minute.
+
+To reproduce a quarantine offline, copy the store with sqlite3's `.backup`,
+which is safe while the app runs and includes what is still in the `-wal` file:
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite3" ".backup '/tmp/v2-copy.sqlite3'"
+```
+
+Take the account's frames from the window before the alert and feed them
+through a worker built with that codec's real decoder. Model it on
 `newGoogleEchoHarness` in `internal/ingest/google_echo_e2e_test.go`; the
 harness in `worker_paths_test.go` uses a fake decoder. The frames that fail
 are the quarantined ones. No ready-made replay test exists.
+
+**Don't replay quarantined frames into the live store.** No command does it, and
+clearing `processed_at_ms` in the `inbox` table makes the worker apply them at
+its next start. An old conversation snapshot then overwrites the thread's title
+and members with what was true when it arrived. One from before a phone swap or
+restore can also move a live thread's phone ID to another thread
+(`googleConversationEventTarget`), so new messages land in the wrong thread or
+start a new one. Wait for the thread's next live snapshot instead, then run a
+window backfill from just before the gap for the messages history skipped.
 
 ### Parking the launchd watchdog
 
@@ -2265,6 +2441,8 @@ account pairing, please log in to continue using SMS/RCS").
   backfill counts them in `errors`. Lookups on the legacy send and
   new-conversation paths fail after the answer delay plus the 10 s grace
   with "Google Messages on your phone switched to Google-account pairing…".
+  A queued send is retried less and less often and refused after six tries,
+  about 13 minutes; it can be retried by hand once the pairing is fixed.
   These errors deliberately do not count toward `needs_repair`: that would
   park the transport, and push is the only delivery still working in this
   state.
@@ -2702,11 +2880,15 @@ Rules worth knowing when a quote looks wrong:
   lookup. A delivery that fails with `signal reply target not found` is that
   case. Check the quoted message's own outbox row
   (`GET /api/v1/outbox/<outbox_id>`).
-- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror keys a reply
-  target by its legacy ID (`signal:<ts>`) and records no sender or attachment.
-  Such an ID still quotes from its legacy row when that row exists. If the
-  legacy lookup itself fails, the send fails before signal-cli runs rather
-  than quoting the mirror's sender-less copy.
+- On legacy-primary with `OPENMESSAGES_V2_SEND=1`, the mirror first reuses any
+  existing prefixed `signal:<ts>` copy (preserving idempotency keys across
+  retries if ingest later adds a bare-ID row). Otherwise it reuses an existing
+  bare-ID Signal target in v2 when it is outgoing or has a stored sender
+  identity (so dispatch carries the quote author without adding a
+  `legacy-reply:` copy). In all other cases it keys the target by its legacy ID
+  (`signal:<ts>`) with no sender or attachment, which still quotes from its
+  legacy row when that row exists; if the legacy lookup fails, the send fails
+  before signal-cli runs rather than quoting the mirror's sender-less copy.
 
 ### Signal reactions through the v2 outbox
 
@@ -2734,10 +2916,12 @@ vouches for both halves of that name:
   quote rule above, because a quote carries the quoted text with it and a
   reaction carries nothing but the name.
 
-Anything else stops before signal-cli runs. The row goes `not_dispatched`
-(`error_class: transient`, `error_code: send_reaction` on
-`GET /api/v1/outbox/<id>`) and retries every 5 s with no cap. The reason is in
-the `error_detail` column of the `outbox` table in the v2 store:
+Anything else stops before signal-cli runs. The row ends `rejected`
+(`error_class: unsupported`, `error_code: send_reaction` on
+`GET /api/v1/outbox/<id>`), because trying again can't name the message
+either. Before, it went `not_dispatched` and retried every 5 s with no cap.
+The reason is in the `error_detail` column of the `outbox` table in the v2
+store:
 
 - `signal reaction target timestamp is unavailable`, for this account's own
   message: its remote ID is not a Signal timestamp.
@@ -2747,11 +2931,10 @@ the `error_detail` column of the `outbox` table in the v2 store:
     "Reactions stuck retrying" below), and it goes out once the send is
     confirmed under its timestamp. A canceled or rejected send never gets
     this far either: the dispatcher rejects the reaction
-    (`reaction_target_never_sent`). An uncertain one: not while it is
-    unresolved. Also a send Signal accepted
-    whose local confirm failed (`store_failed`): the outbox row holds the
-    timestamp as its result, but the message is not moved to it until that
-    confirm is repaired (`RepairStoreFailed`).
+    (`reaction_target_never_sent`). An `uncertain` one is refused here: only
+    signal-cli's answer brings the timestamp. A send Signal accepted whose
+    local confirm failed (`store_failed`) can be named, because the
+    dispatcher takes the timestamp from the outbox row's result.
   - *A migrated `local:<sha1>` message.* The legacy `SendText` stamped its row
     with the wall clock after signal-cli returned, not with Signal's
     timestamp. The phone's own sends were stored under the same alias with the
@@ -2769,9 +2952,6 @@ the `error_detail` column of the `outbox` table in the v2 store:
   with no sender. The legacy receiver stored a group message with no source
   that way, and the legacy-primary mirror (`v2wire.MirrorReplyTarget`) records
   none.
-
-A reaction that can never be named keeps retrying until it is canceled
-(`POST /api/v1/outbox/<id>/cancel`).
 
 One gap remains that nothing can mark. Before the importer marked them, a
 Signal Desktop row with no sent time was stored under a plain SHA-1 of its
@@ -2974,10 +3154,20 @@ frame that lists it, the same gap the other order has, where that frame
 tombstones the "self" row. A reaction that ends
 `uncertain`, `rejected`, `not_dispatched` or `canceled` writes nothing, so the
 thread shows only reactions that went out. While a reaction is `queued`,
-`dispatching` or `not_dispatched` it is listed in the web UI's outbox tray
-with a Cancel button.
+`dispatching` or `not_dispatched` it is listed in the web UI's outbox tray,
+with a Cancel button unless it is `dispatching`. If `/api/react` answered 202 and the reaction then ends
+`rejected` or `uncertain`, the page that sent it shows a notice in the open
+chat and keeps the reaction in the tray as failed, with a red count and a
+Dismiss button. Only that page knows about it: a reload forgets it.
 
-**WhatsApp reaction targets.** WhatsApp names the message a reaction targets
+**WhatsApp reaction targets.** While a send's outcome is unknown
+(`uncertain`), its message keeps the outbox request ID. WhatsApp knows it by
+the ID the send derived from that (`whatsapplive.MessageIDForRequest`), so the
+adapter names it that way when `bridge.MessageRef.UnderRequestID` is set.
+Before, the reaction named an ID nobody had. If the send never arrived, the
+reaction still reaches nothing.
+
+WhatsApp names the message a reaction targets
 by its chat, its ID, whether it is this account's own, and in a group its
 sender (whatsmeow's `BuildMessageKey`, which reads an empty sender as this
 account). The dispatcher passes the target's direction
@@ -2989,9 +3179,9 @@ sender did). An incoming group message with no stored sender cannot be
 named, so nothing is sent: the row ends `rejected` (`error_class:
 unsupported`, `error_detail` `send_reaction: unsupported: whatsapp reaction
 target author is unavailable`). Before, both went out with an empty sender
-and addressed a message of this account's that does not exist. Unlike a Signal
-reaction whose target cannot be named (above), which keeps retrying, this one
-is not retried: if the message is later stored with its sender, react again.
+and addressed a message of this account's that does not exist. Like a Signal
+reaction whose target cannot be named (above), it is not retried: if the
+message is later stored with its sender, react again.
 In a group, a stored sender that is neither a sender's JID (on the
 phone-number, LID, hosted or bot server) nor a phone number (digits, with or
 without a leading `+`) is refused the same way; that includes the group's own
@@ -3036,9 +3226,9 @@ when the send is confirmed. Until then the message is still named by the
 request ID itself, an ID WhatsApp never sees. So a reaction to a WhatsApp
 message of yours that has not been sent yet is held, and one to a message
 whose send was canceled or rejected is rejected (see "Reactions stuck
-retrying" below), rather than addressed to that ID. One sent but `uncertain` or `store_failed`
-is still named by the request ID, and a reaction to it is still addressed to
-that ID, which no WhatsApp message has.
+retrying" below), rather than addressed to that ID. A message whose send is
+`uncertain` or `store_failed` is still named by the request ID, but a reaction
+to it is addressed to WhatsApp's ID (see "WhatsApp reaction targets" above).
 
 **WhatsApp read-receipt senders.** A WhatsApp read receipt names the messages
 it covers by their chat and IDs, and in a group by their sender too:
@@ -3079,9 +3269,8 @@ path queues a v2 read receipt: nothing outside tests calls
 cursor. So none of this has reached a live install yet.
 
 **Reactions stuck retrying.** A reaction the transport cannot deliver yet goes
-`not_dispatched` and retries (every 5 s by default) with no cap; a Signal
-reaction whose target can never be named (above) stays there until it is
-canceled. A refusal is not among them: when Google's phone answers a reaction
+`not_dispatched` and retries (every 5 s by default) with no cap. A target
+that can't be named (above) is not among them, and neither is a refusal: when Google's phone answers a reaction
 with `success: false`, the row ends `rejected` after one attempt
 (`error_class: unsupported`, `error_code: send_reaction`, `error_detail`
 `send_reaction: unsupported: Google Messages refused the reaction`), because a
@@ -3105,7 +3294,8 @@ ID (Google's TmpID) depends on how far that send has got
   due, sends the message first. Retrying the send early
   (`POST /api/v1/outbox/<send id>/retry`) or canceling it makes the reactions
   held for it due 1 ms later, in the same transaction
-  (`OutboxRepository.Cancel`, `RetryNotDispatched`): they follow a retried
+  (`OutboxRepository.Cancel`, `RetryNotDispatched`, `RetryRejected`): they
+  follow a retried
   send at once, and a canceled send's reactions are rejected (next bullet).
   A cancel or retry that lands while the dispatcher is holding a reaction
   for that send (the reaction is `dispatching`, so the wake passes it by) is
@@ -3118,7 +3308,8 @@ ID (Google's TmpID) depends on how far that send has got
   reaction; WhatsApp addressed it to an ID no WhatsApp message has (above);
   Signal refused it before signal-cli, every 5 s.
 - **Never sent** (`canceled`, or `rejected` by the platform). The platform
-  never got the message and never will, so the dispatcher rejects the
+  never got the message and won't unless someone retries a refused send, which
+  doesn't bring its reactions back, so the dispatcher rejects the
   reaction before the transport call: `rejected`, `error_class:
   unsupported`, `error_code: reaction_target_never_sent`, and `/api/react`
   answers 502 "the message it reacts to was never sent". Before, it went to

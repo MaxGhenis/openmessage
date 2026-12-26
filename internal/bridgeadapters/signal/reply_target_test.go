@@ -21,6 +21,7 @@ func TestReplyTargetCarriesEveryMessageRefField(t *testing.T) {
 		AuthorID:            "+15551234567",
 		Outgoing:            true,
 		ProvisionalRemoteID: true,
+		UnderRequestID:      true,
 		SentAt:              time.UnixMilli(1_700_000_000_123),
 		Text:                "quoted",
 		HasAttachment:       true,

@@ -147,7 +147,7 @@ func TestMacOSNotifierSkipsMutedConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	notifier := NewMacOSNotifier(zerolog.Nop(), true, "", store, "Max Ghenis")
+	notifier := NewMacOSNotifier(zerolog.Nop(), true, "", store.GetConversation, "Max Ghenis")
 	called := false
 	notifier.run = func(name string, args ...string) error {
 		called = true
@@ -182,7 +182,7 @@ func TestMacOSNotifierMentionsOnlyMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	notifier := NewMacOSNotifier(zerolog.Nop(), true, "", store, "Max Ghenis")
+	notifier := NewMacOSNotifier(zerolog.Nop(), true, "", store.GetConversation, "Max Ghenis")
 	calls := make(chan string, 2)
 	notifier.run = func(name string, args ...string) error {
 		calls <- name

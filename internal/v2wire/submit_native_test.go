@@ -312,3 +312,180 @@ func seedNativeConversation(t *testing.T, store *sqlite.Store, accountID, conver
 		t.Fatalf("UpsertConversation(%q): %v", conversationID, err)
 	}
 }
+
+func TestSubmitV2GooglePersistsExpectedTargetForDerivedConversations(t *testing.T) {
+	legacy, v2 := openMigratedTestStores(t)
+	const legacyID = "google-migrated"
+	_, v2ConvID, err := MirrorConversation(legacy, v2, legacyID)
+	if err != nil || v2ConvID == legacyID {
+		t.Fatalf("MirrorConversation(%q) = (%q, %v), want derived v2 ID", legacyID, v2ConvID, err)
+	}
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		googleAccountID: {TextSend: true, MediaSend: true},
+	}}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+	textSub, err := SubmitTextV2(context.Background(), deps, TextInput{
+		ConversationID: v2ConvID,
+		Body:           "native google text",
+		IdempotencyKey: "native-google-expected-text",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(): %v", err)
+	}
+	mediaSub, err := SubmitMediaV2(context.Background(), deps, MediaInput{
+		ConversationID: v2ConvID,
+		Content:        bytes.NewReader([]byte("native google media")),
+		Filename:       "photo.jpg",
+		MIME:           "image/jpeg",
+		Caption:        "native google caption",
+		IdempotencyKey: "native-google-expected-media",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(): %v", err)
+	}
+
+	outbox, err := sqlite.NewOutboxRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	for _, outboxID := range []string{textSub.OutboxID, mediaSub.OutboxID} {
+		row, err := outbox.FindByID(context.Background(), outboxID)
+		if err != nil {
+			t.Fatalf("FindByID(%q): %v", outboxID, err)
+		}
+		if row.ExpectedTargetJSON == nil {
+			t.Fatalf("outbox %q ExpectedTargetJSON = nil, want persisted target snapshot", outboxID)
+		}
+		target, err := sqlite.ParseExpectedTarget(row.ExpectedTargetJSON)
+		if err != nil || target == nil || target.RemoteConversationID != legacyID || len(target.PeerIdentityIDs) != 1 || len(target.PeerKeys) != 1 {
+			t.Fatalf("outbox %q parsed expected target = (%+v, %v), want remote=%q with 1 peer", outboxID, target, err, legacyID)
+		}
+		if target.ExactPeers {
+			t.Fatalf("outbox %q ExactPeers = true, want false for native v2 send", outboxID)
+		}
+	}
+}
+
+func TestSubmitMediaV2NativeGroupOverlapDuringUploadSucceedsWhileReplacementFails(t *testing.T) {
+	cases := []struct {
+		name        string
+		mutatePeers func(t *testing.T, v2 *sqlite.Store, convID, aliceID, carolID, bobID, daveID string)
+		wantErr     error
+	}{
+		{
+			name: "member joins during upload succeeds under ordinary group overlap",
+			mutatePeers: func(t *testing.T, v2 *sqlite.Store, convID, aliceID, carolID, bobID, _ string) {
+				if err := v2.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+					{AccountID: googleAccountID, ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+					{AccountID: googleAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+					{AccountID: googleAccountID, ConversationID: convID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+				}); err != nil {
+					t.Errorf("ReplaceConversationParticipants(join Bob): %v", err)
+				}
+			},
+			wantErr: nil,
+		},
+		{
+			name: "disjoint replacement during upload fails with ErrConversationIdentityConflict",
+			mutatePeers: func(t *testing.T, v2 *sqlite.Store, convID, _, _, bobID, daveID string) {
+				if err := v2.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+					{AccountID: googleAccountID, ConversationID: convID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+					{AccountID: googleAccountID, ConversationID: convID, IdentityID: daveID, Role: sqlite.ParticipantRoleMember, DisplayName: "Dave", IsActive: true},
+				}); err != nil {
+					t.Errorf("ReplaceConversationParticipants(replace Bob+Dave): %v", err)
+				}
+			},
+			wantErr: sqlite.ErrConversationIdentityConflict,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, v2 := openMigratedTestStores(t)
+			nowMS := time.Now().UnixMilli()
+			convID := "v2-native-group-" + tc.name
+			if err := v2.UpsertConversation(sqlite.Conversation{
+				ConversationID:       convID,
+				AccountID:            googleAccountID,
+				RemoteConversationID: "google-native-group-" + tc.name,
+				Kind:                 sqlite.ConversationKindGroup,
+				Title:                "Alice + Carol",
+				NotificationMode:     sqlite.NotificationModeAll,
+				MetadataJSON:         "{}",
+				CreatedAtMS:          nowMS,
+				UpdatedAtMS:          nowMS,
+			}); err != nil {
+				t.Fatalf("UpsertConversation(): %v", err)
+			}
+			addPeer := func(id, number, name string) {
+				if err := v2.UpsertIdentity(sqlite.Identity{
+					IdentityID: id, AccountID: googleAccountID, Kind: sqlite.IdentityKind("e164"),
+					CanonicalValue: number, RawValue: number, DisplayName: name,
+					MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+				}); err != nil {
+					t.Fatalf("UpsertIdentity(%s): %v", name, err)
+				}
+			}
+			alice, err := v2.GetIdentityByCanonical(googleAccountID, sqlite.IdentityKind("e164"), "+15550001111")
+			if err != nil {
+				t.Fatalf("GetIdentityByCanonical(Alice): %v", err)
+			}
+			aliceID := alice.IdentityID
+			carolID, bobID, daveID := "nat-carol", "nat-bob", "nat-dave"
+			addPeer(carolID, "+15550003333", "Carol")
+			addPeer(bobID, "+15550002222", "Bob")
+			addPeer(daveID, "+15550004444", "Dave")
+			if err := v2.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+				{AccountID: googleAccountID, ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+				{AccountID: googleAccountID, ConversationID: convID, IdentityID: carolID, Role: sqlite.ParticipantRoleMember, DisplayName: "Carol", IsActive: true},
+			}); err != nil {
+				t.Fatalf("ReplaceConversationParticipants(initial): %v", err)
+			}
+
+			registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+				googleAccountID: {MediaSend: true},
+			}}
+			blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+			if err != nil {
+				t.Fatalf("blob.New(): %v", err)
+			}
+			service := newSubmitTestService(t, v2, registry, blobs)
+			deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+			reader := &hookReader{
+				data: bytes.NewReader([]byte("native media upload bytes")),
+				onRead: func() {
+					tc.mutatePeers(t, v2, convID, aliceID, carolID, bobID, daveID)
+				},
+			}
+			sub, err := SubmitMediaV2(context.Background(), deps, MediaInput{
+				ConversationID: convID,
+				Content:        reader,
+				Filename:       "group.jpg",
+				MIME:           "image/jpeg",
+				IdempotencyKey: "native-group-upload-" + tc.name,
+			})
+			if !reader.fired {
+				t.Fatal("hookReader did not fire during SubmitMediaV2")
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SubmitMediaV2() error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SubmitMediaV2() error = %v, want nil", err)
+			}
+			if sub.State != messaging.OutboxQueued {
+				t.Fatalf("submission = %+v, want queued", sub)
+			}
+		})
+	}
+}

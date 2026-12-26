@@ -235,19 +235,22 @@ func TestWorkerPathsMutationEditDeleteAndMissingTarget(t *testing.T) {
 	workerPathAssertAllProcessed(t, harness.messages)
 }
 
-func TestWorkerPathsSelfReceiptMonotoneAndMissingPosition(t *testing.T) {
+// A receipt that names messages reads as far as the newest of them, however late
+// the receipt itself is. One that names only messages the store lacks reads
+// nothing.
+func TestWorkerPathsSelfReceiptReadsAsFarAsItsNewestMessage(t *testing.T) {
 	const (
 		remoteConversationID = "whatsapp:15557654321@s.whatsapp.net"
 		conversationID       = "worker-path-receipt-conversation"
 		deviceID             = "worker-path-local-device"
-		remoteMessageID      = "worker-path-read-message"
-		messageID            = "worker-path-read-message-local"
 	)
+	both := workerPathReceiptEvent(remoteConversationID, "remote-second", workerPathNowMS+400)
+	both.Receipt.RemoteMessageIDs = []string{"remote-second", "remote-first", "missing-remote"}
 	harness := newWorkerPathHarness(t, bridge.PlatformWhatsApp, map[string][]bridge.Event{
-		"known-newer":   {workerPathReceiptEvent(remoteConversationID, remoteMessageID, workerPathNowMS+200)},
-		"missing-older": {workerPathReceiptEvent(remoteConversationID, "missing-remote", workerPathNowMS+100)},
-		"missing-newer": {workerPathReceiptEvent(remoteConversationID, "missing-remote", workerPathNowMS+300)},
-		"known-older":   {workerPathReceiptEvent(remoteConversationID, remoteMessageID, workerPathNowMS+250)},
+		"first":       {workerPathReceiptEvent(remoteConversationID, "remote-first", workerPathNowMS+200)},
+		"missing":     {workerPathReceiptEvent(remoteConversationID, "missing-remote", workerPathNowMS+300)},
+		"both":        {both},
+		"first again": {workerPathReceiptEvent(remoteConversationID, "remote-first", workerPathNowMS+500)},
 	})
 	workerPathSeedConversation(
 		t,
@@ -257,32 +260,34 @@ func TestWorkerPathsSelfReceiptMonotoneAndMissingPosition(t *testing.T) {
 		"Receipt thread",
 	)
 	workerPathSeedLocalDevice(t, harness.store, deviceID)
-	workerPathSeedMessage(
-		t,
-		harness.messages,
-		messageID,
-		conversationID,
-		remoteMessageID,
-		sqlite.MessageDirectionIncoming,
-		"read me",
-		workerPathNowMS-1_000,
-	)
+	// The harness's messages are older than its store, so start with a cursor
+	// that has read nothing, as a copy from legacy leaves.
+	if err := harness.store.UpsertReadCursor(sqlite.ReadCursor{
+		AccountID: workerPathAccountID, DeviceID: deviceID, ConversationID: conversationID, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatalf("UpsertReadCursor(): %v", err)
+	}
+	for id, atMS := range map[string]int64{"first": workerPathNowMS - 1_000, "second": workerPathNowMS - 500} {
+		workerPathSeedMessage(
+			t, harness.messages, id, conversationID, "remote-"+id, sqlite.MessageDirectionIncoming, "read me", atMS,
+		)
+	}
 
-	harness.process(t, "known-newer")
-	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS+200, messageID)
+	harness.process(t, "first")
+	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS-1_000, "first")
 
-	harness.process(t, "missing-older")
-	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS+200, messageID)
+	harness.process(t, "missing")
+	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS-1_000, "first")
 
-	harness.process(t, "missing-newer")
-	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS+300, "")
+	harness.process(t, "both")
+	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS-500, "second")
 
-	harness.process(t, "known-older")
-	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS+300, "")
+	harness.process(t, "first again")
+	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS-500, "second")
 
 	snapshot := harness.worker.Counters().Snapshot(workerPathAccountID)
-	if snapshot.ReceiptsSelf != 4 || snapshot.Quarantined != 0 {
-		t.Fatalf("receipt counters = %+v, want receipts_self=4 and quarantined=0", snapshot)
+	if snapshot.ReceiptsSelf != 3 || snapshot.ReceiptsDropped != 1 || snapshot.Quarantined != 0 {
+		t.Fatalf("receipt counters = %+v, want receipts_self=3, dropped=1 and quarantined=0", snapshot)
 	}
 	workerPathAssertAllProcessed(t, harness.messages)
 }

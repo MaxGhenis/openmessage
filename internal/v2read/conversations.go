@@ -9,7 +9,8 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
-// ListConversations returns v2 conversations in cross-account recency order.
+// ListConversations returns the newest limit v2 conversations and every older
+// favorite, in cross-account recency order.
 func (s *Source) ListConversations(limit int) ([]*db.Conversation, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
@@ -18,19 +19,7 @@ func (s *Source) ListConversations(limit int) ([]*db.Conversation, error) {
 	if err != nil {
 		return nil, err
 	}
-	accounts, err := s.accountIndex()
-	if err != nil {
-		return nil, fmt.Errorf("list conversations: %w", err)
-	}
-	mapped := make([]*db.Conversation, 0, len(conversations))
-	for _, conversation := range conversations {
-		dto, err := s.mapConversation(conversation, accounts)
-		if err != nil {
-			return nil, err
-		}
-		mapped = append(mapped, dto)
-	}
-	return mapped, nil
+	return s.mapConversations("list conversations", conversations...)
 }
 
 // SearchConversationsByMetadata is the v2 counterpart of the legacy metadata
@@ -44,22 +33,7 @@ func (s *Source) SearchConversationsByMetadata(query string, limit int) ([]*db.C
 	if err != nil {
 		return nil, err
 	}
-	if len(conversations) == 0 {
-		return []*db.Conversation{}, nil
-	}
-	accounts, err := s.accountIndex()
-	if err != nil {
-		return nil, fmt.Errorf("search conversations: %w", err)
-	}
-	mapped := make([]*db.Conversation, 0, len(conversations))
-	for _, conversation := range conversations {
-		dto, err := s.mapConversation(conversation, accounts)
-		if err != nil {
-			return nil, err
-		}
-		mapped = append(mapped, dto)
-	}
-	return mapped, nil
+	return s.mapConversations("search conversations", conversations...)
 }
 
 // GetConversation returns one v2 conversation as the canonical legacy DTO.
@@ -76,9 +50,42 @@ func (s *Source) GetConversation(id string) (*db.Conversation, error) {
 	if err != nil {
 		return nil, err
 	}
+	mapped, err := s.mapConversations(fmt.Sprintf("get conversation %q", id), conversation)
+	if err != nil {
+		return nil, err
+	}
+	return mapped[0], nil
+}
+
+// mapConversations converts conversations to the legacy DTO, with one query for
+// all their unread counts and one for the times of their last incoming messages.
+func (s *Source) mapConversations(action string, conversations ...sqlite.Conversation) ([]*db.Conversation, error) {
 	accounts, err := s.accountIndex()
 	if err != nil {
-		return nil, fmt.Errorf("get conversation %q: %w", id, err)
+		return nil, fmt.Errorf("%s: %w", action, err)
 	}
-	return s.mapConversation(conversation, accounts)
+	ids := make([]string, len(conversations))
+	for i, conversation := range conversations {
+		ids[i] = conversation.ConversationID
+	}
+	unread, err := s.store.UnreadCounts(ids)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", action, err)
+	}
+	lastIncoming, err := s.store.LastIncomingTimes(ids)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", action, err)
+	}
+	mapped := make([]*db.Conversation, 0, len(conversations))
+	for _, conversation := range conversations {
+		dto, err := s.mapConversation(conversation, accounts)
+		if err != nil {
+			return nil, err
+		}
+		dto.UnreadCount = unread[conversation.ConversationID]
+		at := lastIncoming[conversation.ConversationID]
+		dto.LastIncomingTS = &at
+		mapped = append(mapped, dto)
+	}
+	return mapped, nil
 }

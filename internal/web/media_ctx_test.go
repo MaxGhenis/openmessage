@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -694,4 +696,27 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 	if rec := post("/api/drafts/send", `{"draft_id":"draft-rejected","body":"body-draft-rejected"}`); rec.Code != http.StatusOK {
 		t.Fatalf("retry after confirmed phone rejection: status = %d (%s), want 200 (claim must be released)", rec.Code, rec.Body.String())
 	}
+
+	// 5. A failed /api/send goes out again only when asked, as a new message to Google.
+	send := func(sendAgain int64, wantCode int, wantSends int32) int64 {
+		t.Helper()
+		rec := post("/api/send", fmt.Sprintf(`{"conversation_id":"conv-draft-r4","message":"again","idempotency_key":"tmp_again","send_again":%d}`, sendAgain))
+		if got := sendCount.Load(); rec.Code != wantCode || got != wantSends {
+			t.Fatalf("send_again=%d: status = %d (%s) after %d sends, want %d after %d", sendAgain, rec.Code, rec.Body.String(), got, wantCode, wantSends)
+		}
+		var answer struct {
+			InterruptedAt int64 `json:"interrupted_at"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &answer)
+		return answer.InterruptedAt
+	}
+	before := sendCount.Load()
+	rejectNextSend.Store(true)
+	send(0, http.StatusBadGateway, before+1)
+	failedAt := send(0, http.StatusConflict, before+1)
+	if failedAt == 0 {
+		t.Fatal("a retry of a failed send doesn't say which send it can repeat")
+	}
+	send(failedAt, http.StatusOK, before+2)
+	send(failedAt, http.StatusOK, before+2)
 }

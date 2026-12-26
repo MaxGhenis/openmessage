@@ -113,6 +113,10 @@ type MediaInfo struct {
 	ThumbnailMediaID       string
 	ThumbnailDecryptionKey []byte
 	InlineData             []byte // Inline thumbnail bytes from mediaData field
+	// ThumbnailOnly reports that the message named no full-size media, so
+	// MediaID and DecryptionKey are its thumbnail's.
+	ThumbnailOnly   bool
+	ActionMessageID string // Names this part of the message in a GetFullSizeImage request
 }
 
 // ExtractMediaInfo extracts media content from a protobuf Message.
@@ -140,12 +144,14 @@ func ExtractMediaInfo(msg *gmproto.Message) *MediaInfo {
 				ThumbnailMediaID:       mc.GetThumbnailMediaID(),
 				ThumbnailDecryptionKey: mc.GetThumbnailDecryptionKey(),
 				InlineData:             mc.GetMediaData(),
+				ActionMessageID:        info.GetActionMessageID(),
 			}
 
 			// If no full-size MediaID, fall back to thumbnail
 			if mi.MediaID == "" && mi.ThumbnailMediaID != "" {
 				mi.MediaID = mi.ThumbnailMediaID
 				mi.DecryptionKey = mi.ThumbnailDecryptionKey
+				mi.ThumbnailOnly = true
 			}
 
 			return mi

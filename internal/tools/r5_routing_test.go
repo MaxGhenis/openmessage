@@ -147,6 +147,18 @@ func TestR5MCPReadHandlersUseConfiguredSource(t *testing.T) {
 		}
 	})
 
+	// The v2 list adds older favorites past the limit. The tool promises a maximum.
+	t.Run("list conversations keeps to its limit", func(t *testing.T) {
+		result, err := listConversationsHandler(a, options)(context.Background(), toolRequest(map[string]any{"limit": float64(1)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := resultText(t, result)
+		if result.IsError || !strings.Contains(text, "v2-conversation") || strings.Contains(text, "v2-direct") {
+			t.Fatalf("limit 1 returned %q, want only v2-conversation", text)
+		}
+	})
+
 	t.Run("get messages", func(t *testing.T) {
 		result, err := getMessagesHandler(a, options)(context.Background(), toolRequest(map[string]any{
 			"phone_number": "+15551230000",
@@ -536,6 +548,14 @@ func TestR5MCPV2PrimarySubmitUsesNativeConversationID(t *testing.T) {
 		CreatedAtMS:          nowMS,
 		UpdatedAtMS:          nowMS,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// A Google thread needs a stored peer, or the send tools refuse it.
+	peer := seedV2Identity(t, harness.deps.V2Store, "google-primary", "+15555550188", "Native Tool Peer")
+	if err := harness.deps.V2Store.ReplaceConversationParticipants(conversationID, []sqlite.ConversationParticipant{{
+		AccountID: "google-primary", ConversationID: conversationID, IdentityID: peer,
+		Role: sqlite.ParticipantRoleMember, IsActive: true,
+	}}); err != nil {
 		t.Fatal(err)
 	}
 

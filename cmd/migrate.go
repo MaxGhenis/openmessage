@@ -600,13 +600,13 @@ func writeHumanMigrationReport(writer io.Writer, report migration.Report) {
 		report.Reactions.MessagesWithReactions, report.Reactions.MessagesSeeded,
 		report.Reactions.RowsSeeded, report.Dropped.MalformedReactions,
 		report.Dropped.UnmappableReactions)
-	fmt.Fprintf(writer, "Dropped (counted): transcripts=%d avatars=%d drafts=%d contact_meta(CRM)=%d outgoing_send_keys=%d tabs=%d\n",
+	fmt.Fprintf(writer, "Dropped (counted): transcripts=%d avatars=%d drafts=%d contact_meta(CRM)=%d outgoing_send_keys=%d\n",
 		report.Dropped.TranscriptBearingMessages,
 		report.Dropped.ContactAvatars,
 		report.Dropped.Drafts,
 		report.Dropped.ContactMetaCRM,
-		report.Dropped.OutgoingSendKeys,
-		report.Dropped.Tabs)
+		report.Dropped.OutgoingSendKeys)
+	fmt.Fprintf(writer, "Custom tabs kept in the legacy store: %d\n", report.LegacyTabs)
 
 	matched := 0
 	for _, sample := range report.SampledHashes {

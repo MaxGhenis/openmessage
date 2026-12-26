@@ -70,8 +70,8 @@ func TestSignalDesktopImportSyncsEdits(t *testing.T) {
 	if got.Body != "desktop edit 2" || got.Edited {
 		t.Fatalf("after desktop edit: body=%q edited=%v, want 'desktop edit 2', unedited", got.Body, got.Edited)
 	}
-	// Desktop's edit times are not kept: a live edit that names one finds its
-	// message as on main, so an import can't steer a live edit to another row.
+	// Desktop's edit times are not kept: a live edit that names one is stored by
+	// itself, so an import can't steer a live edit to another row.
 	for _, at := range []int64{sentAt, edit1, edit2} {
 		if matches, err := store.SignalMessagesEditedAt(conversationID, at); err != nil || len(matches) != 0 {
 			t.Fatalf("SignalMessagesEditedAt(%d) = %v, %v, want none", at, matches, err)
@@ -100,7 +100,7 @@ func TestSignalDesktopImportSyncsEdits(t *testing.T) {
 		Edited:         true,
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
-	}, edit3, true); err != nil {
+	}, edit3); err != nil {
 		t.Fatal(err)
 	}
 	res3, err := inc.ImportFromDB(store)
@@ -301,5 +301,44 @@ func TestSignalDesktopRescanOfASharedMessageReportsNoUpdate(t *testing.T) {
 	}
 	if got, _ := store.GetMessageByID(messageID); got == nil || got.Body != stored.Body {
 		t.Fatalf("shared message after rescans = %+v, want %q", got, stored.Body)
+	}
+}
+
+// When two Desktop rows resolve to one message, a full scan exports both and an
+// incremental one can export only the row edited last. Every scan must end with
+// the latest edit, or the text changes back and forth between scans.
+func TestSignalDesktopSharedMessageKeepsTheLatestEdit(t *testing.T) {
+	const (
+		conversationID = "signal-group:group-shared-edit"
+		sender         = "+15551230099"
+		sentAt         = int64(1_700_000_500_000)
+		firstEditAt    = sentAt + 30_000
+		lastEditAt     = sentAt + 60_000
+	)
+	messageID := "signal:" + v2keys.SignalIncomingSourceID(conversationID, sender, sentAt)
+	schema := signalTestSchema + signalTestMessagesTable + fmt.Sprintf(`
+		INSERT INTO conversations (id, type, name, groupId, active_at)
+		VALUES ('group', 'group', 'Shared Edit Group', 'group-shared-edit', %d);
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-a', 'group', 'incoming', 'second edit', %d, %d, '%s', '{"editMessageTimestamp":%d}');
+		INSERT INTO messages (id, conversationId, type, body, sent_at, received_at, source, json)
+		VALUES ('shared-b', 'group', 'incoming', 'first edit', %d, %d, '%s', '{"editMessageTimestamp":%d}');`,
+		sentAt, sentAt, sentAt, sender, lastEditAt, sentAt, sentAt, sender, firstEditAt)
+
+	dbPath, store := newSignalDesktopLinuxProfile(t, "closed", schema)
+	supportDir := filepath.Dir(filepath.Dir(dbPath))
+	// The scan from lastEditAt exports only shared-a, the one from sentAt both.
+	for i, sinceMS := range []int64{-1, lastEditAt, sentAt, -1} {
+		desktop := &SignalDesktop{SupportDir: supportDir, SinceMS: sinceMS}
+		res, err := desktop.ImportFromDB(store)
+		if err != nil || len(res.Errors) > 0 {
+			t.Fatalf("scan %d: %+v, err=%v", i+1, res, err)
+		}
+		if i > 0 && res.MessagesUpdated != 0 {
+			t.Errorf("scan %d = %+v, want updated=0", i+1, res)
+		}
+		if got, err := store.GetMessageByID(messageID); err != nil || got == nil || got.Body != "second edit" {
+			t.Fatalf("after scan %d: %+v, %v; want the latest edit", i+1, got, err)
+		}
 	}
 }

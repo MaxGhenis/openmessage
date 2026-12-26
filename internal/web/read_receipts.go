@@ -205,7 +205,10 @@ type readReceiptDispatcher struct {
 	store                   *db.Store
 	v2                      *V2Options
 	v2Primary               bool
+	settings                *ReadReceiptSettingsStore
 	tracker                 *ReadReceiptTracker
+	googleReceipts          *GoogleReadReceipts
+	googlePhone             GoogleReadPhone
 	logger                  zerolog.Logger
 	sendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	sendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
@@ -216,11 +219,18 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		store:                   store,
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
+		settings:                opts.ReadReceiptSettings,
 		tracker:                 opts.ReadReceiptTracker,
+		googleReceipts:          opts.GoogleReadReceipts,
+		googlePhone:             opts.GooglePhone,
 		logger:                  logger,
 		sendWhatsAppReadReceipt: opts.SendWhatsAppReadReceipt,
 		sendSignalReadReceipt:   opts.SendSignalReadReceipt,
 	}
+}
+
+func (d *readReceiptDispatcher) globalEnabled() bool {
+	return d.settings == nil || d.settings.GlobalEnabled()
 }
 
 func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *http.Request) {
@@ -242,6 +252,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": []string{}})
 		return
 	}
+	if !d.globalEnabled() {
+		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
+		return
+	}
 	if len(req.Messages) > maxReadReceiptBatchItems {
 		req.Messages = req.Messages[:maxReadReceiptBatchItems]
 	}
@@ -258,10 +272,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		httpError(w, "load conversation: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Stage 1 (#395): Google Messages' MarkRead is a cursor that cannot prove
-	// earlier messages were shown when startup backfill keeps only 20 messages.
-	// Explicitly skip Google and every non-WhatsApp/Signal platform.
-	if platform != "whatsapp" && platform != "signal" {
+	if platform != "whatsapp" && platform != "signal" && platform != "sms" {
 		writeJSON(w, map[string]any{
 			"status":           "ok",
 			"skipped_platform": platform,
@@ -284,6 +295,15 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		doneIDs = append(doneIDs, id)
 	}
 
+	if platform == "sms" {
+		sent := d.googleReceipts.sendWithSettings(ctx, d.googlePhone, remoteConvID, req.Messages, markDone, d.settings)
+		resp := map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs}
+		if sent == 0 && !d.globalEnabled() {
+			resp["disabled"] = true
+		}
+		writeJSON(w, resp)
+		return
+	}
 	if d.tracker == nil {
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": doneIDs})
 		return
@@ -338,9 +358,16 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		batches[idx].items = append(batches[idx].items, item)
 	}
 
+	dispatchCtx := ctx
+	if d.settings != nil {
+		var stopSend context.CancelFunc
+		dispatchCtx, stopSend = d.settings.ContextForSend(ctx)
+		defer stopSend()
+	}
+
 	sentCount := 0
 	for i, batch := range batches {
-		if ctx.Err() != nil {
+		if dispatchCtx.Err() != nil || !d.globalEnabled() {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)
@@ -349,7 +376,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			break
 		}
 
-		err := d.dispatchBatch(ctx, platform, batch.client, remoteConvID, batch.senderID, batch.items, time.Now())
+		err := d.dispatchBatch(dispatchCtx, platform, batch.client, remoteConvID, batch.senderID, batch.items, time.Now())
 		if err == nil {
 			for _, item := range batch.items {
 				d.tracker.FinishSend(item.entry, false)
@@ -382,7 +409,11 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			Msg("Failed to dispatch outbound read receipt")
 	}
 
-	writeJSON(w, map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs})
+	resp := map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs}
+	if sentCount == 0 && !d.globalEnabled() {
+		resp["disabled"] = true
+	}
+	writeJSON(w, resp)
 }
 
 func sameReadReceiptClient(a, b any) bool {
@@ -496,6 +527,13 @@ func isClientChangedOrUnsupportedErr(err error) bool {
 	}
 	var opErr bridge.OpError
 	return errors.As(err, &opErr) && opErr.Class == bridge.FailureUnsupported
+}
+
+// signalSendNeverLeft reports whether a failed Signal send is known not to have
+// gone out. Signal's bridge wraps every failure from its daemon in a
+// CommandError, so any other error came before the daemon was asked.
+func signalSendNeverLeft(err error) bool {
+	return !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err)
 }
 
 func nothingWentOut(err error) bool {

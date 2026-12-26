@@ -151,7 +151,9 @@ processes sharing WhatsApp/signal-cli credentials log each other out). Reads
 come from the local store (v2 when the daemon reports v2-primary for the same
 data dir); sends, reactions, transcripts, and `get_status` route through the
 running daemon's HTTP API (`internal/localapi`) with the CLI's daemon-truth
-semantics.
+semantics. A conversation send refuses an app that serves another data
+directory or reads the other store: migrated stores derive the same
+conversation ID from the same Google thread number (runbook: "MCP serving").
 The client opens the store via `app.NewClient`, which skips the startup repair
 sweeps — those stay daemon-owned, so N concurrent sessions don't each burst
 repair writes into the live `messages.db`.
@@ -249,6 +251,7 @@ on a legacy-primary install the tool saves through the app's
 - `GET /api/stats/{conversation_id}` — conversation statistics JSON
 - `GET /api/story/{conversation_id}?style=intimate&api_key=...` — generated story JSON
 - `GET /api/conversations?limit=50` — list all conversations (all platforms)
+- `GET /api/conversations/<id>` — one conversation, however old
 - `GET /api/search?q=...` — **conversation-level** search: one row per matching
   conversation (`ConversationID`/`Name`/`Participants`/`preview`), matched by
   message text and by conversation name/participants. This feeds the web UI's

@@ -47,12 +47,25 @@ type serveOptions struct {
 	mcpSSE   bool
 	mcpStdio bool
 
+	// transportFlags records that a flag chose the web or MCP transports.
+	transportFlags bool
+
 	// transportsSet/transportsOn record an explicit --transports or
 	// --no-transports override. When unset, transports follow the serve
 	// shape: any daemon-like shape runs them, the MCP-stdio-only client
 	// shape does not.
 	transportsSet bool
 	transportsOn  bool
+}
+
+// answerPipedStdin adds MCP over stdio to a plain "serve" that another program
+// started with a pipe or a socket as its input. v0.2.9's instructions set MCP
+// clients up that way.
+func (o *serveOptions) answerPipedStdin(stdin *os.File) {
+	info, err := stdin.Stat()
+	if !o.transportFlags && err == nil && info.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0 {
+		o.mcpStdio = true
+	}
 }
 
 // mcpClientShape reports the per-session MCP spawn shape: stdio as the only
@@ -175,6 +188,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	if err != nil {
 		return err
 	}
+	opts.answerPipedStdin(os.Stdin)
 	restoreEnv := configureServeEnv(opts)
 	defer restoreEnv()
 
@@ -229,6 +243,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		return fmt.Errorf("init app: %w", err)
 	}
 	defer a.Close()
+	a.KeepLeftGroups = v2Primary
 
 	interactiveTerminal := term.IsTerminal(int(os.Stdin.Fd()))
 	port := os.Getenv("OPENMESSAGES_PORT")
@@ -263,11 +278,21 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		publishOverallStatus()
 	}
 	identityName := app.LocalIdentityName()
-	configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName)
 	var receiptTracker *web.ReadReceiptTracker
-	if opts.web && !isDemo {
-		receiptTracker = web.NewReadReceiptTracker()
-		a.OnReadReceiptCandidate = receiptTracker.Add
+	var googleReceipts *web.GoogleReadReceipts
+	var receiptSettings *web.ReadReceiptSettingsStore
+	if opts.web {
+		receiptSettings, err = web.OpenReadReceiptSettingsStore(a.DataDir)
+		if err != nil {
+			return fmt.Errorf("initialize read receipt settings store: %w", err)
+		}
+		defer func() { _ = receiptSettings.Close() }()
+		if !isDemo {
+			receiptTracker = web.NewReadReceiptTracker()
+			a.OnReadReceiptCandidate = receiptTracker.Add
+			googleReceipts = web.NewGoogleReadReceipts()
+			a.OnGoogleConversation = googleReceipts.Observe
+		}
 	}
 
 	var googleLifecycle *googleadapter.Adapter
@@ -280,6 +305,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	var signalControl *signalSupervisorControl
 	var stack *v2Stack
 	var stopV2Stack func()
+
+	if isDemo || !transports {
+		// The page can still connect WhatsApp, whose bridge copies this handler.
+		configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName, v2Primary, stack)
+	}
 
 	// Google has one lifecycle owner. Transient retry, liveness probes,
 	// credential repair, and terminal parking all flow through this supervisor;
@@ -308,6 +338,8 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		// Pull health compares empty Google pulls against what readers see;
 		// install the count before the supervisor can start a backfill.
 		installGooglePullCounter(a, v2Primary, stack)
+		// The bridges copy this handler when they start, so it goes in first.
+		configureIncomingMessages(a, macOSNotificationsEnabled(interactiveTerminal), baseURL, identityName, v2Primary, stack)
 		repairer := newGoogleCredentialRepairer(
 			a.SessionPath,
 			canRefreshGoogleCookies,
@@ -774,7 +806,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				V2IngestCounters:        v2IngestCounters,
 				Activity:                freshnessActivity,
 				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
+				ReadReceiptSettings:     receiptSettings,
 				ReadReceiptTracker:      receiptTracker,
+				GoogleReadReceipts:      googleReceipts,
+				GooglePhone:             googleLifecycle,
 				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
 				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
 				Reads:                   reads,
@@ -807,6 +842,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					return a.SignalQRCode()
 				},
 				SendWhatsAppText:                    a.SendWhatsAppText,
+				SendWhatsAppTextWithID:              a.SendWhatsAppTextWithID,
 				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
 				SendWhatsAppReaction:                a.SendWhatsAppReaction,
 				SendSignalText:                      a.SendSignalText,
@@ -815,6 +851,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				SendWhatsAppMediaContextWithID:      a.SendWhatsAppMediaContextWithID,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
@@ -1100,12 +1137,11 @@ func RunDemo(logger zerolog.Logger) error {
 
 func parseServeOptions(args []string) (serveOptions, error) {
 	opts := serveOptions{web: true}
-	transportFlagsSeen := false
 	enableExplicitTransportMode := func() {
-		if transportFlagsSeen {
+		if opts.transportFlags {
 			return
 		}
-		transportFlagsSeen = true
+		opts.transportFlags = true
 		opts.web = false
 		opts.mcpSSE = false
 		opts.mcpStdio = false
@@ -1274,25 +1310,35 @@ func withEnvOverride(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
-func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string) *notify.MacOSNotifier {
-	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, a.Store, identityName)
+// configureIncomingMessages reads a chat's mode from the store the page shows:
+// v2 on a v2-primary install, else the legacy store. The messages carry legacy
+// conversation IDs, which the v2 reads accept. Only the legacy store needs a
+// step to bring a chat back from Archive; the v2 reads work that out.
+func configureIncomingMessages(a *app.App, enabled bool, baseURL, identityName string, v2Primary bool, stack *v2Stack) *notify.MacOSNotifier {
+	conversation, unarchive := a.Store.GetConversation, true
+	if v2Primary && stack != nil {
+		conversation, unarchive = v2read.New(stack.Store).GetConversation, false
+	}
+	macNotifier := notify.NewMacOSNotifier(a.Logger, enabled, baseURL, conversation, identityName)
 	if macNotifier.Enabled() {
 		a.Logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
 	}
-	installIncomingMessageHandler(a, macNotifier)
+	installIncomingMessageHandler(a, macNotifier, unarchive)
 	return macNotifier
 }
 
-func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier) {
+func installIncomingMessageHandler(a *app.App, notifier *notify.MacOSNotifier, unarchive bool) {
 	a.OnIncomingMessage = func(message *db.Message) {
 		if !notifier.Accept(message) {
 			return
 		}
-		changed, err := a.Store.UnarchiveConversation(message.ConversationID)
-		if err != nil {
-			a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
-		} else if changed && a.OnConversationsChange != nil {
-			a.OnConversationsChange()
+		if unarchive {
+			changed, err := a.Store.UnarchiveConversation(message.ConversationID)
+			if err != nil {
+				a.Logger.Debug().Err(err).Str("conv_id", message.ConversationID).Msg("Failed to unarchive conversation")
+			} else if changed && a.OnConversationsChange != nil {
+				a.OnConversationsChange()
+			}
 		}
 		notifier.ShowAccepted(message)
 	}

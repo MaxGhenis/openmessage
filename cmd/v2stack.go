@@ -159,10 +159,11 @@ func liveAccountSpec(platform bridge.Platform) (v2LiveAccountSpec, error) {
 	}
 }
 
-// RegisterAdapter query-first bootstraps the adapter's account row, then adds
-// the adapter to the dispatch registry. Existing account metadata is preserved
-// verbatim. Registration is serialized so the validity/duplicate preflight
-// makes the final Register deterministic for concrete adapters.
+// RegisterAdapter query-first bootstraps the adapter's account row and local
+// device, then adds the adapter to the dispatch registry. Existing account
+// metadata is preserved verbatim. Registration is serialized so the
+// validity/duplicate preflight makes the final Register deterministic for
+// concrete adapters.
 func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 	if s == nil || s.Store == nil || s.Registry == nil {
 		return fmt.Errorf("register v2 adapter: stack is incomplete")
@@ -202,6 +203,11 @@ func (s *v2Stack) RegisterAdapter(adapter bridge.Adapter) error {
 		}); err != nil {
 			return fmt.Errorf("register v2 adapter %q: bootstrap account: %w", accountID, err)
 		}
+	}
+	// Read cursors belong to the local device, and an account first linked after
+	// the copy from legacy has none.
+	if _, err := v2wire.EnsureLocalDevice(s.Store, accountID, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("register v2 adapter: %w", err)
 	}
 	if err := s.Registry.Register(adapter); err != nil {
 		return fmt.Errorf("register v2 adapter %q after preflight: %w", accountID, err)
@@ -413,6 +419,9 @@ func (s *v2Stack) Start(
 				Int("merged", report.Merged).
 				Msg("Merged Google echo duplicates into their sent messages")
 		}
+	}
+	if !v2Primary && legacy != nil {
+		s.Service.SetReplyAliasResolver(v2wire.NewLegacyReplyAliasResolver(legacy, s.Store))
 	}
 	go func() {
 		defer runWG.Done()

@@ -18,7 +18,7 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 
 ### Prerequisites
 
-- **Go 1.22+** ([install](https://go.dev/dl/))
+- **Go 1.26+** ([install](https://go.dev/dl/))
 - **Google Messages** on your Android phone
 - **FFmpeg with `libx264` (optional, for WhatsApp GIF sending):** WhatsApp requires animated GIFs to be packaged as silent H.264/MP4 (`GifPlayback`). Docker builds include `ffmpeg` automatically; on macOS/desktop installs, run `brew install ffmpeg` (or set `OPENMESSAGE_FFMPEG_PATH`) if not already installed. Without `ffmpeg`, SMS/RCS and Signal GIF sending continue to work while WhatsApp GIF sends fail fast cleanly before queueing.
 
@@ -62,9 +62,9 @@ The native macOS app offers Google sign-in and an advanced cookie-paste method. 
 ./openmessage serve
 ```
 
-This starts the **Web UI** at [http://127.0.0.1:7007](http://127.0.0.1:7007). A bare `serve` is web-only.
+This starts the **Web UI** at [http://127.0.0.1:7007](http://127.0.0.1:7007). A bare `serve` starts only that, unless another program starts it with a pipe or a socket as its input. Then it also answers MCP over stdio, so MCP clients set up for v0.2.9 keep working.
 
-MCP transports require an explicit opt-in:
+For new setups, choose the MCP transport:
 
 - `./openmessage serve --mcp-sse` starts MCP Streamable HTTP and SSE without the web UI.
 - `./openmessage serve --web --mcp-sse` starts the web UI and both HTTP MCP endpoints.
@@ -214,7 +214,7 @@ To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web
 | `get_status` | Google Messages, WhatsApp, and Signal connection status |
 | `download_media` | Resolve an attachment (message ID or `v2msg:<id>:<n>` media_id) to its local API URL and metadata; `save=true` also writes a private copy under the export directory |
 | `draft_message` | Save a draft for the local app to review/send later |
-| `import_messages` | Import Google Chat, iMessage, WhatsApp export, or Signal Desktop history |
+| `import_messages` | Import Google Chat, iMessage, WhatsApp export, or Signal Desktop history (not on a v2-primary install, whose message reads would not show the import) |
 | `get_person_messages` | Load messages for conversations matching a person's name |
 | `get_person_messages_range` | Load a bounded time range of messages matching a person's name |
 | `conversation_stats` | Summarize conversation counts, cadence, and activity |
@@ -234,7 +234,7 @@ To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web
 - React to a message: `react_to_message(conversation_id="signal-group:abc123", message_id="signal:...", emoji="🔥")`
 - Resolve a person's available routes before sending: `resolve_contact_routes(query="Taylor")`
 - Review one person's cross-platform history: `get_person_messages(name="Taylor", limit=50)`
-- Import Signal Desktop history: `import_messages(source="signal", path="$HOME/Library/Application Support/Signal", name="Your Name", address="+15551230000")`
+- Import Signal Desktop history (not on a v2-primary install): `import_messages(source="signal", path="$HOME/Library/Application Support/Signal", name="Your Name", address="+15551230000")`
 
 ## Web UI
 
@@ -273,7 +273,7 @@ The macOS app target lives under `OpenMessage/`.
 | `OPENMESSAGES_HOST` | `127.0.0.1` | Host/interface to bind the local web server to |
 | `OPENMESSAGES_MY_NAME` | system user name | Display name for outgoing imported iMessage/WhatsApp messages |
 | `OPENMESSAGES_STARTUP_BACKFILL` | `auto` | Startup history sync mode: `auto`, `shallow`, `deep`, or `off` |
-| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` and MCP `import_messages` remain available. |
+| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` remains available, and so does MCP `import_messages` except on a v2-primary install. |
 | `OPENMESSAGES_BACKFILL_DISCOVER_ORPHANS` | `0` | Opt in to deep backfill's Phase C (contact-based orphan discovery). **Off by default** because it creates an empty SMS thread on your phone for each contact without prior message history. Enable with `1`/`true`/`yes`/`on` only if you understand the side effect. |
 | `OPENMESSAGES_KLIPY_API_KEY` | unset | Optional Klipy API key for the web compose GIF picker. GIF search is unavailable until this is set. `KLIPY_API_KEY` is also accepted as a fallback. |
 | `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional override command run before reconnect when Google session cookies expire. When unset, macOS and Linux builds refresh directly from a local Chromium browser profile if available; otherwise OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
@@ -332,6 +332,60 @@ If you launch OpenMessage from the macOS app, launchd, systemd, or another super
 - MCP HTTP transport supports both Streamable HTTP at `/mcp` and SSE at `/mcp/sse` when enabled with `--mcp-sse`; stdio is available with `--mcp-stdio`
 - GIF and link-preview proxies validate remote URLs, cap downloads, and keep provider fetches inside the local backend
 - Auth tokens auto-refresh and persist to `session.json`; expired Google cookies can be refreshed by an optional script or surfaced as a guided re-pair flow
+
+## Running as a headless server (Docker)
+
+Each release after v0.2.9 publishes an image for `linux/amd64` and `linux/arm64`
+at `ghcr.io/maxghenis/openmessage`, tagged with that version. There is no `latest`
+tag, so pick a version listed under Packages on the repository page.
+
+To run the published image, from the root of this repository:
+
+```bash
+export OPENMESSAGE_IMAGE=ghcr.io/maxghenis/openmessage:vX.Y.Z   # a release tag
+docker compose pull
+docker compose up -d --no-build
+```
+
+You can also set `OPENMESSAGE_IMAGE` in Compose's `.env` file. To build the image
+from your checkout instead, leave it unset and run `docker compose up -d --build`.
+
+To pair your Google Account, paste the cookies when prompted, confirm the emoji on
+your phone, and restart to load the new session:
+
+```bash
+docker compose exec -e OPENMESSAGES_HOST=127.0.0.1 openmessage openmessage pair --google
+docker compose restart openmessage
+```
+
+The server inside the container listens on `0.0.0.0`, but its API and MCP
+endpoints (`/api/` and `/mcp`) answer only requests addressed to a loopback host
+such as `127.0.0.1`. The pairing command calls the API at `OPENMESSAGES_HOST`, so
+it needs that address.
+
+To pair again later, run `docker compose stop`, then
+`docker compose run --rm openmessage pair --google` with fresh cookies, then
+`docker compose up -d`.
+
+**Connecting.** The image serves the web UI and the HTTP MCP endpoints. Every API
+and MCP request needs the [control token](#the-control-token):
+
+- **Web UI:** open the most recent single-use `/auth/bootstrap` link from
+  `docker compose logs openmessage` (each start prints a new one), or paste the
+  token into the login page.
+- **MCP:** connect to `http://127.0.0.1:7007/mcp` (or `/mcp/sse`) and send
+  `Authorization: Bearer <token>`. To read the token, run
+  `docker compose exec openmessage cat /data/control.token`.
+- **From another machine:** use an SSH tunnel. Compose publishes the port only on
+  `127.0.0.1`; don't expose it to your network.
+
+**Data.** Messages and sessions are in the `/data` volume, which survives updates.
+If you mount a host directory there instead, it must be owned by user `100`,
+because the server sets its mode to `0700` at startup.
+
+The image includes `ffmpeg` for WhatsApp GIFs. It doesn't include `signal-cli`,
+the Node.js runtime that the Signal Desktop import needs, or a browser profile for
+the cookie refresh.
 
 ## Development
 

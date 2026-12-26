@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
@@ -144,6 +145,50 @@ func (a e2eAdapter) MarkRead(_ context.Context, req bridge.ReadReceiptRequest) e
 		ReadAtMS:       req.ReadAt.UnixMilli(),
 	})
 	return nil
+}
+
+type e2eGooglePhone struct {
+	e2eAdapter
+	script  atomic.Pointer[e2eGoogleScript]
+	waiting atomic.Bool
+	resume  chan struct{}
+}
+
+type e2eGoogleScript struct {
+	ConversationID string                     `json:"conversation_id"`
+	Messages       []bridge.GoogleReadMessage `json:"messages"`
+	Pause          bool                       `json:"pause"`
+}
+
+func (p *e2eGooglePhone) ListReadMessagesWithClient(ctx context.Context, client any, conversationID string) ([]bridge.GoogleReadMessage, error) {
+	s := p.script.Load()
+	if s == nil || client != p || s.ConversationID != conversationID {
+		return nil, errors.New("unexpected Google conversation")
+	}
+	return s.Messages, ctx.Err()
+}
+
+func (p *e2eGooglePhone) MarkReadWithClient(ctx context.Context, client any, conversationID, messageID string) error {
+	if p.script.Load().Pause {
+		p.waiting.Store(true)
+		defer p.waiting.Store(false)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return errors.New("timed out waiting for test to resume Google receipt")
+		case <-p.resume:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return p.MarkRead(ctx, bridge.ReadReceiptRequest{
+		AccountID:    p.AccountID(),
+		Conversation: bridge.ConversationRef{RemoteID: conversationID},
+		Messages:     []bridge.MessageRef{{RemoteID: messageID}},
+		ReadAt:       time.Now(),
+	})
 }
 
 type e2eEditCall struct {
@@ -339,6 +384,19 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return nil
 		}
 	}
+	receiptSettings, err := web.OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		_ = v2Store.Close()
+		_ = store.Close()
+		_ = os.RemoveAll(dataDir)
+		return nil, nil, err
+	}
+	cleanupOnInitErr := func() {
+		_ = receiptSettings.Close()
+		_ = v2Store.Close()
+		_ = store.Close()
+		_ = os.RemoveAll(dataDir)
+	}
 	receiptTracker := web.NewReadReceiptTracker()
 
 	var nextID atomic.Int64
@@ -374,25 +432,19 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
 		}
 		if err := registry.Register(regAdapter); err != nil {
-			_ = v2Store.Close()
-			_ = store.Close()
-			_ = os.RemoveAll(dataDir)
+			cleanupOnInitErr()
 			return nil, nil, err
 		}
 	}
 	clock := messaging.SystemClock{}
 	messageService, err := messaging.NewMessageService(v2Store, registry, blobs, clock, messaging.CryptoIDSource{})
 	if err != nil {
-		_ = v2Store.Close()
-		_ = store.Close()
-		_ = os.RemoveAll(dataDir)
+		cleanupOnInitErr()
 		return nil, nil, err
 	}
 	mediaService, err := media.NewService(v2Store, registry, blobs, clock)
 	if err != nil {
-		_ = v2Store.Close()
-		_ = store.Close()
-		_ = os.RemoveAll(dataDir)
+		cleanupOnInitErr()
 		return nil, nil, err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -452,6 +504,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	})
 	v2DataProbe := dataversion.New(v2StorePath)
 	legacyDataProbe := dataversion.New(legacyPath)
+	googleReceipts := web.NewGoogleReadReceipts()
+	googlePhone := &e2eGooglePhone{e2eAdapter: accounts["google-primary"], resume: make(chan struct{}, 1)}
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
 		Auth:      controlAuth,
 		Reads:     v2read.New(v2Store),
@@ -459,7 +513,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
 		},
-		ReadReceiptTracker: receiptTracker,
+		ReadReceiptSettings: receiptSettings,
+		ReadReceiptTracker:  receiptTracker,
+		GoogleReadReceipts:  googleReceipts,
+		GooglePhone:         googlePhone,
 		SendWhatsAppReadReceipt: func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
 			c, ok := client.(*e2ePlatformClient)
 			if !ok || c == nil || c != getActiveClient("whatsapp") {
@@ -566,9 +623,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		SignalQRCode: func() (any, error) {
 			return map[string]any{"png_data_url": "data:image/png;base64,ZmFrZQ=="}, nil
 		},
-		LeaveWhatsAppGroup: func(conversationID string) error {
-			return store.DeleteConversation(conversationID)
-		},
+		LeaveWhatsAppGroup: func(string) error { return nil },
 		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 			messageID := fmt.Sprintf("whatsapp:e2e-media-%d", nextID.Add(1))
 			now := time.Now().UnixMilli()
@@ -659,9 +714,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			TimestampMS      int64  `json:"timestamp_ms"`
 			Status           string `json:"status"`
 			HistorySync      bool   `json:"history_sync"`
-			MediaMime        string `json:"media_mime"`
-			MediaBase64      string `json:"media_base64"`
-			MediaUnavailable bool   `json:"media_unavailable"`
+			MediaMime          string `json:"media_mime"`
+			MediaBase64        string `json:"media_base64"`
+			MediaUnavailable   bool   `json:"media_unavailable"`
+			MediaPendingRemote bool   `json:"media_pending_remote"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -681,8 +737,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		var v2Attachment *sqlite.MessageAttachment
 		if strings.TrimSpace(req.MediaMime) != "" {
+			remoteID := fmt.Sprintf("e2e-att-%d", nextID.Add(1))
+			if req.MediaPendingRemote {
+				remoteID = ""
+			}
 			att := sqlite.MessageAttachment{
-				RemoteID: fmt.Sprintf("e2e-att-%d", nextID.Add(1)),
+				RemoteID: remoteID,
 				Ordinal:  0,
 				Filename: "attachment",
 				MIME:     strings.TrimSpace(req.MediaMime),
@@ -737,7 +797,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if strings.EqualFold(strings.TrimSpace(req.Status), "read") {
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
-		events.PublishMessages(v2ConversationID)
+		// The daemon's transports publish the legacy ID too (cmd/serve.go).
+		events.PublishMessages(req.ConversationID)
 		events.PublishConversations()
 		signalE2EChange()
 		writeJSON(w, map[string]any{
@@ -770,16 +831,22 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		if req.DraftID == "" {
 			req.DraftID = fmt.Sprintf("draft-%d", nextID.Add(1))
 		}
-		if err := store.UpsertDraft(&db.Draft{
+		req.ConversationID = v2ConversationIDForLegacy(store, req.ConversationID)
+		// A draft sends once, so each test's new one replaces the thread's last.
+		previous, err := store.ListDrafts(req.ConversationID)
+		for _, draft := range previous {
+			err = errors.Join(err, store.DeleteDraft(draft.DraftID))
+		}
+		if err := errors.Join(err, store.UpsertDraft(&db.Draft{
 			DraftID:        req.DraftID,
 			ConversationID: req.ConversationID,
 			Body:           req.Body,
 			CreatedAt:      time.Now().UnixMilli(),
-		}); err != nil {
+		})); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		events.PublishDrafts(v2ConversationIDForLegacy(store, req.ConversationID))
+		events.PublishDrafts(req.ConversationID)
 		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"draft_id": req.DraftID,
@@ -883,8 +950,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
 			adapter.EnqueueTextResult(adapter.acceptedText())
+		case "signed_out":
+			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureReauthRequired, Operation: "send_text", Fingerprint: "e2e_signed_out", Dispatch: bridge.DispatchNotCalled, Cause: fmt.Errorf("scripted signed-out result")})
+		case "other_people":
+			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureRecipientMismatch, Operation: "send_text", Fingerprint: "e2e_other_people", Dispatch: bridge.DispatchNotCalled, Cause: fmt.Errorf("scripted other-people result")})
 		default:
-			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
+			http.Error(w, "next_result must be success, uncertain, signed_out or other_people", http.StatusBadRequest)
 			return
 		}
 		writeJSON(w, map[string]any{"success": true})
@@ -936,6 +1007,63 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{"success": true})
 	})
 
+	mux.HandleFunc("POST /_e2e/google-phone", func(w http.ResponseWriter, r *http.Request) {
+		var script e2eGoogleScript
+		if err := json.NewDecoder(r.Body).Decode(&script); err != nil || len(script.Messages) == 0 {
+			http.Error(w, "expected a list starting at the last read message", http.StatusBadRequest)
+			return
+		}
+		known := script.Messages[0]
+		googlePhone.script.Store(&script)
+		googleReceipts.Observe(googlePhone, &gmproto.Conversation{
+			ConversationID:       script.ConversationID,
+			LatestMessageID:      known.ID,
+			LastMessageTimestamp: known.TimestampUS,
+		})
+		writeJSON(w, map[string]any{"success": true})
+	})
+	mux.HandleFunc("GET /_e2e/google-phone", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"waiting": googlePhone.waiting.Load()})
+	})
+	mux.HandleFunc("POST /_e2e/google-phone/resume", func(w http.ResponseWriter, r *http.Request) {
+		if !googlePhone.waiting.Load() {
+			http.Error(w, "no Google receipt waiting", http.StatusConflict)
+			return
+		}
+		select {
+		case googlePhone.resume <- struct{}{}:
+			writeJSON(w, map[string]any{"success": true})
+		default:
+			http.Error(w, "Google receipt already resumed", http.StatusConflict)
+		}
+	})
+
+	// Changes who a seeded SMS chat is with. Two or more numbers make it a group.
+	mux.HandleFunc("POST /_e2e/people", func(w http.ResponseWriter, r *http.Request) {
+		conversation, err := v2Store.GetConversation(v2ConversationIDForLegacy(store, r.FormValue("conversation_id")))
+		numbers := strings.Split(r.FormValue("numbers"), ",")
+		conversation.Title, conversation.Kind = r.FormValue("name"), sqlite.ConversationKindDirect
+		if len(numbers) > 1 {
+			conversation.Kind = sqlite.ConversationKindGroup
+		}
+		err = errors.Join(err, v2Store.UpsertConversation(conversation))
+		var people []sqlite.ConversationParticipant
+		for _, number := range numbers {
+			identity, readErr := v2Store.GetIdentityByCanonical(conversation.AccountID, "e164", number)
+			err = errors.Join(err, readErr)
+			people = append(people, sqlite.ConversationParticipant{
+				IdentityID: identity.IdentityID, Role: sqlite.ParticipantRoleMember, DisplayName: identity.DisplayName, IsActive: true,
+			})
+		}
+		if err = errors.Join(err, v2Store.ReplaceConversationParticipants(conversation.ConversationID, people)); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		events.PublishConversations()
+		signalE2EChange()
+		writeJSON(w, map[string]any{"success": true})
+	})
+
 	mux.HandleFunc("POST /_e2e/account", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Platform         string `json:"platform"`
@@ -971,8 +1099,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	})
 
 	mux.Handle("/", withPrimaryFixtureProjection(
-		withSyntheticReadReceipts(base, &syntheticReadReceipts),
+		withSyntheticReadReceipts(withMarkReadSignal(base, signalE2EChange), &syntheticReadReceipts),
 		store,
+		v2read.New(v2Store),
 	))
 
 	server := &e2eServer{handler: mux, v2Store: v2Store, adapters: adapters}
@@ -981,6 +1110,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		runWG.Wait()
 		_ = v2DataProbe.Close()
 		_ = legacyDataProbe.Close()
+		_ = receiptSettings.Close()
 		_ = v2Store.Close()
 		_ = store.Close()
 		_ = os.RemoveAll(dataDir)
@@ -1018,19 +1148,11 @@ func legacyConversationIDForV2(store *db.Store, v2ID string) string {
 
 // withPrimaryFixtureProjection preserves fixture-only legacy metadata at the
 // v2-primary read boundary. Production remains authoritative for message and
-// conversation state; this adapter only translates IDs for legacy draft
-// fixtures and restores metadata intentionally absent from the clean schema.
-func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Handler {
+// conversation state; this adapter only restores metadata absent from the clean schema.
+// A chat's unread count, favorite, notification mode and tab always come from
+// the v2 reads.
+func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store, reads *v2read.Source) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api/drafts" {
-			clone := r.Clone(r.Context())
-			query := clone.URL.Query()
-			query.Set("conversation_id", legacyConversationIDForV2(legacy, query.Get("conversation_id")))
-			clone.URL.RawQuery = query.Encode()
-			next.ServeHTTP(w, clone)
-			return
-		}
-
 		if r.Method != http.MethodGet || (r.URL.Path != "/api/conversations" && r.URL.Path != "/api/search") {
 			next.ServeHTTP(w, r)
 			return
@@ -1052,7 +1174,12 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Hand
 			if err == nil {
 				rows = rows[:0]
 				for _, conversation := range matches {
-					rows = append(rows, fixtureConversationMap(conversation))
+					row := fixtureConversationMap(conversation)
+					if stored, err := reads.GetConversation(v2ConversationIDForLegacy(legacy, conversation.ConversationID)); err == nil {
+						row["is_favorite"], row["notification_mode"], row["tab"] = stored.IsFavorite, stored.NotificationMode, stored.Tab
+						row["UnreadCount"] = stored.UnreadCount
+					}
+					rows = append(rows, row)
 				}
 			}
 		}
@@ -1082,8 +1209,8 @@ func fixtureConversationMap(conversation *db.Conversation) map[string]any {
 		"ConversationID": conversation.ConversationID,
 		"Name":           conversation.Name, "IsGroup": conversation.IsGroup,
 		"Participants": conversation.Participants, "LastMessageTS": conversation.LastMessageTS,
-		"UnreadCount": conversation.UnreadCount, "source_platform": conversation.SourcePlatform,
-		"DisplayProtocol": conversation.DisplayProtocol, "IsFavorite": conversation.IsFavorite,
+		"source_platform": conversation.SourcePlatform,
+		"DisplayProtocol": conversation.DisplayProtocol,
 	}
 }
 
@@ -1165,6 +1292,7 @@ func importSyntheticV2MessageWithAttachment(v2Store *sqlite.Store, legacy *db.St
 		SenderIdentityID: senderIdentityID,
 		Direction:        direction,
 		Body:             msg.Body,
+		MentionsMe:       msg.MentionsMe,
 		State:            sqlite.MessageStateActive,
 		OccurredAtMS:     msg.TimestampMS,
 	}, Attachments: attachments}); err != nil {
@@ -1220,6 +1348,17 @@ func withSyntheticReadReceipts(next http.Handler, receipts *sync.Map) http.Handl
 			}
 		}
 		_ = json.NewEncoder(w).Encode(messages)
+	})
+}
+
+// withMarkReadSignal calls signalE2EChange after each /api/mark-read, for the
+// reason given there: the page posts one for a message it shows in the open chat.
+func withMarkReadSignal(next http.Handler, signal func()) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if r.URL.Path == "/api/mark-read" {
+			signal()
+		}
 	})
 }
 
@@ -1385,6 +1524,17 @@ func seedFixture(store *db.Store) error {
 			SourceID:       "seed-group-1",
 		},
 	}); err != nil {
+		return err
+	}
+	// Leaving a group takes its WhatsApp ID, and no other group here has one.
+	const potteryGroup = "whatsapp:120363019999999999@g.us"
+	if err := seedSyntheticConversation(store, &db.Conversation{
+		ConversationID: potteryGroup, Name: "Pottery Class", IsGroup: true, SourcePlatform: "whatsapp",
+		Participants: `[{"name":"Noah Patel","number":"+13105550113"}]`, LastMessageTS: 1738700000000,
+	}, []*db.Message{{
+		MessageID: "wa-pottery", ConversationID: potteryGroup, SenderName: "Noah Patel", SenderNumber: "+13105550113",
+		Body: "The kiln is free on Thursday", TimestampMS: 1738700000000, Status: "delivered", SourcePlatform: "whatsapp",
+	}}); err != nil {
 		return err
 	}
 	if err := store.UpsertConversation(&db.Conversation{

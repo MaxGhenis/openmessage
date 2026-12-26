@@ -4,7 +4,9 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
+	"time"
 )
 
 const repositoryTestTimeMS int64 = 1_800_000_000_000
@@ -287,6 +289,9 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 	updatedConversation.ConversationID = "conversation-discarded"
 	updatedConversation.Title = "After"
 	updatedConversation.NotificationMode = NotificationModeMentions
+	updatedConversation.IsFavorite = true
+	updatedConversation.ArchivedAtMS = &updatedConversation.UpdatedAtMS
+	updatedConversation.TabID = "tab-work"
 	updatedConversation.LastMessageAtMS = repositoryTestTimeMS + 200
 	updatedConversation.CreatedAtMS += 50
 	updatedConversation.UpdatedAtMS += 100
@@ -297,6 +302,11 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 	)
 	updatedConversation.ConversationID = conversation.ConversationID
 	updatedConversation.CreatedAtMS = conversation.CreatedAtMS
+	// Only the setters change what the person chose for the conversation.
+	updatedConversation.NotificationMode = conversation.NotificationMode
+	updatedConversation.IsFavorite = false
+	updatedConversation.ArchivedAtMS = nil
+	updatedConversation.TabID = ""
 	gotConversation, err := store.GetConversation(conversation.ConversationID)
 	mustRepositoryRead(t, "GetConversation", err)
 	assertRepositoryEqual(t, "deduplicated conversation", gotConversation, updatedConversation)
@@ -315,6 +325,105 @@ func TestUpsertsPreserveIDsAndCreationTimes(t *testing.T) {
 	if len(conversations) != 1 {
 		t.Fatalf("conversations after natural-key upsert = %d, want 1", len(conversations))
 	}
+}
+
+// Two chats, so a setter that writes more than the chat it was given shows.
+func TestConversationStateSettersChangeOnlyTheChatsNamed(t *testing.T) {
+	store := openRepositoryTestStore(t)
+	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(repositoryTestAccount("account-a")))
+	const pastMS = int64(1_700_000_000_000) // the setters stamp the real clock
+	const lastMessageMS = pastMS - 5
+	chat := func(id string) Conversation {
+		return Conversation{
+			ConversationID: id, AccountID: "account-a", RemoteConversationID: "remote-" + id,
+			Kind: ConversationKindDirect, Title: id, NotificationMode: NotificationModeAll, MetadataJSON: `{}`,
+			LastMessageAtMS: lastMessageMS, CreatedAtMS: pastMS, UpdatedAtMS: pastMS,
+		}
+	}
+	first, second := chat("first"), chat("second")
+	second.LastMessageAtMS = 0 // no message yet
+	mustRepositoryWrite(t, "UpsertConversation(first)", store.UpsertConversation(first))
+	mustRepositoryWrite(t, "UpsertConversation(second)", store.UpsertConversation(second))
+	// check compares both rows with want, taking updated_at_ms from the store
+	// once it has seen that it moved as it should.
+	check := func(step string) {
+		t.Helper()
+		for _, want := range []*Conversation{&first, &second} {
+			got, err := store.GetConversation(want.ConversationID)
+			mustRepositoryRead(t, step, err)
+			if got.UpdatedAtMS < want.UpdatedAtMS {
+				t.Fatalf("%s: updated_at_ms of %s went back from %d to %d", step, want.ConversationID, want.UpdatedAtMS, got.UpdatedAtMS)
+			}
+			want.UpdatedAtMS = got.UpdatedAtMS
+			assertRepositoryEqual(t, step, got, *want)
+		}
+	}
+
+	mustRepositoryWrite(t, "mute", store.SetConversationNotificationMode("first", NotificationModeMuted))
+	first.NotificationMode = NotificationModeMuted
+	check("mute first")
+	if first.UpdatedAtMS == pastMS || second.UpdatedAtMS != pastMS {
+		t.Fatalf("updated_at_ms = %d and %d, want only the muted chat's to move", first.UpdatedAtMS, second.UpdatedAtMS)
+	}
+	mustRepositoryWrite(t, "favorite", store.SetConversationFavorite("second", true))
+	second.IsFavorite = true
+	check("favorite second")
+	// Archive keeps the time of the last message, so that a later message shows.
+	archivedMS := lastMessageMS
+	mustRepositoryWrite(t, "archive", store.SetConversationArchived("first", true))
+	first.ArchivedAtMS = &archivedMS
+	check("archive first")
+
+	// One chat that doesn't exist leaves the others as they were.
+	if err := store.SetConversationsArchived([]string{"second", "gone"}, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("archive second and an unknown chat: error = %v, want ErrNotFound", err)
+	}
+	check("refused bulk archive")
+	for name, err := range map[string]error{
+		"mute":     store.SetConversationNotificationMode("gone", NotificationModeMuted),
+		"favorite": store.SetConversationFavorite("gone", true),
+		"archive":  store.SetConversationArchived("gone", true),
+	} {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s an unknown chat: error = %v, want ErrNotFound", name, err)
+		}
+	}
+
+	beforeMS := time.Now().UnixMilli()
+	mustRepositoryWrite(t, "bulk archive", store.SetConversationsArchived([]string{"first", "second"}, true))
+	stored, err := store.GetConversation("second")
+	mustRepositoryRead(t, "bulk archive", err)
+	if stored.ArchivedAtMS == nil || *stored.ArchivedAtMS < beforeMS {
+		t.Fatalf("archive time of a chat without messages is missing or before %d, the time of the call", beforeMS)
+	}
+	second.ArchivedAtMS = stored.ArchivedAtMS
+	check("bulk archive")
+	mustRepositoryWrite(t, "bulk restore", store.SetConversationsArchived([]string{"first", "second"}, false))
+	first.ArchivedAtMS, second.ArchivedAtMS = nil, nil
+	check("bulk restore")
+
+	mustRepositoryWrite(t, "bulk file", store.SetConversationsTab([]string{"first", "second"}, "tab-work"))
+	first.TabID, second.TabID = "tab-work", "tab-work"
+	check("bulk file")
+	mustRepositoryWrite(t, "archive a filed chat", store.SetConversationArchived("first", true))
+	first.TabID, first.ArchivedAtMS = "", &archivedMS
+	check("archive a filed chat")
+	mustRepositoryWrite(t, "file an archived chat", store.SetConversationsTab([]string{"first"}, "tab-work"))
+	first.TabID, first.ArchivedAtMS = "tab-work", nil
+	check("file an archived chat")
+	if err := store.SetConversationsTab([]string{"first", "gone"}, "tab-home"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("file first and an unknown chat: error = %v, want ErrNotFound", err)
+	}
+	check("refused bulk file")
+	mustRepositoryWrite(t, "file second elsewhere", store.SetConversationsTab([]string{"second"}, "tab-home"))
+	second.TabID = "tab-home"
+	mustRepositoryWrite(t, "clear a tab", store.ClearConversationsTab("tab-work"))
+	first.TabID = ""
+	check("clear a tab")
+	mustRepositoryWrite(t, "unmute", store.SetConversationNotificationMode("first", NotificationModeAll))
+	mustRepositoryWrite(t, "unfavorite", store.SetConversationFavorite("second", false))
+	first.NotificationMode, second.IsFavorite = NotificationModeAll, false
+	check("unmute and unfavorite")
 }
 
 func TestIdentityLinksHaveOneOwnerAndPeopleNamesAreNotUnique(t *testing.T) {
@@ -465,6 +574,58 @@ func TestListConversationsByRecencyAllAccountsMergesOrdersAndLimits(t *testing.T
 	mustRepositoryRead(t, "ListConversationsByRecencyAllAccounts zero limit", err)
 	if len(empty) != 0 {
 		t.Fatalf("zero-limit cross-account conversations = %+v, want empty", empty)
+	}
+}
+
+// A favorite stays on the list however old it is, archived or not, and appears
+// once. Any other conversation past the limit stays off.
+func TestListConversationsByRecencyAllAccountsKeepsOldFavorites(t *testing.T) {
+	store := openRepositoryTestStore(t)
+	account := repositoryTestAccount("account-a")
+	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(account))
+	archivedAtMS := repositoryTestTimeMS
+	for _, item := range []struct {
+		id           string
+		recency      int64
+		isFavorite   bool
+		archivedAtMS *int64
+	}{
+		{"old-archived", 100, false, &archivedAtMS},
+		{"old-archived-favorite", 200, true, &archivedAtMS},
+		{"old-favorite", 300, true, nil},
+		{"old", 400, false, nil},
+		{"new", 500, false, nil},
+		{"new-favorite", 600, true, nil},
+	} {
+		mustRepositoryWrite(t, "UpsertConversation", store.UpsertConversation(Conversation{
+			ConversationID:       item.id,
+			AccountID:            account.AccountID,
+			RemoteConversationID: "remote-" + item.id,
+			Kind:                 ConversationKindDirect,
+			NotificationMode:     NotificationModeAll,
+			IsFavorite:           item.isFavorite,
+			ArchivedAtMS:         item.archivedAtMS,
+			LastMessageAtMS:      item.recency,
+			MetadataJSON:         `{}`,
+			CreatedAtMS:          repositoryTestTimeMS,
+			UpdatedAtMS:          repositoryTestTimeMS,
+		}))
+	}
+
+	for _, tc := range []struct {
+		limit int
+		want  []string
+	}{
+		{-1, nil},
+		{0, nil},
+		{2, []string{"new-favorite", "new", "old-favorite", "old-archived-favorite"}},
+		{6, []string{"new-favorite", "new", "old", "old-favorite", "old-archived-favorite", "old-archived"}},
+	} {
+		got, err := store.ListConversationsByRecencyAllAccounts(tc.limit)
+		mustRepositoryRead(t, "ListConversationsByRecencyAllAccounts", err)
+		if ids := conversationIDs(got); !slices.Equal(ids, tc.want) {
+			t.Errorf("limit %d returned %v, want %v", tc.limit, ids, tc.want)
+		}
 	}
 }
 

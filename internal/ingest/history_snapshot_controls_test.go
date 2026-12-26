@@ -57,7 +57,7 @@ func TestHistoryStaleBindingCheckIgnoresAnUnkeyableEntry(t *testing.T) {
 // hcThreadColumns is every conversations column except last_message_at_ms,
 // which history may move forward.
 const hcThreadColumns = `SELECT conversation_id, account_id, remote_conversation_id, kind, title,
-	remote_revision, notification_mode, is_favorite, archived_at_ms, metadata_json,
+	remote_revision, notification_mode, is_favorite, archived_at_ms, tab_id, metadata_json,
 	created_at_ms, updated_at_ms FROM conversations WHERE conversation_id = ?`
 
 // Roster entries that prove nothing about which thread a snapshot names never

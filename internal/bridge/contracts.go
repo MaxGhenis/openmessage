@@ -81,10 +81,14 @@ type ConversationRef struct {
 	Kind string
 	// Peers are the stored conversation's active participants other than
 	// this account, and Self are this account's own identities, each as Kind
-	// and Canonical (v2keys.IdentityKey). A ref without Kind or Peers asserts
-	// nothing about the remote conversation's roster.
+	// and Canonical (v2keys.IdentityKey). A ref without Kind asserts nothing
+	// about the remote conversation's roster. One with Kind and no Peers has
+	// nobody on record, so the remote conversation must not name someone.
 	Peers []IdentityRef
 	Self  []IdentityRef
+	// ExactPeers requires the remote conversation's peer set to equal Peers
+	// exactly (including for groups) rather than allowing partial overlap.
+	ExactPeers bool
 }
 
 // MessageRef names a stored message an operation refers to: a reaction or
@@ -116,7 +120,14 @@ type MessageRef struct {
 	// one to a message whose send never will, before the transport call, so a
 	// reaction ref with this set always names a message that went out.
 	ProvisionalRemoteID bool
-	SentAt              time.Time
+	// UnderRequestID is set for this account's own message while RemoteID is
+	// the request ID its send was given and the store has no ID from the
+	// platform. Unlike ProvisionalRemoteID it has no time limit: a send whose
+	// outcome is unknown can stay this way for good. An adapter whose platform
+	// knows the message by another ID translates it or refuses the target. A
+	// reply leaves it unset.
+	UnderRequestID bool
+	SentAt         time.Time
 	// Text, HasAttachment and AttachmentMIME are filled for reply targets
 	// only. Text is the stored body. HasAttachment reports whether the message
 	// carries an attachment, and AttachmentMIME is the first attachment's MIME
@@ -188,6 +199,13 @@ type MediaRequest struct {
 	// stopped waiting for SendMedia. A sender that sends the caption inside
 	// the media message need not call it.
 	MediaSent func()
+	// StartPreCaptionCheck, when set, is called after the media part is
+	// accepted and before any pre-caption recipient verification runs. It
+	// returns a gate function that the sender must call immediately before
+	// transmitting the separate caption message; if the dispatcher already
+	// abandoned the call while pre-caption verification was running, the gate
+	// returns false and the sender must withhold the caption.
+	StartPreCaptionCheck func() func() bool
 }
 
 type MediaSender interface {

@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -51,49 +53,202 @@ const (
 	EnqueueDispositionExisting = EnqueueExisting
 )
 
+// ExpectedTarget records the immutable recipient identity verified when an
+// adopted Google outbound intent was created.
+type ExpectedTarget struct {
+	Kind                 ConversationKind `json:"kind"`
+	RemoteConversationID string           `json:"remote_conversation_id"`
+	PeerIdentityIDs      []string         `json:"peer_identity_ids"`
+	PeerKeys             []string         `json:"peer_keys,omitempty"`
+	SelfKeys             []string         `json:"self_keys,omitempty"`
+	SelfIdentityIDs      []string         `json:"self_identity_ids,omitempty"`
+	ExactPeers           bool             `json:"exact_peers,omitempty"`
+}
+
+// NamesPeople reports whether the target says who the intent is for. One for a
+// private chat with nobody on record names nobody, and is refused once the chat
+// has somebody.
+func (t *ExpectedTarget) NamesPeople() bool {
+	return t != nil && len(t.PeerIdentityIDs) > 0
+}
+
+func filterPeerIDMapExcluding(peers map[string]struct{}, exclude []string) map[string]struct{} {
+	if len(exclude) == 0 || len(peers) == 0 {
+		return peers
+	}
+	skip := make(map[string]struct{}, len(exclude))
+	for _, id := range exclude {
+		skip[id] = struct{}{}
+	}
+	filtered := make(map[string]struct{}, len(peers))
+	for id := range peers {
+		if _, drop := skip[id]; !drop {
+			filtered[id] = struct{}{}
+		}
+	}
+	return filtered
+}
+
+func filterExpectedPeerIDs(peerIDs []string, learnedSelfIDs map[string]struct{}) []string {
+	if len(peerIDs) == 0 || len(learnedSelfIDs) == 0 {
+		return peerIDs
+	}
+	filtered := make([]string, 0, len(peerIDs))
+	for _, id := range peerIDs {
+		if _, isSelf := learnedSelfIDs[id]; !isSelf {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
+}
+
+func expectedTargetMatchesCurrent(
+	target *ExpectedTarget,
+	currentKind ConversationKind,
+	currentRemoteID string,
+	currentPeers map[string]struct{},
+	learnedSelfIDs map[string]struct{},
+) bool {
+	if target == nil {
+		return true
+	}
+	if target.Kind != "" && currentKind != target.Kind {
+		return false
+	}
+	effectivePeers := filterPeerIDMapExcluding(currentPeers, target.SelfIdentityIDs)
+	if !target.NamesPeople() && currentKind == ConversationKindDirect && len(effectivePeers) > 0 {
+		return false
+	}
+	expectedPeerIDs := filterExpectedPeerIDs(target.PeerIdentityIDs, learnedSelfIDs)
+	if len(target.PeerIdentityIDs) > 0 && len(expectedPeerIDs) == 0 {
+		return false
+	}
+	if target.ExactPeers {
+		if target.RemoteConversationID != "" && currentRemoteID != target.RemoteConversationID {
+			return false
+		}
+		if len(expectedPeerIDs) > 0 && !peerIDSetExactMatch(expectedPeerIDs, effectivePeers) {
+			return false
+		}
+		return true
+	}
+	if len(expectedPeerIDs) == 0 {
+		return true
+	}
+	expectedPeers := make(map[string]struct{}, len(expectedPeerIDs))
+	for _, id := range expectedPeerIDs {
+		expectedPeers[id] = struct{}{}
+	}
+	return !googleRosterInvalidatesPendingSends(currentKind, expectedPeers, effectivePeers)
+}
+
+func marshalExpectedTarget(target *ExpectedTarget) (*string, error) {
+	if target == nil {
+		return nil, nil
+	}
+	normalized := *target
+	if len(target.PeerIdentityIDs) > 0 {
+		normalized.PeerIdentityIDs = append([]string(nil), target.PeerIdentityIDs...)
+		sort.Strings(normalized.PeerIdentityIDs)
+	}
+	if len(target.PeerKeys) > 0 {
+		normalized.PeerKeys = append([]string(nil), target.PeerKeys...)
+		sort.Strings(normalized.PeerKeys)
+	}
+	if len(target.SelfKeys) > 0 {
+		normalized.SelfKeys = append([]string(nil), target.SelfKeys...)
+		sort.Strings(normalized.SelfKeys)
+	}
+	if len(target.SelfIdentityIDs) > 0 {
+		normalized.SelfIdentityIDs = append([]string(nil), target.SelfIdentityIDs...)
+		sort.Strings(normalized.SelfIdentityIDs)
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, fmt.Errorf("marshal expected target: %w", err)
+	}
+	text := string(raw)
+	return &text, nil
+}
+
+// ParseExpectedTarget decodes a persisted expected_target_json payload.
+func ParseExpectedTarget(raw *string) (*ExpectedTarget, error) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil, nil
+	}
+	var target ExpectedTarget
+	if err := json.Unmarshal([]byte(*raw), &target); err != nil {
+		return nil, fmt.Errorf("parse expected target: %w", err)
+	}
+	return &target, nil
+}
+
+// ExpectedTarget decodes the item's persisted expected_target_json, if any.
+func (o OutboxItem) ExpectedTarget() (*ExpectedTarget, error) {
+	return ParseExpectedTarget(o.ExpectedTargetJSON)
+}
+
 // NewOutboxItem contains the caller-owned identity and intent fields for a new
 // durable outbound operation. A zero ScheduledFor means immediately eligible.
 type NewOutboxItem struct {
-	OutboxID            string
-	AccountID           string
-	ConversationID      string
-	Kind                OutboxKind
-	IdempotencyKey      string
-	PayloadHash         string
-	Operation           string
-	LocalMessageID      string
-	TransportRequestID  string
-	SendAgainOfOutboxID string
-	ScheduledFor        time.Time
-	ScheduledForMS      int64
+	OutboxID                     string
+	AccountID                    string
+	ConversationID               string
+	Kind                         OutboxKind
+	IdempotencyKey               string
+	PayloadHash                  string
+	Operation                    string
+	LocalMessageID               string
+	TransportRequestID           string
+	SendAgainOfOutboxID          string
+	SendAgainOfRejected          bool // the caller read that row as rejected, so it must still be
+	ExpectedRemoteConversationID string
+	ExpectedTarget               *ExpectedTarget
+	ReplayOnly                   bool
+	ScheduledFor                 time.Time
+	ScheduledForMS               int64
 }
 
 // OutboxItem mirrors one row in outbox. Nullable database fields are pointers.
+// ReconciliationSource records how an outbox row's remote ID was paired.
+type ReconciliationSource string
+
+const (
+	// ReconciliationSourceExact indicates the remote ID came directly from
+	// the send response or an echo carrying the outbox row's TransportRequestID.
+	ReconciliationSourceExact ReconciliationSource = "exact"
+	// ReconciliationSourceContentFallback indicates the remote ID was paired
+	// by uncorrelated echo content/timestamp matching rather than an exact ID.
+	ReconciliationSourceContentFallback ReconciliationSource = "content_fallback"
+)
+
 type OutboxItem struct {
-	OutboxID            string
-	AccountID           string
-	ConversationID      string
-	Kind                OutboxKind
-	IdempotencyKey      string
-	PayloadHash         string
-	Operation           string
-	State               OutboxState
-	LocalMessageID      *string
-	TransportRequestID  string
-	SendAgainOfOutboxID *string
-	ResultRemoteID      *string
-	ErrorClass          *string
-	ErrorCode           *string
-	ErrorDetail         *string
-	AttemptCount        int64
-	LeaseOwner          *string
-	LeaseToken          *string
-	LeaseExpiresAtMS    *int64
-	TransportCalledAtMS *int64
-	ScheduledForMS      int64
-	NextAttemptAtMS     *int64
-	CreatedAtMS         int64
-	UpdatedAtMS         int64
+	OutboxID             string
+	AccountID            string
+	ConversationID       string
+	Kind                 OutboxKind
+	IdempotencyKey       string
+	PayloadHash          string
+	Operation            string
+	State                OutboxState
+	LocalMessageID       *string
+	TransportRequestID   string
+	SendAgainOfOutboxID  *string
+	ResultRemoteID       *string
+	ReconciliationSource *string
+	ErrorClass           *string
+	ErrorCode            *string
+	ErrorDetail          *string
+	AttemptCount         int64
+	LeaseOwner           *string
+	LeaseToken           *string
+	LeaseExpiresAtMS     *int64
+	TransportCalledAtMS  *int64
+	ScheduledForMS       int64
+	NextAttemptAtMS      *int64
+	ExpectedTargetJSON   *string
+	CreatedAtMS          int64
+	UpdatedAtMS          int64
 }
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
@@ -102,6 +257,11 @@ type ListPendingParams struct {
 	AccountID      string
 	ConversationID string
 	Limit          int
+	// Filter optionally selects matching rows inside a single read-only SQLite
+	// snapshot before Limit is applied so concurrent dispatch transitions cannot
+	// skip or duplicate deliveries. Callers must pass a pure predicate that does
+	// not issue re-entrant queries on the same store.
+	Filter func(PendingRow) (bool, error)
 }
 
 // PendingRow embeds the durable outbox row and carries nullable sources used
@@ -122,15 +282,17 @@ type PendingRow struct {
 // empty body, while empty blob fields identify a missing media carrier.
 type CarryableIntent struct {
 	OutboxItem
-	RemoteConversationID string
-	Body                 string
-	ReplyToRemoteID      *string
-	MessageOccurredAtMS  int64
-	MessagePresent       bool
-	BlobHash             string
-	BlobSizeBytes        int64
-	MIME                 string
-	Filename             string
+	RemoteConversationID      string
+	Body                      string
+	ReplyToRemoteID           *string
+	ReplyParentState          *OutboxState
+	ReplyParentResultRemoteID *string
+	MessageOccurredAtMS       int64
+	MessagePresent            bool
+	BlobHash                  string
+	BlobSizeBytes             int64
+	MIME                      string
+	Filename                  string
 }
 
 // CarryReviewIntent identifies a maybe-sent row that cutover must report and
@@ -523,62 +685,195 @@ func (r *OutboxRepository) enqueue(
 		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
 	}
 
+	expectedTargetJSON, err := marshalExpectedTarget(item.ExpectedTarget)
+	if err != nil {
+		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
+	}
+
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: begin transaction: %w", item.OutboxID, err)
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `
-		INSERT INTO outbox (
-			outbox_id,
-			account_id,
-			conversation_id,
-			kind,
-			idempotency_key,
-			payload_hash,
-			operation,
-			state,
-			local_message_id,
-			transport_request_id,
-			send_again_of_outbox_id,
-			attempt_count,
-			scheduled_for_ms,
-			created_at_ms,
-			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?, ?)
-		ON CONFLICT(account_id, idempotency_key) DO NOTHING
-	`,
-		item.OutboxID,
-		item.AccountID,
-		item.ConversationID,
-		item.Kind,
-		item.IdempotencyKey,
-		item.PayloadHash,
-		item.Operation,
-		nullableOutboxText(item.LocalMessageID),
-		item.TransportRequestID,
-		nullableOutboxText(item.SendAgainOfOutboxID),
-		scheduledForMS,
-		nowMS,
-		nowMS,
-	)
-	if err != nil {
-		return OutboxItem{}, "", fmt.Errorf(
-			"enqueue outbox item %q: %w",
+	var affected int64
+	if !item.ReplayOnly {
+		result, err := tx.ExecContext(ctx, `
+			INSERT INTO outbox (
+				outbox_id,
+				account_id,
+				conversation_id,
+				kind,
+				idempotency_key,
+				payload_hash,
+				operation,
+				state,
+				local_message_id,
+				transport_request_id,
+				send_again_of_outbox_id,
+				expected_target_json,
+				attempt_count,
+				scheduled_for_ms,
+				created_at_ms,
+				updated_at_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 0, ?, ?, ?)
+			ON CONFLICT(account_id, idempotency_key) DO NOTHING
+		`,
 			item.OutboxID,
-			mapConstraintError(err),
+			item.AccountID,
+			item.ConversationID,
+			item.Kind,
+			item.IdempotencyKey,
+			item.PayloadHash,
+			item.Operation,
+			nullableOutboxText(item.LocalMessageID),
+			item.TransportRequestID,
+			nullableOutboxText(item.SendAgainOfOutboxID),
+			expectedTargetJSON,
+			scheduledForMS,
+			nowMS,
+			nowMS,
 		)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read rows affected: %w", item.OutboxID, err)
+		if err != nil {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q: %w",
+				item.OutboxID,
+				mapConstraintError(err),
+			)
+		}
+		affected, err = result.RowsAffected()
+		if err != nil {
+			return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read rows affected: %w", item.OutboxID, err)
+		}
 	}
 
 	disposition := EnqueueInserted
 	var row OutboxItem
 	switch affected {
 	case 1:
+		if item.SendAgainOfRejected {
+			var prior OutboxState
+			if err := tx.QueryRowContext(ctx, `
+				SELECT state FROM outbox WHERE outbox_id = ?
+			`, item.SendAgainOfOutboxID).Scan(&prior); err != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read the send it repeats: %w", item.OutboxID, err)
+			}
+			if prior != OutboxRejected {
+				// A retry of that send got in first.
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: send %q is now %q: %w",
+					item.OutboxID, item.SendAgainOfOutboxID, prior, ErrInvalidOutboxState,
+				)
+			}
+		}
+		var actualRemoteID string
+		var actualKind ConversationKind
+		haveConv := false
+		if item.ExpectedRemoteConversationID != "" || item.ExpectedTarget != nil {
+			bindErr := tx.QueryRowContext(ctx, `
+				SELECT remote_conversation_id, kind FROM conversations
+				WHERE account_id = ? AND conversation_id = ?
+			`, item.AccountID, item.ConversationID).Scan(&actualRemoteID, &actualKind)
+			if errors.Is(bindErr, sql.ErrNoRows) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q missing before enqueue: %w",
+					item.OutboxID,
+					item.ConversationID,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if bindErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify conversation binding: %w", item.OutboxID, bindErr)
+			}
+			haveConv = true
+		}
+		if item.SendAgainOfOutboxID != "" && item.ExpectedTarget != nil {
+			if strings.HasPrefix(strings.TrimSpace(actualRemoteID), DisplacedRemoteIDPrefix) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q for conversation %q (%s): %w",
+					item.OutboxID,
+					item.ConversationID,
+					actualRemoteID,
+					ErrDisplacedConversation,
+				)
+			}
+			if item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q kind changed from %q to %q: %w",
+					item.OutboxID,
+					item.ConversationID,
+					item.ExpectedTarget.Kind,
+					actualKind,
+					ErrConversationIdentityConflict,
+				)
+			}
+			currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
+			if peerErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+			}
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
+			if selfErr != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
+			}
+			// The chat may have moved to another number, which is refreshed below.
+			if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, item.ExpectedTarget.RemoteConversationID, currentPeers, learnedSelfIDs) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q peer roster changed before send again: %w",
+					item.OutboxID,
+					item.ConversationID,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if actualRemoteID != item.ExpectedTarget.RemoteConversationID {
+				refreshed := *item.ExpectedTarget
+				refreshed.RemoteConversationID = actualRemoteID
+				refreshedJSON, merr := marshalExpectedTarget(&refreshed)
+				if merr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, merr)
+				}
+				if _, uerr := tx.ExecContext(ctx, `
+					UPDATE outbox SET expected_target_json = ? WHERE outbox_id = ?
+				`, refreshedJSON, item.OutboxID); uerr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: refresh rebound expected target: %w", item.OutboxID, uerr)
+				}
+			}
+		} else {
+			expectedRemoteID := item.ExpectedRemoteConversationID
+			if expectedRemoteID == "" && item.ExpectedTarget != nil {
+				expectedRemoteID = item.ExpectedTarget.RemoteConversationID
+			}
+			if haveConv && ((expectedRemoteID != "" && actualRemoteID != expectedRemoteID) ||
+				(item.ExpectedTarget != nil && item.ExpectedTarget.Kind != "" && actualKind != item.ExpectedTarget.Kind)) {
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: conversation %q binding/kind changed from (%q,%q) to (%q,%q): %w",
+					item.OutboxID,
+					item.ConversationID,
+					expectedRemoteID,
+					expectedTargetKind(item.ExpectedTarget),
+					actualRemoteID,
+					actualKind,
+					ErrConversationIdentityConflict,
+				)
+			}
+			if item.ExpectedTarget != nil {
+				currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, item.ExpectedTarget)
+				if peerErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: verify peer roster: %w", item.OutboxID, peerErr)
+				}
+				learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, item.AccountID)
+				if selfErr != nil {
+					return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: read self identities: %w", item.OutboxID, selfErr)
+				}
+				if !expectedTargetMatchesCurrent(item.ExpectedTarget, actualKind, actualRemoteID, currentPeers, learnedSelfIDs) {
+					return OutboxItem{}, "", fmt.Errorf(
+						"enqueue outbox item %q: conversation %q peer roster changed before enqueue: %w",
+						item.OutboxID,
+						item.ConversationID,
+						ErrConversationIdentityConflict,
+					)
+				}
+			}
+		}
 		row, err = scanOutboxItem(tx.QueryRowContext(ctx, `
 			SELECT `+outboxColumns+`
 			FROM outbox
@@ -664,6 +959,12 @@ func (r *OutboxRepository) enqueue(
 	if disposition == EnqueueInserted && message != nil {
 		if err := r.insertOutgoingMessage(ctx, tx, item, *message, nowMS); err != nil {
 			return OutboxItem{}, "", err
+		}
+		// A send scheduled for later doesn't move its chat when it's written.
+		if scheduledForMS <= message.OccurredAtMS {
+			if err := raiseConversationRecency(ctx, tx, item.ConversationID, message.OccurredAtMS); err != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: %w", item.OutboxID, err)
+			}
 		}
 	}
 	if disposition == EnqueueInserted && carriers.attachment != nil {
@@ -1142,6 +1443,8 @@ func (r *OutboxRepository) ListCarryable(ctx context.Context) ([]CarryableIntent
 			m.message_id,
 			m.body,
 			m.reply_to_remote_id,
+			p.state,
+			p.result_remote_id,
 			m.occurred_at_ms,
 			oa.blob_hash,
 			oa.size_bytes,
@@ -1154,6 +1457,10 @@ func (r *OutboxRepository) ListCarryable(ctx context.Context) ([]CarryableIntent
 			ON m.message_id = o.local_message_id
 			AND m.account_id = o.account_id
 			AND m.conversation_id = o.conversation_id
+		LEFT JOIN outbox p
+			ON p.account_id = o.account_id
+			AND p.conversation_id = o.conversation_id
+			AND p.transport_request_id = m.reply_to_remote_id
 		LEFT JOIN outbox_attachments oa
 			ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
 		WHERE o.state IN ('queued', 'not_dispatched')
@@ -1243,17 +1550,54 @@ func (r *OutboxRepository) ListPending(
 		args = append(args, p.ConversationID)
 	}
 	query += `
-		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id
+		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id`
+	if p.Filter == nil {
+		query += `
 		LIMIT ?`
-	args = append(args, p.Limit)
+		args = append(args, p.Limit)
+		rows, err := r.store.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list pending outbox items: query: %w", err)
+		}
+		items, err := collectRows(rows, scanPendingRow)
+		if err != nil {
+			return nil, fmt.Errorf("list pending outbox items: scan: %w", err)
+		}
+		return items, nil
+	}
 
-	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	tx, err := r.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("list pending outbox items: begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending outbox items: query: %w", err)
 	}
-	items, err := collectRows(rows, scanPendingRow)
-	if err != nil {
-		return nil, fmt.Errorf("list pending outbox items: scan: %w", err)
+	defer rows.Close()
+
+	items := make([]PendingRow, 0, p.Limit)
+	for rows.Next() {
+		item, serr := scanPendingRow(rows)
+		if serr != nil {
+			return nil, fmt.Errorf("list pending outbox items: scan: %w", serr)
+		}
+		keep, ferr := p.Filter(item)
+		if ferr != nil {
+			return nil, fmt.Errorf("list pending outbox items: filter %q: %w", item.OutboxID, ferr)
+		}
+		if !keep {
+			continue
+		}
+		items = append(items, item)
+		if len(items) >= p.Limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list pending outbox items: iterate: %w", err)
 	}
 	return items, nil
 }
@@ -1770,6 +2114,44 @@ func (r *OutboxRepository) MarkTransportCalled(
 		return fmt.Errorf("mark transport called for outbox item %q: read rows affected: %w", attempt.OutboxID, err)
 	}
 	if affected == 1 {
+		var (
+			accountID, conversationID string
+			currentKind               ConversationKind
+			currentRemoteID           sql.NullString
+			expectedTargetRaw         *string
+		)
+		if qerr := tx.QueryRowContext(ctx, `
+			SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct'), c.remote_conversation_id, o.expected_target_json
+			FROM outbox o
+			LEFT JOIN conversations c
+			  ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
+			WHERE o.outbox_id = ?
+		`, attempt.OutboxID).Scan(&accountID, &conversationID, &currentKind, &currentRemoteID, &expectedTargetRaw); qerr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: verify expected target: %w", attempt.OutboxID, qerr)
+		}
+		expectedTarget, perr := ParseExpectedTarget(expectedTargetRaw)
+		if perr != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, perr)
+		}
+		if expectedTarget != nil {
+			currentPeers, peerErr := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, expectedTarget)
+			if peerErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: read active peers: %w", attempt.OutboxID, peerErr)
+			}
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, accountID)
+			if selfErr != nil {
+				return fmt.Errorf("mark transport called for outbox item %q: read self identities: %w", attempt.OutboxID, selfErr)
+			}
+			if !currentRemoteID.Valid ||
+				!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs) {
+				return fmt.Errorf(
+					"mark transport called for outbox item %q: conversation %q kind/peers changed from expected target: %w",
+					attempt.OutboxID,
+					conversationID,
+					ErrExpectedTargetChanged,
+				)
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mark transport called for outbox item %q: commit: %w", attempt.OutboxID, err)
 		}
@@ -1853,6 +2235,157 @@ func (r *OutboxRepository) MarkCalledNotDispatched(
 	retryAt time.Time,
 ) error {
 	return r.markNotDispatched(ctx, outboxID, leaseToken, class, code, detail, retryAt, true)
+}
+
+// MarkCalledNotDispatchedForPeers atomically verifies that the conversation's
+// kind, remote binding, and active peer roster still match the intent's
+// persisted expected_target_json (or the attempt's pre-call kind + peers)
+// before releasing a called-but-undispatched Google intent for retry. If any
+// changed incompatibly while the lookup was in flight, it terminally rejects
+// the intent instead of retrying against a new recipient or group.
+func (r *OutboxRepository) MarkCalledNotDispatchedForPeers(
+	ctx context.Context,
+	outboxID, leaseToken, class, code, detail string,
+	retryAt time.Time,
+	expectedKind ConversationKind,
+	expectedPeerIDs []string,
+) error {
+	retryAtMS := retryAt.UnixMilli()
+	if retryAtMS <= 0 {
+		return fmt.Errorf("mark outbox item %q not dispatched: retry time is not positive", outboxID)
+	}
+	nowMS, err := r.nowMS("mark outbox item not dispatched")
+	if err != nil {
+		return err
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+
+	var accountID, conversationID string
+	var currentKind ConversationKind
+	var currentRemoteID sql.NullString
+	var expectedTargetRaw *string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT o.account_id, o.conversation_id, COALESCE(c.kind, 'direct'), c.remote_conversation_id, o.expected_target_json
+		FROM outbox o
+		LEFT JOIN conversations c
+		  ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
+		WHERE o.outbox_id = ?
+		  AND o.state = 'dispatching'
+		  AND o.lease_token = ?
+		  AND o.transport_called_at_ms IS NOT NULL
+	`, outboxID, leaseToken).Scan(&accountID, &conversationID, &currentKind, &currentRemoteID, &expectedTargetRaw); errors.Is(err, sql.ErrNoRows) {
+		var exists bool
+		if qerr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM outbox WHERE outbox_id = ?)
+		`, outboxID).Scan(&exists); qerr != nil {
+			return fmt.Errorf("mark called not dispatched outbox item %q: inspect lost lease: %w", outboxID, qerr)
+		}
+		if !exists {
+			return notFound("outbox item", outboxID)
+		}
+		return fmt.Errorf("mark called not dispatched outbox item %q: %w", outboxID, ErrLeaseLost)
+	} else if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: read conversation: %w", outboxID, err)
+	}
+
+	expectedTarget, err := ParseExpectedTarget(expectedTargetRaw)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: %w", outboxID, err)
+	}
+
+	invalidated := false
+	if expectedTarget != nil || len(expectedPeerIDs) > 0 {
+		currentPeers, err := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, expectedTarget)
+		if err != nil {
+			return fmt.Errorf("mark outbox item %q not dispatched: read peers: %w", outboxID, err)
+		}
+		learnedSelfIDs, err := selfIdentityIDsTx(ctx, tx, accountID)
+		if err != nil {
+			return fmt.Errorf("mark outbox item %q not dispatched: read self identities: %w", outboxID, err)
+		}
+		if expectedTarget != nil && (!currentRemoteID.Valid ||
+			!expectedTargetMatchesCurrent(expectedTarget, currentKind, currentRemoteID.String, currentPeers, learnedSelfIDs)) {
+			invalidated = true
+		}
+		if !expectedTarget.NamesPeople() && len(expectedPeerIDs) > 0 {
+			filteredExpectedPeerIDs := filterExpectedPeerIDs(expectedPeerIDs, learnedSelfIDs)
+			if len(filteredExpectedPeerIDs) == 0 {
+				invalidated = true
+			} else {
+				expectedPeers := make(map[string]struct{}, len(filteredExpectedPeerIDs))
+				for _, id := range filteredExpectedPeerIDs {
+					expectedPeers[id] = struct{}{}
+				}
+				if (expectedKind != "" && currentKind != expectedKind) ||
+					googleRosterInvalidatesPendingSends(expectedKind, expectedPeers, currentPeers) {
+					invalidated = true
+				}
+			}
+		}
+	}
+	if invalidated {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE outbox
+			SET state = 'rejected',
+				error_class = 'recipient_mismatch',
+				error_code = 'google_roster_changed',
+				error_detail = 'google conversation kind or peer roster changed during retryable transport attempt',
+				next_attempt_at_ms = NULL,
+				lease_owner = NULL,
+				lease_token = NULL,
+				lease_expires_at_ms = NULL,
+				transport_called_at_ms = NULL,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+			  AND state = 'dispatching'
+			  AND lease_token = ?
+			  AND transport_called_at_ms IS NOT NULL
+		`, nowMS, outboxID, leaseToken)
+		if err != nil {
+			return fmt.Errorf("reject outbox item %q after roster change: %w", outboxID, err)
+		}
+		if err := r.requireLeaseMutationWithQueryer(ctx, tx, "mark called not dispatched", outboxID, result); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'not_dispatched',
+			error_class = ?,
+			error_code = ?,
+			error_detail = ?,
+			next_attempt_at_ms = ?,
+			lease_owner = NULL,
+			lease_token = NULL,
+			lease_expires_at_ms = NULL,
+			transport_called_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND state = 'dispatching'
+		  AND lease_token = ?
+		  AND transport_called_at_ms IS NOT NULL
+	`,
+		nullableOutboxText(class),
+		nullableOutboxText(code),
+		nullableOutboxText(detail),
+		retryAtMS,
+		nowMS,
+		outboxID,
+		leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("mark outbox item %q not dispatched: %w", outboxID, err)
+	}
+	if err := r.requireLeaseMutationWithQueryer(ctx, tx, "mark called not dispatched", outboxID, result); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *OutboxRepository) markNotDispatched(
@@ -1964,13 +2497,190 @@ func (r *OutboxRepository) RetryNotDispatched(
 	return r.commitSendStateChange(ctx, tx, "retry not dispatched", outboxID, nowMS, result)
 }
 
+// RetryBlock says why a refused send must not go out again, whatever refused
+// it. It is empty when nothing does.
+type RetryBlock string
+
+const (
+	// RetryBlockedMessage: the message was deleted or moved to another
+	// conversation, or was already sent again as a new one.
+	RetryBlockedMessage RetryBlock = "message"
+	// RetryBlockedRecipients: the conversation can't be shown to still be the
+	// one, with the same people, that the message was written to.
+	RetryBlockedRecipients RetryBlock = "recipients"
+)
+
+// RefusedOverRecipients reports whether a send was refused over who its Google
+// chat is with. One that doesn't say who it was for can't be sent again then.
+func RefusedOverRecipients(errorClass, errorCode string) bool {
+	switch errorCode {
+	// Only older rows have google_missing_peer_roster.
+	case "google_roster_changed", "google_missing_peer_roster", "send_text", "send_media":
+		return errorClass == string(bridge.FailureRecipientMismatch)
+	}
+	return false
+}
+
+// RetryBlocked reports what stops the send from being retried now.
+func (r *OutboxRepository) RetryBlocked(ctx context.Context, outboxID string) (RetryBlock, error) {
+	// A writable transaction would take the write lock for this read.
+	tx, err := r.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", fmt.Errorf("check retry of outbox item %q: begin read transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	block, _, err := retryBlockedTx(ctx, tx, outboxID)
+	if err != nil {
+		return "", fmt.Errorf("check retry of outbox item %q: %w", outboxID, err)
+	}
+	return block, nil
+}
+
+// retryBlockedTx also returns the target a Google send must be retried with. It
+// names exactly the people the message was written to, in the chat as it is now.
+func retryBlockedTx(ctx context.Context, tx *sql.Tx, outboxID string) (RetryBlock, *ExpectedTarget, error) {
+	item, err := scanOutboxItem(tx.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE outbox_id = ?
+	`, outboxID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, notFound("outbox item", outboxID)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	var remoteID, bridgeKey string
+	var kind ConversationKind
+	var messageUsable, sentAgain bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT c.remote_conversation_id, c.kind, a.bridge_key,
+			EXISTS (
+				SELECT 1 FROM messages AS m
+				WHERE m.message_id = ? AND m.conversation_id = c.conversation_id AND m.state <> 'deleted'
+			),
+			EXISTS (SELECT 1 FROM outbox AS o WHERE o.send_again_of_outbox_id = ?)
+		FROM conversations AS c
+		JOIN accounts AS a ON a.account_id = c.account_id
+		WHERE c.conversation_id = ? AND c.account_id = ?
+	`, item.LocalMessageID, outboxID, item.ConversationID, item.AccountID).Scan(
+		&remoteID, &kind, &bridgeKey, &messageUsable, &sentAgain,
+	); errors.Is(err, sql.ErrNoRows) {
+		return RetryBlockedRecipients, nil, nil
+	} else if err != nil {
+		return "", nil, fmt.Errorf("read conversation %q: %w", item.ConversationID, err)
+	}
+	if !messageUsable || sentAgain {
+		return RetryBlockedMessage, nil, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(remoteID), DisplacedRemoteIDPrefix) {
+		return RetryBlockedRecipients, nil, nil
+	}
+	if bridgeKey != "google_messages" && bridgeKey != "google" {
+		return "", nil, nil
+	}
+
+	// A roster change refuses only the sends waiting at the time, so a send
+	// refused earlier is checked here. A group must not have gained anyone
+	// either, although a waiting send allows that.
+	target, err := item.ExpectedTarget()
+	if err != nil {
+		return "", nil, err
+	}
+	if !target.NamesPeople() {
+		return RetryBlockedRecipients, nil, nil
+	}
+	if !target.ExactPeers {
+		target.ExactPeers = true
+		target.RemoteConversationID = remoteID // such a send may follow its chat to a new thread
+	}
+	peers, err := activePeerIdentityIDsForExpectedTargetTx(ctx, tx, item.AccountID, item.ConversationID, target)
+	if err != nil {
+		return "", nil, fmt.Errorf("read peer roster: %w", err)
+	}
+	selfIDs, err := selfIdentityIDsTx(ctx, tx, item.AccountID)
+	if err != nil {
+		return "", nil, fmt.Errorf("read self identities: %w", err)
+	}
+	if !expectedTargetMatchesCurrent(target, kind, remoteID, peers, selfIDs) {
+		return RetryBlockedRecipients, nil, nil
+	}
+	return "", target, nil
+}
+
+// RetryRejected puts a refused text or media send back in the queue, due now,
+// under the same row, message and transport request ID, so however often it is
+// asked for, one refusal gives one new attempt. The message and its chat move
+// to now, as if it had just been written. class and code are the refusal the
+// caller judged safe to retry; the row must still hold them. A Google send is
+// stored with its stricter target, so the dispatcher and the phone's own list
+// are held to the same people as the check here.
+func (r *OutboxRepository) RetryRejected(
+	ctx context.Context,
+	outboxID, class, code string,
+) error {
+	nowMS, err := r.nowMS("retry rejected outbox item")
+	if err != nil {
+		return err
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	block, target, err := retryBlockedTx(ctx, tx, outboxID)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	if block != "" {
+		return fmt.Errorf("retry rejected outbox item %q: %w: blocked by its %s", outboxID, ErrInvalidOutboxState, block)
+	}
+	targetJSON, err := marshalExpectedTarget(target)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'queued',
+			error_class = NULL,
+			error_code = NULL,
+			error_detail = NULL,
+			expected_target_json = COALESCE(?, expected_target_json),
+			next_attempt_at_ms = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND state = 'rejected'
+		  AND kind IN ('text', 'media')
+		  AND error_class = ?
+		  AND error_code = ?
+	`, targetJSON, nowMS, nowMS, outboxID, class, code)
+	if err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	// commitSendStateChange undoes both moves when the row above didn't change.
+	var conversationID string
+	if err := tx.QueryRowContext(ctx, `
+		UPDATE messages
+		SET occurred_at_ms = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE message_id = (SELECT local_message_id FROM outbox WHERE outbox_id = ?)
+		RETURNING conversation_id
+	`, nowMS, nowMS, outboxID).Scan(&conversationID); err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: move its message to now: %w", outboxID, err)
+	}
+	if err := raiseConversationRecency(ctx, tx, conversationID, nowMS); err != nil {
+		return fmt.Errorf("retry rejected outbox item %q: %w", outboxID, err)
+	}
+	return r.commitSendStateChange(ctx, tx, "retry rejected", outboxID, nowMS, result)
+}
+
 // ReactionTargetUnsentCode is the error code of a reaction the messaging
 // dispatcher holds, before the transport call, because the message it targets
 // is this account's own and that message's send has not gone out yet. Such a
 // reaction is next due just after the send.
 const ReactionTargetUnsentCode = "reaction_target_unsent"
 
-// commitSendStateChange finishes Cancel and RetryNotDispatched. When the
+// commitSendStateChange finishes Cancel and the two retries. When the
 // update changed the row, the reactions held for it as their target's send
 // (ReactionTargetUnsentCode) are made due 1 ms after now, in the same
 // transaction: the send is due now, or canceled and never going out, and
@@ -2347,6 +3057,7 @@ func (r *OutboxRepository) Confirm(
 		UPDATE outbox
 		SET state = 'confirmed',
 			result_remote_id = ?,
+			reconciliation_source = CASE WHEN ? <> transport_request_id THEN 'exact' ELSE reconciliation_source END,
 			error_class = NULL,
 			error_code = NULL,
 			error_detail = NULL,
@@ -2361,7 +3072,7 @@ func (r *OutboxRepository) Confirm(
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
-	`, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
+	`, resultRemoteID, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
 	if err != nil {
 		return fmt.Errorf("confirm outbox item %q: update: %w", confirmation.OutboxID, err)
 	}
@@ -2434,7 +3145,7 @@ func (r *OutboxRepository) ReconcileConfirm(
 	}
 	defer tx.Rollback()
 
-	outcome, err := r.reconcileConfirmTx(ctx, tx, req)
+	outcome, err := r.reconcileConfirmTx(ctx, tx, req, ReconciliationSourceExact)
 	if err != nil {
 		return "", err
 	}
@@ -2462,30 +3173,41 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	req ReconcileRequest,
+	source ReconciliationSource,
 ) (ReconcileOutcome, error) {
 	var (
 		outboxID                string
 		state                   OutboxState
+		kind                    OutboxKind
 		localMessageID          sql.NullString
 		persistedResultRemoteID sql.NullString
 		localRemoteMessageID    sql.NullString
+		localBody               string
+		bridgeKey               string
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT
 			o.outbox_id,
 			o.state,
+			o.kind,
 			o.local_message_id,
 			o.result_remote_id,
-			m.remote_message_id
+			m.remote_message_id,
+			COALESCE(m.body, ''),
+			COALESCE(a.bridge_key, '')
 		FROM outbox AS o
 		LEFT JOIN messages AS m ON m.message_id = o.local_message_id
+		LEFT JOIN accounts AS a ON a.account_id = o.account_id
 		WHERE o.account_id = ? AND o.transport_request_id = ?
 	`, req.AccountID, req.TransportRequestID).Scan(
 		&outboxID,
 		&state,
+		&kind,
 		&localMessageID,
 		&persistedResultRemoteID,
 		&localRemoteMessageID,
+		&localBody,
+		&bridgeKey,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
@@ -2496,6 +3218,23 @@ func (r *OutboxRepository) reconcileConfirmTx(
 
 	switch state {
 	case OutboxUncertain, OutboxStoreFailed:
+		// Google sends media captions in a separate transport call; if an
+		// uncertain captioned Google media send receives a tagged image echo,
+		// bind the image's remote ID while preserving uncertainty until the
+		// caption is separately settled (or kept uncertain when withheld).
+		if state == OutboxUncertain &&
+			kind == OutboxKindMedia &&
+			captionText(localBody) != "" &&
+			(bridgeKey == "google_messages" || bridgeKey == "google") {
+			bound, berr := r.bindUncertainMediaTx(ctx, tx, req.AccountID, req.TransportRequestID, req.ResultRemoteID, source)
+			if berr != nil {
+				return "", berr
+			}
+			if bound {
+				return ReconcileOutcomeEnriched, nil
+			}
+			return ReconcileOutcomeNoop, nil
+		}
 		nowMS, err := r.nowMS("reconcile transport result")
 		if err != nil {
 			return "", err
@@ -2508,6 +3247,10 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			UPDATE outbox
 			SET state = 'confirmed',
 				result_remote_id = ?,
+				reconciliation_source = CASE
+					WHEN ? = 'content_fallback' OR ? <> transport_request_id THEN ?
+					ELSE reconciliation_source
+				END,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -2516,7 +3259,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
-		`, req.ResultRemoteID, confirmedAtMS, nowMS, outboxID)
+		`, req.ResultRemoteID, string(source), req.ResultRemoteID, string(source), confirmedAtMS, nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
@@ -2558,6 +3301,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET result_remote_id = ?,
+				reconciliation_source = ?,
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
@@ -2565,7 +3309,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			WHERE outbox_id = ?
 			  AND state = 'confirmed'
 			  AND result_remote_id = transport_request_id
-		`, req.ResultRemoteID, nowMS, outboxID)
+		`, req.ResultRemoteID, string(source), nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
 		}
@@ -2725,6 +3469,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 		UPDATE outbox
 		SET state = 'store_failed',
 			result_remote_id = ?,
+			reconciliation_source = CASE WHEN ? <> transport_request_id THEN 'exact' ELSE reconciliation_source END,
 			error_detail = ?,
 			next_attempt_at_ms = NULL,
 			lease_owner = NULL,
@@ -2738,6 +3483,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
 	`,
+		transportResultID,
 		transportResultID,
 		nullableOutboxText(detail),
 		nowMS,
@@ -3111,6 +3857,25 @@ func (r *OutboxRepository) FindByID(
 	return item, nil
 }
 
+// FindByIdempotencyKey returns an outbox row by its (account_id, idempotency_key).
+func (r *OutboxRepository) FindByIdempotencyKey(
+	ctx context.Context,
+	accountID, idempotencyKey string,
+) (OutboxItem, error) {
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND idempotency_key = ?
+	`, accountID, idempotencyKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox item", idempotencyKey)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("find outbox item by key %q: %w", idempotencyKey, err)
+	}
+	return item, nil
+}
+
 // FindStoreFailedDue returns a deterministic bounded batch of accepted
 // results whose local confirmation still needs repair.
 func (r *OutboxRepository) FindStoreFailedDue(
@@ -3140,7 +3905,8 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, '')
+	SELECT outbox_id, state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, ''), COALESCE(reconciliation_source, ''), idempotency_key,
+		COALESCE(error_class, ''), COALESCE(error_code, ''), COALESCE(error_detail, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3150,17 +3916,23 @@ const latestOutboxStateQuery = `
 // LocalMessageDelivery describes the most recent outbox delivery state for a
 // local outgoing message.
 type LocalMessageDelivery struct {
-	State          OutboxState
-	ConfirmedAtMS  int64
-	UpdatedAtMS    int64
-	ResultRemoteID string
+	OutboxID             string
+	State                OutboxState
+	ConfirmedAtMS        int64
+	UpdatedAtMS          int64
+	ResultRemoteID       string
+	ReconciliationSource string
+	IdempotencyKey       string
+	ErrorClass           string
+	ErrorCode            string
+	ErrorDetail          string // can hold raw transport errors; not for display
 }
 
 // LatestDeliveryForLocalMessage returns the delivery state, first transport
 // confirmation timestamp (falling back to updated_at_ms on legacy rows), last
-// update timestamp, and transport result remote ID (populated on confirmed and
-// store-failed sends) of the most recent outbox row for an optimistic outgoing
-// message.
+// update timestamp, transport result remote ID (populated on confirmed and
+// store-failed sends), idempotency key and last error of the most recent outbox
+// row for an optimistic outgoing message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3168,7 +3940,10 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
+	).Scan(
+		&delivery.OutboxID, &value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID,
+		&delivery.ReconciliationSource, &delivery.IdempotencyKey, &delivery.ErrorClass, &delivery.ErrorCode, &delivery.ErrorDetail,
+	)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}
@@ -3216,6 +3991,37 @@ func (r *OutboxRepository) FindByTransportRequestID(
 			"find outbox transport request %q for account %q: %w",
 			requestID,
 			accountID,
+			err,
+		)
+	}
+	return item, nil
+}
+
+// FindByResultRemoteID returns the most recently updated outbox row in the
+// conversation whose reconciled result_remote_id matches resultRemoteID.
+func (r *OutboxRepository) FindByResultRemoteID(
+	ctx context.Context,
+	accountID, conversationID, resultRemoteID string,
+) (OutboxItem, error) {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(conversationID) == "" || strings.TrimSpace(resultRemoteID) == "" {
+		return OutboxItem{}, notFound("outbox result remote id", accountID+"/"+conversationID+"/"+resultRemoteID)
+	}
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND conversation_id = ? AND result_remote_id = ?
+		ORDER BY updated_at_ms DESC, created_at_ms DESC, outbox_id DESC
+		LIMIT 1
+	`, accountID, conversationID, resultRemoteID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox result remote id", accountID+"/"+conversationID+"/"+resultRemoteID)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf(
+			"find outbox item for result remote id %q (account %q, conversation %q): %w",
+			resultRemoteID,
+			accountID,
+			conversationID,
 			err,
 		)
 	}
@@ -3276,6 +4082,7 @@ const outboxColumns = `
 	transport_request_id,
 	send_again_of_outbox_id,
 	result_remote_id,
+	reconciliation_source,
 	error_class,
 	error_code,
 	error_detail,
@@ -3286,6 +4093,7 @@ const outboxColumns = `
 	transport_called_at_ms,
 	scheduled_for_ms,
 	next_attempt_at_ms,
+	expected_target_json,
 	created_at_ms,
 	updated_at_ms`
 
@@ -3309,6 +4117,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.TransportRequestID,
 		&pending.SendAgainOfOutboxID,
 		&pending.ResultRemoteID,
+		&pending.ReconciliationSource,
 		&pending.ErrorClass,
 		&pending.ErrorCode,
 		&pending.ErrorDetail,
@@ -3319,6 +4128,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.TransportCalledAtMS,
 		&pending.ScheduledForMS,
 		&pending.NextAttemptAtMS,
+		&pending.ExpectedTargetJSON,
 		&pending.CreatedAtMS,
 		&pending.UpdatedAtMS,
 		&pending.Body,
@@ -3331,16 +4141,18 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 
 func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 	var (
-		intent               CarryableIntent
-		remoteConversationID sql.NullString
-		messageID            sql.NullString
-		body                 sql.NullString
-		replyToRemoteID      sql.NullString
-		messageOccurredAtMS  sql.NullInt64
-		blobHash             sql.NullString
-		blobSizeBytes        sql.NullInt64
-		mime                 sql.NullString
-		filename             sql.NullString
+		intent                    CarryableIntent
+		remoteConversationID      sql.NullString
+		messageID                 sql.NullString
+		body                      sql.NullString
+		replyToRemoteID           sql.NullString
+		replyParentState          sql.NullString
+		replyParentResultRemoteID sql.NullString
+		messageOccurredAtMS       sql.NullInt64
+		blobHash                  sql.NullString
+		blobSizeBytes             sql.NullInt64
+		mime                      sql.NullString
+		filename                  sql.NullString
 	)
 	err := row.Scan(
 		&intent.OutboxID,
@@ -3355,6 +4167,7 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.TransportRequestID,
 		&intent.SendAgainOfOutboxID,
 		&intent.ResultRemoteID,
+		&intent.ReconciliationSource,
 		&intent.ErrorClass,
 		&intent.ErrorCode,
 		&intent.ErrorDetail,
@@ -3365,12 +4178,15 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.TransportCalledAtMS,
 		&intent.ScheduledForMS,
 		&intent.NextAttemptAtMS,
+		&intent.ExpectedTargetJSON,
 		&intent.CreatedAtMS,
 		&intent.UpdatedAtMS,
 		&remoteConversationID,
 		&messageID,
 		&body,
 		&replyToRemoteID,
+		&replyParentState,
+		&replyParentResultRemoteID,
 		&messageOccurredAtMS,
 		&blobHash,
 		&blobSizeBytes,
@@ -3385,6 +4201,13 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 	intent.Body = body.String
 	if replyToRemoteID.Valid {
 		intent.ReplyToRemoteID = &replyToRemoteID.String
+	}
+	if replyParentState.Valid {
+		ps := OutboxState(replyParentState.String)
+		intent.ReplyParentState = &ps
+	}
+	if replyParentResultRemoteID.Valid {
+		intent.ReplyParentResultRemoteID = &replyParentResultRemoteID.String
 	}
 	intent.MessageOccurredAtMS = messageOccurredAtMS.Int64
 	intent.BlobHash = blobHash.String
@@ -3409,6 +4232,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.TransportRequestID,
 		&item.SendAgainOfOutboxID,
 		&item.ResultRemoteID,
+		&item.ReconciliationSource,
 		&item.ErrorClass,
 		&item.ErrorCode,
 		&item.ErrorDetail,
@@ -3419,10 +4243,37 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.TransportCalledAtMS,
 		&item.ScheduledForMS,
 		&item.NextAttemptAtMS,
+		&item.ExpectedTargetJSON,
 		&item.CreatedAtMS,
 		&item.UpdatedAtMS,
 	)
 	return item, err
+}
+
+func expectedTargetKind(target *ExpectedTarget) ConversationKind {
+	if target == nil {
+		return ""
+	}
+	return target.Kind
+}
+
+func peerIDSetExactMatch(expected []string, current map[string]struct{}) bool {
+	if len(expected) == 0 || len(current) == 0 {
+		return false
+	}
+	want := make(map[string]struct{}, len(expected))
+	for _, id := range expected {
+		want[id] = struct{}{}
+	}
+	if len(want) != len(current) {
+		return false
+	}
+	for id := range want {
+		if _, ok := current[id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func validateNewOutboxItem(item NewOutboxItem) error {

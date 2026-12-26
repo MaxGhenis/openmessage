@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
@@ -52,6 +53,40 @@ func TestRegisterTools(t *testing.T) {
 	s := server.NewMCPServer("gmessages-test", "0.1.0")
 	Register(s, a)
 	// Just verify it doesn't panic
+}
+
+// The app sends one message per draft ID, so drafts made in the same
+// millisecond must not share one: the ID is random, whatever the clock says. It
+// must also be a valid idempotency key.
+func TestDraftMessageGivesEachDraftItsOwnID(t *testing.T) {
+	a := testApp(t)
+	handler := draftMessageHandler(a)
+	const count = 50
+	for i := range count {
+		result, err := handler(context.Background(), toolRequest(map[string]any{
+			"conversation_id": "c1",
+			"message":         strings.Repeat("x", i+1),
+		}))
+		if err != nil || result.IsError {
+			t.Fatalf("draft %d: %+v (%v)", i, result, err)
+		}
+	}
+	drafts, err := a.Store.ListDrafts("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drafts) != count {
+		t.Fatalf("%d drafts are stored, want %d", len(drafts), count)
+	}
+	for _, draft := range drafts {
+		id, err := uuid.Parse(strings.TrimPrefix(draft.DraftID, "draft_"))
+		if err != nil || id.Version() != 4 {
+			t.Fatalf("draft ID %q isn't a random UUID (%v)", draft.DraftID, err)
+		}
+		if key, err := v2IdempotencyKey(map[string]any{"idempotency_key": draft.DraftID}); err != nil || key != draft.DraftID {
+			t.Fatalf("draft ID %q as a key = %q (%v)", draft.DraftID, key, err)
+		}
+	}
 }
 
 func TestGetMessagesEmpty(t *testing.T) {
@@ -699,7 +734,7 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 		signalStatus = originalSignalStatus
 	})
 
-	handler := resolveContactRoutesHandler(a)
+	handler := resolveContactRoutesHandler(a, Options{Reads: a.Store})
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"query": "Leigh"}
 
@@ -731,6 +766,10 @@ func TestResolveContactRoutesPrefersSMSThread(t *testing.T) {
 	}
 	if match.Routes[0].Conversation.SourcePlatform != "sms" {
 		t.Fatalf("expected sms route first, got %#v", match.Routes)
+	}
+	// This process's WhatsApp bridge reports connected, so its route can send.
+	if route := match.Routes[1]; route.Conversation.SourcePlatform != "whatsapp" || !route.Sendable {
+		t.Fatalf("whatsapp route = %#v, want it sendable while the bridge is connected", route)
 	}
 }
 
@@ -948,6 +987,44 @@ func TestSendMediaToConversationUnsupportedPlatform(t *testing.T) {
 	text := result.Content[0].(mcp.TextContent).Text
 	if !strings.Contains(text, "not supported") {
 		t.Fatalf("expected unsupported platform message, got: %s", text)
+	}
+}
+
+func TestLegacyGoogleToolsRejectSavedTargets(t *testing.T) {
+	a := testApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{ConversationID: "2916", SourcePlatform: "sms"}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "photo.jpg")
+	if err := os.WriteFile(file, []byte("jpeg-bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	installPreambleTransportStubs(t)
+	getGoogleReactionConversation = func(*app.App, string) (*gmproto.Conversation, error) {
+		t.Fatal("reaction looked up the conversation on Google")
+		return nil, nil
+	}
+	uploadGoogleMedia = func(*app.App, []byte, string, string) (*gmproto.MediaContent, error) {
+		t.Fatal("reply uploaded media to Google")
+		return nil, nil
+	}
+
+	const saved = "saved:700:0123456789abcdef"
+	for _, tc := range []struct {
+		handler server.ToolHandlerFunc
+		request mcp.CallToolRequest
+	}{
+		{reactToMessageHandler(a), legacyCallRequest("react_to_message", map[string]any{
+			"conversation_id": "2916", "message_id": saved, "emoji": "👍",
+		})},
+		{sendMediaToConversationHandler(a), legacyCallRequest("send_media_to_conversation", map[string]any{
+			"conversation_id": "2916", "reply_to_id": saved, "file_path": file,
+		})},
+	} {
+		result, err := tc.handler(context.Background(), tc.request)
+		if err != nil || !result.IsError || resultText(t, result) != db.ErrSavedMessageTarget.Error() {
+			t.Fatalf("%s returned %v, %v", tc.request.Params.Name, result, err)
+		}
 	}
 }
 
