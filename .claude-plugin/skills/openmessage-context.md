@@ -8,9 +8,9 @@ OpenMessage connects to Google Messages via the libgm protocol, bridging SMS/RCS
 
 ## Architecture
 
-- **Go backend** (`openmessage serve`): Connects to Google Messages, serves web UI on port 7007, and exposes MCP via SSE at `/mcp/sse`
+- **Go backend** (`openmessage serve --web`): Connects to Google Messages and serves the web UI on port 7007
 - **macOS app**: Swift wrapper that launches the Go backend and displays the web UI in a WKWebView
-- **MCP server**: SSE transport at `http://localhost:7007/mcp/sse` — provides tools for listing conversations, reading/sending messages, searching
+- **MCP server**: the MCP client starts `openmessage serve --mcp-stdio`, which connects to the running app — provides tools for listing conversations, reading/sending messages, searching
 
 ## MCP tools
 

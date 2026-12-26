@@ -14,6 +14,16 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 - **macOS app + PWA web UI** — native wrapper with notifications and contact photos, plus an installable localhost UI
 - **MCP-ready** — expose the same local inbox to Claude Code and other MCP clients over stdio, Streamable HTTP, or SSE
 
+## Upgrading from v0.2.9
+
+Before you open the new version:
+
+1. Choose **Quit OpenMessage** from its menu bar icon.
+2. Copy your data folder, `~/Library/Application Support/OpenMessage`, somewhere safe.
+3. If you use Signal, update `signal-cli` to 0.14.10 or newer.
+
+AI tools now start OpenMessage with a command instead of connecting to a web address. The [v0.3.0 release notes](https://github.com/MaxGhenis/openmessage/releases/tag/v0.3.0) have that command and the details of each step.
+
 ## Quick start
 
 ### Prerequisites

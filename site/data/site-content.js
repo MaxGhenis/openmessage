@@ -3,8 +3,9 @@ export const releaseDownloadUrl =
   "https://github.com/MaxGhenis/openmessage/releases/latest/download/OpenMessage.dmg";
 export const downloadUrl = `${siteUrl}/download`;
 export const repoUrl = "https://github.com/MaxGhenis/openmessage";
-export const mcpSseUrl = "http://127.0.0.1:7007/mcp/sse";
-export const claudeMcpCommand = `claude mcp add -s user --transport sse openmessage ${mcpSseUrl}`;
+export const mcpCommand =
+  "/Applications/OpenMessage.app/Contents/Resources/openmessage serve --mcp-stdio";
+export const claudeMcpCommand = `claude mcp add -s user openmessage -- ${mcpCommand}`;
 
 export function buildDownloadUrl(source = "site", platform = "macos-dmg") {
   const params = new URLSearchParams({
@@ -151,9 +152,9 @@ export const setupColumns = [
 
 export const aiBlocks = [
   {
-    title: "Standard MCP over SSE",
+    title: "Standard MCP",
     body: "Whenever OpenMessage is running, Claude Code, Cursor, and custom agents can connect to the same local inbox without wrappers or hosted relays.",
-    command: mcpSseUrl
+    command: mcpCommand
   },
   {
     title: "Built for real message operations",
