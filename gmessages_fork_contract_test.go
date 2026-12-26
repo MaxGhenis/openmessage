@@ -16,10 +16,10 @@ import (
 
 const (
 	gmessagesModule            = "go.mau.fi/mautrix-gmessages"
-	gmessagesFork              = "github.com/MaxGhenis/gmessages"
-	minimumGMessagesFork       = "v0.2611.1-0.20261215110437-c3d7347e53fa"
-	minimumGMessagesForkTime   = "20261215110437"
-	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
+	gmessagesFork              = "github.com/dalkommatt/gmessages"
+	minimumGMessagesFork       = "v0.2612.1-0.20261226030736-cac04adcfcc4"
+	minimumGMessagesForkTime   = "20261226030736"
+	gmessagesAuthRetryContract = "mautrix-gmessages v0.2612.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
 )
 
 var pseudoVersionSuffix = regexp.MustCompile(`[.-]([0-9]{14})-[0-9a-f]{12}$`)

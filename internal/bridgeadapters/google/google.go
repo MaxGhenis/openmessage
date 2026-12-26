@@ -40,7 +40,7 @@ type relayAwareTransport interface {
 // fullImageAsker is libgm's request for the original of an image whose message
 // names only a thumbnail.
 type fullImageAsker interface {
-	GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error)
+	GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.Message, error)
 }
 
 // fullImageMaxAge is the oldest message the phone is asked about: a new phone

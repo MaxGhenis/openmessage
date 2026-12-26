@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -57,6 +58,25 @@ func TestEventFailureClassification(t *testing.T) {
 			event:     &events.ListenFatalError{Error: errors.New("HTTP 401: invalid authentication credentials")},
 			terminal:  true,
 			wantClass: bridge.FailureCredentialsExpired,
+		},
+		{
+			// libgm v0.2612 raises these two after repeated failures, and
+			// upstream's bridge asks to re-link. Keep the session instead: only
+			// GaiaLoggedOut means the pairing is gone.
+			name: "repeated permission denials are transient",
+			event: &events.ListenFatalError{
+				Error: fmt.Errorf("%w: %w", libgm.ErrPairingPermissionDenied, events.ErrCallerNoPermission),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureTransient,
+		},
+		{
+			name: "repeated decryption failures are transient",
+			event: &events.ListenFatalError{
+				Error: fmt.Errorf("%w: 20 data events in a row failed to decrypt", libgm.ErrPairingKeysRejected),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureTransient,
 		},
 		{
 			name:      "Gaia logout requires reauth",
@@ -1154,7 +1174,7 @@ type askingTransport struct {
 	hold  chan struct{}
 }
 
-func (f *askingTransport) GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
+func (f *askingTransport) GetFullSizeImage(ctx context.Context, messageID, actionMessageID string) (*gmproto.Message, error) {
 	f.asked <- [2]string{messageID, actionMessageID}
 	if f.hold != nil {
 		select {

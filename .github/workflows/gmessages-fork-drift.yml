@@ -11,15 +11,15 @@ permissions:
 env:
   UPSTREAM_REPOSITORY: mautrix/gmessages
   UPSTREAM_BRANCH: main
-  UPSTREAM_BASE: 3c3a87849d0a1bebc415493927be0314ec7e245b
-  UPSTREAM_TAG: v0.2611.0
+  UPSTREAM_BASE: 4c5af55002f4667bf58ce0d53cdef1b2f442a051
+  UPSTREAM_TAG: v0.2612.0
   AUTH_REFRESH_RETRY_COMMIT: 0b54a8fe65207f81d353ffe63f4d2549c2eb7976
-  FORK_REPOSITORY: MaxGhenis/gmessages
-  FORK_MODULE: github.com/MaxGhenis/gmessages
-  FORK_BRANCH: v0.2611-openmessage
-  FORK_VERSION: v0.2611.1-0.20261215110437-c3d7347e53fa
-  FORK_COMMIT: c3d7347e53fa27bcf4e0b6e23b3d9ec8985f8b77
-  EXPECTED_PATCH_COUNT: "8"
+  FORK_REPOSITORY: dalkommatt/gmessages
+  FORK_MODULE: github.com/dalkommatt/gmessages
+  FORK_BRANCH: v0.2612-openmessage
+  FORK_VERSION: v0.2612.1-0.20261226030736-cac04adcfcc4
+  FORK_COMMIT: cac04adcfcc4935ab60da86e9ef9ab154a4d4497
+  EXPECTED_PATCH_COUNT: "9"
   # Subjects of the carried patches, oldest first, one per line.
   EXPECTED_PATCHES: |-
     libgm: don't complete data requests with payload-less frames
@@ -30,6 +30,7 @@ env:
     libgm: scope fast-fail 401 to relay RPCs and guard nil waiter in tie test
     libgm: dispatch GaiaLoggedOut before queueing its ack (#2)
     libgm: make the event handler safe to replace (#3)
+    libgm: keep MarkRead waiting for the phone's answer
 
 jobs:
   drift:
@@ -67,7 +68,7 @@ jobs:
             "+refs/heads/${FORK_BRANCH}:refs/remotes/fork/${FORK_BRANCH}"
 
           # Go's module fetcher validates the pseudo-version's preceding tag
-          # (e.g. v0.2611.0 for v0.2611.1-0.*) against tags on the fork repo.
+          # (e.g. v0.2612.0 for v0.2612.1-0.*) against tags on the fork repo.
           # Prefer the peeled commit SHA for annotated tags; fall back to the
           # direct ref for lightweight tags.
           fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}^{}" | awk 'NR==1{print $1}')"
@@ -133,6 +134,16 @@ jobs:
           upstream_ahead="$(git rev-list --count "${UPSTREAM_BASE}..${upstream_ref}")"
           patch_set="$(git log --reverse --format='%H %s' "${UPSTREAM_BASE}..${FORK_COMMIT}")"
 
+          # Upstream lands commits on main all month and releases about monthly
+          # as v0.YYMM.P. Only a newer release means the fork needs a rebase.
+          latest_tag="$(git ls-remote --tags --refs upstream 'refs/tags/v0.*' |
+            sed -nE 's|^.*refs/tags/(v0\.[0-9]+\.[0-9]+)$|\1|p' | sort -V | tail -n 1)"
+          if [ -z "${latest_tag}" ]; then
+            echo "::error::Found no release tags on ${UPSTREAM_REPOSITORY}."
+            exit 1
+          fi
+          newest_tag="$(printf '%s\n' "${UPSTREAM_TAG}" "${latest_tag}" | sort -V | tail -n 1)"
+
           {
             echo "## gmessages fork contract"
             echo
@@ -141,6 +152,7 @@ jobs:
             echo "| Fork pin | ${FORK_VERSION} ([\`${FORK_COMMIT}\`](https://github.com/${FORK_REPOSITORY}/commit/${FORK_COMMIT})) |"
             echo "| Upstream base | [\`${UPSTREAM_BASE}\`](https://github.com/${UPSTREAM_REPOSITORY}/commit/${UPSTREAM_BASE}) |"
             echo "| Required auth-refresh retry | [\`${AUTH_REFRESH_RETRY_COMMIT}\`](https://github.com/${UPSTREAM_REPOSITORY}/commit/${AUTH_REFRESH_RETRY_COMMIT}) |"
+            echo "| Latest upstream release | ${latest_tag} |"
             echo "| Current upstream head | [\`${upstream_head}\`](https://github.com/${UPSTREAM_REPOSITORY}/commit/${upstream_head}) |"
             echo
             echo "### Carried patch set (${patch_count})"
@@ -151,10 +163,10 @@ jobs:
             echo "Upstream commits after the recorded base: **${upstream_ahead}**"
           } >> "${GITHUB_STEP_SUMMARY}"
 
-          if [ "${upstream_ahead}" -ne 0 ]; then
+          if [ "${newest_tag}" != "${UPSTREAM_TAG}" ]; then
             git log --oneline "${UPSTREAM_BASE}..${upstream_ref}"
-            echo "::error title=gmessages fork is behind upstream::${FORK_REPOSITORY}@${FORK_COMMIT} is based on ${UPSTREAM_BASE}, but ${UPSTREAM_REPOSITORY}/${UPSTREAM_BRANCH}@${upstream_head} is ${upstream_ahead} commit(s) ahead. Rebase the carried patches and update the pin and recorded contract."
+            echo "::error title=gmessages fork is behind upstream::${FORK_REPOSITORY}@${FORK_COMMIT} is based on ${UPSTREAM_TAG}, but ${UPSTREAM_REPOSITORY} has released ${latest_tag}. Rebase the carried patches and update the pin and recorded contract."
             exit 1
           fi
 
-          echo "${FORK_REPOSITORY}@${FORK_COMMIT} is ${EXPECTED_PATCH_COUNT} carried patch(es) on current upstream base ${UPSTREAM_BASE}."
+          echo "${FORK_REPOSITORY}@${FORK_COMMIT} is ${EXPECTED_PATCH_COUNT} carried patch(es) on the latest upstream release ${UPSTREAM_TAG} (${upstream_ahead} unreleased commit(s) on ${UPSTREAM_BRANCH})."
