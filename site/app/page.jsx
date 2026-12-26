@@ -175,7 +175,7 @@ export default function HomePage() {
               </p>
             </div>
             <div className="min-w-0 grid gap-6">
-              <div>
+              <div className="min-w-0">
                 <CommandBlock label="Connect Claude">{claudeMcpCommand}</CommandBlock>
               </div>
               <div className="overflow-hidden rounded-[2rem] border border-[var(--border)] bg-[color:rgba(8,13,24,0.78)] shadow-[var(--panel-shadow)]">
