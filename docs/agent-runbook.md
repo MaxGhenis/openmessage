@@ -2323,20 +2323,32 @@ Always Allow persists it.
 
 ### gmessages fork contract
 
-**Current contract (rebased onto `v0.2611.0`):** `go.mod` requires
-`go.mau.fi/mautrix-gmessages v0.2611.0` and replaces it with
-`github.com/MaxGhenis/gmessages` commit
-[`9c778cf24298`](https://github.com/MaxGhenis/gmessages/commit/9c778cf242982a5abad9035ec99f2eabd346005e)
-on branch `v0.2611-openmessage`, based on upstream `mautrix/gmessages`
-`v0.2611.0` ([`3c3a87849d0a`](https://github.com/mautrix/gmessages/commit/3c3a87849d0a1bebc415493927be0314ec7e245b),
-also pushed as tag `v0.2611.0` on `MaxGhenis/gmessages` so Go's module fetcher
-validates the `v0.2611.1-0.*` pseudo-version). Rebasing onto `v0.2611.0` fixes
-Google Account pairing (`unknown error pairing: 3/32`, #300), retires the
-historical `ListConversationsWithCursor` patch (now upstream via
-`ListConversations(ctx, *ListConversationsRequest)`), and builds on upstream's
-hard timeout, disconnect waiter cancellation, and context-first API.
+**Current contract (rebased onto `v0.2612.0`):** `go.mod` requires
+`go.mau.fi/mautrix-gmessages v0.2612.0` and replaces it with
+`github.com/dalkommatt/gmessages` commit
+[`cac04adcfcc4`](https://github.com/dalkommatt/gmessages/commit/cac04adcfcc4935ab60da86e9ef9ab154a4d4497)
+on branch `v0.2612-openmessage`, based on upstream `mautrix/gmessages`
+`v0.2612.0` ([`4c5af55002f4`](https://github.com/mautrix/gmessages/commit/4c5af55002f4667bf58ce0d53cdef1b2f442a051),
+also pushed as tag `v0.2612.0` on `dalkommatt/gmessages` so Go's module fetcher
+validates the `v0.2612.1-0.*` pseudo-version).
 
-The fork carries **eight linear commits** over `v0.2611.0`:
+`v0.2612.0` changed some behavior OpenMessage sees:
+
+- **Two new `ListenFatalError` causes.** libgm raises `ErrPairingPermissionDenied`
+  after three phone requests in a row get a permission-denied 403, and
+  `ErrPairingKeysRejected` after 20 data events in a row fail to decrypt.
+  Upstream's bridge asks to re-link on both. OpenMessage treats them as a lost
+  connection: it keeps the session and reconnects. Only `GaiaLoggedOut` ends a
+  pairing.
+- **`DoGaiaPairing` is gone.** `pair` calls `StartGaiaPairing` and
+  `FinishGaiaPairing` itself.
+- **Pairing can get a BotGuard challenge** (`events.ErrAttestationRequired`, a
+  403 with Tachyon error 49). `pair` doesn't answer it and fails with that
+  error.
+- **`ListContacts` takes a page token.** OpenMessage still reads only the first
+  page.
+
+The fork carries **nine linear commits** over `v0.2612.0`:
 
 1. `libgm: don't complete data requests with payload-less frames`. A read
    (list/get conversations, messages, contacts, thumbnails, full-size images)
@@ -2381,13 +2393,18 @@ The fork carries **eight linear commits** over `v0.2611.0`:
    ([MaxGhenis/gmessages#3](https://github.com/MaxGhenis/gmessages/pull/3)).
    `SetEventHandler` can run while the ping and long-poll goroutines read the
    handler, as OpenMessage does when it stops a connection.
+9. `libgm: keep MarkRead waiting for the phone's answer`. Upstream `v0.2612.0`
+   returns once the relay accepts the request. OpenMessage needs the answer: a
+   read receipt the phone never confirms has to time out, be marked uncertain
+   and count towards phone-silence detection.
 
 **Keep the fork rebased on upstream.** The weekly `gmessages-fork-drift.yml`
-workflow records the upstream base (`3c3a87849d0a`), tag `v0.2611.0` on the
+workflow records the upstream base (`4c5af55002f4`), tag `v0.2612.0` on the
 fork (supporting annotated or lightweight tags), fork branch
-(`v0.2611-openmessage`), and all carried commit subjects, and fails when
-upstream `main` advances. When rebasing, replay the carried patches, push the
-matching upstream base tag on `MaxGhenis/gmessages`, verify the auth-refresh
+(`v0.2612-openmessage`), and all carried commit subjects, and fails when
+upstream tags a newer release. Unreleased commits on upstream `main` are only
+counted in the run summary. When rebasing, replay the carried patches, push the
+matching upstream base tag on the fork, verify the auth-refresh
 retry (`0b54a8fe6520`) is still present, and update the fork pin,
 `EXPECTED_PATCHES`, and recorded SHAs together.
 `TestGMessagesForkContract`, `TestGMessagesForkRejectsPayloadlessResponses` and
