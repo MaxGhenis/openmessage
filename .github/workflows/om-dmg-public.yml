@@ -1,0 +1,35 @@
+name: Check the published v0.3.0 download (temporary)
+on:
+  push:
+    branches: ['test/om-dmgpub-small']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download as a visitor does
+        run: |
+          b=https://github.com/MaxGhenis/openmessage/releases
+          for f in OpenMessage.dmg SHA256SUMS openmessage-darwin-arm64.tar.gz openmessage-darwin-amd64.tar.gz openmessage-linux-arm64.tar.gz openmessage-linux-amd64.tar.gz; do curl -fsSL -o "$f" "$b/latest/download/$f"; done
+          curl -fsSI "$b/latest" | grep -i '^location' | grep -q 'v0\.3\.0'
+          shasum -a 256 -c SHA256SUMS; cat SHA256SUMS
+      - name: Signed, notarized and accepted by macOS
+        run: |
+          xcrun stapler validate OpenMessage.dmg
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" OpenMessage.dmg
+          spctl --assess --type open --context context:primary-signature --verbose=2 OpenMessage.dmg
+          mkdir m && hdiutil attach -nobrowse -readonly -mountpoint "$PWD/m" OpenMessage.dmg
+          codesign --verify --deep --strict --verbose=1 m/OpenMessage.app
+          spctl --assess --type execute --verbose=2 m/OpenMessage.app 2>&1 | tee a.txt; grep -q 'Notarized Developer ID' a.txt
+          p=m/OpenMessage.app/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' $p)" = com.openmessage.app
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' $p | tee v.txt; grep -q '^0\.3\.0$' v.txt
+      - name: It starts on a clean Mac
+        timeout-minutes: 4
+        run: |
+          cp -R m/OpenMessage.app /Applications/ && xattr -dr com.apple.quarantine /Applications/OpenMessage.app && open /Applications/OpenMessage.app
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:7007/healthz && break; sleep 2; done
+          printf 'Authorization: Bearer %s\n' "$(cat "$HOME/Library/Application Support/OpenMessage/control.token")" | curl -fsS -H @- http://127.0.0.1:7007/api/status | head -c 400; echo
+          sleep 15; pgrep -x OpenMessage; echo "PUBLIC DOWNLOAD OK"
