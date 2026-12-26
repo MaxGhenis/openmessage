@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -22,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestV2SendToConversationReturnsConfirmedDelivery(t *testing.T) {
@@ -336,6 +338,97 @@ func TestV2SendGroupMessageKeepsLegacyConversationLookupButUsesV2Transport(t *te
 	if len(requests) != 1 || requests[0].Conversation.RemoteID != v2ToolGroupConversationID ||
 		requests[0].Body != "group through v2" {
 		t.Fatalf("v2 transport requests = %+v, want group Google conversation/body", requests)
+	}
+}
+
+func TestV2SendGroupMessageRefusesSimultaneousGoogleRosterSwapAfterUpsert(t *testing.T) {
+	harness := newV2ToolHarness(t)
+	const (
+		legacyID = "google-mcp-group-swap-after-upsert"
+		ts       = int64(1_700_000_000_000)
+	)
+	groupV2ID := v2keys.DeriveID("conversation", routeFixtureAccount, legacyID)
+
+	seedV2Account(t, harness.deps.V2Store, routeFixtureAccount, "google_messages")
+	aliceID := seedV2Identity(t, harness.deps.V2Store, routeFixtureAccount, "+15550001111", "Alice")
+	bobID := seedV2Identity(t, harness.deps.V2Store, routeFixtureAccount, "+15550002222", "Bob")
+	carolID := seedV2Identity(t, harness.deps.V2Store, routeFixtureAccount, "+15550003333", "Carol")
+	seedV2Thread(t, harness.deps.V2Store, v2FixtureThread{
+		AccountID:      routeFixtureAccount,
+		ConversationID: groupV2ID,
+		RemoteID:       legacyID,
+		Kind:           sqlite.ConversationKindGroup,
+		Title:          "Alice and Carol",
+		LastMS:         ts,
+		Members:        []string{aliceID, carolID},
+	})
+
+	originalLookup := getOrCreateGoogleGroupConversationV2
+	getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
+		return &gmproto.Conversation{
+			ConversationID:       legacyID,
+			Name:                 "Alice and Carol",
+			IsGroupChat:          true,
+			LastMessageTimestamp: ts * 1000,
+			Participants: []*gmproto.Participant{
+				{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15550001111"}},
+				{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "+15550003333"}},
+			},
+		}, nil
+	}
+	t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = originalLookup })
+
+	swapped := false
+	afterGroupGoogleConversationUpsertHook = func(convID string) {
+		if convID != legacyID || swapped {
+			return
+		}
+		swapped = true
+		if err := harness.app.Store.UpsertConversation(&db.Conversation{
+			ConversationID: legacyID,
+			Name:           "Alice and Bob",
+			IsGroup:        true,
+			Participants:   `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`,
+			LastMessageTS:  ts + 1_000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Errorf("hook legacy.UpsertConversation(swap): %v", err)
+		}
+		if err := harness.deps.V2Store.ReplaceConversationParticipants(groupV2ID, []sqlite.ConversationParticipant{
+			{AccountID: routeFixtureAccount, ConversationID: groupV2ID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+			{AccountID: routeFixtureAccount, ConversationID: groupV2ID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, DisplayName: "Bob", IsActive: true},
+		}); err != nil {
+			t.Errorf("hook v2.ReplaceConversationParticipants(swap): %v", err)
+		}
+	}
+	t.Cleanup(func() { afterGroupGoogleConversationUpsertHook = nil })
+
+	result, err := sendGroupMessageHandler(harness.app, &harness.deps)(
+		harness.ctx,
+		v2ToolCall(map[string]any{
+			"phone_numbers":   `["+15550001111","+15550003333"]`,
+			"message":         "must not reach Bob after upsert swap",
+			"idempotency_key": "mcp-group-swap-after-upsert-key",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if !result.IsError || !strings.Contains(resultText(t, result), sqlite.ErrConversationIdentityConflict.Error()) {
+		t.Fatalf("send_group_message(swap after upsert) = %q, want identity conflict %q", resultText(t, result), sqlite.ErrConversationIdentityConflict.Error())
+	}
+	if !swapped {
+		t.Fatal("afterGroupGoogleConversationUpsertHook did not fire")
+	}
+	if requests := harness.sender.snapshotRequests(); len(requests) != 0 {
+		t.Fatalf("text dispatch requests = %#v, want none", requests)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(harness.deps.V2Store, time.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	if _, err := outboxRepo.FindByIdempotencyKey(context.Background(), routeFixtureAccount, "mcp-group-swap-after-upsert-key"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("FindByIdempotencyKey error = %v, want ErrNotFound", err)
 	}
 }
 

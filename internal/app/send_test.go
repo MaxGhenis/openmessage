@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 func testSendApp(t *testing.T) *App {
@@ -208,5 +210,103 @@ func TestSendTextToConversationGoogleAuthErrorMarksDisconnected(t *testing.T) {
 	}
 	if got := a.GoogleStatus().LastError; got != googleAuthExpiredStatusMessage {
 		t.Fatalf("last error = %q, want %q", got, googleAuthExpiredStatusMessage)
+	}
+}
+
+func TestStoreBackfillMessage_ReconcilesContentlessOutgoingStatusAndDropsEmptyStubs(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-bf", Name: "Backfill", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Store.ClaimOutgoingSendKey("k_bf", "c-bf"); err != nil {
+		t.Fatal(err)
+	}
+	localBF, err := a.Store.ReserveGoogleTmpAliasForSendKey("wire-bf", "k_bf", "k_bf", "c-bf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.CompleteOutgoingSendKeyForWire("k_bf", "wire-bf", localBF, db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	mkProto := func(id, wireTmpID, body string, status gmproto.MessageStatusType, ts int64) *gmproto.Message {
+		var info []*gmproto.MessageInfo
+		if body != "" {
+			info = []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+			}}
+		}
+		return &gmproto.Message{
+			MessageID: id, ConversationID: "c-bf", Timestamp: ts * 1000, TmpID: wireTmpID,
+			SenderParticipant: &gmproto.Participant{IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+			MessageStatus:     &gmproto.MessageStatus{Status: status},
+			MessageInfo:       info,
+		}
+	}
+
+	a.storeMessage(mkProto("canon-bf-1", "wire-bf", "backfill text", gmproto.MessageStatusType_OUTGOING_SENDING, 1000))
+	a.storeMessage(mkProto("canon-bf-1", "", "", gmproto.MessageStatusType_OUTGOING_COMPLETE, 1100))
+	if k, err := a.Store.GetOutgoingSendKey("k_bf"); err != nil || k.DeliveryStatus != db.OutgoingSendDeliveryDelivered {
+		t.Fatalf("after backfill contentless OUTGOING_COMPLETE: (%+v, %v), want delivered", k, err)
+	}
+	if m, err := a.Store.GetMessageByID("canon-bf-1"); err != nil || m == nil || m.Body != "backfill text" || m.Status != "OUTGOING_COMPLETE" {
+		t.Fatalf("canon-bf-1 after backfill update = (%+v, %v)", m, err)
+	}
+
+	// Contentless OUTGOING_FAILED_GENERIC through backfill reconciles delivery_status='failed',
+	// preserves message body, and makes the key eligible for reclaim.
+	if _, _, err := a.Store.ClaimOutgoingSendKey("k_bf_fail", "c-bf"); err != nil {
+		t.Fatal(err)
+	}
+	localBFFail, err := a.Store.ReserveGoogleTmpAliasForSendKey("wire-bf-fail", "k_bf_fail", "k_bf_fail", "c-bf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.CompleteOutgoingSendKeyForWire("k_bf_fail", "wire-bf-fail", localBFFail, db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	a.storeMessage(mkProto("canon-bf-fail", "wire-bf-fail", "backfill fail text", gmproto.MessageStatusType_OUTGOING_SENDING, 1200))
+	a.storeMessage(mkProto("canon-bf-fail", "", "", gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 1300))
+	kBFFail, err := a.Store.GetOutgoingSendKey("k_bf_fail")
+	if err != nil || kBFFail.DeliveryStatus != db.OutgoingSendDeliveryFailed {
+		t.Fatalf("after backfill contentless OUTGOING_FAILED_GENERIC: (%+v, %v), want failed", kBFFail, err)
+	}
+	if m, err := a.Store.GetMessageByID("canon-bf-fail"); err != nil || m == nil || m.Body != "backfill fail text" || m.Status != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("canon-bf-fail after backfill update = (%+v, %v)", m, err)
+	}
+	if ok, err := a.Store.ReclaimOutgoingSendKey("k_bf_fail", kBFFail.UpdatedAtMS); err != nil || !ok {
+		t.Fatalf("reclaim after backfill contentless FAILED = (%v, %v), want true", ok, err)
+	}
+
+	a.storeMessage(mkProto("canon-bf-unrelated-stub", "", "", gmproto.MessageStatusType_OUTGOING_DELIVERED, 2000))
+	if m, err := a.Store.GetMessageByID("canon-bf-unrelated-stub"); err != nil || m != nil {
+		t.Fatalf("unrelated backfill empty stub should be skipped, got (%+v, %v)", m, err)
+	}
+}
+
+func TestSendWhatsAppInitFailureMarksNotDispatchedAndNilStoreKeyedGoogleRejected(t *testing.T) {
+	// Point WhatsAppSessionPath at an existing regular file so whatsapplive.New fails in ensureWhatsApp().
+	tmpFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(tmpFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{
+		WhatsAppSessionPath: tmpFile,
+		Logger:              zerolog.Nop(),
+	}
+	if _, err := a.SendWhatsAppTextWithID("whatsapp:15551234567@s.whatsapp.net", "hi", "", "REQ1"); !errors.Is(err, whatsapplive.ErrSendNotDispatched) {
+		t.Fatalf("SendWhatsAppTextWithID init error = %v, want ErrSendNotDispatched", err)
+	}
+	if _, err := a.SendWhatsAppMediaContextWithID(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("img"), "a.png", "image/png", "", "", "REQ2"); !errors.Is(err, whatsapplive.ErrSendNotDispatched) {
+		t.Fatalf("SendWhatsAppMediaContextWithID init error = %v, want ErrSendNotDispatched", err)
+	}
+
+	_, _, err := DispatchGoogleForSendKey(nil, zerolog.Nop(), "c1", "k1", "k1", func(string) (*gmproto.SendMessageResponse, error) {
+		t.Fatal("send callback should not be called when store is nil for keyed send")
+		return nil, nil
+	})
+	if !IsGooglePreDispatchError(err) {
+		t.Fatalf("DispatchGoogleForSendKey(nil, keyed) error = %v, want ErrGooglePreDispatch", err)
 	}
 }

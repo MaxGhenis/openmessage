@@ -200,6 +200,7 @@ func Transform(ctx context.Context, options Options) (report Report, returnErr e
 		return report, err
 	}
 	report.Dropped = dataset.dropped
+	report.LegacyTabs = dataset.tableCounts["tabs"]
 	report.Reactions.MessagesWithReactions = dataset.reactionsBearingMessages
 	report.SignalLocalRows = dataset.signalLocalRows
 	report.ReadState = ReadStateReport{
@@ -497,7 +498,7 @@ func planLegacyReactions(dataset legacyDataset, state *transformState, report *R
 				platform := conversation.Account.Platform
 				normalizedActor := normalizeLegacyReactionActor(platform, actor)
 				switch {
-				case strings.EqualFold(actor, "me") || isOwnReactionActor(platform, actor, normalizedActor, ownNumbers[platform]):
+				case strings.EqualFold(actor, "me") || isOwnReactionActor(normalizedActor, ownNumbers[platform]):
 					row.ReactorKey, row.ReactorIsSelf, row.ReactorLabel = sqlite.SelfReactorKey, true, sqlite.SelfReactorLabel
 				case actor == "":
 					row.ReactorKey = "anon:" + emoji
@@ -571,16 +572,9 @@ func normalizeLegacyReactionActor(platform, actor string) string {
 	return actor
 }
 
-func isOwnReactionActor(platform, raw, normalized string, own map[string]struct{}) bool {
-	if _, ok := own[normalized]; ok {
-		return true
-	}
-	if platform == "whatsapp" {
-		user := strings.SplitN(strings.TrimSpace(raw), "@", 2)[0]
-		_, ok := own["+"+user]
-		return ok
-	}
-	return false
+func isOwnReactionActor(normalized string, own map[string]struct{}) bool {
+	_, ok := own[normalized]
+	return ok
 }
 
 func writeReactions(
@@ -691,7 +685,9 @@ func writeConversations(target *sqlite.Store, state *transformState) error {
 			notification = sqlite.NotificationModeAll
 		}
 		var archivedAt *int64
-		if strings.EqualFold(strings.TrimSpace(plan.Legacy.Tab), "archive") {
+		tabID := strings.TrimSpace(plan.Legacy.Tab)
+		if strings.EqualFold(tabID, "archive") {
+			tabID = ""
 			value := lastMessageAt
 			if value == 0 {
 				value = createdAt
@@ -702,7 +698,7 @@ func writeConversations(target *sqlite.Store, state *transformState) error {
 			ConversationID: plan.V2ID, AccountID: plan.Account.AccountID,
 			RemoteConversationID: v2keys.NormalizeRemoteConversationID(plan.Account.Platform, plan.Legacy.ID),
 			Kind:                 kind, Title: plan.Legacy.Name, NotificationMode: notification,
-			IsFavorite: plan.Legacy.IsFavorite, ArchivedAtMS: archivedAt,
+			IsFavorite: plan.Legacy.IsFavorite, ArchivedAtMS: archivedAt, TabID: tabID,
 			LastMessageAtMS: lastMessageAt, MetadataJSON: "{}",
 			CreatedAtMS: createdAt, UpdatedAtMS: maxInt64(createdAt, lastMessageAt),
 		}); err != nil {
@@ -768,14 +764,18 @@ func writeHistory(
 			senderID = &value
 		}
 		var replyTo *string
-		if strings.TrimSpace(legacy.ReplyToID) != "" {
-			value := remoteByLegacyID[legacy.ReplyToID]
+		var value string
+		if conversation.Account.Platform == "whatsapp" {
+			value = strings.TrimSpace(dataset.whatsappReplyQuoteStanzas[legacy.ID])
+		}
+		if value == "" && strings.TrimSpace(legacy.ReplyToID) != "" {
+			value = remoteByLegacyID[legacy.ReplyToID]
 			if value == "" {
 				value = stripPlatformPrefix(legacy.ReplyToID)
 			}
-			if strings.TrimSpace(value) != "" {
-				replyTo = &value
-			}
+		}
+		if strings.TrimSpace(value) != "" {
+			replyTo = &value
 		}
 		direction := sqlite.MessageDirectionIncoming
 		if legacy.IsFromMe {
@@ -796,7 +796,7 @@ func writeHistory(
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
 			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
 			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
-			OccurredAtMS: legacy.TimestampMS,
+			OccurredAtMS: legacy.TimestampMS, MentionsMe: legacy.MentionsMe,
 		}}
 		if strings.TrimSpace(legacy.MediaID) != "" {
 			attachment, err := packLegacyAttachment(legacy, report)
@@ -951,21 +951,21 @@ func writeScheduled(
 	return nil
 }
 
+// writeReadCursors marks each conversation as read up to just before its oldest
+// unread message, or up to its newest message when none is unread. The cursors
+// name no message, since a message that a cursor names can't be repaired into
+// another conversation. An empty conversation gets none: with no cursor, reading
+// starts when this store was created.
 func writeReadCursors(
 	target *sqlite.Store,
 	dataset legacyDataset,
 	state *transformState,
 	report *Report,
 ) error {
-	type messagePosition struct {
-		ID string
-		At int64
-	}
-	byConversation := map[string][]messagePosition{}
+	timesByConversation := map[string][]int64{}
 	for _, expected := range state.expectedHistory {
-		byConversation[expected.Legacy.ConversationID] = append(
-			byConversation[expected.Legacy.ConversationID],
-			messagePosition{ID: expected.V2ID, At: expected.Legacy.TimestampMS},
+		timesByConversation[expected.Legacy.ConversationID] = append(
+			timesByConversation[expected.Legacy.ConversationID], expected.Legacy.TimestampMS,
 		)
 	}
 	ids := make([]string, 0, len(state.conversations))
@@ -975,39 +975,30 @@ func writeReadCursors(
 	sort.Strings(ids)
 	for _, legacyID := range ids {
 		conversation := state.conversations[legacyID]
-		positions := byConversation[legacyID]
-		sort.Slice(positions, func(i, j int) bool {
-			if positions[i].At != positions[j].At {
-				return positions[i].At < positions[j].At
-			}
-			return positions[i].ID < positions[j].ID
-		})
+		times := timesByConversation[legacyID]
+		sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
 		unread := conversation.Legacy.UnreadCount
 		if unread < 0 {
 			unread = 0
 			report.Warnings = append(report.Warnings,
 				fmt.Sprintf("conversation %s had a negative unread_count; treated as zero", legacyID))
 		}
-		var lastReadID *string
-		lastReadAt := int64(0)
-		index := int64(len(positions)) - unread - 1
-		if index >= 0 && index < int64(len(positions)) {
-			value := positions[index].ID
-			lastReadID = &value
-			lastReadAt = positions[index].At
+		if len(times) == 0 {
+			continue
+		}
+		newest := times[len(times)-1]
+		lastReadAt := newest
+		if unread > 0 {
+			lastReadAt = maxInt64(0, times[maxInt64(0, int64(len(times))-unread)]-1)
 		}
 		deviceID := v2keys.DeriveID(
 			"device", conversation.Account.AccountID,
 			conversation.Account.AccountID+"\x1flocal",
 		)
-		updatedAt := state.baseTimestampMS
-		if len(positions) > 0 {
-			updatedAt = maxInt64(updatedAt, positions[len(positions)-1].At)
-		}
 		if err := target.UpsertReadCursor(sqlite.ReadCursor{
 			AccountID: conversation.Account.AccountID, DeviceID: deviceID,
-			ConversationID: conversation.V2ID, LastReadMessageID: lastReadID,
-			LastReadAtMS: lastReadAt, UpdatedAtMS: updatedAt,
+			ConversationID: conversation.V2ID,
+			LastReadAtMS:   lastReadAt, UpdatedAtMS: maxInt64(state.baseTimestampMS, newest),
 		}); err != nil {
 			return fmt.Errorf("upsert read cursor for conversation %q: %w", legacyID, err)
 		}
@@ -1286,8 +1277,8 @@ func appendRequiredWarnings(report *Report) {
 	if count := report.Dropped.OutgoingSendKeys; count > 0 {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("%d legacy outgoing_send_keys tombstones were counted and dropped", count))
 	}
-	if count := report.Dropped.Tabs; count > 0 {
-		report.Warnings = append(report.Warnings, fmt.Sprintf("%d custom tabs were counted and dropped", count))
+	if count := report.LegacyTabs; count > 0 {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%d custom tabs stay in the legacy store, which the app still lists them from; chats filed under them stay filed", count))
 	}
 	if count := report.Dropped.MalformedMessages; count > 0 {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("%d malformed legacy messages (no message_id) were counted and dropped", count))

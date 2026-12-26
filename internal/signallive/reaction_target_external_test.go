@@ -473,14 +473,14 @@ func (c *reactionTestClock) NewTimer(delay time.Duration) messaging.Timer {
 // author or Signal sent timestamp v2 cannot vouch for. Each would otherwise
 // produce a well-formed signal-cli command naming a message that does not
 // exist (the stored time, or this account as the author of someone else's
-// message). The reaction must stop before signal-cli, stay retryable, and
+// message). The reaction must stop before signal-cli, end rejected, and
 // record why.
 func TestV2ReactionRefusesATargetItCannotName(t *testing.T) {
 	const peer = "+15551234567"
 	const conversation = "signal:" + peer
 	const createdAt = int64(1_700_000_000_500)
-	const noTimestamp = "send_reaction: transient: signal reaction target timestamp is unavailable"
-	const noAuthor = "send_reaction: transient: signal reaction target author is unavailable"
+	const noTimestamp = "send_reaction: unsupported: signal reaction target timestamp is unavailable"
+	const noAuthor = "send_reaction: unsupported: signal reaction target author is unavailable"
 	tests := []struct {
 		name       string
 		message    sqlite.Message
@@ -619,9 +619,9 @@ func TestV2ReactionRefusesATargetItCannotName(t *testing.T) {
 				t.Fatalf("signal-cli ran %q for a target v2 cannot name", calls)
 			}
 			delivery, err := service.Get(context.Background(), submission.OutboxID)
-			if err != nil || delivery.State != messaging.OutboxNotDispatched ||
-				delivery.ErrorClass != string(bridge.FailureTransient) {
-				t.Fatalf("reaction delivery = %+v, %v; want not dispatched and retryable", delivery, err)
+			if err != nil || delivery.State != messaging.OutboxRejected ||
+				delivery.ErrorClass != string(bridge.FailureUnsupported) {
+				t.Fatalf("reaction delivery = %+v, %v; want rejected", delivery, err)
 			}
 			outbox, err := sqlite.NewOutboxRepository(v2Store, time.Now)
 			if err != nil {

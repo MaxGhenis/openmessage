@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // Run dispatches due durable intents in passes until ctx is canceled, and
@@ -311,6 +313,15 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
+		if errors.Is(err, errReplyTargetUnreconciled) {
+			return s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureUnsupported),
+				code,
+				err,
+			)
+		}
 		return s.markPreCallFailure(
 			ctx,
 			item,
@@ -321,7 +332,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -331,6 +342,23 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			err,
 			s.clock.Now().Add(s.retryDelay),
 		)
+	}
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
+	if mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
+	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
+	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -359,7 +387,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, textOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, textOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -485,6 +513,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
+		if errors.Is(err, errReplyTargetUnreconciled) {
+			return s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureUnsupported),
+				code,
+				err,
+			)
+		}
 		return s.markPreCallFailure(
 			ctx,
 			item,
@@ -495,7 +532,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -505,6 +542,23 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			err,
 			s.clock.Now().Add(s.retryDelay),
 		)
+	}
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
+	if mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
+	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
+	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	attachment, err := s.outbox.GetOutboxAttachment(ctx, item.OutboxID)
@@ -576,20 +630,47 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 	request.MediaSent = func() {
 		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
 	}
+	var captionGate mediaCaptionGate
+	request.StartPreCaptionCheck = captionGate.StartPreCaptionCheck
 	closeReader = false
 	closeLease = false
-	result, sendErr := callTransport(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
+	result, sendErr := callTransportWithAbandonHook(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
 		func(callCtx context.Context) (bridge.SendResult, error) {
 			defer dispatchLease.Close()
 			defer reader.Close()
 			return dispatchLease.Media.SendMedia(callCtx, request)
-		})
+		},
+		captionGate.Abandon)
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	// Runs once the outcome below is recorded, whichever it is.
 	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation)
+		if opErr, ok := asOpError(sendErr); ok && opErr.Operation == transportTimeoutOperation {
+			switch captionGate.State() {
+			case captionGateAbandonedNotSent:
+				opErr.Operation = "send_media_caption_not_sent"
+				opErr.Dispatch = bridge.DispatchUncertain
+				opErr.Cause = fmt.Errorf(
+					"the image was sent, but pre-caption recipient verification was abandoned before sending the caption: %w",
+					opErr.Cause,
+				)
+				sendErr = opErr
+			case captionGateAbandonedEarly:
+				if dispatchLease.Platform == bridge.PlatformGoogle &&
+					conversationRef.ExactPeers &&
+					strings.TrimSpace(message.Body) != "" {
+					opErr.Operation = "transport_timeout_caption_not_sent"
+					opErr.Dispatch = bridge.DispatchUncertain
+					opErr.Cause = fmt.Errorf(
+						"media transport was abandoned before image delivery was confirmed, and the caption was withheld: %w",
+						opErr.Cause,
+					)
+					sendErr = opErr
+				}
+			}
+		}
+		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation, googleKind, googlePeerIDs)
 	}
 	if strings.TrimSpace(result.RemoteMessageID) == "" {
 		if err := s.outbox.MarkUncertain(
@@ -729,9 +810,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	case send != nil && send.progress == sendUnsent:
 		// The target is this account's message whose send has not gone out,
 		// so the platform has no message to react to yet. Sending would name
-		// a message nobody has (on Google the phone may refuse it, on
-		// WhatsApp the reaction would address an ID the send never uses), so
-		// the reaction waits, uncalled, until the send is next due.
+		// a message nobody has, so the reaction waits, uncalled, until the send is next due.
 		if err := s.markPreCallFailure(
 			ctx,
 			item,
@@ -765,7 +844,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 		)
 	}
 
-	conversationRef, err := s.conversationRef(conversation)
+	conversationRef, peerIdentities, selfIdentities, peerIDs, err := s.conversationRefWithPeerIDs(conversation)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -775,6 +854,23 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			err,
 			s.clock.Now().Add(s.retryDelay),
 		)
+	}
+	expectedTarget, mismatchErr := expectedTargetMismatch(item, conversation, peerIdentities, selfIdentities)
+	if mismatchErr != nil {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"google_roster_changed",
+			mismatchErr,
+		)
+	}
+	applyExpectedTargetToConversationRef(&conversationRef, conversation.AccountID, expectedTarget)
+	var googlePeerIDs []string
+	var googleKind sqlite.ConversationKind
+	if dispatchLease.Platform == bridge.PlatformGoogle {
+		googlePeerIDs = peerIDs
+		googleKind = conversation.Kind
 	}
 
 	if handled, err := s.markTransportCalledForConversation(
@@ -804,7 +900,7 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, reactionOperation, googleKind, googlePeerIDs)
 	}
 	// The transport accepted the reaction. Confirming also records it in the
 	// read model as this account's own, in one transaction. The adapters store
@@ -958,7 +1054,7 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, readOperation)
+		return s.recordSendError(mutationCtx, item, sendErr, readOperation, "", nil)
 	}
 	if err := s.outbox.ConfirmWithoutResult(
 		mutationCtx,
@@ -1004,11 +1100,21 @@ func (s *MessageService) targetRefForLease(
 	if err != nil {
 		return bridge.MessageRef{}, nil, "load_target", err
 	}
+	remoteID, underRequestID := target.RemoteMessageID, send != nil
+	if send != nil && send.row.ResultRemoteID != nil {
+		// The send row can hold the platform's ID before the message does:
+		// storing the result failed, or the send was confirmed after the
+		// message was read above.
+		if result := *send.row.ResultRemoteID; strings.TrimSpace(result) != "" && result != remoteID {
+			remoteID, underRequestID, provisional = result, false, false
+		}
+	}
 	return bridge.MessageRef{
-		RemoteID:            target.RemoteMessageID,
+		RemoteID:            remoteID,
 		AuthorID:            authorID,
 		Outgoing:            target.Direction == sqlite.MessageDirectionOutgoing,
 		ProvisionalRemoteID: provisional,
+		UnderRequestID:      underRequestID,
 		SentAt:              time.UnixMilli(target.OccurredAtMS),
 	}, send, "", nil
 }
@@ -1122,6 +1228,73 @@ func (s *MessageService) wakeIfSendChanged(ctx context.Context, read sqlite.Outb
 // image went out (bridge.MediaRequest.MediaSent), not from when the caption's
 // call ended. Should it fail, the echo stays as it was, for a re-delivery or
 // the startup repair.
+const (
+	captionGateNone             = 0
+	captionGateRechecking       = 1
+	captionGateAttempted        = 2
+	captionGateAbandonedNotSent = 3
+	captionGateAbandonedEarly   = 4
+)
+
+// mediaCaptionGate serializes Google pre-caption recipient verification
+// registration and dispatcher abandonment under a single mutex so no
+// interleaving can allow a caption SendMessage after transport abandonment.
+type mediaCaptionGate struct {
+	mu              sync.Mutex
+	locker          sync.Locker // optional test override; nil uses &mu
+	state           int
+	onAbandonLocked func() // test hook run inside Abandon while holding lock
+}
+
+func (g *mediaCaptionGate) lock() sync.Locker {
+	if g.locker != nil {
+		return g.locker
+	}
+	return &g.mu
+}
+
+func (g *mediaCaptionGate) StartPreCaptionCheck() func() bool {
+	mu := g.lock()
+	mu.Lock()
+	if g.state != captionGateNone {
+		mu.Unlock()
+		return func() bool { return false }
+	}
+	g.state = captionGateRechecking
+	mu.Unlock()
+	return func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if g.state != captionGateRechecking {
+			return false
+		}
+		g.state = captionGateAttempted
+		return true
+	}
+}
+
+func (g *mediaCaptionGate) Abandon() {
+	mu := g.lock()
+	mu.Lock()
+	if g.onAbandonLocked != nil {
+		g.onAbandonLocked()
+	}
+	switch g.state {
+	case captionGateRechecking:
+		g.state = captionGateAbandonedNotSent
+	case captionGateNone:
+		g.state = captionGateAbandonedEarly
+	}
+	mu.Unlock()
+}
+
+func (g *mediaCaptionGate) State() int {
+	mu := g.lock()
+	mu.Lock()
+	defer mu.Unlock()
+	return g.state
+}
+
 func (s *MessageService) pairStoredMediaEchoes(
 	ctx context.Context,
 	outboxID string,
@@ -1190,6 +1363,10 @@ func (s *MessageService) releaseUnavailable(
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if err := s.outbox.ReleaseUnavailable(mutationCtx, item.OutboxID, *item.LeaseToken); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf(
 			"release unavailable outbox item %q after %v: %w",
 			item.OutboxID,
@@ -1222,6 +1399,10 @@ func (s *MessageService) markPreCallFailure(
 		cause.Error(),
 		retryAt,
 	); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf("mark outbox item %q not dispatched: %w", item.OutboxID, err)
 	}
 	s.signalChange()
@@ -1247,6 +1428,10 @@ func (s *MessageService) rejectPreCall(
 		code,
 		cause.Error(),
 	); err != nil {
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, item.OutboxID) {
+			s.signalChange()
+			return nil
+		}
 		return fmt.Errorf("reject outbox item %q: %w", item.OutboxID, err)
 	}
 	s.signalChange()
@@ -1275,6 +1460,10 @@ func (s *MessageService) releaseUntouched(ctx context.Context, leases []sqlite.L
 			lease.OutboxID,
 			*lease.LeaseToken,
 		); err != nil {
+			if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(mutationCtx, lease.OutboxID) {
+				released = true
+				continue
+			}
 			releaseErrors = append(releaseErrors, fmt.Errorf(
 				"release untouched outbox item %q: %w",
 				lease.OutboxID,
@@ -1299,6 +1488,8 @@ func (s *MessageService) recordSendError(
 	item sqlite.OutboxItem,
 	sendErr error,
 	defaultCode string,
+	expectedKind sqlite.ConversationKind,
+	expectedPeerIDs []string,
 ) error {
 	opErr, classified := asOpError(sendErr)
 	class := "unknown"
@@ -1337,15 +1528,31 @@ func (s *MessageService) recordSendError(
 		}
 
 		if retryableFailure(opErr.Class) && opErr.Dispatch == bridge.DispatchNotCalled {
-			if err := s.outbox.MarkCalledNotDispatched(
-				ctx,
-				item.OutboxID,
-				*item.LeaseToken,
-				class,
-				code,
-				sendErr.Error(),
-				retryAt,
-			); err != nil {
+			var err error
+			if item.ExpectedTargetJSON != nil || len(expectedPeerIDs) > 0 {
+				err = s.outbox.MarkCalledNotDispatchedForPeers(
+					ctx,
+					item.OutboxID,
+					*item.LeaseToken,
+					class,
+					code,
+					sendErr.Error(),
+					retryAt,
+					expectedKind,
+					expectedPeerIDs,
+				)
+			} else {
+				err = s.outbox.MarkCalledNotDispatched(
+					ctx,
+					item.OutboxID,
+					*item.LeaseToken,
+					class,
+					code,
+					sendErr.Error(),
+					retryAt,
+				)
+			}
+			if err != nil {
 				return fmt.Errorf(
 					"mark called outbox item %q not dispatched: %w",
 					item.OutboxID,
@@ -1386,21 +1593,248 @@ func (s *MessageService) markSendUncertain(
 // remote ID, kind and roster, plus this account's own identities, so an
 // adapter that looks the remote conversation up first can refuse one that now
 // names other people.
-func (s *MessageService) conversationRef(conversation sqlite.Conversation) (bridge.ConversationRef, error) {
+func (s *MessageService) conversationRefWithPeerIDs(conversation sqlite.Conversation) (bridge.ConversationRef, []sqlite.Identity, []sqlite.Identity, []string, error) {
 	peers, err := s.roster.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
 	if err != nil {
-		return bridge.ConversationRef{}, err
+		return bridge.ConversationRef{}, nil, nil, nil, err
 	}
 	self, err := s.roster.ListSelfIdentities(conversation.AccountID)
 	if err != nil {
-		return bridge.ConversationRef{}, err
+		return bridge.ConversationRef{}, nil, nil, nil, err
+	}
+	// Because peer and self reads execute as separate queries and IsSelf is
+	// monotonic (false -> true), an identity marked IsSelf between the two reads
+	// can appear in both slices. Exclude any self identity from peers so both
+	// ExpectedTarget verification and the outgoing ConversationRef stay consistent.
+	if len(self) > 0 && len(peers) > 0 {
+		selfIDs := make(map[string]struct{}, len(self))
+		for _, id := range self {
+			selfIDs[id.IdentityID] = struct{}{}
+		}
+		filtered := make([]sqlite.Identity, 0, len(peers))
+		for _, peer := range peers {
+			if _, isSelf := selfIDs[peer.IdentityID]; !isSelf {
+				filtered = append(filtered, peer)
+			}
+		}
+		peers = filtered
+	}
+	peerIDs := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		peerIDs = append(peerIDs, peer.IdentityID)
 	}
 	return bridge.ConversationRef{
 		RemoteID: conversation.RemoteConversationID,
 		Kind:     string(conversation.Kind),
 		Peers:    identityKeyRefs(peers),
 		Self:     identityKeyRefs(self),
-	}, nil
+	}, peers, self, peerIDs, nil
+}
+
+// expectedTargetMismatch verifies a persisted expected_target_json snapshot
+// against the current conversation at dispatch time and returns the parsed
+// ExpectedTarget when valid so callers can configure ExactPeers and verified
+// self exclusions on the transport ConversationRef.
+func expectedTargetMismatch(
+	item sqlite.OutboxItem,
+	conversation sqlite.Conversation,
+	currentPeers []sqlite.Identity,
+	selfIdentities []sqlite.Identity,
+) (*sqlite.ExpectedTarget, error) {
+	expected, err := item.ExpectedTarget()
+	if err != nil {
+		return nil, fmt.Errorf("refuse send: invalid expected target: %w", err)
+	}
+	if expected == nil {
+		return nil, nil
+	}
+	if expected.Kind != "" && conversation.Kind != expected.Kind {
+		return nil, fmt.Errorf(
+			"refuse send: conversation %q kind changed from %q to %q",
+			conversation.ConversationID,
+			expected.Kind,
+			conversation.Kind,
+		)
+	}
+	effectivePeerIDs := filterPeerIdentitiesExcludingExpectedSelf(conversation.AccountID, currentPeers, expected)
+	if !expected.NamesPeople() && conversation.Kind == sqlite.ConversationKindDirect && len(effectivePeerIDs) > 0 {
+		return nil, fmt.Errorf("refuse send: conversation %q had nobody on record and now has somebody", conversation.ConversationID)
+	}
+	wantPeerIDs := expected.PeerIdentityIDs
+	if len(wantPeerIDs) > 0 && len(selfIdentities) > 0 {
+		learnedSelf := make(map[string]struct{}, len(selfIdentities))
+		for _, selfID := range selfIdentities {
+			learnedSelf[selfID.IdentityID] = struct{}{}
+		}
+		filteredWant := make([]string, 0, len(wantPeerIDs))
+		for _, id := range wantPeerIDs {
+			if _, isSelf := learnedSelf[id]; !isSelf {
+				filteredWant = append(filteredWant, id)
+			}
+		}
+		wantPeerIDs = filteredWant
+		if len(wantPeerIDs) == 0 {
+			return nil, fmt.Errorf("refuse send: conversation %q has no remaining non-self peer", conversation.ConversationID)
+		}
+	}
+	if expected.ExactPeers {
+		if expected.RemoteConversationID != "" && conversation.RemoteConversationID != expected.RemoteConversationID {
+			return nil, fmt.Errorf(
+				"refuse send: conversation %q remote binding changed from %q to %q",
+				conversation.ConversationID,
+				expected.RemoteConversationID,
+				conversation.RemoteConversationID,
+			)
+		}
+		if len(wantPeerIDs) > 0 && !exactPeerIDsMatch(wantPeerIDs, effectivePeerIDs) {
+			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		}
+		return expected, nil
+	}
+	if len(wantPeerIDs) > 0 {
+		if conversation.Kind == sqlite.ConversationKindGroup {
+			if len(effectivePeerIDs) == 0 || !peerIDsOverlap(wantPeerIDs, effectivePeerIDs) {
+				return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+			}
+		} else if !exactPeerIDsMatch(wantPeerIDs, effectivePeerIDs) {
+			return nil, fmt.Errorf("refuse send: conversation %q peer roster changed", conversation.ConversationID)
+		}
+	}
+	return expected, nil
+}
+
+func filterPeerIdentitiesExcludingExpectedSelf(
+	accountID string,
+	peers []sqlite.Identity,
+	expected *sqlite.ExpectedTarget,
+) []string {
+	var skipIDs, skipKeys map[string]struct{}
+	if expected != nil {
+		if len(expected.SelfIdentityIDs) > 0 {
+			skipIDs = make(map[string]struct{}, len(expected.SelfIdentityIDs))
+			for _, id := range expected.SelfIdentityIDs {
+				skipIDs[id] = struct{}{}
+			}
+		}
+		if len(expected.SelfKeys) > 0 {
+			skipKeys = make(map[string]struct{}, len(expected.SelfKeys))
+			for _, k := range expected.SelfKeys {
+				skipKeys[k] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(peers))
+	for _, peer := range peers {
+		if _, drop := skipIDs[peer.IdentityID]; drop {
+			continue
+		}
+		if len(skipKeys) > 0 {
+			canonKey := string(peer.Kind) + "\x1f" + strings.TrimSpace(peer.CanonicalValue)
+			if key, err := v2keys.IdentityKey(accountID, "sms", peer.CanonicalValue); err == nil {
+				canonKey = key.Kind + "\x1f" + key.Canonical
+			}
+			if _, drop := skipKeys[canonKey]; drop {
+				continue
+			}
+		}
+		out = append(out, peer.IdentityID)
+	}
+	return out
+}
+
+// applyExpectedTargetToConversationRef configures ExactPeers on ref when
+// required by expected, moves any v2 participant excluded at adoption time
+// (such as a legacy-only is_me owner identity absent from expected.PeerKeys)
+// from ref.Peers into ref.Self, and appends any persisted expected.SelfKeys
+// (even when absent from v2) to ref.Self so remote Google checks stay consistent.
+func applyExpectedTargetToConversationRef(
+	ref *bridge.ConversationRef,
+	accountID string,
+	expected *sqlite.ExpectedTarget,
+) {
+	if ref == nil || expected == nil || !expected.ExactPeers {
+		return
+	}
+	ref.ExactPeers = true
+	seenSelf := make(map[string]struct{}, len(ref.Self)+len(expected.SelfKeys))
+	for _, s := range ref.Self {
+		canonKey := s.Kind + "\x1f" + strings.TrimSpace(s.Canonical)
+		if key, err := v2keys.IdentityKey(accountID, "sms", s.Canonical); err == nil {
+			canonKey = key.Kind + "\x1f" + key.Canonical
+		}
+		seenSelf[canonKey] = struct{}{}
+	}
+	appendSelf := func(canonKey string, identity bridge.IdentityRef) {
+		if _, exists := seenSelf[canonKey]; exists {
+			return
+		}
+		seenSelf[canonKey] = struct{}{}
+		identity.IsSelf = true
+		ref.Self = append(ref.Self, identity)
+	}
+	for _, selfKey := range expected.SelfKeys {
+		kind, canonical, ok := strings.Cut(selfKey, "\x1f")
+		if !ok || strings.TrimSpace(kind) == "" || strings.TrimSpace(canonical) == "" {
+			continue
+		}
+		appendSelf(selfKey, bridge.IdentityRef{Kind: kind, Canonical: canonical, IsSelf: true})
+	}
+	if len(expected.PeerKeys) == 0 || len(ref.Peers) == 0 {
+		return
+	}
+	wantKeys := make(map[string]struct{}, len(expected.PeerKeys))
+	for _, k := range expected.PeerKeys {
+		wantKeys[k] = struct{}{}
+	}
+	filteredPeers := make([]bridge.IdentityRef, 0, len(ref.Peers))
+	for _, peer := range ref.Peers {
+		canonKey := peer.Kind + "\x1f" + strings.TrimSpace(peer.Canonical)
+		if key, err := v2keys.IdentityKey(accountID, "sms", peer.Canonical); err == nil {
+			canonKey = key.Kind + "\x1f" + key.Canonical
+		}
+		if _, keep := wantKeys[canonKey]; keep {
+			filteredPeers = append(filteredPeers, peer)
+		} else {
+			appendSelf(canonKey, peer)
+		}
+	}
+	if len(filteredPeers) > 0 {
+		ref.Peers = filteredPeers
+	}
+}
+
+func exactPeerIDsMatch(wantIDs, currentIDs []string) bool {
+	if len(currentIDs) != len(wantIDs) {
+		return false
+	}
+	want := make(map[string]struct{}, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = struct{}{}
+	}
+	if len(want) != len(currentIDs) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(currentIDs))
+	for _, id := range currentIDs {
+		if _, ok := want[id]; !ok {
+			return false
+		}
+		seen[id] = struct{}{}
+	}
+	return len(seen) == len(want)
+}
+
+func peerIDsOverlap(wantIDs, currentIDs []string) bool {
+	want := make(map[string]struct{}, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = struct{}{}
+	}
+	for _, id := range currentIDs {
+		if _, ok := want[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // identityKeyRefs carries identities' natural keys only: an adapter compares
@@ -1477,6 +1911,15 @@ func (s *MessageService) markTransportCalledForConversation(
 				err,
 			)
 		}
+		if errors.Is(err, sqlite.ErrExpectedTargetChanged) {
+			return true, s.rejectPreCall(
+				ctx,
+				item,
+				string(bridge.FailureRecipientMismatch),
+				"google_roster_changed",
+				err,
+			)
+		}
 		if errors.Is(err, sqlite.ErrConversationBindingChanged) {
 			if retryErr := s.markPreCallFailure(
 				ctx,
@@ -1491,10 +1934,24 @@ func (s *MessageService) markTransportCalledForConversation(
 			s.signalWake()
 			return true, nil
 		}
+		if errors.Is(err, sqlite.ErrLeaseLost) && s.alreadyRejectedByRosterGuard(ctx, item.OutboxID) {
+			s.signalChange()
+			return true, nil
+		}
 		if ctx.Err() != nil {
 			return true, errors.Join(ctx.Err(), s.releaseUnavailable(ctx, item, err))
 		}
 		return true, fmt.Errorf("dispatch outbox item %q: mark transport called: %w", item.OutboxID, err)
 	}
 	return false, nil
+}
+
+func (s *MessageService) alreadyRejectedByRosterGuard(ctx context.Context, outboxID string) bool {
+	row, err := s.outbox.FindByID(ctx, outboxID)
+	if err != nil {
+		return false
+	}
+	return row.State == sqlite.OutboxRejected &&
+		stringValue(row.ErrorClass) == string(bridge.FailureRecipientMismatch) &&
+		stringValue(row.ErrorCode) == "google_roster_changed"
 }

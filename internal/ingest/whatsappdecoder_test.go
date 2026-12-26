@@ -225,6 +225,24 @@ func TestWhatsAppDecoderMessageFrameTable(t *testing.T) {
 	}
 }
 
+func TestWhatsAppDecoderKeepsTheFrameMention(t *testing.T) {
+	record, _ := waMessageRecord(t, waBaseMessageEnvelope(), &waE2E.Message{Conversation: proto.String("look here")})
+	plain := string(record.Payload)
+	for payload, want := range map[string]bool{
+		plain: false,
+		strings.TrimSuffix(plain, "}") + `,"mentions_me":true}`: true,
+	} {
+		record.Payload = []byte(payload)
+		events, err := NewWhatsAppDecoder().Decode(context.Background(), record)
+		if err != nil || len(events) != 1 || events[0].Message == nil {
+			t.Fatalf("Decode(%s) = %+v, %v; want one message", payload, events, err)
+		}
+		if got := events[0].Message.MentionsMe; got != want {
+			t.Errorf("Decode(%s) mentions me = %v, want %v", payload, got, want)
+		}
+	}
+}
+
 func TestFormatWhatsAppMentionedBodyIsPureAndDeterministic(t *testing.T) {
 	t.Parallel()
 
@@ -365,12 +383,14 @@ func TestWhatsAppDecoderReceiptFrameTable(t *testing.T) {
 	tests := []struct {
 		name        string
 		receiptType string
+		fromMe      bool
 		wantStatus  string
 		wantSelf    bool
 	}{
 		{name: "read self", receiptType: "read_self", wantStatus: "read", wantSelf: true},
 		{name: "sender linked device", receiptType: "sender", wantStatus: "delivered", wantSelf: true},
 		{name: "read by other", receiptType: "read", wantStatus: "read", wantSelf: false},
+		{name: "read on another own device", receiptType: "read", fromMe: true, wantStatus: "read", wantSelf: true},
 		{name: "server error", receiptType: "server_error", wantStatus: "failed", wantSelf: false},
 	}
 	for _, test := range tests {
@@ -382,6 +402,7 @@ func TestWhatsAppDecoderReceiptFrameTable(t *testing.T) {
 				SenderJID:   waSenderJID,
 				TimestampMS: waTimestampMS,
 				ReceiptType: test.receiptType,
+				IsFromMe:    test.fromMe,
 				MessageIDs:  []string{" first-message ", "second-message"},
 			}
 			events, err := NewWhatsAppDecoder().Decode(
@@ -867,6 +888,12 @@ type whatsAppWorkerHarness struct {
 
 func newWhatsAppWorkerHarness(t *testing.T) *whatsAppWorkerHarness {
 	t.Helper()
+	path, store, messages := openWhatsAppWorkerStore(t)
+	return newWhatsAppWorkerHarnessForStore(t, path, store, messages)
+}
+
+func openWhatsAppWorkerStore(t *testing.T) (string, *sqlite.Store, *sqlite.MessageRepository) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "whatsapp-ingest.sqlite3")
 	store, err := sqlite.Open(path)
 	if err != nil {
@@ -894,10 +921,17 @@ func newWhatsAppWorkerHarness(t *testing.T) *whatsAppWorkerHarness {
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)
 	}
-	return newWhatsAppWorkerHarnessForStore(t, path, store, messages)
+	return path, store, messages
 }
 
 func newWhatsAppWorkerHarnessForStore(t *testing.T, path string, store *sqlite.Store, messages *sqlite.MessageRepository) *whatsAppWorkerHarness {
+	t.Helper()
+	harness := newStoppedWhatsAppWorkerHarness(t, path, store, messages)
+	i01StartWorker(t, harness.worker)
+	return harness
+}
+
+func newStoppedWhatsAppWorkerHarness(t *testing.T, path string, store *sqlite.Store, messages *sqlite.MessageRepository) *whatsAppWorkerHarness {
 	t.Helper()
 	now := func() time.Time { return waWorkerNow }
 	reactions, err := sqlite.NewReactionRepository(store, now)
@@ -918,7 +952,6 @@ func newWhatsAppWorkerHarnessForStore(t *testing.T, path string, store *sqlite.S
 		t.Fatalf("NewWorker(): %v", err)
 	}
 	sink := i01NewSink(t, messages, worker, counters, "whatsapp-inbox")
-	i01StartWorker(t, worker)
 	return &whatsAppWorkerHarness{
 		path:      path,
 		store:     store,

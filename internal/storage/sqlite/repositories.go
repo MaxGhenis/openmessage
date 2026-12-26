@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	moderncsqlite "modernc.org/sqlite"
 )
@@ -742,6 +743,7 @@ const conversationColumns = `
 	notification_mode,
 	is_favorite,
 	archived_at_ms,
+	tab_id,
 	last_message_at_ms,
 	metadata_json,
 	created_at_ms,
@@ -758,26 +760,28 @@ const upsertConversationSQL = `
 			notification_mode,
 			is_favorite,
 			archived_at_ms,
+			tab_id,
 			last_message_at_ms,
 			metadata_json,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, remote_conversation_id) DO UPDATE SET
 			kind = excluded.kind,
 			title = excluded.title,
 			remote_revision = excluded.remote_revision,
-			notification_mode = excluded.notification_mode,
-			is_favorite = excluded.is_favorite,
-			archived_at_ms = excluded.archived_at_ms,
-			last_message_at_ms = excluded.last_message_at_ms,
+			last_message_at_ms = MAX(conversations.last_message_at_ms, excluded.last_message_at_ms),
 			metadata_json = excluded.metadata_json,
 			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
 	`
 
 // UpsertConversation inserts a conversation or updates the row with the same
 // account and remote conversation ID. A natural-key conflict retains the
-// existing conversation ID and creation timestamp.
+// existing conversation ID and creation timestamp, and the notification mode,
+// favorite flag, archive state and tab: the person sets those through the setters
+// below, and a caller's copy of the row can be older than their last change.
+// The last message time never goes down: a send can raise it after the caller
+// read the row.
 func (s *Store) UpsertConversation(conversation Conversation) error {
 	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
 		return err
@@ -790,8 +794,7 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 // key only when that row has the same conversation ID. If the natural key
 // belongs to a different conversation it writes nothing and fails with
 // ErrConversationIdentityConflict; UpsertConversation would instead rewrite
-// that row's title, kind, archive state, notification mode, favorite flag,
-// and recency in place.
+// that row's title, kind, and recency in place.
 func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
 	affected, err := s.execConversationUpsert(
 		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
@@ -824,6 +827,7 @@ func (s *Store) execConversationUpsert(statement string, conversation Conversati
 		conversation.NotificationMode,
 		conversation.IsFavorite,
 		conversation.ArchivedAtMS,
+		conversation.TabID,
 		conversation.LastMessageAtMS,
 		conversation.MetadataJSON,
 		conversation.CreatedAtMS,
@@ -841,6 +845,92 @@ func (s *Store) execConversationUpsert(statement string, conversation Conversati
 		return 0, fmt.Errorf("upsert conversation %q: rows affected: %w", conversation.ConversationID, err)
 	}
 	return affected, nil
+}
+
+// SetConversationNotificationMode stores which messages may notify. The mode
+// also decides whether a later message brings an archived chat back (archived
+// in internal/v2read/map.go), so this settles the archive time first: changing
+// the mode never moves a chat into Archive or out of it.
+func (s *Store) SetConversationNotificationMode(conversationID string, mode NotificationMode) error {
+	return s.updateConversations(`notification_mode = ?, archived_at_ms = CASE
+		WHEN notification_mode = 'all' AND EXISTS (
+			SELECT 1 FROM messages
+			WHERE messages.conversation_id = conversations.conversation_id
+				AND occurred_at_ms > archived_at_ms AND direction = 'incoming'
+		) THEN NULL
+		ELSE MAX(archived_at_ms, last_message_at_ms)
+	END`, mode, conversationID)
+}
+
+// SetConversationFavorite adds the conversation to the favorites or removes it.
+func (s *Store) SetConversationFavorite(conversationID string, favorite bool) error {
+	return s.updateConversations("is_favorite = ?", favorite, conversationID)
+}
+
+// SetConversationArchived archives the conversation or brings it back.
+func (s *Store) SetConversationArchived(conversationID string, archived bool) error {
+	return s.SetConversationsArchived([]string{conversationID}, archived)
+}
+
+// SetConversationsArchived archives the conversations or brings them back to
+// Recent, all or none. Either way they leave their custom tab. The archive time
+// is the time of the last message, which readers compare with later messages,
+// and the time now only when there is none.
+func (s *Store) SetConversationsArchived(conversationIDs []string, archived bool) error {
+	if !archived {
+		return s.SetConversationsTab(conversationIDs, "")
+	}
+	return s.updateConversations("tab_id = '', archived_at_ms = COALESCE(NULLIF(last_message_at_ms, 0), ?)", time.Now().UnixMilli(), conversationIDs...)
+}
+
+// SetConversationsTab files the conversations under a custom tab, or puts them
+// in Recent when tabID is empty, all or none. Archived ones leave Archive.
+func (s *Store) SetConversationsTab(conversationIDs []string, tabID string) error {
+	return s.updateConversations("tab_id = ?, archived_at_ms = NULL", tabID, conversationIDs...)
+}
+
+// ClearConversationsTab puts every conversation in a custom tab back in Recent.
+func (s *Store) ClearConversationsTab(tabID string) error {
+	_, err := s.db.ExecContext(context.Background(),
+		"UPDATE conversations SET tab_id = '', updated_at_ms = MAX(updated_at_ms, ?) WHERE tab_id = ?",
+		time.Now().UnixMilli(), tabID,
+	)
+	if err != nil {
+		return fmt.Errorf("clear conversations tab %q: %w", tabID, err)
+	}
+	return nil
+}
+
+// updateConversations makes the assignment, which has one placeholder, for
+// value, in every listed conversation. It writes nothing and returns
+// ErrNotFound when one of them doesn't exist.
+func (s *Store) updateConversations(assignment string, value any, conversationIDs ...string) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("update conversations: begin: %w", err)
+	}
+	defer tx.Rollback()
+	for _, conversationID := range conversationIDs {
+		result, err := tx.ExecContext(ctx,
+			"UPDATE conversations SET "+assignment+", updated_at_ms = MAX(updated_at_ms, ?) WHERE conversation_id = ?",
+			value, time.Now().UnixMilli(), conversationID,
+		)
+		if err != nil {
+			return fmt.Errorf("update conversation %q: %w", conversationID, mapConstraintError(err))
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("update conversation %q: rows affected: %w", conversationID, err)
+		}
+		if affected == 0 {
+			return notFound("conversation", conversationID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("update conversations: commit: %w", err)
+	}
+	return nil
 }
 
 // GetConversation returns the conversation with conversationID.
@@ -913,16 +1003,16 @@ func (s *Store) ListConversationsByRecency(accountID string) ([]Conversation, er
 	return conversations, nil
 }
 
-// conversationsByRecencyQuery is ListConversationsByRecencyAllAccounts in one
+// newestConversationsQuery reads the newest limit conversations in one
 // statement over conversations_recency_idx (archived_at_ms, last_message_at_ms
 // DESC, conversation_id). Unarchived conversations are its archived_at_ms IS
 // NULL prefix, already in recency order, so that arm stops after limit rows.
-// Archived ones are the archived_at_ms >= 0 range (the column's CHECK makes
-// that every non-NULL value; IS NOT NULL would plan as a table scan without
-// statistics); the range is ordered by archive time first, so that arm reads
-// and sorts every archived conversation. The read is therefore bounded by the
-// limit plus the archived count, not by the table.
-const conversationsByRecencyQuery = `
+// Those with an archive time, also ones a new message brought back, are the
+// archived_at_ms >= 0 range (the column's CHECK makes that every non-NULL
+// value; IS NOT NULL would plan as a table scan without statistics); the range
+// is ordered by archive time first, so that arm reads and sorts all of them.
+// The read is therefore bounded by the limit plus their count, not the table.
+const newestConversationsQuery = `
 	SELECT * FROM (
 		SELECT ` + conversationColumns + `
 		FROM conversations
@@ -942,9 +1032,23 @@ const conversationsByRecencyQuery = `
 	LIMIT ?
 `
 
-// ListConversationsByRecencyAllAccounts returns at most limit conversations
-// across every account, newest first, with conversation ID as a deterministic
-// tie-breaker.
+// conversationsByRecencyQuery is ListConversationsByRecencyAllAccounts in one
+// statement. UNION drops a favorite that is already among the newest. Finding
+// the favorites reads only conversations_favorite_idx and their own rows.
+const conversationsByRecencyQuery = `
+	SELECT * FROM (` + newestConversationsQuery + `)
+	UNION
+	SELECT ` + conversationColumns + `
+	FROM conversations
+	WHERE is_favorite = 1
+	ORDER BY last_message_at_ms DESC, conversation_id
+`
+
+// ListConversationsByRecencyAllAccounts returns the newest limit conversations
+// across every account and every favorite older than those, archived ones
+// included, so it can return more than limit. They are newest first, with
+// conversation ID as a deterministic tie-breaker. A limit of 0 or less returns
+// none.
 func (s *Store) ListConversationsByRecencyAllAccounts(limit int) ([]Conversation, error) {
 	if limit <= 0 {
 		return []Conversation{}, nil
@@ -964,9 +1068,11 @@ func (s *Store) ListConversationsByRecencyAllAccounts(limit int) ([]Conversation
 
 // SearchConversationsByName returns conversations whose title, or whose
 // participants' display names or canonical addresses, contain query as a
-// case-insensitive substring — newest first, at most limit rows. It is the
-// bounded v2 counterpart of the legacy metadata search: the match runs in SQL
-// so callers map only the hits instead of every conversation.
+// case-insensitive substring — newest first, at most limit rows. The account
+// owner is in nearly every conversation, so they count only in one that holds
+// nobody else (a note to self). It is the bounded v2 counterpart of the legacy
+// metadata search: the match runs in SQL so callers map only the hits instead
+// of every conversation.
 func (s *Store) SearchConversationsByName(query string, limit int) ([]Conversation, error) {
 	if limit <= 0 || strings.TrimSpace(query) == "" {
 		return []Conversation{}, nil
@@ -981,9 +1087,15 @@ func (s *Store) SearchConversationsByName(query string, limit int) ([]Conversati
 		        SELECT cp.conversation_id
 		        FROM conversation_participants cp
 		        JOIN identities i ON i.identity_id = cp.identity_id
-		        WHERE cp.display_name LIKE ? ESCAPE '\'
+		        WHERE (cp.display_name LIKE ? ESCAPE '\'
 		           OR i.display_name LIKE ? ESCAPE '\'
-		           OR i.canonical_value LIKE ? ESCAPE '\'
+		           OR i.canonical_value LIKE ? ESCAPE '\')
+		          AND (i.is_self = 0 OR NOT EXISTS (
+		              SELECT 1
+		              FROM conversation_participants other
+		              JOIN identities oi ON oi.identity_id = other.identity_id
+		              WHERE other.conversation_id = cp.conversation_id AND oi.is_self = 0
+		          ))
 		    )
 		 ORDER BY last_message_at_ms DESC, conversation_id
 		 LIMIT ?`,
@@ -1017,6 +1129,7 @@ func scanConversation(row rowScanner) (Conversation, error) {
 		&conversation.NotificationMode,
 		&conversation.IsFavorite,
 		&conversation.ArchivedAtMS,
+		&conversation.TabID,
 		&conversation.LastMessageAtMS,
 		&conversation.MetadataJSON,
 		&conversation.CreatedAtMS,
@@ -1050,14 +1163,30 @@ func (s *Store) ReplaceConversationParticipants(
 	defer tx.Rollback()
 
 	var conversationAccountID string
+	var conversationKind ConversationKind
+	var conversationRemoteID string
+	var bridgeKey string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		`SELECT c.account_id, c.kind, COALESCE(c.remote_conversation_id, ''), COALESCE(a.bridge_key, '')
+		 FROM conversations c
+		 JOIN accounts a ON a.account_id = c.account_id
+		 WHERE c.conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &conversationKind, &conversationRemoteID, &bridgeKey); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
+	}
+
+	isGoogle := bridgeKey == "google_messages" || bridgeKey == "google"
+	var oldPeers map[string]struct{}
+	if isGoogle {
+		var err error
+		oldPeers, err = activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read existing peers: %w", conversationID, err)
+		}
 	}
 
 	if _, err := tx.ExecContext(
@@ -1155,6 +1284,92 @@ func (s *Store) ReplaceConversationParticipants(
 		}
 	}
 
+	if isGoogle && len(oldPeers) > 0 {
+		newPeers, err := activePeerIdentityIDsTx(ctx, tx, conversationAccountID, conversationID)
+		if err != nil {
+			return fmt.Errorf("replace participants for conversation %q: read updated peers: %w", conversationID, err)
+		}
+		if googleRosterInvalidatesPendingSends(conversationKind, oldPeers, newPeers) {
+			type pendingOutboxRow struct {
+				outboxID          string
+				expectedTargetRaw sql.NullString
+			}
+			pendingRows, err := tx.QueryContext(ctx, `
+				SELECT outbox_id, expected_target_json
+				FROM outbox
+				WHERE account_id = ? AND conversation_id = ?
+				  AND kind IN ('text', 'media', 'reaction')
+				  AND (
+				      state IN ('queued', 'not_dispatched')
+				      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+				  )
+			`, conversationAccountID, conversationID)
+			if err != nil {
+				return fmt.Errorf("replace participants for conversation %q: list pending google sends: %w", conversationID, err)
+			}
+			var pending []pendingOutboxRow
+			for pendingRows.Next() {
+				var row pendingOutboxRow
+				if err := pendingRows.Scan(&row.outboxID, &row.expectedTargetRaw); err != nil {
+					pendingRows.Close()
+					return fmt.Errorf("replace participants for conversation %q: scan pending google send: %w", conversationID, err)
+				}
+				pending = append(pending, row)
+			}
+			if err := pendingRows.Err(); err != nil {
+				pendingRows.Close()
+				return fmt.Errorf("replace participants for conversation %q: iterate pending google sends: %w", conversationID, err)
+			}
+			pendingRows.Close()
+
+			learnedSelfIDs, selfErr := selfIdentityIDsTx(ctx, tx, conversationAccountID)
+			if selfErr != nil {
+				return fmt.Errorf("replace participants for conversation %q: read self identities: %w", conversationID, selfErr)
+			}
+			nowMS := time.Now().UnixMilli()
+			for _, row := range pending {
+				if row.expectedTargetRaw.Valid && strings.TrimSpace(row.expectedTargetRaw.String) != "" {
+					raw := row.expectedTargetRaw.String
+					if target, parseErr := ParseExpectedTarget(&raw); parseErr == nil && target.NamesPeople() {
+						filteredPeers, filterErr := activePeerIdentityIDsForExpectedTargetTx(
+							ctx,
+							tx,
+							conversationAccountID,
+							conversationID,
+							target,
+						)
+						if filterErr != nil {
+							return fmt.Errorf("replace participants for conversation %q: read filtered peers: %w", conversationID, filterErr)
+						}
+						if expectedTargetMatchesCurrent(target, conversationKind, conversationRemoteID, filteredPeers, learnedSelfIDs) {
+							continue
+						}
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE outbox
+					SET state = 'rejected',
+						error_class = 'recipient_mismatch',
+						error_code = 'google_roster_changed',
+						error_detail = 'google conversation peer roster cleared or replaced while send was queued',
+						next_attempt_at_ms = NULL,
+						lease_owner = NULL,
+						lease_token = NULL,
+						lease_expires_at_ms = NULL,
+						transport_called_at_ms = NULL,
+						updated_at_ms = MAX(updated_at_ms, ?)
+					WHERE outbox_id = ?
+					  AND (
+					      state IN ('queued', 'not_dispatched')
+					      OR (state = 'dispatching' AND transport_called_at_ms IS NULL)
+					  )
+				`, nowMS, row.outboxID); err != nil {
+					return fmt.Errorf("replace participants for conversation %q: invalidate pending google send %q: %w", conversationID, row.outboxID, err)
+				}
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		if isSQLiteErrorCode(err, sqliteConstraintForeignKeyCode) {
 			return fmt.Errorf(
@@ -1167,6 +1382,194 @@ func (s *Store) ReplaceConversationParticipants(
 		return fmt.Errorf("replace participants for conversation %q: commit: %w", conversationID, err)
 	}
 	return nil
+}
+
+func activePeerIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+) (map[string]struct{}, error) {
+	return activePeerIdentityIDsForExpectedTargetTx(ctx, tx, accountID, conversationID, nil)
+}
+
+func activePeerIdentityIDsForExpectedTargetTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID, conversationID string,
+	target *ExpectedTarget,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT p.identity_id, i.kind, i.canonical_value
+		FROM conversation_participants p
+		JOIN identities i
+		  ON i.account_id = p.account_id AND i.identity_id = p.identity_id
+		WHERE p.account_id = ? AND p.conversation_id = ?
+		  AND p.is_active = 1 AND i.is_self = 0
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var excludeIDs, excludeKeys, excludePhoneCanonicals map[string]struct{}
+	if target != nil {
+		if len(target.SelfIdentityIDs) > 0 {
+			excludeIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			for _, id := range target.SelfIdentityIDs {
+				excludeIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			excludeKeys = make(map[string]struct{}, len(target.SelfKeys))
+			excludePhoneCanonicals = make(map[string]struct{}, len(target.SelfKeys))
+			for _, k := range target.SelfKeys {
+				excludeKeys[k] = struct{}{}
+				if kind, canonical, ok := strings.Cut(k, "\x1f"); ok {
+					canonical = strings.TrimSpace(canonical)
+					if (kind == "e164" || kind == "phone") && canonical != "" {
+						excludePhoneCanonicals[canonical] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	peers := map[string]struct{}{}
+	for rows.Next() {
+		var id, kind, canonical string
+		if err := rows.Scan(&id, &kind, &canonical); err != nil {
+			return nil, err
+		}
+		if _, skip := excludeIDs[id]; skip {
+			continue
+		}
+		trimmedCanonical := strings.TrimSpace(canonical)
+		if _, skip := excludeKeys[kind+"\x1f"+trimmedCanonical]; skip {
+			continue
+		}
+		if (kind == "e164" || kind == "phone") && trimmedCanonical != "" {
+			if _, skip := excludePhoneCanonicals[trimmedCanonical]; skip {
+				continue
+			}
+		}
+		peers[id] = struct{}{}
+	}
+	return peers, rows.Err()
+}
+
+func selfIdentityIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+) (map[string]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT identity_id
+		FROM identities
+		WHERE account_id = ? AND is_self = 1
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	selfIDs := map[string]struct{}{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		selfIDs[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selfIDs, nil
+}
+
+// PendingExpectedSelfExclusions returns the union of verified SelfIdentityIDs
+// and SelfKeys recorded on pending outbox rows for a conversation. Live ingest
+// uses this to recognize an unflagged owner identity without displacing a
+// verified direct thread binding.
+func (s *Store) PendingExpectedSelfExclusions(
+	accountID, conversationID string,
+) (map[string]struct{}, map[string]struct{}, error) {
+	rows, err := s.db.Query(`
+		SELECT expected_target_json
+		FROM outbox
+		WHERE account_id = ? AND conversation_id = ?
+		  AND kind IN ('text', 'media', 'reaction')
+		  AND state IN ('queued', 'not_dispatched', 'dispatching')
+		  AND expected_target_json IS NOT NULL
+	`, accountID, conversationID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	defer rows.Close()
+
+	var selfIDs, selfKeys map[string]struct{}
+	for rows.Next() {
+		var raw sql.NullString
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, fmt.Errorf("scan pending expected self exclusions for conversation %q: %w", conversationID, err)
+		}
+		if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+			continue
+		}
+		text := raw.String
+		target, parseErr := ParseExpectedTarget(&text)
+		if parseErr != nil || target == nil {
+			continue
+		}
+		if len(target.SelfIdentityIDs) > 0 {
+			if selfIDs == nil {
+				selfIDs = make(map[string]struct{}, len(target.SelfIdentityIDs))
+			}
+			for _, id := range target.SelfIdentityIDs {
+				selfIDs[id] = struct{}{}
+			}
+		}
+		if len(target.SelfKeys) > 0 {
+			if selfKeys == nil {
+				selfKeys = make(map[string]struct{}, len(target.SelfKeys))
+			}
+			for _, key := range target.SelfKeys {
+				selfKeys[key] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate pending expected self exclusions for conversation %q: %w", conversationID, err)
+	}
+	return selfIDs, selfKeys, nil
+}
+
+func googleRosterInvalidatesPendingSends(
+	kind ConversationKind,
+	oldPeers, newPeers map[string]struct{},
+) bool {
+	if len(oldPeers) == 0 {
+		return false
+	}
+	if len(newPeers) == 0 {
+		return true
+	}
+	if kind == ConversationKindGroup {
+		for id := range oldPeers {
+			if _, ok := newPeers[id]; ok {
+				return false
+			}
+		}
+		return true
+	}
+	if len(oldPeers) != len(newPeers) {
+		return true
+	}
+	for id := range oldPeers {
+		if _, ok := newPeers[id]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ListParticipants returns typed participant rows in stable identity ID order.

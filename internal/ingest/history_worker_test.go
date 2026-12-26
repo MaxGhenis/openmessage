@@ -1683,7 +1683,7 @@ func hwtPropCheck(t *testing.T, u hwtPropUniverse) error {
 	preReactions := h.rowsByKey(t, `SELECT message_id || '/' || reactor_key, * FROM reactions`)
 	preFences := h.rowsByKey(t, `SELECT message_id, * FROM reaction_snapshot_fences`)
 	const conversationColumns = `conversation_id, account_id, remote_conversation_id, kind, title,
-		remote_revision, notification_mode, is_favorite, archived_at_ms, metadata_json,
+		remote_revision, notification_mode, is_favorite, archived_at_ms, tab_id, metadata_json,
 		created_at_ms, updated_at_ms`
 	preConversations := h.rowsByKey(t, `SELECT remote_conversation_id, `+conversationColumns+` FROM conversations`)
 	preRosters := h.rowsByKey(t, `

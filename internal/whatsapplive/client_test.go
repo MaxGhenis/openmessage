@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -506,6 +507,70 @@ func TestBridgeSendTextBuildsOutgoingWhatsAppMessage(t *testing.T) {
 	}
 }
 
+func TestBridgeSendRefusesAReplyToAnotherConversation(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const to = "whatsapp:15551234567@s.whatsapp.net"
+	for id, conversationID := range map[string]string{"whatsapp:here": to, "whatsapp:there": "whatsapp:15557654321@s.whatsapp.net"} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: id, ConversationID: conversationID, Body: "text", TimestampMS: 1, SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
+	bridge := &Bridge{connected: true, store: store, client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}}}
+
+	originalSend, originalUpload, originalIsConnected := sendTextMessage, uploadMedia, clientIsConnected
+	defer func() {
+		sendTextMessage, uploadMedia, clientIsConnected = originalSend, originalUpload, originalIsConnected
+	}()
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
+	uploads, sent := 0, 0
+	uploadMedia = func(_ *whatsmeow.Client, _ context.Context, _ []byte, _ whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		uploads++
+		return whatsmeow.UploadResponse{}, nil
+	}
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		sent++
+		return whatsmeow.SendResponse{ID: "sent", Timestamp: time.UnixMilli(2)}, nil
+	}
+	sends := map[string]func(replyToID string) error{
+		"text": func(replyToID string) error {
+			_, err := bridge.SendText(to, "hello", replyToID)
+			return err
+		},
+		"media": func(replyToID string) error {
+			_, err := bridge.SendMedia(to, []byte("picture"), "photo.png", "image/png", "", replyToID)
+			return err
+		},
+	}
+	for kind, send := range sends {
+		t.Run(kind, func(t *testing.T) {
+			uploads, sent = 0, 0
+			for _, id := range []string{"whatsapp:there", "there"} {
+				if err := send(id); !errors.Is(err, db.ErrReplyTargetElsewhere) || !errors.Is(err, ErrSendNotDispatched) {
+					t.Errorf("reply to %q = %v, want ErrReplyTargetElsewhere, not dispatched", id, err)
+				}
+			}
+			if uploads != 0 || sent != 0 {
+				t.Fatalf("uploads = %d, sends = %d, want none", uploads, sent)
+			}
+			for _, id := range []string{"whatsapp:here", "whatsapp:not-stored"} {
+				if err := send(id); err != nil {
+					t.Fatalf("reply to %q = %v, want it sent", id, err)
+				}
+			}
+			if sent != 2 {
+				t.Fatalf("sends = %d, want 2", sent)
+			}
+		})
+	}
+}
+
 func TestBridgeSendTextNotifiesSupervisorForStaleClient(t *testing.T) {
 	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
 	bridge := &Bridge{
@@ -537,8 +602,8 @@ func TestBridgeSendTextNotifiesSupervisorForStaleClient(t *testing.T) {
 	}
 
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello after reconnect", "")
-	if !errors.Is(err, whatsmeow.ErrNotConnected) {
-		t.Fatalf("SendText() error = %v, want ErrNotConnected", err)
+	if !errors.Is(err, whatsmeow.ErrNotConnected) || !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v, want ErrNotConnected and ErrSendNotDispatched", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)
@@ -675,9 +740,168 @@ func TestBridgeLeaveGroupSuppressesLaterStubRecreation(t *testing.T) {
 	}
 }
 
+// newLeaveGroupBridge is a bridge with one group in its legacy store, with a
+// message and a draft. WhatsApp lets the account leave.
+func newLeaveGroupBridge(t *testing.T) (*Bridge, watypes.JID, watypes.JID) {
+	t.Helper()
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	ownJID := watypes.NewJID("15551230000", watypes.DefaultUserServer)
+	groupJID := watypes.NewJID("120363019999999999", watypes.GroupServer)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConversationID(groupJID),
+		Name:           "Pottery Class",
+		IsGroup:        true,
+		LastMessageTS:  1000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:m1",
+		ConversationID: waConversationID(groupJID),
+		Body:           "The kiln is free on Thursday",
+		TimestampMS:    1000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	if err := store.UpsertDraft(&db.Draft{
+		DraftID: "draft-1", ConversationID: waConversationID(groupJID), Body: "I'll take it", CreatedAt: 1000,
+	}); err != nil {
+		t.Fatalf("seed draft: %v", err)
+	}
+	originalLeaveGroup := leaveGroup
+	originalIsConnected := clientIsConnected
+	t.Cleanup(func() {
+		leaveGroup = originalLeaveGroup
+		clientIsConnected = originalIsConnected
+		_ = store.Close()
+	})
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
+	leaveGroup = func(*whatsmeow.Client, context.Context, watypes.JID) error { return nil }
+	return &Bridge{
+		store:     store,
+		connected: true,
+		client:    &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID, PushName: "OpenMessage"}},
+		logger:    zerolog.Nop(),
+	}, groupJID, ownJID
+}
+
+// WhatsApp reports every leave in an event, one made on another device too.
+func TestLeavingAGroupKeepsItsLegacyChatOnlyWhenV2Serves(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		here, event bool
+	}{
+		{"here", true, false},
+		{"here, then the event", true, true},
+		{"on another device", false, true},
+	} {
+		for keep, rows := range map[bool]int{false: 0, true: 1} {
+			t.Run(fmt.Sprintf("%s, keep %v", test.name, keep), func(t *testing.T) {
+				bridge, groupJID, ownJID := newLeaveGroupBridge(t)
+				bridge.KeepLeftGroups = keep
+				id := waConversationID(groupJID)
+				var left, changed []string
+				leaveGroup = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) error {
+					left = append(left, jid.String())
+					return nil
+				}
+				bridge.callbacks.OnMessagesChange = func(id string) { changed = append(changed, id) }
+				bridge.callbacks.OnConversationsChange = func() { changed = append(changed, "list") }
+
+				if test.here {
+					if err := bridge.LeaveGroup(id); err != nil {
+						t.Fatalf("LeaveGroup(): %v", err)
+					}
+				}
+				if test.event {
+					bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Leave: []watypes.JID{ownJID}})
+				}
+
+				if got := len(left) == 1 && left[0] == groupJID.String(); got != test.here {
+					t.Fatalf("asked WhatsApp to leave %q, want the group once: %v", left, test.here)
+				}
+				if !bridge.shouldSuppressLeftGroup(id) {
+					t.Fatal("the group isn't marked as left")
+				}
+				if len(changed) != 2 || changed[0] != id || changed[1] != "list" {
+					t.Fatalf("changes = %q, want the chat, then the list", changed)
+				}
+				chats, chatErr := bridge.store.ListConversations(10)
+				messages, messageErr := bridge.store.GetMessagesByConversation(id, 10)
+				drafts, draftErr := bridge.store.ListDrafts(id)
+				if err := errors.Join(chatErr, messageErr, draftErr); err != nil {
+					t.Fatal(err)
+				}
+				if len(chats) != rows || len(messages) != rows || len(drafts) != rows {
+					t.Fatalf("legacy store has %d chats, %d messages and %d drafts, want %d of each", len(chats), len(messages), len(drafts), rows)
+				}
+			})
+		}
+	}
+}
+
+// OnIncomingMessage is what brings a chat back from Archive.
+func TestLeftGroupReportsNoIncomingMessageUntilTheAccountIsAddedBack(t *testing.T) {
+	bridge, groupJID, ownJID := newLeaveGroupBridge(t)
+	bridge.KeepLeftGroups = true
+	var incoming []string
+	bridge.callbacks.OnIncomingMessage = func(msg *db.Message) { incoming = append(incoming, msg.Body) }
+	receive := func(body string) {
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat:    groupJID,
+					Sender:  watypes.NewJID("15551234567", watypes.DefaultUserServer),
+					IsGroup: true,
+				},
+				ID:        strings.ReplaceAll(body, " ", "-"),
+				PushName:  "Noah",
+				Timestamp: time.Now(),
+			},
+			Message: &waE2E.Message{Conversation: strPtr(body)},
+		})
+	}
+
+	if err := bridge.LeaveGroup(waConversationID(groupJID)); err != nil {
+		t.Fatalf("LeaveGroup(): %v", err)
+	}
+	// The bridge looks up a group it doesn't know only while it is connected.
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return false }
+
+	receive("sent as you left")
+	bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Leave: []watypes.JID{ownJID}})
+	receive("sent after you left")
+	if len(incoming) != 0 {
+		t.Fatalf("incoming = %q, want nothing from a group the account left", incoming)
+	}
+
+	bridge.handleGroupInfo(&waevents.GroupInfo{JID: groupJID, Join: []watypes.JID{ownJID}})
+	receive("welcome back")
+	if len(incoming) != 1 || incoming[0] != "welcome back" {
+		t.Fatalf("incoming = %q, want the message after being added back", incoming)
+	}
+}
+
 func TestBridgeLeaveGroupRejectsDirectChats(t *testing.T) {
 	bridge := &Bridge{}
 	err := bridge.LeaveGroup("whatsapp:15551234567@s.whatsapp.net")
+	if err == nil || !strings.Contains(err.Error(), "not a WhatsApp group") {
+		t.Fatalf("LeaveGroup() error = %v, want group validation", err)
+	}
+}
+
+func TestBridgeLeaveGroupRejectsAnIDThatNamesAnotherGroup(t *testing.T) {
+	bridge, groupJID, _ := newLeaveGroupBridge(t)
+	leaveGroup = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) error {
+		t.Errorf("left %s", jid)
+		return nil
+	}
+	err := bridge.LeaveGroup(waConversationID(groupJID) + "@g.us")
 	if err == nil || !strings.Contains(err.Error(), "not a WhatsApp group") {
 		t.Fatalf("LeaveGroup() error = %v, want group validation", err)
 	}
@@ -817,6 +1041,9 @@ func TestBridgeSendTextTimeoutNotifiesSupervisorWithoutReconnect(t *testing.T) {
 	_, err := bridge.SendText("whatsapp:15551234567@s.whatsapp.net", "hello timeout", "")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("SendText() error = %v, want context deadline exceeded", err)
+	}
+	if errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendText() error = %v after the send began, but it says nothing went out", err)
 	}
 	if connectCalls != 0 {
 		t.Fatalf("connect calls = %d, want 0", connectCalls)

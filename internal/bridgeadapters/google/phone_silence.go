@@ -44,6 +44,10 @@ import (
 //     retried for ever. While the phone is wholly silent the account's window
 //     does the spacing and each intent's own delay stays at the base, so it
 //     goes out soon after the phone is back.
+//   - A lookup that comes back without a conversation (errNoLookupData) holds
+//     only its own intent: its delay doubles with each such try, and the
+//     phoneSilenceMaxStuck-th refuses it. The window stays as it was, since
+//     the phone may still answer for other chats.
 //   - An answer to a send-path request (lookup, send, reaction, read receipt),
 //     libgm reporting that the phone is responding again (its pinger keeps
 //     probing in the background), or a new Google generation reopens the gate.
@@ -53,7 +57,7 @@ const (
 	phoneSilenceRecheck     = 30 * time.Second
 	// phoneSilenceMaxStuck is how many times one intent's lookup may go
 	// unanswered, the first time and then each time after the phone answered
-	// something else, before the intent is refused.
+	// something else, or come back without data, before the intent is refused.
 	phoneSilenceMaxStuck = 6
 	// phoneSilenceMaxIntents bounds the per-intent backoff table. Entries
 	// leave it when their lookup is answered, fails another way or is
@@ -61,6 +65,9 @@ const (
 	// still in it.
 	phoneSilenceMaxIntents = 256
 )
+
+// errNoLookupData is a lookup that succeeded but named no conversation.
+var errNoLookupData = errors.New("transport returned no conversation")
 
 type phoneSilence struct {
 	mu  sync.Mutex
@@ -78,13 +85,15 @@ type phoneSilence struct {
 	// gate but don't count: they don't show the phone answering a request,
 	// so they must not push an intent toward refusal while the phone is off.
 	answers uint64
-	// intents holds the lookups that went unanswered, by transport request ID.
+	// intents holds the lookups that went unanswered or came back without data,
+	// by transport request ID.
 	intents map[string]*silentIntent
 }
 
 type silentIntent struct {
-	// unanswered counts this intent's unanswered lookups: the first, and each
-	// later one that followed an answer to some other request.
+	// unanswered counts this intent's unanswered lookups (the first, and each
+	// later one that followed an answer to some other request) and its lookups
+	// that came back without data.
 	unanswered int
 	answers    uint64 // answers when its last lookup went unanswered
 	lastAt     time.Time
@@ -182,6 +191,32 @@ func (p *phoneSilence) recordUnanswered(requestID string) silenceRecord {
 	return record
 }
 
+// recordNoData notes a lookup that came back without data and returns when its
+// intent may retry, or the zero time when it is refused. Other intents aren't
+// held.
+func (p *phoneSilence) recordNoData(requestID string) (retryAt time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.clock()
+	intent := p.intents[requestID]
+	if intent == nil {
+		if p.intents == nil {
+			p.intents = make(map[string]*silentIntent)
+		}
+		p.evictOldestIntentLocked()
+		intent = &silentIntent{}
+		p.intents[requestID] = intent
+	}
+	intent.unanswered++
+	if intent.unanswered >= phoneSilenceMaxStuck {
+		delete(p.intents, requestID)
+		return time.Time{}
+	}
+	intent.answers = p.answers
+	intent.lastAt = now
+	return now.Add(phoneSilenceBackoff(intent.unanswered))
+}
+
 func (p *phoneSilence) evictOldestIntentLocked() {
 	if len(p.intents) < phoneSilenceMaxIntents {
 		return
@@ -208,7 +243,7 @@ func (p *phoneSilence) recordAnswered(requestID string) (wasSilent bool) {
 }
 
 // forget clears an intent's own backoff after its lookup failed for a reason
-// other than silence; the gate is unchanged.
+// other than silence or missing data; the gate is unchanged.
 func (p *phoneSilence) forget(requestID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -298,8 +333,22 @@ func (a *Adapter) phoneRecovered(reason string) {
 // phone and adjusts its failure. A lookup the phone did not answer sent
 // nothing, so it stays retryable (DispatchNotCalled), at the time the silence
 // backoff allows. One that keeps going unanswered while the phone answers
-// other requests is refused, still as not sent.
+// other requests, or keeps coming back without data, is refused, still as not
+// sent.
 func (a *Adapter) classifyLookup(failure bridge.OpError, err error, requestID string) bridge.OpError {
+	if errors.Is(err, errNoLookupData) || errors.Is(err, libgm.ErrNoResponsePayload) {
+		failure.Dispatch = bridge.DispatchNotCalled
+		failure.RetryAt = a.silence.recordNoData(requestID)
+		if failure.RetryAt.IsZero() {
+			failure.Class = bridge.FailureUnsupported
+			failure.Fingerprint = "google_conversation_get_no_data"
+			failure.Cause = fmt.Errorf(
+				"google_conversation_get_no_data: looking this conversation up failed %d times, the last time without data; nothing was sent: %w",
+				phoneSilenceMaxStuck, failure.Cause,
+			)
+		}
+		return failure
+	}
 	if !errors.Is(err, libgm.ErrPhoneNotResponding) {
 		a.silence.forget(requestID)
 		return failure
@@ -310,7 +359,7 @@ func (a *Adapter) classifyLookup(failure bridge.OpError, err error, requestID st
 		failure.Class = bridge.FailureUnsupported
 		failure.Fingerprint = "google_conversation_get_never_answered"
 		failure.Cause = fmt.Errorf(
-			"google_conversation_get_never_answered: the phone answered other requests but left this conversation's lookup unanswered %d times; nothing was sent: %w",
+			"google_conversation_get_never_answered: looking this conversation up failed %d times, and the phone left the last lookup unanswered though it answered other requests; nothing was sent: %w",
 			phoneSilenceMaxStuck, failure.Cause,
 		)
 		return failure

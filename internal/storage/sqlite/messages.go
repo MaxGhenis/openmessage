@@ -53,6 +53,7 @@ type Message struct {
 	Body             string
 	ReplyToRemoteID  *string
 	LegacySendStatus *string
+	MentionsMe       bool
 	State            MessageState
 	OccurredAtMS     int64
 	CreatedAtMS      int64
@@ -78,6 +79,9 @@ type MessageProjection struct {
 	InboxID     string
 	Message     Message
 	Attachments []MessageAttachment
+	// LeaveInboxOpen stores the message without marking its frame processed.
+	// The caller marks it once everything else in the frame is stored.
+	LeaveInboxOpen bool
 }
 
 // MessageRepository owns durable inbox ingestion and normalized projection.
@@ -408,6 +412,25 @@ func (r *MessageRepository) ListMessagesByConversationAfter(
 	return messages, nil
 }
 
+// incomingAfterQuery reads one range of messages_conversation_time_idx, up to
+// the first incoming message in it.
+const incomingAfterQuery = `
+	SELECT EXISTS (
+		SELECT 1 FROM messages
+		WHERE conversation_id = ? AND occurred_at_ms > ? AND direction = 'incoming'
+	)
+`
+
+// HasIncomingAfter reports whether the conversation has an incoming message
+// later than afterMS.
+func (r *MessageRepository) HasIncomingAfter(ctx context.Context, conversationID string, afterMS int64) (bool, error) {
+	var found bool
+	if err := r.store.db.QueryRowContext(ctx, incomingAfterQuery, conversationID, afterMS).Scan(&found); err != nil {
+		return false, fmt.Errorf("look for incoming messages in conversation %q: %w", conversationID, err)
+	}
+	return found, nil
+}
+
 // ListMessagesAroundMessage returns the anchor and its neighboring messages in
 // chronological order. Missing anchors and cross-conversation anchors wrap
 // ErrNotFound.
@@ -633,11 +656,12 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			mentions_me,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -649,6 +673,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		message.MentionsMe,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -685,8 +710,9 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	return true, nil
 }
 
-// ProjectMessage atomically upserts a normalized message by remote ID and
-// marks its source inbox row processed. A replay of an already-processed inbox
+// ProjectMessage atomically upserts a normalized message by remote ID and,
+// unless the projection leaves it open, marks its source inbox row processed.
+// A replay of an already-processed inbox
 // row returns without writing either timestamp. A frame with no text leaves a
 // sent image's caption and quote alone (keepSentCaption).
 func (r *MessageRepository) ProjectMessage(
@@ -794,44 +820,46 @@ func (r *MessageRepository) ProjectMessage(
 		return err
 	}
 
-	result, err := tx.ExecContext(ctx, `
+	if !projection.LeaveInboxOpen {
+		result, err := tx.ExecContext(ctx, `
 		UPDATE inbox
 		SET processed_at_ms = ?
 		WHERE inbox_id = ? AND account_id = ? AND processed_at_ms IS NULL
 	`, nowMS, projection.InboxID, message.AccountID)
-	if err != nil {
-		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(
-				nil,
-				err,
-				"mark source inbox %q processed at %d after receipt at %d",
+		if err != nil {
+			if isSQLiteConstraint(err) {
+				return invalidMessageConstraintError(
+					nil,
+					err,
+					"mark source inbox %q processed at %d after receipt at %d",
+					projection.InboxID,
+					nowMS,
+					receivedAtMS,
+				)
+			}
+			return fmt.Errorf(
+				"project message %q: mark inbox %q processed: %w",
+				message.MessageID,
 				projection.InboxID,
-				nowMS,
-				receivedAtMS,
+				err,
 			)
 		}
-		return fmt.Errorf(
-			"project message %q: mark inbox %q processed: %w",
-			message.MessageID,
-			projection.InboxID,
-			err,
-		)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf(
-			"project message %q: read processed inbox rows affected: %w",
-			message.MessageID,
-			err,
-		)
-	}
-	if affected != 1 {
-		return fmt.Errorf(
-			"project message %q: mark inbox %q processed: affected %d rows, want 1",
-			message.MessageID,
-			projection.InboxID,
-			affected,
-		)
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf(
+				"project message %q: read processed inbox rows affected: %w",
+				message.MessageID,
+				err,
+			)
+		}
+		if affected != 1 {
+			return fmt.Errorf(
+				"project message %q: mark inbox %q processed: affected %d rows, want 1",
+				message.MessageID,
+				projection.InboxID,
+				affected,
+			)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -863,17 +891,19 @@ func (r *MessageRepository) upsertMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			mentions_me,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = excluded.legacy_send_status,
+			mentions_me = MAX(messages.mentions_me, excluded.mentions_me),
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -884,6 +914,7 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR excluded.mentions_me > messages.mentions_me
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -897,6 +928,7 @@ func (r *MessageRepository) upsertMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		message.MentionsMe,
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1032,6 +1064,7 @@ const messageColumns = `
 	body,
 	reply_to_remote_id,
 	legacy_send_status,
+	mentions_me,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -1047,6 +1080,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
 	` + alias + `.legacy_send_status,
+	` + alias + `.mentions_me,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -1065,6 +1099,7 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Body,
 		&message.ReplyToRemoteID,
 		&message.LegacySendStatus,
+		&message.MentionsMe,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
@@ -1073,6 +1108,8 @@ func scanMessage(row rowScanner) (Message, error) {
 	return message, err
 }
 
+// sameProjectedMessage leaves out MentionsMe: a frame processed before
+// migration 0017 is stored without it and must still replay.
 func sameProjectedMessage(existing Message, candidate Message) bool {
 	return optionalStringEqual(existing.SenderIdentityID, candidate.SenderIdentityID) &&
 		existing.Direction == candidate.Direction &&

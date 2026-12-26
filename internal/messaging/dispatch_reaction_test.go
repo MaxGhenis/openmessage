@@ -821,9 +821,10 @@ func TestTargetSendProgressForEveryStateOfItsSend(t *testing.T) {
 				return
 			}
 			if len(requests) != 1 || requests[0].Target.RemoteID != target.RemoteMessageID ||
-				requests[0].Target.ProvisionalRemoteID != test.wantProvisional {
-				t.Fatalf("reaction to a %s send: requests %+v; want one naming %q with provisional %t",
-					test.name, requests, target.RemoteMessageID, test.wantProvisional)
+				requests[0].Target.ProvisionalRemoteID != test.wantProvisional ||
+				requests[0].Target.UnderRequestID != (test.wantProgress == sendWentOut) {
+				t.Fatalf("reaction to a %s send: requests %+v; want one naming %q with provisional %t and under its request ID %t",
+					test.name, requests, target.RemoteMessageID, test.wantProvisional, test.wantProgress == sendWentOut)
 			}
 		})
 	}
@@ -864,6 +865,65 @@ func TestTargetSendProgressForEveryStateOfItsSend(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Only the send row has the platform's ID: storing the result failed, or the
+// send was confirmed after the message was read. A reaction uses that ID.
+func TestReactionUsesTheIDItsSendRowKept(t *testing.T) {
+	for _, state := range []sqlite.OutboxState{sqlite.OutboxStoreFailed, sqlite.OutboxConfirmed} {
+		t.Run(string(state), func(t *testing.T) { testReactionUsesSendRowID(t, state) })
+	}
+}
+
+func testReactionUsesSendRowID(t *testing.T, state sqlite.OutboxState) {
+	clock := newManualClock(messagingTestTime)
+	store, raw := openReconcileTestStore(t, clock.Now())
+	sender := &scriptedReactionSender{}
+	registry := newScriptedRegistry("result-kept", &scriptedTextSender{})
+	registry.setReactionSender(sender)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+	outbox, err := sqlite.NewOutboxRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	sent := mustSendText(t, service, SendTextCommand{CommonCommand: testCommonCommand("kept-send"), Body: "own message"})
+	row := mustOutboxItem(t, service, sent.OutboxID)
+	token := mustMarkCalledAt(t, outbox, row, clock.Now())
+	if state == sqlite.OutboxStoreFailed {
+		if err := outbox.MarkStoreFailed(context.Background(), row.OutboxID, token, "platform-message-id", "scripted"); err != nil {
+			t.Fatalf("MarkStoreFailed(): %v", err)
+		}
+	} else {
+		if err := outbox.Confirm(context.Background(), sqlite.Confirmation{OutboxID: row.OutboxID, LeaseToken: token, ResultRemoteID: "platform-message-id"}); err != nil {
+			t.Fatalf("Confirm(): %v", err)
+		}
+		// Confirming renames the message too. Put back the name an earlier read saw.
+		if _, err := raw.Exec(`UPDATE messages SET remote_message_id = ? WHERE message_id = ?`, row.TransportRequestID, sent.LocalMessageID); err != nil {
+			t.Fatalf("put back the request ID: %v", err)
+		}
+	}
+	if got := mustOutboxItem(t, service, sent.OutboxID).State; got != state {
+		t.Fatalf("send state = %s, want %s", got, state)
+	}
+	message, err := service.messages.GetMessage(context.Background(), sent.LocalMessageID)
+	if err != nil || message.RemoteMessageID != row.TransportRequestID {
+		t.Fatalf("own message = %+v, %v; want it still under its request ID", message, err)
+	}
+	mustSendDispatchReaction(t, service, SendReactionCommand{
+		CommonCommand:   testCommonCommand("kept-reaction"),
+		TargetMessageID: sent.LocalMessageID,
+		Emoji:           "👍",
+	})
+	// DispatchDue alone: a full pass repairs the message first.
+	if processed, err := service.DispatchDue(context.Background(), 4); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = %d, %v; want the reaction, nil", processed, err)
+	}
+	requests := sender.snapshotRequests()
+	if len(requests) != 1 || requests[0].Target.RemoteID != "platform-message-id" ||
+		requests[0].Target.UnderRequestID || requests[0].Target.ProvisionalRemoteID {
+		t.Fatalf("reaction requests = %+v, want one naming platform-message-id as a settled ID", requests)
+	}
 }
 
 func mustMarkCalled(t *testing.T, outbox *sqlite.OutboxRepository, row sqlite.OutboxItem, lease func() string) string {
@@ -948,8 +1008,8 @@ func TestProvisionalTargetWindowStartsWhenTheSendWentOut(t *testing.T) {
 				}
 				requests := sender.snapshotRequests()
 				if len(requests) != i+1 || requests[i].Target.RemoteID != row.TransportRequestID ||
-					requests[i].Target.ProvisionalRemoteID != at.wantProvisional {
-					t.Fatalf("reaction %s after the send went out: requests %+v; want the %dth naming %q with provisional %t",
+					requests[i].Target.ProvisionalRemoteID != at.wantProvisional || !requests[i].Target.UnderRequestID {
+					t.Fatalf("reaction %s after the send went out: requests %+v; want the %dth naming %q with provisional %t, under its request ID",
 						at.offset, requests, i+1, row.TransportRequestID, at.wantProvisional)
 				}
 			}

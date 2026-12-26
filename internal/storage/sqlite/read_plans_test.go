@@ -103,6 +103,27 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 			wantExact: true,
 		},
 		{
+			name:    "incoming message after an archive time",
+			query:   incomingAfterQuery,
+			args:    []any{conv, int64(10)},
+			want:    []string{"SEARCH messages USING INDEX messages_conversation_time_idx (conversation_id=? AND occurred_at_ms>?)"},
+			notScan: []string{"messages"},
+		},
+		{
+			name:    "unread counts read each chat from its cursor on",
+			query:   unreadCountsQuery,
+			args:    []any{`["conversation-a","conversation-b"]`},
+			want:    []string{"SEARCH m USING INDEX messages_conversation_time_idx (conversation_id=? AND (occurred_at_ms,message_id)>(?,?))"},
+			notScan: []string{"c", "d", "devices", "m", "messages", "r"},
+		},
+		{
+			name:    "the last incoming message reads each chat from its end",
+			query:   lastIncomingQuery,
+			args:    []any{`["conversation-a","conversation-b"]`},
+			want:    []string{"SEARCH messages USING INDEX messages_conversation_time_idx (conversation_id=?)"},
+			notScan: []string{"messages"},
+		},
+		{
 			name:    "search by sender seeks the sender index per identity",
 			query:   senderSQL,
 			args:    senderArgs,
@@ -183,12 +204,13 @@ func TestReadQueryPlansStayOffWholeTableScans(t *testing.T) {
 			notScan: []string{"c", "p"},
 		},
 		{
-			name:  "cross-account recency list reads both arms of the recency index",
+			name:  "cross-account recency list seeks the newest, the archived and the favorites",
 			query: conversationsByRecencyQuery,
 			args:  []any{200, 200, 200},
 			want: []string{
 				"SEARCH conversations USING INDEX conversations_recency_idx (archived_at_ms=?)",
 				"SEARCH conversations USING INDEX conversations_recency_idx (archived_at_ms>?)",
+				"SEARCH conversations USING INDEX conversations_favorite_idx (is_favorite=?)",
 			},
 			notScan: []string{"conversations"},
 		},

@@ -20,6 +20,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -75,16 +76,29 @@ func sendMediaToConversationTool(v2Enabled ...bool) mcp.Tool {
 	return mcp.NewTool("send_media_to_conversation", options...)
 }
 
+// mediaTargetConversation loads the conversation a media send targets from
+// the store whose IDs that send takes. Legacy sends, and v2 sends that mirror
+// legacy state, take legacy IDs. A v2-primary send takes v2 IDs, which the
+// legacy store doesn't hold; the outbox then checks the ID itself.
+func mediaTargetConversation(a *app.App, v2 *V2Dependencies, conversationID string) (*db.Conversation, error) {
+	if v2 == nil || !v2.V2Primary {
+		return a.Store.GetConversation(conversationID)
+	}
+	return v2read.New(v2.V2Store).GetConversation(conversationID)
+}
+
 // maxMediaUploadBytes bounds a single MCP media send. It mirrors the HTTP
 // upload cap so an MCP client cannot read an arbitrarily large local file fully
 // into memory and take the backend down.
 const maxMediaUploadBytes = 128 << 20
 
+var afterMCPMediaPreflightHook func(conversationID string)
+
 func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHandlerFunc {
 	v2 := activeV2(v2Options)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		filePath := strArg(args, "file_path")
 		caption := strArg(args, "caption")
 		mimeType := strArg(args, "mime_type")
@@ -97,12 +111,18 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult("file_path is required"), nil
 		}
 
-		conv, err := a.Store.GetConversation(conversationID)
+		if refusal := conversationSendRefusal(v2PrimaryReads(v2), conversationID); refusal != "" {
+			return errorResult(refusal), nil
+		}
+		conv, err := mediaTargetConversation(a, v2, conversationID)
 		if err != nil {
 			return errorResult(fmt.Sprintf("failed to load conversation: %v", err)), nil
 		}
 		if conv == nil {
 			return errorResult(fmt.Sprintf("conversation %s not found", conversationID)), nil
+		}
+		if afterMCPMediaPreflightHook != nil {
+			afterMCPMediaPreflightHook(conversationID)
 		}
 
 		if info, err := os.Stat(filePath); err != nil {
@@ -113,7 +133,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			return errorResult(fmt.Sprintf("file too large (%d bytes; limit %d MB)", info.Size(), maxMediaUploadBytes>>20)), nil
 		}
 		if v2 != nil {
-			return submitV2MediaFile(ctx, a, v2, args, conv.SourcePlatform, filePath, mimeType, caption, replyToID), nil
+			return submitV2MediaFile(ctx, a, v2, args, conversationID, conv, filePath, mimeType, caption, replyToID), nil
 		}
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -151,6 +171,9 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil
 		case "", "sms":
+			if err := db.ValidateGoogleMessageTarget(replyToID); err != nil {
+				return errorResult(err.Error()), nil
+			}
 			media, err := uploadGoogleMedia(a, data, filename, mimeType)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
@@ -208,12 +231,17 @@ func submitV2MediaFile(
 	a *app.App,
 	v2 *V2Dependencies,
 	args map[string]any,
-	sourcePlatform string,
+	conversationID string,
+	conv *db.Conversation,
 	filePath string,
 	mimeType string,
 	caption string,
 	replyToID string,
 ) *mcp.CallToolResult {
+	sourcePlatform := ""
+	if conv != nil {
+		sourcePlatform = conv.SourcePlatform
+	}
 	file, err := os.Open(filePath)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read file: %v", err))
@@ -241,14 +269,19 @@ func submitV2MediaFile(
 	if err != nil {
 		return errorResult(err.Error())
 	}
+	var initialLegacyConv *db.Conversation
+	if !v2.V2Primary {
+		initialLegacyConv = conv
+	}
 	submission, err := v2.submitMedia(ctx, a, v2wire.MediaInput{
-		ConversationID: strArg(args, "conversation_id"),
-		Content:        file,
-		Filename:       filename,
-		MIME:           mimeType,
-		Caption:        caption,
-		ReplyToID:      replyToID,
-		IdempotencyKey: key,
+		ConversationID:            conversationID,
+		InitialLegacyConversation: initialLegacyConv,
+		Content:                   file,
+		Filename:                  filename,
+		MIME:                      mimeType,
+		Caption:                   caption,
+		ReplyToID:                 replyToID,
+		IdempotencyKey:            key,
 	})
 	if err != nil {
 		if errors.Is(err, messaging.ErrTooLarge) {

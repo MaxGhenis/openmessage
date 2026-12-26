@@ -423,6 +423,9 @@ func TestNewV2StackRegistersConcreteLifecycleAdapters(t *testing.T) {
 			account.Mode != sqlite.AccountModeLive || !account.Enabled || account.ConfigJSON != "{}" {
 			t.Errorf("bootstrapped account %q = %+v", want.accountID, account)
 		}
+		if device, err := stack.Store.GetLocalInstallationDevice(context.Background(), want.accountID); err != nil {
+			t.Errorf("account %q has no local device for its read cursors: %+v, %v", want.accountID, device, err)
+		}
 	}
 }
 

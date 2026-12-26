@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -72,17 +74,23 @@ func (h *hookedMedia) GetConversation(ctx context.Context, id string) (*gmproto.
 	return h.fakeMediaSendClient.GetConversation(ctx, id)
 }
 
-func lookupResult(err error) *gmproto.Conversation {
-	if err != nil {
-		return nil
+// errNilConversation makes a lookup return neither a conversation nor an error.
+var errNilConversation = errors.New("nil conversation")
+
+func lookupResult(err error) (*gmproto.Conversation, error) {
+	switch err {
+	case nil:
+		return &gmproto.Conversation{}, nil
+	case errNilConversation:
+		return nil, nil
 	}
-	return &gmproto.Conversation{}
+	return nil, err
 }
 
 var sendPaths = []sendPath{
 	{"text", func(t *testing.T, a *Adapter, ctx context.Context, requestID string, lookupErr, sendErr error, hook func()) (error, pathCounts) {
 		fake := &hookedText{hook: hook}
-		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr), lookupErr
+		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr)
 		fake.sendErr = sendErr
 		if sendErr == nil {
 			fake.sendResult = &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}
@@ -97,7 +105,7 @@ var sendPaths = []sendPath{
 	}},
 	{"reaction", func(t *testing.T, a *Adapter, ctx context.Context, requestID string, lookupErr, sendErr error, hook func()) (error, pathCounts) {
 		fake := &hookedReaction{hook: hook}
-		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr), lookupErr
+		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr)
 		fake.sendErr = sendErr
 		if sendErr == nil {
 			fake.sendResult = &gmproto.SendReactionResponse{Success: true}
@@ -115,7 +123,7 @@ var sendPaths = []sendPath{
 	{"media", func(t *testing.T, a *Adapter, ctx context.Context, requestID string, lookupErr, sendErr error, hook func()) (error, pathCounts) {
 		fake := &hookedMedia{hook: hook}
 		fake.uploadResult = &gmproto.MediaContent{MediaID: "media"}
-		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr), lookupErr
+		fake.conversationResult, fake.conversationErr = lookupResult(lookupErr)
 		if sendErr == nil {
 			fake.sendResults = []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}}
 		} else {
@@ -189,6 +197,144 @@ func TestEverySendPathBacksOffItsOwnLookup(t *testing.T) {
 				t.Fatalf("second unanswered lookup RetryAt = %s, want the window plus a doubled delay (%s)", failure.RetryAt, want)
 			}
 		})
+	}
+}
+
+// A lookup can come back without a conversation for as long as the phone is
+// paired another way. Every send kind then waits longer after each try and is
+// refused at the sixth, holding no other chat, instead of going back to the
+// phone every 5 seconds for ever.
+func TestEverySendPathBacksOffALookupWithoutData(t *testing.T) {
+	answers := map[string]error{
+		"no payload":      fmt.Errorf("lookup: %w", &libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION, AccountSwitch: true}),
+		"no conversation": errNilConversation,
+	}
+	for name, answer := range answers {
+		for _, path := range sendPaths {
+			t.Run(path.name+", "+name, func(t *testing.T) {
+				a, clock := newPathAdapter(t)
+				try := func(delay time.Duration) {
+					t.Helper()
+					err, counts := path.run(t, a, context.Background(), "intent", answer, nil, nil)
+					failure, ok := asOpError(err)
+					if !ok || failure.Dispatch != bridge.DispatchNotCalled || counts != (pathCounts{lookups: 1}) {
+						t.Fatalf("failure = %v (%+v), transport = %+v, want one lookup and nothing sent", err, failure, counts)
+					}
+					if _, _, held := a.silence.held(); held {
+						t.Fatal("a lookup without data held the other chats")
+					}
+					if delay == 0 {
+						if failure.Class != bridge.FailureUnsupported || !failure.RetryAt.IsZero() ||
+							failure.Fingerprint != "google_conversation_get_no_data" {
+							t.Fatalf("failure = %+v, want it refused", failure)
+						}
+						return
+					}
+					if want := clock.Now().Add(delay); failure.Class != bridge.FailureTransient || !failure.RetryAt.Equal(want) {
+						t.Fatalf("failure = %+v, want a retry at %s", failure, want)
+					}
+					clock.Advance(delay)
+				}
+				for k := 1; k < 6; k++ {
+					try(wantBackoff(k))
+				}
+				try(0)
+				// Retried by hand after the refusal, it starts over.
+				try(30 * time.Second)
+				try(time.Minute)
+				if err, counts := path.run(t, a, context.Background(), "intent", nil, nil, nil); err != nil || counts.sends != 1 {
+					t.Fatalf("answered lookup: err = %v, transport = %+v, want it sent", err, counts)
+				}
+				try(30 * time.Second)
+			})
+		}
+	}
+}
+
+// A message's unanswered and empty lookups count together, and apart from any
+// other message's. The refusal names only how the last one failed.
+func TestLookupsThatFailBothWaysCountPerMessage(t *testing.T) {
+	empty := fmt.Errorf("lookup: %w", &libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION})
+	silent := unanswered(gmproto.ActionType_GET_CONVERSATION)
+	for _, tc := range []struct {
+		name, fingerprint, reason string
+		answers                   []error
+	}{
+		{"empty last", "google_conversation_get_no_data", "failed 6 times, the last time without data",
+			[]error{silent, empty, empty, empty, empty, empty}},
+		{"unanswered last", "google_conversation_get_never_answered", "failed 6 times, and the phone left the last lookup unanswered",
+			[]error{empty, empty, empty, empty, empty, silent}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, clock := newPathAdapter(t)
+			try := func(requestID string, answer error) bridge.OpError {
+				t.Helper()
+				err, counts := sendPaths[0].run(t, a, context.Background(), requestID, answer, nil, nil)
+				failure, ok := asOpError(err)
+				if !ok || failure.Dispatch != bridge.DispatchNotCalled || counts != (pathCounts{lookups: 1}) {
+					t.Fatalf("%s: failure = %v (%+v), transport = %+v, want one lookup and nothing sent", requestID, err, failure, counts)
+				}
+				return failure
+			}
+			for i, answer := range tc.answers {
+				failure := try("mixed", answer)
+				// The phone answers something else, which also ends its silence.
+				a.phoneAnswered("answered")
+				if i == len(tc.answers)-1 {
+					if failure.Class != bridge.FailureUnsupported || failure.Fingerprint != tc.fingerprint ||
+						!strings.Contains(failure.Error(), tc.reason) {
+						t.Fatalf("last try: failure = %+v, want it refused with %q", failure, tc.reason)
+					}
+					break
+				}
+				if failure.Class != bridge.FailureTransient {
+					t.Fatalf("try %d: failure = %+v, want a retry", i+1, failure)
+				}
+				other := try("other", empty)
+				if want := clock.Now().Add(wantBackoff(i + 1)); other.Class != bridge.FailureTransient || !other.RetryAt.Equal(want) {
+					t.Fatalf("other message, try %d: failure = %+v, want a retry at %s", i+1, other, want)
+				}
+				clock.Advance(5 * time.Minute)
+			}
+		})
+	}
+}
+
+// The second lookup of a media send, after its upload, counts too. The answer
+// to the first one doesn't start the count over.
+func TestMediaRecheckWithoutDataIsRefusedInTheEnd(t *testing.T) {
+	a, clock := newPathAdapter(t)
+	fake := &fakeMediaSendClient{uploadResult: &gmproto.MediaContent{MediaID: "media"}}
+	fake.onGetConversation = func(call int) (*gmproto.Conversation, error) {
+		if call%2 == 1 {
+			return phoneThread(false, targetVic), nil
+		}
+		return nil, nil
+	}
+	installMediaSendClient(t, a.host.GetClient(), fake)
+	for k := 1; k <= 6; k++ {
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: storedThreadRef("direct", targetVic),
+			Reader:       strings.NewReader("img"),
+			Size:         3,
+			RequestID:    "intent",
+		})
+		failure, ok := asOpError(err)
+		if !ok || failure.Dispatch != bridge.DispatchNotCalled || fake.uploadCalls != k || len(fake.sent) != 0 {
+			t.Fatalf("try %d: failure = %v (%+v), uploads = %d, sends = %d, want an upload and nothing sent",
+				k, err, failure, fake.uploadCalls, len(fake.sent))
+		}
+		if k == 6 {
+			if failure.Class != bridge.FailureUnsupported {
+				t.Fatalf("try 6: failure = %+v, want it refused", failure)
+			}
+			break
+		}
+		if want := clock.Now().Add(wantBackoff(k)); !failure.RetryAt.Equal(want) {
+			t.Fatalf("try %d: RetryAt = %s, want %s", k, failure.RetryAt, want)
+		}
+		clock.Advance(wantBackoff(k))
 	}
 }
 

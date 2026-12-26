@@ -339,9 +339,29 @@ func (d *GoogleDecoder) Decode(
 		if err := proto.Unmarshal(envelope.ProtoB64, &conversation); err != nil {
 			return nil, fmt.Errorf("decode Google conversation protobuf: %w", err)
 		}
-		return []bridge.Event{googleConversationEvent(&conversation)}, nil
+		events := []bridge.Event{googleConversationEvent(&conversation)}
+		// The phone sends a chat again when it is read there. That proves every
+		// message up to the snapshot's newest one was read, and nothing later.
+		if readUS := conversation.GetLastMessageTimestamp(); !conversation.GetUnread() && readUS >= 1000 {
+			events = append(events, selfReadEvent(googleConversationID(&conversation), time.UnixMilli(readUS/1000)))
+		}
+		return events, nil
 	default:
 		return nil, fmt.Errorf("decode Google ingress envelope: kind %q is unsupported", envelope.Kind)
+	}
+}
+
+// selfReadEvent says that the person read a conversation, on any device, up to
+// and including a time.
+func selfReadEvent(remoteConversationID string, readAt time.Time) bridge.Event {
+	return bridge.Event{
+		Kind: bridge.EventReceipt,
+		Receipt: &bridge.ReceiptEvent{
+			RemoteConversationID: remoteConversationID,
+			Actor:                bridge.IdentityRef{IsSelf: true},
+			Status:               "read",
+			OccurredAt:           readAt,
+		},
 	}
 }
 

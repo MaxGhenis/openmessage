@@ -7,18 +7,19 @@ struct BackendCommandMatcher: Sendable {
     let binaryPath: String
 
     /// A backend is reusable only when it was launched from the exact helper
-    /// path this app resolved. Keep the substring behavior in sync with the
+    /// path this app resolved, as this app launches it. v0.2.9's app and old MCP
+    /// setups run plain `serve`, whose version or data folder can differ. Keep the substring behavior in sync with the
     /// pre-seam adoption logic; stronger identity checks belong to a later
     /// protocol-handshake change.
     func isReusableBackendCommand(_ command: String) -> Bool {
-        command.contains("\(binaryPath) serve")
+        command.contains("\(binaryPath) serve --web")
     }
 
     /// Broader recognition used only to clean up a conflicting OpenMessage
     /// helper before launching the app's exact helper.
     func isOpenMessageBackendCommand(_ command: String) -> Bool {
         let normalized = command.replacingOccurrences(of: "\\", with: "/")
-        if isReusableBackendCommand(normalized) {
+        if normalized.contains("\(binaryPath) serve") {
             return true
         }
         if normalized.contains("/usr/local/bin/openmessage serve") {

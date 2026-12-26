@@ -152,6 +152,31 @@ func TestDispatchPassesTheStoredRoster(t *testing.T) {
 	}
 }
 
+// A target that names nobody was made for a chat with nobody on record.
+func TestATargetThatNamesNobodyIsRefusedOnceAPrivateChatHasSomebody(t *testing.T) {
+	somebody := []sqlite.Identity{{IdentityID: "identity-peer", Kind: "e164", CanonicalValue: "+15550100001"}}
+	for _, test := range []struct {
+		name    string
+		kind    sqlite.ConversationKind
+		peers   []sqlite.Identity
+		refused bool
+	}{
+		{"private chat with somebody", sqlite.ConversationKindDirect, somebody, true},
+		{"private chat with nobody, such as yourself", sqlite.ConversationKindDirect, nil, false},
+		{"group with somebody", sqlite.ConversationKindGroup, somebody, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target := `{"kind":"` + string(test.kind) + `","remote_conversation_id":"remote-conversation","peer_identity_ids":null}`
+			_, err := expectedTargetMismatch(sqlite.OutboxItem{ExpectedTargetJSON: &target}, sqlite.Conversation{
+				ConversationID: "conversation-1", AccountID: "account-1", RemoteConversationID: "remote-conversation", Kind: test.kind,
+			}, test.peers, nil)
+			if (err != nil) != test.refused {
+				t.Fatalf("expectedTargetMismatch() = %v, want refused %v", err, test.refused)
+			}
+		})
+	}
+}
+
 // failingRosterRepository fails the peer load, or the self load when
 // failSelf is true, and passes the other through.
 type failingRosterRepository struct {

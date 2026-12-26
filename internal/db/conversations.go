@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Google Messages puts a notice in a chat when the chat starts and each time it
@@ -82,7 +83,9 @@ func normalizeStoredNotificationMode(mode string) string {
 	return normalized
 }
 
-func parseNotificationMode(mode string) (string, error) {
+// ParseNotificationMode returns the stored form of a notification mode, or an
+// error when there is no such mode.
+func ParseNotificationMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case NotificationModeAll:
 		return NotificationModeAll, nil
@@ -208,6 +211,7 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
 }
 
 func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {
@@ -261,6 +265,9 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if _, err := tx.Exec(`UPDATE drafts SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE outgoing_send_keys SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
+		return err
+	}
 
 	merged := mergeConversationRecords(source, target, targetID)
 	if err := upsertConversationTx(tx, merged); err != nil {
@@ -269,8 +276,64 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if _, err := tx.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, sourceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE whatsapp_reply_quote_stanzas SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
+		return err
+	}
+	nowMS := time.Now().UnixMilli()
+	if _, err := tx.Exec(`
+		UPDATE conversation_id_aliases
+		SET target_id = ?, merged_at_ms = ?
+		WHERE target_id = ? AND source_id <> ?
+	`, targetID, nowMS, sourceID, targetID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM conversation_id_aliases WHERE source_id = ?`, targetID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO conversation_id_aliases (source_id, target_id, merged_at_ms)
+		VALUES (?, ?, ?)
+		ON CONFLICT(source_id) DO UPDATE SET
+			target_id = excluded.target_id,
+			merged_at_ms = excluded.merged_at_ms
+	`, sourceID, targetID, nowMS); err != nil {
+		return err
+	}
 
 	return tx.Commit()
+}
+
+// ResolveMergedConversationID follows verified MergeConversationIDs alias links
+// from a consolidated source conversation ID to an existing target conversation
+// ID. Returns "" when no merged alias leads to an existing conversation.
+func (s *Store) ResolveMergedConversationID(sourceID string) (string, error) {
+	cur := strings.TrimSpace(sourceID)
+	if cur == "" {
+		return "", nil
+	}
+	visited := map[string]bool{cur: true}
+	for range 8 {
+		var next string
+		err := s.db.QueryRow(`SELECT target_id FROM conversation_id_aliases WHERE source_id = ?`, cur).Scan(&next)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		next = strings.TrimSpace(next)
+		if next == "" || visited[next] {
+			return "", nil
+		}
+		visited[next] = true
+		if _, gerr := s.GetConversation(next); gerr == nil {
+			return next, nil
+		} else if !errors.Is(gerr, sql.ErrNoRows) {
+			return "", gerr
+		}
+		cur = next
+	}
+	return "", nil
 }
 
 func (s *Store) DeleteConversation(id string) error {
@@ -290,6 +353,9 @@ func (s *Store) DeleteConversation(id string) error {
 	if _, err := s.deleteMessages(tx, `conversation_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM whatsapp_reply_quote_stanzas WHERE conversation_id = ?`, id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM drafts WHERE conversation_id = ?`, id); err != nil {
 		return err
 	}
@@ -306,7 +372,7 @@ func (s *Store) MarkConversationRead(id string) error {
 }
 
 func (s *Store) SetConversationNotificationMode(id, mode string) error {
-	normalized, err := parseNotificationMode(mode)
+	normalized, err := ParseNotificationMode(mode)
 	if err != nil {
 		return err
 	}
@@ -362,7 +428,7 @@ const (
 // SetConversationTab moves a single conversation into the given tab.
 // An empty tab returns it to Recent (inbox).
 func (s *Store) SetConversationTab(id, tab string) error {
-	tab, err := s.validateConversationTab(tab)
+	tab, err := s.ValidateConversationTab(tab)
 	if err != nil {
 		return err
 	}
@@ -385,7 +451,7 @@ func (s *Store) SetConversationsTab(ids []string, tab string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	tab, err := s.validateConversationTab(tab)
+	tab, err := s.ValidateConversationTab(tab)
 	if err != nil {
 		return err
 	}
@@ -408,7 +474,8 @@ func (s *Store) SetConversationsTab(ids []string, tab string) error {
 	return tx.Commit()
 }
 
-func (s *Store) validateConversationTab(tab string) (string, error) {
+// ValidateConversationTab trims a tab ID and refuses one that names no tab.
+func (s *Store) ValidateConversationTab(tab string) (string, error) {
 	tab = strings.TrimSpace(tab)
 	switch tab {
 	case TabInbox, TabArchive:

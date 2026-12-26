@@ -60,14 +60,14 @@ async function expectCatalog(grid) {
     'Smileys', 'Gestures', 'Hearts', 'Animals', 'Food', 'Activities', 'Travel', 'Objects', 'Symbols', 'Flags',
   ]);
   expect(catalog.original[0].emojis).toEqual(smileys);
-  // The original 1,188 buttons include 19 hearts repeated in Symbols.
+  // The original 1,190 buttons include 19 hearts repeated in Symbols.
   const original = catalog.original.flatMap(group => group.emojis);
-  expect(original).toHaveLength(1188);
-  expect(new Set(original).size).toBe(1169);
+  expect(original).toHaveLength(1190);
+  expect(new Set(original).size).toBe(1171);
   expect(original).not.toContain('🙃');
   expect(catalog.extra).toEqual(catalog.expectedExtra);
   const extra = catalog.extra.flatMap(group => group.emojis);
-  expect(extra).toHaveLength(2775);
+  expect(extra).toHaveLength(2773);
   expect(new Set([...original, ...extra]).size).toBe(3944);
   expect(catalog.mislabeled).toEqual([]);
   expect(catalog.fits).toBe(true);

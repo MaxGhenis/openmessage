@@ -1,6 +1,6 @@
 {
   "name": "openmessage",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "description": "OpenMessage: read and send SMS/RCS messages via Google Messages",
   "commands": "commands/",
   "skills": "skills/"

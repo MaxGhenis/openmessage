@@ -435,8 +435,10 @@ func TestGoogleFrameDedupeAndContentHash(t *testing.T) {
 		t.Fatalf("changed same-ID frames share dedupe key %q", changed.DedupeKey)
 	}
 	harness.appendRecord(t, changed)
+	// If the worker started late, its first queued item can drain the changed
+	// frame before it takes the replay, which is then stale instead of projected.
 	harness.waitFor(t, "changed frame append", func(snapshot CounterSnapshot) bool {
-		return snapshot.Appended == 2 && snapshot.Projected >= 3
+		return snapshot.Appended == 2 && snapshot.Projected+snapshot.StaleReplays >= 3
 	})
 	if got := harness.countInboxRows(t); got != 2 {
 		t.Fatalf("inbox rows after changed same-ID frame = %d, want two", got)
@@ -485,11 +487,9 @@ func TestGoogleDecoderPanicIsQuarantinedAndWorkerContinues(t *testing.T) {
 	harness.waitFor(t, "projection after decoder panic", func(snapshot CounterSnapshot) bool {
 		return snapshot.Projected == 1
 	})
-	if pending, err := harness.messages.Unprocessed(context.Background()); err != nil {
-		t.Fatalf("Unprocessed(): %v", err)
-	} else if len(pending) != 0 {
-		t.Fatalf("unprocessed frames = %+v, want panic quarantined and valid frame processed", pending)
-	}
+	// The panic is quarantined, and the valid frame is marked a moment after
+	// its message is counted.
+	harness.waitDrained(t)
 }
 
 type googleEchoHarness struct {

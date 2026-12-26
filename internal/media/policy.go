@@ -100,6 +100,40 @@ func isActiveMIME(mimeType string) bool {
 	return false
 }
 
+// documentExtensions covers the documents people send. Programs, scripts and web
+// pages are left out on purpose. A document can still hold macros or formulas,
+// which the app that opens it has to guard against.
+var documentExtensions = map[string]string{
+	"application/epub+zip":                            ".epub",
+	"application/msword":                              ".doc",
+	"application/rtf":                                 ".rtf",
+	"application/vnd.ms-excel":                        ".xls",
+	"application/vnd.ms-powerpoint":                   ".ppt",
+	"application/vnd.oasis.opendocument.presentation": ".odp",
+	"application/vnd.oasis.opendocument.spreadsheet":  ".ods",
+	"application/vnd.oasis.opendocument.text":         ".odt",
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         ".xlsx",
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   ".docx",
+	"application/x-zip-compressed":                                              ".zip",
+	"application/zip":                                                           ".zip",
+	"text/calendar":                                                             ".ics",
+	"text/csv":                                                                  ".csv",
+	"text/rtf":                                                                  ".rtf",
+	"text/vcard":                                                                ".vcf",
+	"text/x-vcard":                                                              ".vcf",
+}
+
+// AttachmentFilename is SanitizeFilename, except that a document without a name,
+// or named just "attachment", gets the ending of its declared type, so a saved copy opens in the right app.
+func AttachmentFilename(name, declaredMIME string) string {
+	name = SanitizeFilename(name)
+	if name == "attachment" {
+		name += documentExtensions[NormalizeMIME(declaredMIME)]
+	}
+	return name
+}
+
 // SanitizeFilename strips path components, control characters, and
 // header-breaking characters so a filename can be placed in a quoted
 // Content-Disposition value. Non-ASCII bytes are replaced to keep the header

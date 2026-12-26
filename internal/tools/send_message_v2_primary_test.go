@@ -2,6 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -429,5 +432,49 @@ func TestSendMessageInProcessV2PrimaryWhatsAppNormalizesPeerToE164(t *testing.T)
 	}
 	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550105" {
 		t.Fatalf("whatsapp peers = %+v, want e164 +15555550105", peers)
+	}
+}
+
+// A chat can be stored with nobody in it. Sending to the number adds the person
+// the phone names, but not while it also lists somebody without an address.
+func TestEnsureV2GoogleConversationAddsThePersonToAChatStoredWithNobody(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: "google-primary", BridgeKey: "google_messages", DisplayName: "Google Messages",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID: "chat", AccountID: "google-primary", RemoteConversationID: "3106",
+		Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll,
+		MetadataJSON: "{}", CreatedAtMS: 1, UpdatedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	people := func() int {
+		t.Helper()
+		peers, err := store.ListConversationPeerIdentities("google-primary", "chat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(peers)
+	}
+	alex := []*gmproto.Participant{
+		{IsMe: true, ID: &gmproto.SmallInfo{Number: "+15555550199"}},
+		{FullName: "Alex Rivera", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+	}
+	phone := &gmproto.Conversation{ConversationID: "3106", Participants: append(slices.Clone(alex), &gmproto.Participant{FullName: "Sam"})}
+	deps := &V2Dependencies{V2Store: store}
+	if _, err := ensureV2GoogleConversation(t.Context(), deps, phone, "+15555550101"); !errors.Is(err, sqlite.ErrConversationBindingConflict) || people() != 0 {
+		t.Fatalf("with somebody without an address = %v and %d people, want ErrConversationBindingConflict and nobody", err, people())
+	}
+	phone.Participants = alex
+	if id, err := ensureV2GoogleConversation(t.Context(), deps, phone, "+15555550101"); err != nil || id != "chat" || people() != 1 {
+		t.Fatalf("with one person = %q, %v and %d people, want the stored chat and one", id, err, people())
 	}
 }

@@ -33,6 +33,7 @@ const (
 
 type migrationFixture struct {
 	sourcePath     string
+	customTabID    string
 	whatsAppRef    string
 	scheduledBytes []byte
 }
@@ -69,6 +70,7 @@ func TestTransformLegacyFixtureToMergedV2(t *testing.T) {
 	target := openReadOnlyTestDB(t, stagedStore)
 	assertMergedMessageSchema(t, target)
 	assertFixtureAccounts(t, target)
+	assertFixtureTabs(t, target, fixture.customTabID)
 	assertFixtureMessages(t, target)
 	assertFixtureAttachments(t, target, fixture.whatsAppRef)
 	assertSignalIdentitiesRemainSeparate(t, target)
@@ -122,8 +124,8 @@ func TestTransformReadsHotWALWithoutMutatingSourceFamily(t *testing.T) {
 	if !report.OK || !report.Validation.SourceUnchanged || !report.Source.Unchanged {
 		t.Fatalf("hot-WAL migration did not pass immutable-source validation: %+v", report.Validation)
 	}
-	if report.Dropped.Tabs != 2 {
-		t.Fatalf("tabs visible through WAL = %d, want 2 (checkpointed + hot-WAL rows)", report.Dropped.Tabs)
+	if report.LegacyTabs != 2 {
+		t.Fatalf("tabs visible through WAL = %d, want 2 (checkpointed + hot-WAL rows)", report.LegacyTabs)
 	}
 	if len(report.Source.Files) != 3 {
 		t.Fatalf("source family evidence has %d files, want database/WAL/SHM", len(report.Source.Files))
@@ -500,7 +502,7 @@ func buildMigrationFixture(t *testing.T, root string) migrationFixture {
 	mustNoError(t, store.Close())
 	closed = true
 	return migrationFixture{
-		sourcePath: sourcePath, whatsAppRef: whatsAppRef, scheduledBytes: scheduledBytes,
+		sourcePath: sourcePath, customTabID: tab.TabID, whatsAppRef: whatsAppRef, scheduledBytes: scheduledBytes,
 	}
 }
 
@@ -522,8 +524,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 19 || len(report.Target.MigrationChecksums) != 19 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 19 with 19 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -573,10 +575,14 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 	wantDropped := DroppedDimensions{
 		TranscriptBearingMessages: 1,
 		ContactAvatars:            1, Drafts: 1, ContactMetaCRM: 1,
-		OutgoingSendKeys: 1, Tabs: 1,
+		OutgoingSendKeys: 1,
 	}
 	if !reflect.DeepEqual(report.Dropped, wantDropped) {
 		t.Errorf("dropped dimensions = %+v, want %+v", report.Dropped, wantDropped)
+	}
+	wantTabs := TableReconciliation{Legacy: 1, Reconciled: 1, ReconciliationRatio: 1, Disposition: "kept_in_legacy_store"}
+	if got := report.TableCounts["tabs"]; report.LegacyTabs != 1 || got != wantTabs {
+		t.Errorf("legacy tabs = %d, reconciled as %+v, want 1 and %+v", report.LegacyTabs, got, wantTabs)
 	}
 	if report.Reactions.MessagesWithReactions != 1 || report.Reactions.MessagesSeeded != 1 || report.Reactions.RowsSeeded != 1 {
 		t.Errorf("reaction report = %+v, want one bearing message and one seeded row", report.Reactions)
@@ -605,7 +611,7 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 	}
 	for _, required := range []string{
 		"legacy read state was lossy", "transcripts", "contact avatars",
-		"drafts", "IMPORTANT: 1 contact_meta CRM", "outgoing_send_keys", "custom tabs",
+		"drafts", "IMPORTANT: 1 contact_meta CRM", "outgoing_send_keys", "1 custom tabs stay in the legacy store",
 		"ambiguous in-flight scheduled sends",
 	} {
 		if !containsWarning(report.Warnings, required) {
@@ -694,6 +700,36 @@ func assertFixtureAccounts(t *testing.T, database *sql.DB) {
 	}
 }
 
+func assertFixtureTabs(t *testing.T, database *sql.DB, customTabID string) {
+	t.Helper()
+
+	type filing struct {
+		tab      string
+		archived bool
+	}
+	rows, err := database.Query(`
+		SELECT remote_conversation_id, tab_id, archived_at_ms IS NOT NULL FROM conversations
+		WHERE tab_id <> '' OR archived_at_ms IS NOT NULL
+	`)
+	mustNoError(t, err)
+	defer rows.Close()
+	got := map[string]filing{}
+	for rows.Next() {
+		var remoteID string
+		var filed filing
+		mustNoError(t, rows.Scan(&remoteID, &filed.tab, &filed.archived))
+		got[remoteID] = filed
+	}
+	mustNoError(t, rows.Err())
+	want := map[string]filing{
+		"gchat:thread-alpha":  {archived: true},
+		"imessage:chat-alpha": {tab: customTabID},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("filed conversations = %+v, want %+v", got, want)
+	}
+}
+
 func assertFixtureMessages(t *testing.T, database *sql.DB) {
 	t.Helper()
 
@@ -706,6 +742,7 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 		occurredAt         int64
 		replyTo            string
 		senderIdentityID   string
+		mentionsMe         bool
 	}
 	wants := []expectedMessage{
 		{
@@ -713,6 +750,7 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 			remoteID: "google-server-1", body: "google incoming media", direction: "incoming",
 			occurredAt:       fixtureBaseMS + 1_000,
 			senderIdentityID: v2keys.DeriveID("identity", "google-primary", "e164\x1f+15550100001"),
+			mentionsMe:       true,
 		},
 		{
 			legacyConversation: "sms-conversation", accountID: "google-primary",
@@ -750,16 +788,20 @@ func assertFixtureMessages(t *testing.T, database *sql.DB) {
 		var gotConversationID, gotAccountID, remoteID, body, direction, state string
 		var replyTo, sender sql.NullString
 		var occurredAt, createdAt, updatedAt int64
+		var mentionsMe bool
 		err := database.QueryRow(`
 			SELECT conversation_id, account_id, remote_message_id, sender_identity_id,
 			       direction, body, reply_to_remote_id, state, occurred_at_ms,
-			       created_at_ms, updated_at_ms
+			       created_at_ms, updated_at_ms, mentions_me
 			FROM messages WHERE message_id = ?
 		`, messageID).Scan(
 			&gotConversationID, &gotAccountID, &remoteID, &sender, &direction, &body,
-			&replyTo, &state, &occurredAt, &createdAt, &updatedAt,
+			&replyTo, &state, &occurredAt, &createdAt, &updatedAt, &mentionsMe,
 		)
 		mustNoError(t, err)
+		if mentionsMe != want.mentionsMe {
+			t.Errorf("message %s mentions_me = %v, want %v", messageID, mentionsMe, want.mentionsMe)
+		}
 		if gotConversationID != conversationID || gotAccountID != want.accountID ||
 			remoteID != want.remoteID || body != want.body || direction != want.direction ||
 			state != "active" || occurredAt != want.occurredAt || createdAt != want.occurredAt ||
@@ -998,17 +1040,14 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 	smsDeviceID := v2keys.DeriveID(
 		"device", "google-primary", "google-primary\x1flocal",
 	)
-	smsLastReadMessageID := v2keys.DeriveID(
-		"message", "google-primary", "sms-conversation\x1fgoogle-server-1",
-	)
 	var lastRead sql.NullString
 	var lastReadAt int64
 	mustNoError(t, database.QueryRow(`
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, smsDeviceID, smsConversationID).Scan(&lastRead, &lastReadAt))
-	if !lastRead.Valid || lastRead.String != smsLastReadMessageID || lastReadAt != fixtureBaseMS+1_000 {
-		t.Errorf("SMS lossy read cursor = %+v at %d, want %s at %d", lastRead, lastReadAt, smsLastReadMessageID, fixtureBaseMS+1_000)
+	if lastRead.Valid || lastReadAt != fixtureBaseMS+1_999 {
+		t.Errorf("SMS lossy read cursor = %+v at %d, want NULL at %d", lastRead, lastReadAt, fixtureBaseMS+1_999)
 	}
 
 	aciConversation := "signal:" + fixtureSignalACI
@@ -1018,8 +1057,8 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, signalDeviceID, aciConversationID).Scan(&lastRead, &lastReadAt))
-	if lastRead.Valid || lastReadAt != 0 {
-		t.Errorf("fully unread one-message Signal cursor = %+v at %d, want NULL at 0", lastRead, lastReadAt)
+	if lastRead.Valid || lastReadAt != fixtureBaseMS+6_999 {
+		t.Errorf("fully unread one-message Signal cursor = %+v at %d, want NULL at %d", lastRead, lastReadAt, fixtureBaseMS+6_999)
 	}
 }
 
@@ -1286,5 +1325,115 @@ func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
 	}
 	if byBody["ambiguous sending"] != legacydb.OutgoingSendStatusSending {
 		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
+	}
+}
+
+func TestTransformPreservesWhatsAppReplyQuoteStanzaAfterParentDeleteAndPreUpgradeDB(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+	const convID = "whatsapp:15551234567@s.whatsapp.net"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "whatsapp",
+	}))
+	for _, m := range []*legacydb.Message{
+		{
+			MessageID: "whatsapp:original", ConversationID: convID,
+			Body: "parent A", TimestampMS: fixtureBaseMS + 1_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-1",
+		},
+		{
+			MessageID: "whatsapp:remote-1", ConversationID: convID,
+			Body: "colliding parent B", TimestampMS: fixtureBaseMS + 2_000,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "remote-2",
+		},
+		{
+			// Unrelated message whose local ID collides with an absent quoted parent's stanza.
+			MessageID: "whatsapp:absent-stanza", ConversationID: convID,
+			Body: "unrelated colliding row", TimestampMS: fixtureBaseMS + 2_500,
+			Status: "delivered", SourcePlatform: "whatsapp", SourceID: "other-real-stanza",
+		},
+	} {
+		mustNoError(t, store.UpsertMessage(m))
+	}
+	mustNoError(t, store.StoreWhatsAppEchoAndDeliveryEvidence(&legacydb.Message{
+		MessageID: "whatsapp:wa-reply-to-b", ConversationID: convID,
+		Body: "reply to colliding parent B", TimestampMS: fixtureBaseMS + 3_000,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:remote-2",
+		SourcePlatform: "whatsapp", SourceID: "wa-reply-to-b",
+	}))
+	gotReply, err := store.GetMessageByID("whatsapp:wa-reply-to-b")
+	mustNoError(t, err)
+	if gotReply == nil || gotReply.ReplyToID != "whatsapp:remote-1" {
+		t.Fatalf("legacy reply_to_id = %+v, want whatsapp:remote-1", gotReply)
+	}
+	// Reply to absent parent with colliding local ID: legacy ReplyToID is left empty,
+	// while whatsapp_reply_quote_stanzas retains authoritative stanza "absent-stanza".
+	mustNoError(t, store.StoreWhatsAppEchoAndDeliveryEvidence(&legacydb.Message{
+		MessageID: "whatsapp:wa-reply-absent", ConversationID: convID,
+		Body: "reply to absent colliding parent", TimestampMS: fixtureBaseMS + 3_500,
+		Status: "delivered", IsFromMe: true, ReplyToID: "whatsapp:absent-stanza",
+		SourcePlatform: "whatsapp", SourceID: "wa-reply-absent",
+	}))
+	gotAbsentReply, err := store.GetMessageByID("whatsapp:wa-reply-absent")
+	mustNoError(t, err)
+	if gotAbsentReply == nil || gotAbsentReply.ReplyToID != "" {
+		t.Fatalf("legacy absent-parent reply_to_id = %+v, want empty navigation link", gotAbsentReply)
+	}
+	// Delete parent B before migration: only whatsapp_reply_quote_stanzas retains
+	// the authoritative wire stanza "remote-2".
+	mustNoError(t, store.DeleteMessageByID("whatsapp:remote-1"))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	target := openReadOnlyTestDB(t, staged)
+	replyMsgID := v2keys.DeriveID("message", "whatsapp-primary", convID+"\x1fwa-reply-to-b")
+	var replyTo sql.NullString
+	mustNoError(t, target.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, replyMsgID).Scan(&replyTo))
+	if !replyTo.Valid || replyTo.String != "remote-2" {
+		t.Fatalf("migrated reply_to_remote_id = %+v, want %q (not colliding remote-1)", replyTo, "remote-2")
+	}
+	absentReplyMsgID := v2keys.DeriveID("message", "whatsapp-primary", convID+"\x1fwa-reply-absent")
+	var absentReplyTo sql.NullString
+	mustNoError(t, target.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, absentReplyMsgID).Scan(&absentReplyTo))
+	if !absentReplyTo.Valid || absentReplyTo.String != "absent-stanza" {
+		t.Fatalf("migrated empty-nav reply_to_remote_id = %+v, want %q", absentReplyTo, "absent-stanza")
+	}
+
+	// Pre-upgrade legacy DB lacking whatsapp_reply_quote_stanzas must still migrate cleanly.
+	legacyDB, err := sql.Open("sqlite", sourcePath)
+	mustNoError(t, err)
+	_, err = legacyDB.Exec(`DROP TABLE whatsapp_reply_quote_stanzas`)
+	mustNoError(t, err)
+	mustNoError(t, legacyDB.Close())
+
+	stagedLegacy := filepath.Join(root, "legacy.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   stagedLegacy,
+		TempBlobPath:    filepath.Join(root, "legacy-blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical-legacy"),
+		TargetStorePath: filepath.Join(root, "canonical-legacy", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+	legacyTarget := openReadOnlyTestDB(t, stagedLegacy)
+	var legacyReplyTo sql.NullString
+	mustNoError(t, legacyTarget.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, replyMsgID).Scan(&legacyReplyTo))
+	if !legacyReplyTo.Valid || legacyReplyTo.String != "remote-1" {
+		t.Fatalf("pre-upgrade migrated reply_to_remote_id = %+v, want fallback %q", legacyReplyTo, "remote-1")
 	}
 }

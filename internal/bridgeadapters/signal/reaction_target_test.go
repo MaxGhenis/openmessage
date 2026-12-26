@@ -104,9 +104,9 @@ func TestSendReactionHandsTheDispatchersDescriptionToThePoller(t *testing.T) {
 
 // A target signallive cannot name fails before signal-cli runs: this account's
 // send that has no Signal timestamp yet, or an incoming message with no stored
-// sender. The adapter must report that as not dispatched, so the outbox
-// retries instead of marking the reaction uncertain.
-func TestSendReactionReportsATargetItCannotNameAsNotDispatched(t *testing.T) {
+// sender. The adapter refuses it for good, so the outbox rejects the reaction
+// instead of trying it again every 5 s.
+func TestSendReactionRefusesATargetItCannotName(t *testing.T) {
 	tests := []struct {
 		name   string
 		target bridge.MessageRef
@@ -141,10 +141,10 @@ func TestSendReactionReportsATargetItCannotNameAsNotDispatched(t *testing.T) {
 			})
 			var operationError bridge.OpError
 			if !errors.As(err, &operationError) ||
-				operationError.Class != bridge.FailureTransient ||
+				operationError.Class != bridge.FailureUnsupported ||
 				operationError.Dispatch != bridge.DispatchNotCalled ||
 				!errors.Is(operationError.Cause, targetErr) {
-				t.Fatalf("SendReaction() error = %+v, want a retryable not-dispatched failure caused by %v", err, targetErr)
+				t.Fatalf("SendReaction() error = %+v, want a final not-dispatched refusal caused by %v", err, targetErr)
 			}
 			if got := poller.appliedCount(); got != 0 {
 				t.Fatalf("a target it cannot name applied %d lifecycle transitions, want 0", got)

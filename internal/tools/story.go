@@ -371,8 +371,13 @@ func getPersonMessagesRangeHandler(a *app.App, configured ...Options) server.Too
 			return errorResult(fmt.Sprintf("invalid 'before' date %q: %v", beforeStr, err)), nil
 		}
 
+		var people *db.Store
+		if a != nil {
+			people = a.Store
+		}
+
 		// Find matching conversation IDs (reuse collectPersonMessages logic)
-		convIDs, convNames, err := findPersonConversations(options.Reads, name)
+		convIDs, convNames, err := findPersonConversations(options.Reads, people, name)
 		if err != nil {
 			return errorResult(err.Error()), nil
 		}
@@ -418,30 +423,23 @@ func getPersonMessagesRangeHandler(a *app.App, configured ...Options) server.Too
 	}
 }
 
-// findPersonConversations returns matching conversation IDs and display names
-// for a person. Extracted from collectPersonMessages for reuse.
-func findPersonConversations(reads readsource.ReadSource, name string) ([]string, []string, error) {
-	allConvs, err := reads.ListConversations(1000)
+// findPersonConversations returns matching 1:1 conversation IDs and display
+// names for a person. Extracted from collectPersonMessages for reuse.
+func findPersonConversations(reads readsource.ReadSource, people *db.Store, name string) ([]string, []string, error) {
+	matchingConvs, err := findPersonConversationsForName(reads, people, name, false)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list conversations: %v", err)
+		return nil, nil, err
 	}
 
-	nameLower := strings.ToLower(name)
-	var matchingConvIDs []string
-	var convNames []string
-	for _, c := range allConvs {
-		if c.IsGroup {
-			continue
+	matchingConvIDs := make([]string, 0, len(matchingConvs))
+	convNames := make([]string, 0, len(matchingConvs))
+	for _, c := range matchingConvs {
+		matchingConvIDs = append(matchingConvIDs, c.ConversationID)
+		platform := c.SourcePlatform
+		if platform == "" {
+			platform = "sms"
 		}
-		if strings.Contains(strings.ToLower(c.Name), nameLower) ||
-			strings.Contains(strings.ToLower(c.Participants), nameLower) {
-			matchingConvIDs = append(matchingConvIDs, c.ConversationID)
-			platform := c.SourcePlatform
-			if platform == "" {
-				platform = "sms"
-			}
-			convNames = append(convNames, fmt.Sprintf("%s [%s]", personConversationLabel(c), platform))
-		}
+		convNames = append(convNames, fmt.Sprintf("%s [%s]", personConversationLabel(c), platform))
 	}
 	return matchingConvIDs, convNames, nil
 }
@@ -450,7 +448,7 @@ func findPersonConversations(reads readsource.ReadSource, name string) ([]string
 // all messages, deduplicates cross-platform duplicates, and returns them sorted
 // chronologically. Also returns conversation display names for context.
 func collectPersonMessages(a *app.App, name string) ([]*db.Message, []string, error) {
-	matchingConvIDs, convNames, err := findPersonConversations(a.Store, name)
+	matchingConvIDs, convNames, err := findPersonConversations(a.Store, a.Store, name)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -64,6 +64,8 @@ func sendGroupMessageTool(v2Enabled ...bool) mcp.Tool {
 	return mcp.NewTool("send_group_message", options...)
 }
 
+var afterGroupGoogleConversationUpsertHook func(conversationID string)
+
 func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHandlerFunc {
 	v2 := activeV2(v2Options)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -128,16 +130,24 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 				return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 			}
 			targetID := conv.GetConversationID()
+			var persistedConv *db.Conversation
 			if v2.V2Primary {
 				ensured, err := ensureV2GoogleConversation(ctx, v2, conv, phones...)
 				if err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
 				targetID = ensured
-			} else if err := upsertGoogleConversation(a, conv); err != nil {
-				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+			} else {
+				var err error
+				persistedConv, err = upsertGoogleConversation(a, conv)
+				if err != nil {
+					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				}
+				if afterGroupGoogleConversationUpsertHook != nil {
+					afterGroupGoogleConversationUpsertHook(targetID)
+				}
 			}
-			return submitV2Text(ctx, a, v2, args, targetID, message), nil
+			return submitV2TextWithSnapshot(ctx, a, v2, args, targetID, message, persistedConv), nil
 		}
 
 		cli := a.GetClient()

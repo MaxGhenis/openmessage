@@ -88,6 +88,8 @@ func daemonAmbiguousResult(idempotencyKey string, cause error) *mcp.CallToolResu
 	}, text)
 }
 
+var afterDaemonEnsureConversationHook func(conversationID string)
+
 // daemonSubmitTextAndWait submits one durable text send to the daemon outbox
 // and waits (bounded) for it to settle, mirroring the in-process v2 result
 // contract so agents see identical semantics in both serve modes.
@@ -98,14 +100,28 @@ func daemonSubmitTextAndWait(
 	conversationID string,
 	body string,
 ) *mcp.CallToolResult {
+	return daemonSubmitTextWithTargetAndWait(ctx, daemon, args, conversationID, body, nil, nil)
+}
+
+func daemonSubmitTextWithTargetAndWait(
+	ctx context.Context,
+	daemon *localapi.Client,
+	args map[string]any,
+	conversationID string,
+	body string,
+	expectedIsGroup *bool,
+	expectedPeers []string,
+) *mcp.CallToolResult {
 	key, err := v2IdempotencyKey(args)
 	if err != nil {
 		return errorResult(err.Error())
 	}
 	submission, err := daemon.SubmitText(ctx, localapi.TextSubmission{
-		ConversationID: conversationID,
-		Body:           body,
-		IdempotencyKey: key,
+		ConversationID:  conversationID,
+		Body:            body,
+		IdempotencyKey:  key,
+		ExpectedIsGroup: expectedIsGroup,
+		ExpectedPeers:   expectedPeers,
 	})
 	if err != nil {
 		if localapi.IsDeterministicRejection(err) {
@@ -217,7 +233,7 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 	daemon := options.Daemon
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		message := strArg(args, "message")
 		if conversationID == "" {
 			return errorResult("conversation_id is required"), nil
@@ -228,6 +244,12 @@ func daemonSendToConversationHandler(options Options) server.ToolHandlerFunc {
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
+		}
+		if refusal := daemonStoreMismatch(status, options); refusal != "" {
+			return errorResult(refusal), nil
+		}
+		if refusal := conversationSendRefusal(options.Reads, conversationID); refusal != "" {
+			return errorResult(refusal), nil
 		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
@@ -285,12 +307,33 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
+		var (
+			expectedIsGroup *bool
+			expectedPeers   []string
+		)
 		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
 			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
 			if err != nil {
 				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
 			}
 			conversationID = strings.TrimSpace(target.ConversationID)
+			if platform == "sms" && !status.V2Primary {
+				if target.IsGroup != nil {
+					v := *target.IsGroup
+					expectedIsGroup = &v
+				} else {
+					v := false
+					expectedIsGroup = &v
+				}
+				if len(target.ExpectedPeers) > 0 {
+					expectedPeers = append([]string(nil), target.ExpectedPeers...)
+				} else {
+					expectedPeers = []string{recipient}
+				}
+			}
+			if afterDaemonEnsureConversationHook != nil {
+				afterDaemonEnsureConversationHook(conversationID)
+			}
 		}
 		if strings.TrimSpace(conversationID) == "" {
 			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
@@ -299,10 +342,70 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			return errorResult(fmt.Sprintf("daemon returned non-canonical conversation ID %q while running in v2-primary mode (restart or update the OpenMessage daemon)", conversationID)), nil
 		}
 		if status.SendsViaOutbox() {
-			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
+			return daemonSubmitTextWithTargetAndWait(ctx, daemon, args, conversationID, message, expectedIsGroup, expectedPeers), nil
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
+}
+
+// daemonStoreMismatch explains why the running app could read a
+// conversation ID from this client as another conversation, or refuse it, or
+// returns "". The app must serve this client's data directory and read the
+// same store.
+func daemonStoreMismatch(status localapi.DaemonStatus, options Options) string {
+	if refusal := daemonDataDirMismatch(status.Auth.DataDir, options.DataDir); refusal != "" {
+		return refusal
+	}
+	return daemonReadModeMismatch(status.V2Primary, options.V2Primary)
+}
+
+// daemonDataDirMismatch explains why conversation IDs this client reads could
+// name other conversations in the running app, or returns "". A client
+// pinned to another data directory reads another store. Migrated stores
+// derive a Google conversation's ID from its thread number, so the same ID
+// can name another person's thread in the app's store. It passes when the
+// app reports no data directory or the client knows none.
+func daemonDataDirMismatch(appDataDir, clientDataDir string) string {
+	appDataDir, clientDataDir = strings.TrimSpace(appDataDir), strings.TrimSpace(clientDataDir)
+	if appDataDir == "" || clientDataDir == "" || sameDataDir(appDataDir, clientDataDir) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"The running OpenMessage app serves %s, but this MCP server reads %s. A conversation ID from this server can name another conversation in the app. Point OPENMESSAGES_DATA_DIR at the app's data directory, or unset it, then restart the MCP server.",
+		appDataDir,
+		clientDataDir,
+	)
+}
+
+// daemonReadModeMismatch explains why the running app won't take the
+// conversation IDs this client reads, or returns "". The client picks its
+// read store when it starts, so an app that started or switched later can
+// read the other one.
+func daemonReadModeMismatch(appV2Primary, clientV2Primary bool) string {
+	switch {
+	case appV2Primary == clientV2Primary:
+		return ""
+	case appV2Primary:
+		return "The running OpenMessage app reads the v2 store, but this MCP server reads the legacy store, whose conversation IDs the app refuses. Restart the MCP server."
+	default:
+		return "The running OpenMessage app reads the legacy store, but this MCP server reads the v2 store, whose conversation IDs the app doesn't hold. Restart the MCP server."
+	}
+}
+
+// sameDataDir reports whether two data directory paths name one directory.
+func sameDataDir(a, b string) bool {
+	if abs, err := filepath.Abs(a); err == nil {
+		a = abs
+	}
+	if abs, err := filepath.Abs(b); err == nil {
+		b = abs
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func isHexV2ConversationID(id string) bool {
@@ -321,7 +424,7 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 	daemon := options.Daemon
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.GetArguments()
-		conversationID := strArg(args, "conversation_id")
+		conversationID := strings.TrimSpace(strArg(args, "conversation_id"))
 		filePath := strArg(args, "file_path")
 		if conversationID == "" {
 			return errorResult("conversation_id is required"), nil
@@ -347,6 +450,12 @@ func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFun
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
+		}
+		if refusal := daemonStoreMismatch(status, options); refusal != "" {
+			return errorResult(refusal), nil
+		}
+		if refusal := conversationSendRefusal(options.Reads, conversationID); refusal != "" {
+			return errorResult(refusal), nil
 		}
 		key, err := v2IdempotencyKey(args)
 		if err != nil {

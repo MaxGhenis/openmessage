@@ -39,6 +39,8 @@ func listConversationsHandler(a *app.App, configured ...Options) server.ToolHand
 			convs, err = a.Store.ListConversations(limit)
 		} else if platform == "" {
 			convs, err = options.Reads.ListConversations(limit)
+			// Favorites older than the newest limit come after them.
+			convs = convs[:min(max(limit, 0), len(convs))]
 		} else if limit <= 0 {
 			convs = []*db.Conversation{}
 		} else {

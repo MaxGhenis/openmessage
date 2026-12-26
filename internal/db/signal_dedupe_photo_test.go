@@ -6,8 +6,9 @@ import (
 )
 
 // The cleanup at startup keeps one of several copies of a Signal message. The
-// photo can be on a copy that it removes.
-func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
+// photo can be on a copy that it removes, and replies can link to one. Those
+// replies lose their link, so that they can still be edited.
+func TestStartupKeepsThePhotoAndUnlinksRepliesOfADuplicateSignalMessage(t *testing.T) {
 	row := func(id, body string, edited bool, media string) Message {
 		m := Message{MessageID: "signal:" + id, Body: body, Edited: edited}
 		if media != "" {
@@ -45,16 +46,23 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, m := range tc.stored {
+			var gone string // a copy that the cleanup deletes
+			for i, m := range tc.stored {
+				if m.MessageID != tc.wantID {
+					gone = m.MessageID
+				}
 				m.ConversationID, m.SenderNumber, m.TimestampMS = "signal:chat", "+1555", 1700000000123
 				save(m)
+				save(Message{MessageID: "their reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID})
+				save(Message{MessageID: "my reply to " + m.MessageID, ConversationID: "signal:chat", SenderNumber: "+1777", TimestampMS: 1700000001000 + int64(i), ReplyToID: m.MessageID, IsFromMe: true})
 			}
-			// Each of these differs from the duplicates in one way, and has no photo.
+			// Each of these differs from the duplicates in one way, and has no
+			// photo. The cleanup leaves links in other chats and apps alone.
 			others := []Message{
-				{MessageID: "other chat", ConversationID: "signal:other", SenderNumber: "+1555", TimestampMS: 1700000000123},
+				{MessageID: "other chat", ConversationID: "signal:other", SenderNumber: "+1555", TimestampMS: 1700000000123, ReplyToID: gone},
 				{MessageID: "other sender", ConversationID: "signal:chat", SenderNumber: "+1666", TimestampMS: 1700000000123},
 				{MessageID: "other time", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000124},
-				{MessageID: "other app", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000123, SourcePlatform: "whatsapp"},
+				{MessageID: "other app", ConversationID: "signal:chat", SenderNumber: "+1555", TimestampMS: 1700000000123, SourcePlatform: "whatsapp", ReplyToID: gone},
 			}
 			for _, m := range others {
 				m.Body = "text"
@@ -63,6 +71,7 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 			// A message of its own in the same chat, with its own photo.
 			alone := row("alone", "text", false, "alone")
 			alone.ConversationID, alone.SenderNumber, alone.TimestampMS = "signal:chat", "+1555", 1700000000999
+			alone.ReplyToID = "other time"
 			save(alone)
 
 			if err := store.Close(); err != nil {
@@ -72,6 +81,15 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, m := range tc.stored {
+				wantLink := ""
+				if m.MessageID == tc.wantID {
+					wantLink = tc.wantID
+				}
+				for _, id := range []string{"their reply to " + m.MessageID, "my reply to " + m.MessageID} {
+					if reply, err := store.GetMessageByID(id); err != nil || reply == nil || reply.ReplyToID != wantLink {
+						t.Fatalf("%s = %+v, %v, want the link %q", id, reply, err, wantLink)
+					}
+				}
 				got, err := store.GetMessageByID(m.MessageID)
 				if err != nil {
 					t.Fatal(err)
@@ -89,12 +107,12 @@ func TestStartupKeepsThePhotoOfADuplicateSignalMessage(t *testing.T) {
 			}
 			for _, m := range others {
 				got, err := store.GetMessageByID(m.MessageID)
-				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" {
+				if err != nil || got == nil || got.MediaID != "" || got.MimeType != "" || got.ReplyToID != m.ReplyToID {
 					t.Fatalf("%s = %+v, %v; want it unchanged", m.MessageID, got, err)
 				}
 			}
-			if got, err := store.GetMessageByID(alone.MessageID); err != nil || got == nil || got.MediaID != "alone" || got.MimeType != alone.MimeType {
-				t.Fatalf("the message on its own = %+v, %v; want its own photo", got, err)
+			if got, err := store.GetMessageByID(alone.MessageID); err != nil || got == nil || got.MediaID != "alone" || got.MimeType != alone.MimeType || got.ReplyToID != alone.ReplyToID {
+				t.Fatalf("the message on its own = %+v, %v; want its own photo and link", got, err)
 			}
 		})
 	}

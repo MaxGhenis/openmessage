@@ -37,6 +37,56 @@ func TestPlanLegacyReactionsNormalizesPlatformActorsAndSelf(t *testing.T) {
 	}
 }
 
+func TestPlanLegacyReactionsDoesNotTreatMatchingWhatsAppLIDAsSelf(t *testing.T) {
+	wa := platformAccounts["whatsapp"]
+	state := reactionPlannerState(map[string]accountSpec{"wa": wa})
+	dataset := legacyDataset{messages: []legacyMessage{
+		{ID: "own-wa", ConversationID: "wa", Platform: "whatsapp", SenderNumber: "+15550000099", IsFromMe: true, TimestampMS: 100},
+		{ID: "wa-lid-peer", ConversationID: "wa", Platform: "whatsapp", Reactions: `[{"emoji":"👍","count":1,"actors":["15550000099@lid"]}]`, TimestampMS: 200},
+	}}
+	report := &Report{}
+	planLegacyReactions(dataset, state, report)
+	if len(state.reactions) != 1 {
+		t.Fatalf("rows = %d, want 1", len(state.reactions))
+	}
+	wantID := v2keys.DeriveID("identity", wa.AccountID, "jid\x1f15550000099@lid")
+	row := state.reactions[0].Row
+	if row.ReactorIsSelf || row.ReactorKey != wantID || row.ReactorLabel != "" || row.ReactorIdentityID == nil || *row.ReactorIdentityID != wantID {
+		t.Fatalf("LID reaction row = key %q label %q self %v identity %v, want key %q label \"\" self false identity %q",
+			row.ReactorKey, row.ReactorLabel, row.ReactorIsSelf, row.ReactorIdentityID, wantID, wantID)
+	}
+	candidate := state.identities[v2keys.Identity{AccountID: wa.AccountID, Kind: "jid", Canonical: "15550000099@lid"}]
+	if candidate == nil || candidate.IsSelf {
+		t.Fatalf("LID identity candidate = %+v, want non-nil non-self candidate", candidate)
+	}
+}
+
+func TestPlanLegacyReactionsDoesNotTreatOtherWhatsAppServersAsSelf(t *testing.T) {
+	wa := platformAccounts["whatsapp"]
+	state := reactionPlannerState(map[string]accountSpec{"wa": wa})
+	dataset := legacyDataset{messages: []legacyMessage{
+		{ID: "own-wa", ConversationID: "wa", Platform: "whatsapp", SenderNumber: "+15550000099", IsFromMe: true, TimestampMS: 100},
+		{ID: "wa-group", ConversationID: "wa", Platform: "whatsapp", Reactions: `[{"emoji":"👍","count":1,"actors":["15550000099@g.us"]}]`, TimestampMS: 200},
+		{ID: "wa-upper-self", ConversationID: "wa", Platform: "whatsapp", Reactions: `[{"emoji":"🔥","count":1,"actors":["15550000099@S.WHATSAPP.NET"]}]`, TimestampMS: 300},
+	}}
+	report := &Report{}
+	planLegacyReactions(dataset, state, report)
+	if len(state.reactions) != 2 {
+		t.Fatalf("rows = %d, want 2", len(state.reactions))
+	}
+	wantGroupID := v2keys.DeriveID("identity", wa.AccountID, "jid\x1f15550000099@g.us")
+	groupRow := state.reactions[0].Row
+	if groupRow.ReactorIsSelf || groupRow.ReactorKey != wantGroupID || groupRow.ReactorLabel != "" || groupRow.ReactorIdentityID == nil || *groupRow.ReactorIdentityID != wantGroupID {
+		t.Fatalf("@g.us reaction row = key %q label %q self %v identity %v, want key %q label \"\" self false identity %q",
+			groupRow.ReactorKey, groupRow.ReactorLabel, groupRow.ReactorIsSelf, groupRow.ReactorIdentityID, wantGroupID, wantGroupID)
+	}
+	selfRow := state.reactions[1].Row
+	if !selfRow.ReactorIsSelf || selfRow.ReactorKey != "self" || selfRow.ReactorLabel != "me" {
+		t.Fatalf("uppercase @S.WHATSAPP.NET reaction row = key %q label %q self %v, want self",
+			selfRow.ReactorKey, selfRow.ReactorLabel, selfRow.ReactorIsSelf)
+	}
+}
+
 func TestPlanLegacyReactionDegradationsAndOrdering(t *testing.T) {
 	state := reactionPlannerState(map[string]accountSpec{"sms": platformAccounts["sms"]})
 	dataset := legacyDataset{messages: []legacyMessage{{ID: "m", ConversationID: "sms", Platform: "sms", TimestampMS: 100,

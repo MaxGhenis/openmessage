@@ -31,7 +31,10 @@ type ConversationSeed struct {
 	Title                string
 	IsGroup              bool
 	RosterIncomplete     bool
-	Participants         []ParticipantSeed
+	// PeerWithoutAddress: the phone listed somebody it gave no address for. They
+	// may be the chat's real person, so a chat stored with nobody stays that way.
+	PeerWithoutAddress bool
+	Participants       []ParticipantSeed
 }
 
 // EnsureConversation idempotently returns the v2 conversation for
@@ -48,10 +51,12 @@ func EnsureConversation(
 // participants within a single SQLite write transaction.
 //
 // Existing conversation metadata is never overwritten. For Google Messages,
-// verified peer participants are required, contradicting or empty-roster
-// bindings return sqlite.ErrConversationBindingConflict without mutating the
-// stored row, and only previously displaced 1:1 direct rows may be rebound by
-// sole peer.
+// verified peer participants are required, a private chat stored with nobody
+// takes the one person a complete roster names if nothing stored in it could be
+// for anybody else (sqlite.Store.EnsureSeededConversation has the conditions),
+// any other contradicting or empty-roster binding returns
+// sqlite.ErrConversationBindingConflict without mutating the stored row, and
+// only previously displaced 1:1 direct rows may be rebound by sole peer.
 func EnsureConversationContext(
 	ctx context.Context,
 	v2 *sqlite.Store,
@@ -120,6 +125,7 @@ func EnsureConversationContext(
 		RosterAwareRebind:    platformKey == "google",
 		RequireVerifiedPeers: platformKey == "google",
 		RosterIncomplete:     rosterIncomplete,
+		PeerWithoutAddress:   seed.PeerWithoutAddress,
 		Identities:           identities,
 		MintConversationID: func(salt int) string {
 			if salt == 0 {

@@ -169,7 +169,17 @@ echo "==> Creating DMG..."
 # (and vice versa) — uploading a stale DMG is the exact mistake this whole
 # bundle-identity scheme exists to prevent.
 rm -f "$BUILD_DIR/$APP_NAME.dmg" "$BUILD_DIR/$APP_NAME-dev.dmg"
-hdiutil create -volname "$APP_NAME" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1 | tail -1
+# The size is explicit because hdiutil sometimes picks one too small for the app
+# and fails with "No space left on device". The spare 64 MB compresses to nothing.
+app_kb=$(du -A -s -k "$APP_BUNDLE" | cut -f1)
+dmg_status=0
+dmg_output=$(hdiutil create -size "$((app_kb + 65536))k" -volname "$APP_NAME" \
+    -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH" 2>&1) || dmg_status=$?
+if [ "$dmg_status" -ne 0 ]; then
+    echo "$dmg_output" >&2
+    exit "$dmg_status"
+fi
+echo "$dmg_output" | tail -1
 echo "   DMG: $(du -h "$DMG_PATH" | cut -f1)"
 
 # ── Sign the DMG itself ──

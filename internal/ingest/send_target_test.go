@@ -68,7 +68,16 @@ func TestCheckSendTargetCases(t *testing.T) {
 		{"group membership fully replaced", stRef("group", stAda, stBea), stSnapshot("group", stPeer(stCal), stPeer(stDee)), true},
 		{"direct thread is a group on the phone", stRef("direct", stAda), stSnapshot("group", stPeer(stAda), stPeer(stBea)), true},
 		{"group is a direct thread on the phone", stRef("group", stAda, stBea), stSnapshot("direct", stPeer(stAda)), true},
-		{"no stored peers", stRef("direct"), stSnapshot("direct", stPeer(stBea)), false},
+		{"no stored peers, someone on the phone", stRef("direct"), stSnapshot("direct", stMe(stSelf), stPeer(stBea)), true},
+		{"no stored peers, a short code on the phone", stRef("direct"), stSnapshot("direct", stPeer("22000")), true},
+		{"chat with yourself", stRef("direct"), stSnapshot("direct", stMe(stSelf)), false},
+		{"chat with yourself without the self flag", stRef("direct"), stSnapshot("direct", stPeer(stSelf)), false},
+		{"no stored peers, someone without an address", stRef("direct"), stSnapshot("direct", stMe(stSelf), stPeer("+"), stPeer("  ")), false},
+		{"no stored peers, a group on the phone", stRef("direct"), stSnapshot("group", stPeer(stAda), stPeer(stBea)), true},
+		{"group without stored peers, a direct thread on the phone", stRef("group"), stSnapshot("direct", stPeer(stAda)), true},
+		{"group without stored peers", stRef("group"), stSnapshot("group", stPeer(stAda), stPeer(stBea)), true},
+		{"group without stored peers, someone without an address", stRef("group"), stSnapshot("group", stMe(stSelf), stPeer("")), true},
+		{"group without stored peers, only this account", stRef("group"), stSnapshot("group", stMe(stSelf), stPeer(stSelf)), false},
 		{"no stored kind", stRef("", stAda), stSnapshot("direct", stPeer(stBea)), false},
 		{"phone names only this account", stRef("direct", stAda), stSnapshot("direct", stMe(stSelf), stPeer(stSelf)), false},
 		{"phone names no one", stRef("direct", stAda), stSnapshot("direct"), false},
@@ -201,8 +210,10 @@ func (c stCase) snapshot() bridge.ConversationEvent {
 }
 
 // stOracle is the rule in plain set terms, independent of CheckSendTarget's
-// code: no evidence means no refusal; differing kinds refuse; a direct thread
-// needs the same peer set and a group needs a shared member.
+// code: differing kinds refuse; with nobody stored, anyone the phone names
+// refuses, and in a group so does anyone without a usable address; with someone
+// stored, a phone that names no one doesn't refuse, a direct thread needs the
+// same peer set and a group needs a shared member.
 func stOracle(c stCase) SendTargetCheck {
 	key := func(kind, canonical string) string { return kind + "\x1f" + canonical }
 	stored := map[string]bool{}
@@ -214,13 +225,14 @@ func stOracle(c stCase) SendTargetCheck {
 		self[key(identity.Kind, identity.Canonical)] = true
 	}
 	remote := map[string]bool{}
+	withoutAddress := false
 	for _, participant := range c.participants {
-		raw := strings.TrimSpace(participant.Identity.Raw)
-		if participant.Identity.IsSelf || raw == "" {
+		if participant.Identity.IsSelf {
 			continue
 		}
-		identity, err := v2keys.IdentityKey(stAccount, "google", raw)
+		identity, err := v2keys.IdentityKey(stAccount, "google", strings.TrimSpace(participant.Identity.Raw))
 		if err != nil {
+			withoutAddress = true
 			continue
 		}
 		if k := key(identity.Kind, identity.Canonical); !self[k] {
@@ -238,9 +250,11 @@ func stOracle(c stCase) SendTargetCheck {
 		StoredPeers: len(stored), RemotePeers: len(remote), Shared: shared,
 	}
 	switch {
-	case c.refKind == "" || len(stored) == 0:
+	case c.refKind == "":
 	case c.refKind != c.snapshotKind:
 		check.Contradicts = true
+	case len(stored) == 0:
+		check.Contradicts = len(remote) > 0 || c.refKind == "group" && withoutAddress
 	case len(remote) == 0:
 	case c.refKind == "direct":
 		check.Contradicts = shared != len(remote) || shared != len(stored)
@@ -259,7 +273,8 @@ func stOracle(c stCase) SendTargetCheck {
 //     whether or not it flags this account's own entry. A number without the
 //     leading "+" keys as a username, a different identity, so S3 does not
 //     cover it.
-//   - S4: entries v2keys cannot key never change the verdict.
+//   - S4: entries v2keys cannot key never change the verdict, except for a
+//     group with nobody stored.
 func TestCheckSendTargetPropertiesHold(t *testing.T) {
 	property := func(seed int64) bool {
 		rng := rand.New(rand.NewSource(seed))
@@ -310,7 +325,8 @@ func TestCheckSendTargetPropertiesHold(t *testing.T) {
 				clean.participants = append(clean.participants, participant)
 			}
 		}
-		if without := CheckSendTarget(stAccount, bridge.PlatformGoogle, clean.ref(), clean.snapshot()); without != got {
+		if without := CheckSendTarget(stAccount, bridge.PlatformGoogle, clean.ref(), clean.snapshot()); without != got &&
+			!(c.refKind == "group" && len(c.storedPeers) == 0) {
 			t.Logf("S4 seed %d: without unkeyable entries %+v, with %+v", seed, without, got)
 			return false
 		}
@@ -322,7 +338,9 @@ func TestCheckSendTargetPropertiesHold(t *testing.T) {
 	}
 }
 
-// The send-time check and the history stale-binding check must agree: they
+// The send-time check and the history stale-binding check must agree, except
+// for a thread without stored peers: history accepts any snapshot of it, and a
+// send goes by stOracle. They
 // apply one rule to the same stored thread and the same phone snapshot, but
 // resolve identities differently. History looks each snapshot entry up in
 // the store; the send check compares the natural keys the dispatcher passes
@@ -429,7 +447,11 @@ func TestCheckSendTargetAgreesWithHistoryStaleBindingCheck(t *testing.T) {
 		if send.Contradicts {
 			contradicted++
 		}
-		if send.Contradicts != history {
+		want := history
+		if len(peers) == 0 {
+			want = stOracle(c).Contradicts
+		}
+		if send.Contradicts != want {
 			t.Logf("seed %d: send check %+v, history check %v (case %+v)", seed, send, history, c)
 			return false
 		}
@@ -441,6 +463,78 @@ func TestCheckSendTargetAgreesWithHistoryStaleBindingCheck(t *testing.T) {
 	}
 	if contradicted == 0 || contradicted == compared {
 		t.Fatalf("%d of %d generated cases contradicted; want a mix", contradicted, compared)
+	}
+}
+
+func TestCheckSendTargetExactPeersRejectsOverlappingAndUnverifiableGroups(t *testing.T) {
+	ref := stRef(string(sqlite.ConversationKindGroup), "+15550001111", "+15550003333")
+	ref.ExactPeers = true
+
+	tests := []struct {
+		name           string
+		snapshot       bridge.ConversationEvent
+		wantContradict bool
+	}{
+		{
+			name:           "overlapping replacement group rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550002222"), stPeer("+15550003333")),
+			wantContradict: true,
+		},
+		{
+			name:           "empty phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup)),
+			wantContradict: true,
+		},
+		{
+			name:           "self-only phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stMe(stSelf)),
+			wantContradict: true,
+		},
+		{
+			name:           "unkeyable phone roster rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+")),
+			wantContradict: true,
+		},
+		{
+			name:           "mixed valid and blank non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("")),
+			wantContradict: true,
+		},
+		{
+			name:           "mixed valid and unkeyable non-self participant rejected",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer("+")),
+			wantContradict: true,
+		},
+		{
+			name:           "exact matching group with self entry permitted",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stMe(stSelf), stPeer("+15550001111"), stPeer("+15550003333")),
+			wantContradict: false,
+		},
+		{
+			name:           "exact matching group permitted",
+			snapshot:       stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333")),
+			wantContradict: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			check := CheckSendTarget("google-primary", bridge.PlatformGoogle, ref, tc.snapshot)
+			if check.Contradicts != tc.wantContradict {
+				t.Fatalf("CheckSendTarget(%s) = %+v, want Contradicts=%v", tc.name, check, tc.wantContradict)
+			}
+		})
+	}
+
+	// Ordinary (non-ExactPeers) sends preserve legacy tolerance for unkeyable/blank entries.
+	ordinaryRef := stRef(string(sqlite.ConversationKindGroup), "+15550001111", "+15550003333")
+	ordinaryCheck := CheckSendTarget(
+		"google-primary",
+		bridge.PlatformGoogle,
+		ordinaryRef,
+		stSnapshot(string(sqlite.ConversationKindGroup), stPeer("+15550001111"), stPeer("+15550003333"), stPeer(""), stPeer("+")),
+	)
+	if ordinaryCheck.Contradicts {
+		t.Fatalf("CheckSendTarget(ordinary mixed) = %+v, want Contradicts=false", ordinaryCheck)
 	}
 }
 
@@ -499,10 +593,14 @@ func TestCheckSendTargetGeneratorReachesEveryBranch(t *testing.T) {
 		check := stOracle(c)
 		var branch string
 		switch {
-		case c.refKind == "" || check.StoredPeers == 0:
-			branch = "no stored roster"
+		case c.refKind == "":
+			branch = "no stored kind"
+		case c.refKind != c.snapshotKind && check.StoredPeers == 0:
+			branch = "kind differs, no stored roster"
 		case c.refKind != c.snapshotKind:
 			branch = "kind differs"
+		case check.StoredPeers == 0:
+			branch = "no stored roster"
 		case check.RemotePeers == 0:
 			branch = "phone names no peer"
 		case check.Contradicts:
@@ -512,7 +610,7 @@ func TestCheckSendTargetGeneratorReachesEveryBranch(t *testing.T) {
 		}
 		branches[branch]++
 	}
-	want := []string{"no stored roster", "kind differs", "phone names no peer",
+	want := []string{"no stored kind", "no stored roster", "kind differs", "kind differs, no stored roster", "phone names no peer",
 		"direct contradicts", "direct consistent", "group contradicts", "group consistent"}
 	var missing []string
 	for _, branch := range want {

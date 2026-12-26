@@ -472,7 +472,7 @@ test('chat-pane 580px breakpoint resize re-measures compose and draft even when 
     });
   });
 
-  await page.setViewportSize({ width: 540, height: 800 });
+  await page.setViewportSize({ width: 850, height: 800 });
   await page.goto('/');
   await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
   await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
@@ -483,18 +483,22 @@ test('chat-pane 580px breakpoint resize re-measures compose and draft even when 
   await expect(draftTextarea).toBeVisible();
 
   // Measure the exact wide viewport width where #compose-input keeps the same border-box width
-  // as at chat-pane=540px while chat-pane crosses above the 580px @container breakpoint.
+  // as at narrow desktop (850px, chat-pane <= 580px) while chat-pane crosses above 580px.
   const narrowComposeWidth = await input.evaluate(el => el.offsetWidth);
   await page.setViewportSize({ width: 1200, height: 800 });
   await expect.poll(() => page.evaluate(() => document.querySelector('.chat-pane').offsetWidth)).toBeGreaterThan(580);
-  const matchedWideViewport = await page.evaluate((targetInputWidth) => {
-    const inputEl = document.getElementById('compose-input');
-    return 1200 + (targetInputWidth - inputEl.offsetWidth);
-  }, narrowComposeWidth);
+  // The first measurement can come before the layout has settled, so correct it until it holds.
+  let matchedWideViewport = 1200;
+  await expect(async () => {
+    matchedWideViewport += narrowComposeWidth - await input.evaluate(el => el.offsetWidth);
+    await page.setViewportSize({ width: matchedWideViewport, height: 800 });
+    await waitAnimationFrames(page, 2);
+    expect(await input.evaluate(el => el.offsetWidth)).toBe(narrowComposeWidth);
+  }).toPass({ timeout: 10_000 });
 
-  // Build a compose line that stays on 1 line at 540px (padding 10px 12px) and wraps when
+  // Build a compose line that stays on 1 line at 850px (padding 10px 12px) and wraps when
   // widened to matchedWideViewport (padding 12px 14px) with identical border-box width.
-  await page.setViewportSize({ width: 540, height: 800 });
+  await page.setViewportSize({ width: 850, height: 800 });
   await expect.poll(() => input.evaluate(el => el.offsetWidth)).toBe(narrowComposeWidth);
   await waitAnimationFrames(page, 2);
   const composeBoundary = await page.evaluate(() => {

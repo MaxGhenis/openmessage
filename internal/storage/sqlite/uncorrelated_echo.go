@@ -170,6 +170,7 @@ const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
 	AND o.caption_remote_id IS NULL
+	AND NOT (o.state = 'uncertain' AND COALESCE(o.error_code, '') IN ('send_media_caption_not_sent', 'transport_timeout_caption_not_sent'))
 	AND ` + sendWentOutPredicate
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
@@ -533,7 +534,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 ) (bool, error) {
 	if pair.intent.captionOf == "" {
 		if pair.intent.awaitsCaption() {
-			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID, ReconciliationSourceContentFallback)
 		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
@@ -544,7 +545,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
 			ConfirmedAtMS:      confirmedAtMS,
-		})
+		}, ReconciliationSourceContentFallback)
 		if err != nil {
 			return false, err
 		}
@@ -580,6 +581,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	accountID string,
 	transportRequestID string,
 	remoteID string,
+	source ReconciliationSource,
 ) (bool, error) {
 	nowMS, err := r.nowMS("bind uncertain media send")
 	if err != nil {
@@ -590,6 +592,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 	err = tx.QueryRowContext(ctx, `
 		UPDATE outbox
 		SET result_remote_id = ?,
+			reconciliation_source = ?,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE account_id = ?
 		  AND transport_request_id = ?
@@ -597,7 +600,7 @@ func (r *OutboxRepository) bindUncertainMediaTx(
 		  AND state = 'uncertain'
 		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
 		RETURNING outbox_id, local_message_id
-	`, remoteID, nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
+	`, remoteID, string(source), nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -723,23 +726,25 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	var (
 		outboxID  string
 		state     OutboxState
+		errorCode string
 		claimed   sql.NullString
 		messageID string
 		body      string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT o.outbox_id, o.state, o.caption_remote_id, m.message_id, m.body
+		SELECT o.outbox_id, o.state, COALESCE(o.error_code, ''), o.caption_remote_id, m.message_id, m.body
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ? AND o.transport_request_id = ? AND o.kind = 'media'
-	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &claimed, &messageID, &body)
+	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &errorCode, &claimed, &messageID, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileOutcomeNotFound, nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("reconcile caption echo: read media send: %w", err)
 	}
-	if claimed.Valid {
+	if claimed.Valid || (state == OutboxUncertain &&
+		(errorCode == "send_media_caption_not_sent" || errorCode == "transport_timeout_caption_not_sent")) {
 		return ReconcileOutcomeNoop, nil
 	}
 	switch state {

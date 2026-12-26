@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -253,6 +254,44 @@ func TestStartStopScheduler(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected initial send call")
+	}
+}
+
+// A message the last run was sending when it stopped may have gone out, so it
+// is reported as failed and not sent again. Others are sent as usual.
+func TestStartSchedulerFailsMessagesCutOffByTheLastStop(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	for _, id := range []string{"cut-off", "due"} {
+		seedDue(t, a, id)
+	}
+	if claimed, err := a.Store.ClaimScheduledMessage("cut-off"); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	sent := make(chan struct{}, 4)
+	a.sendTextOverride = func(string, string, string) (*db.Message, error) {
+		sent <- struct{}{}
+		return &db.Message{MessageID: "m1"}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the due message was not sent")
+	}
+	a.StopScheduler()
+
+	if len(sent) != 0 {
+		t.Fatal("more than the due message was sent")
+	}
+	for id, want := range map[string]string{"cut-off": db.ScheduleStatusFailed, "due": db.ScheduleStatusSent} {
+		got, err := a.Store.GetScheduledMessage(id)
+		if err != nil {
+			t.Fatalf("get %s: %v", id, err)
+		}
+		if got.Status != want || (want == db.ScheduleStatusFailed) != strings.Contains(got.LastError, "may have gone out") {
+			t.Errorf("%s = %+v, want %s, saying it may have gone out only if it failed", id, got, want)
+		}
 	}
 }
 

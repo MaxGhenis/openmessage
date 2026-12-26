@@ -36,7 +36,7 @@ struct MenuBarView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .help("Open Platforms to re-pair")
+                .help("Open Platforms")
             }
 
             Divider()

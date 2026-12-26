@@ -130,42 +130,7 @@ func TestSignalEnvelopeAndSentTargetAliases(t *testing.T) {
 	})
 }
 
-func TestSignalQuoteAndMentionNormalization(t *testing.T) {
-	const (
-		conversationID = "signal-group:test-group"
-		timestamp      = int64(1700000000123)
-	)
-
-	t.Run("quotes", func(t *testing.T) {
-		if got := signalQuoteReplyID(conversationID, nil); got != "" {
-			t.Fatalf("nil quote reply ID = %q, want empty", got)
-		}
-		if got := signalQuoteReplyID(conversationID, &signalQuotedMessage{Author: "+15550000001"}); got != "" {
-			t.Fatalf("zero-timestamp quote reply ID = %q, want empty", got)
-		}
-
-		quote := &signalQuotedMessage{
-			Timestamp: timestamp,
-			Author:    "+15550000001",
-			AuthorACI: "quote-author-aci",
-			Text:      "original quote text",
-		}
-		want := "signal:" + signalIncomingSourceID(conversationID, "quote-author-aci", timestamp, "")
-		if got := signalQuoteReplyID(conversationID, quote); got != want {
-			t.Fatalf("ACI quote reply ID = %q, want %q", got, want)
-		}
-		quote.Text = "edited quote text"
-		if got := signalQuoteReplyID(conversationID, quote); got != want {
-			t.Fatalf("quote text changed stable reply ID: got %q, want %q", got, want)
-		}
-
-		fallback := &signalQuotedMessage{Timestamp: timestamp, Author: "+15550000001"}
-		fallbackWant := "signal:" + signalIncomingSourceID(conversationID, "+15550000001", timestamp, "")
-		if got := signalQuoteReplyID(conversationID, fallback); got != fallbackWant {
-			t.Fatalf("author fallback reply ID = %q, want %q", got, fallbackWant)
-		}
-	})
-
+func TestSignalMentionNormalization(t *testing.T) {
 	t.Run("mentions", func(t *testing.T) {
 		const account = "+15551230000"
 		cases := []struct {

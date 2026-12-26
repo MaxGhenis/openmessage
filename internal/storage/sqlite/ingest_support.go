@@ -269,14 +269,24 @@ func (s *Store) BumpConversationRecency(conversationID string, atMS int64) error
 	if atMS <= 0 {
 		return fmt.Errorf("bump conversation recency %q: time %d is not positive", conversationID, atMS)
 	}
-	_, err := s.db.Exec(
-		`UPDATE conversations
-		 SET last_message_at_ms = MAX(COALESCE(last_message_at_ms, 0), ?)
-		 WHERE conversation_id = ?`,
-		atMS,
-		conversationID,
-	)
-	if err != nil {
+	return raiseConversationRecency(context.Background(), s.db, conversationID, atMS)
+}
+
+// raiseConversationRecency is BumpConversationRecency for a caller that may
+// hold a transaction.
+func raiseConversationRecency(
+	ctx context.Context,
+	execer interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	},
+	conversationID string,
+	atMS int64,
+) error {
+	if _, err := execer.ExecContext(ctx, `
+		UPDATE conversations
+		SET last_message_at_ms = MAX(COALESCE(last_message_at_ms, 0), ?)
+		WHERE conversation_id = ?
+	`, atMS, conversationID); err != nil {
 		return fmt.Errorf("bump conversation recency %q: %w", conversationID, err)
 	}
 	return nil

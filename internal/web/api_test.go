@@ -921,13 +921,17 @@ func TestSearchMessages(t *testing.T) {
 	ts := newTestServer(t)
 
 	ts.store.UpsertConversation(&db.Conversation{
-		ConversationID: "c1",
-		Name:           "Nathan",
-		Participants:   `[{"name":"Nathan","number":"+12675550100"}]`,
-		LastMessageTS:  200,
-		SourcePlatform: "sms",
-		IsFavorite:     true,
+		ConversationID:   "c1",
+		Name:             "Nathan",
+		Participants:     `[{"name":"Nathan","number":"+12675550100"}]`,
+		LastMessageTS:    200,
+		SourcePlatform:   "sms",
+		IsFavorite:       true,
+		NotificationMode: db.NotificationModeMuted,
 	})
+	if err := ts.store.SetConversationTab("c1", "archive"); err != nil {
+		t.Fatal(err)
+	}
 	ts.store.UpsertMessage(&db.Message{
 		MessageID: "m1", ConversationID: "c1", Body: "lunch tomorrow?",
 		TimestampMS: 100,
@@ -947,8 +951,12 @@ func TestSearchMessages(t *testing.T) {
 		t.Fatalf("got status %d, want 200", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var results []SearchResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := json.Unmarshal(body, &results); err != nil {
 		t.Fatal(err)
 	}
 	if len(results) != 1 {
@@ -962,6 +970,12 @@ func TestSearchMessages(t *testing.T) {
 	}
 	if !results[0].IsFavorite {
 		t.Fatal("search result should include favorite state")
+	}
+	// The page reads these two by name.
+	for _, field := range []string{`"notification_mode":"muted"`, `"tab":"archive"`} {
+		if !strings.Contains(string(body), field) {
+			t.Fatalf("search result is missing %s: %s", field, body)
+		}
 	}
 }
 
@@ -1208,6 +1222,203 @@ func TestConversationMessagesAroundRoute(t *testing.T) {
 	for i, wantID := range want {
 		if got[i].MessageID != wantID {
 			t.Fatalf("result %d = %s, want %s", i, got[i].MessageID, wantID)
+		}
+	}
+}
+
+func TestSavedMessageCannotBeTargetedOnGoogle(t *testing.T) {
+	const saved = "saved:700:0123456789abcdef"
+	h := newA3Harness(t, true)
+	if err := h.legacy.UpsertMessage(&db.Message{
+		MessageID: saved, ConversationID: a3GoogleConversationID, TimestampMS: 1000, Body: "old text",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gm, requests := newMockGoogleWebClient(t, a3GoogleConversationID)
+	clientLookups := 0
+	handler := APIHandlerWithOptions(h.legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2: &V2Options{Service: h.service, V2Store: h.v2, Registry: h.registry},
+		Client: func() *client.Client {
+			clientLookups++
+			return &client.Client{GM: gm, Logger: zerolog.Nop()}
+		},
+	})
+	oldGIFClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Request:    r,
+			Header:     http.Header{"Content-Type": []string{"image/gif"}},
+			Body:       io.NopCloser(strings.NewReader("GIF89a")),
+		}, nil
+	})}
+	t.Cleanup(func() { gifHTTPClient = oldGIFClient })
+
+	sendAt := time.Now().Add(time.Hour).UnixMilli()
+	check := func(path, contentType string, body io.Reader) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007"+path, body)
+		req.Header.Set("Content-Type", contentType)
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), db.ErrSavedMessageTarget.Error()) {
+			t.Errorf("%s = %d %s, want saved message error", path, rec.Code, rec.Body.String())
+		}
+		if clientLookups != 0 || len(requests()) != 0 || h.ids.count() != 0 {
+			t.Fatalf("%s reached the Google client or allocated an outbox ID", path)
+		}
+	}
+	checkJSON := func(path string, fields map[string]any) {
+		t.Helper()
+		fields["conversation_id"] = a3GoogleConversationID
+		body, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(path, "application/json", bytes.NewReader(body))
+	}
+	checkJSON("/api/send", map[string]any{"message": "hi", "reply_to_id": saved})
+	checkJSON("/api/react", map[string]any{"message_id": saved, "emoji": "👍"})
+	checkJSON("/api/send-gif", map[string]any{"url": "https://media.klipy.com/fake/test.gif", "reply_to_id": saved})
+	checkJSON("/api/schedule", map[string]any{"body": "hi", "reply_to_id": saved, "send_at": sendAt})
+	checkJSON("/api/v1/outbox/messages", map[string]any{"body": "hi", "reply_to_id": saved, "idempotency_key": "saved-text"})
+	for _, path := range []string{"/api/send-media", "/api/schedule-media", "/api/v1/outbox/media"} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		_ = form.WriteField("conversation_id", a3GoogleConversationID)
+		_ = form.WriteField("idempotency_key", "saved-media")
+		_ = form.WriteField("reply_to_id", saved)
+		_ = form.WriteField("send_at", fmt.Sprint(sendAt))
+		part, err := form.CreateFormFile("file", "pic.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("picture"))
+		_ = form.Close()
+		check(path, form.FormDataContentType(), &body)
+	}
+}
+
+// Every older send and schedule route refuses a reply to a message of another
+// conversation before it claims the send key, stores or sends anything.
+func TestReplyToAnotherConversationIsRefused(t *testing.T) {
+	sent := 0
+	send := func(conversationID string) (*db.Message, error) {
+		sent++
+		return &db.Message{MessageID: fmt.Sprint(conversationID, "-sent-", sent), ConversationID: conversationID, TimestampMS: 2}, nil
+	}
+	text := func(conversationID, _, _ string) (*db.Message, error) { return send(conversationID) }
+	media := func(conversationID string, _ []byte, _, _, _, _ string) (*db.Message, error) {
+		return send(conversationID)
+	}
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendSignalText: text, SendSignalMedia: media, SendWhatsAppText: text, SendWhatsAppMedia: media,
+	})
+	oldGIFClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Type": []string{"image/gif"}},
+			Body: io.NopCloser(strings.NewReader("GIF89a")),
+		}, nil
+	})}
+	t.Cleanup(func() { gifHTTPClient = oldGIFClient })
+
+	sendAt := fmt.Sprint(time.Now().Add(time.Hour).UnixMilli())
+	conversations := []string{"signal:+15551234567", "whatsapp:15551234567@s.whatsapp.net", "sms-1"}
+	for _, id := range conversations {
+		if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: id, LastMessageTS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: "in-" + id, ConversationID: id, Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(path, key, conversationID, replyToID string) (int, string) {
+		t.Helper()
+		var body bytes.Buffer
+		contentType := "application/json"
+		if strings.HasSuffix(path, "-media") {
+			form := multipart.NewWriter(&body)
+			_ = form.WriteField("conversation_id", conversationID)
+			_ = form.WriteField("idempotency_key", key)
+			_ = form.WriteField("reply_to_id", replyToID)
+			_ = form.WriteField("send_at", sendAt)
+			part, err := form.CreateFormFile("file", "pic.png")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = part.Write([]byte("picture"))
+			_ = form.Close()
+			contentType = form.FormDataContentType()
+		} else if err := json.NewEncoder(&body).Encode(map[string]any{
+			"conversation_id": conversationID, "message": "hi", "body": "hi", "url": "https://media.klipy.com/fake/test.gif",
+			"reply_to_id": replyToID, "idempotency_key": key, "send_at": json.Number(sendAt),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(ts.server.URL+path, contentType, &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		answer, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(answer)
+	}
+	for j, path := range []string{"/api/send", "/api/send-media", "/api/send-gif", "/api/schedule", "/api/schedule-media"} {
+		for i, id := range conversations {
+			t.Run(path+"/"+id, func(t *testing.T) {
+				key := fmt.Sprintf("key-%d-%d", j, i)
+				scheduled := func() int {
+					t.Helper()
+					list, err := ts.store.ListScheduledMessages(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return len(list)
+				}
+				before := sent + scheduled()
+				other := "in-" + conversations[(i+1)%len(conversations)]
+				if code, answer := post(path, key, id, other); code != http.StatusBadRequest || !strings.Contains(answer, db.ErrReplyTargetElsewhere.Error()) {
+					t.Fatalf("reply to another conversation = %d %s, want it refused", code, answer)
+				}
+				if sent+scheduled() != before {
+					t.Fatal("the refused reply was sent or scheduled")
+				}
+				// The same key still works, so the refusal didn't use it up. SMS has
+				// no Google client here, which is asked for only after the check.
+				want := http.StatusOK
+				if id == "sms-1" && strings.HasPrefix(path, "/api/send") {
+					want = http.StatusServiceUnavailable
+				}
+				if code, answer := post(path, key, id, "in-"+id); code != want {
+					t.Fatalf("reply in the same conversation = %d %s, want %d", code, answer, want)
+				}
+			})
+		}
+	}
+
+	// The bridges also find a message by its ID without the platform's prefix.
+	for prefix, id := range map[string]string{"signal:": conversations[0], "whatsapp:": conversations[1]} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: prefix + "77", ConversationID: prefix + "other", Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if code, answer := post("/api/schedule", "", id, "77"); code != http.StatusBadRequest || !strings.Contains(answer, db.ErrReplyTargetElsewhere.Error()) {
+			t.Errorf("reply to %s77 by its short ID = %d %s, want it refused", prefix, code, answer)
+		}
+		if err := ts.store.DeleteMessageByID(prefix + "77"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another platform's message can have the same ID.
+	for id, conversationID := range map[string]string{"88": "sms-1", "whatsapp:88": conversations[1], "signal:99": conversations[0]} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: id, ConversationID: conversationID, Body: "text", TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, conversationID := range map[string]string{"88": conversations[1], "99": "sms-1"} {
+		if code, answer := post("/api/schedule", "", conversationID, id); code != http.StatusOK {
+			t.Errorf("reply to %s in %s = %d %s, want it scheduled", id, conversationID, code, answer)
 		}
 	}
 }
@@ -2751,6 +2962,20 @@ func TestPWAStaticAssets(t *testing.T) {
 		t.Fatalf("manifest content-type = %q", got)
 	}
 	var manifest struct {
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+			Params  struct {
+				Title string `json:"title"`
+				Text  string `json:"text"`
+				URL   string `json:"url"`
+				Files []struct {
+					Name   string   `json:"name"`
+					Accept []string `json:"accept"`
+				} `json:"files"`
+			} `json:"params"`
+		} `json:"share_target"`
 		Icons []struct {
 			Src     string `json:"src"`
 			Sizes   string `json:"sizes"`
@@ -2826,6 +3051,51 @@ func TestPWAStaticAssets(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("manifest has no %s icon", want)
 		}
+	}
+	if manifest.ShareTarget.Action != "/share-target" || manifest.ShareTarget.Method != "POST" || manifest.ShareTarget.Enctype != "multipart/form-data" {
+		t.Fatalf("unexpected share_target config: %+v", manifest.ShareTarget)
+	}
+	if manifest.ShareTarget.Params.Title != "title" || manifest.ShareTarget.Params.Text != "text" || manifest.ShareTarget.Params.URL != "url" {
+		t.Fatalf("unexpected share_target text params: %+v", manifest.ShareTarget.Params)
+	}
+	if len(manifest.ShareTarget.Params.Files) != 1 || manifest.ShareTarget.Params.Files[0].Name != "media" {
+		t.Fatalf("unexpected share_target files config: %+v", manifest.ShareTarget.Params.Files)
+	}
+	if got := manifest.ShareTarget.Params.Files[0].Accept; len(got) != 2 || got[0] != "image/*" || got[1] != "video/*" {
+		t.Fatalf("unexpected share_target accept types = %v, want [image/* video/*]", got)
+	}
+}
+
+func TestPWAShareTargetFallbackRedirect(t *testing.T) {
+	ts := newTestServer(t)
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	postResp, err := noFollow.Post(ts.server.URL+"/share-target", "multipart/form-data; boundary=test", strings.NewReader("--test--\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /share-target status = %d, want 303", postResp.StatusCode)
+	}
+	if loc := postResp.Header.Get("Location"); loc != "/?share_error=1" {
+		t.Fatalf("POST /share-target Location = %q, want /?share_error=1", loc)
+	}
+
+	getResp, err := noFollow.Get(ts.server.URL + "/share-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /share-target status = %d, want 303", getResp.StatusCode)
+	}
+	if loc := getResp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("GET /share-target Location = %q, want /", loc)
 	}
 }
 
@@ -4284,6 +4554,48 @@ func TestNewConversationPlatformValidation(t *testing.T) {
 				t.Errorf("body %q does not mention %q", raw, tc.want)
 			}
 		})
+	}
+}
+
+// A saved Word file named just "attachment" doesn't open on a double-click.
+// The page and the Mac app link to the plain address, without ?download=1.
+func TestUnnamedDocumentsGetAnEnding(t *testing.T) {
+	const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := blobs.Put(context.Background(), strings.NewReader("PK\x03\x04"), docx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := newTestServerWithOptions(t, APIOptions{
+		V2: &V2Options{Blobs: blobs},
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			return []byte("PK\x03\x04"), "", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "A", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, mediaID, mime, want string }{
+		{"doc", "wa:1", docx, "attachment.docx"},
+		{"zip", "wa:2", "application/zip; charset=binary", "attachment.zip"},
+		{"html", "wa:3", "text/html", "attachment"},
+		{"program", "wa:4", "application/x-sh", "attachment"},
+		{"stored", "v2blob:" + ref.Hash, docx, "attachment.docx"},
+	} {
+		if err := ts.store.UpsertMessage(&db.Message{MessageID: tc.id, ConversationID: "c1", MediaID: tc.mediaID, SourcePlatform: "whatsapp", MimeType: tc.mime, TimestampMS: 1}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(ts.server.URL + "/api/media/" + tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got, want := resp.Header.Get("Content-Disposition"), `attachment; filename="`+tc.want+`"`; resp.StatusCode != 200 || got != want {
+			t.Errorf("%s: %d %q, want %q", tc.id, resp.StatusCode, got, want)
+		}
 	}
 }
 

@@ -3,6 +3,26 @@ import XCTest
 @testable import OpenMessage
 
 final class WebViewDownloadPolicyTests: XCTestCase {
+    private let page = URL(string: "http://127.0.0.1:7007/?conversation=a")!
+
+    func testOnlyTheAppsOwnFilesAreSavedFromALink() {
+        func clicked(_ link: String, on page: URL?) -> WebViewNavigationActionDecision {
+            WebViewDownloadPolicy.navigationActionDecision(
+                shouldPerformDownload: false, isLinkActivated: true, hasTargetFrame: false,
+                url: URL(string: link)!, pageURL: page
+            )
+        }
+        XCTAssertEqual(clicked("http://127.0.0.1:7007/api/media/msg-1?v=2", on: page), .download)
+        for link in [
+            "http://127.0.0.1:7008/api/media/msg-1", "https://127.0.0.1:7007/api/media/msg-1",
+            "http://example.com:7007/api/media/msg-1", "http://127.0.0.1:7007/other",
+        ] {
+            XCTAssertEqual(clicked(link, on: page), .openExternally(URL(string: link)!), link)
+        }
+        let file = "http://127.0.0.1:7007/api/media/msg-1"
+        XCTAssertEqual(clicked(file, on: nil), .openExternally(URL(string: file)!))
+    }
+
     func testDownloadNavigationOverridesExternalLinkRouting() {
         let httpMedia = URL(string: "http://127.0.0.1:7007/api/media/msg-1?download=1")!
         XCTAssertEqual(
@@ -10,7 +30,8 @@ final class WebViewDownloadPolicyTests: XCTestCase {
                 shouldPerformDownload: true,
                 isLinkActivated: true,
                 hasTargetFrame: false,
-                url: httpMedia
+                url: httpMedia,
+                pageURL: page
             ),
             .download
         )
@@ -21,7 +42,8 @@ final class WebViewDownloadPolicyTests: XCTestCase {
                 shouldPerformDownload: true,
                 isLinkActivated: true,
                 hasTargetFrame: true,
-                url: blobMedia
+                url: blobMedia,
+                pageURL: page
             ),
             .download
         )
@@ -34,7 +56,8 @@ final class WebViewDownloadPolicyTests: XCTestCase {
                 shouldPerformDownload: false,
                 isLinkActivated: true,
                 hasTargetFrame: false,
-                url: external
+                url: external,
+                pageURL: page
             ),
             .openExternally(external)
         )
@@ -45,7 +68,8 @@ final class WebViewDownloadPolicyTests: XCTestCase {
                 shouldPerformDownload: false,
                 isLinkActivated: true,
                 hasTargetFrame: true,
-                url: blobURL
+                url: blobURL,
+                pageURL: page
             ),
             .cancel
         )
@@ -55,7 +79,8 @@ final class WebViewDownloadPolicyTests: XCTestCase {
                 shouldPerformDownload: false,
                 isLinkActivated: false,
                 hasTargetFrame: true,
-                url: URL(string: "http://127.0.0.1:7007/")!
+                url: URL(string: "http://127.0.0.1:7007/")!,
+                pageURL: page
             ),
             .allow
         )

@@ -576,10 +576,17 @@ func previousGroupByPeerSet(t *testing.T, db *sql.DB, account string, identityID
 }
 
 // Invariant: the one-statement recency list equals sorting every conversation
-// of every account (archived ones included) and keeping the first limit.
+// of every account (archived ones included) and keeping the first limit and
+// every favorite. A limit of 0 or less keeps nothing.
 func TestConversationsByRecencyMatchesFullSortProperty(t *testing.T) {
 	property := func(c readPlanStore) bool {
 		s := seedReadStore(t, c.Seed)
+		r := rand.New(rand.NewSource(c.Seed ^ 0xfa7))
+		for _, conversation := range s.conversations {
+			if err := s.store.SetConversationFavorite(conversation.ConversationID, r.Intn(3) == 0); err != nil {
+				t.Fatalf("SetConversationFavorite(%s): %v", conversation.ConversationID, err)
+			}
+		}
 		// Every conversation row, read whole, sorted in Go: the reference
 		// does not share the statement under test.
 		all := queryConversations(t, s.store.db, `SELECT `+conversationColumns+` FROM conversations NOT INDEXED`)
@@ -592,12 +599,17 @@ func TestConversationsByRecencyMatchesFullSortProperty(t *testing.T) {
 			}
 			return all[i].ConversationID < all[j].ConversationID
 		})
-		for limit := 0; limit <= len(all)+2; limit++ {
+		for limit := -1; limit <= len(all)+2; limit++ {
 			got, err := s.store.ListConversationsByRecencyAllAccounts(limit)
 			if err != nil {
 				t.Fatalf("ListConversationsByRecencyAllAccounts(%d): %v", limit, err)
 			}
-			want := all[:min(limit, len(all))]
+			want := []Conversation{}
+			for i, conversation := range all {
+				if limit > 0 && (i < limit || conversation.IsFavorite) {
+					want = append(want, conversation)
+				}
+			}
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("seed %d: limit %d returned %v, want %v", c.Seed, limit, conversationIDs(got), conversationIDs(want))
 				return false

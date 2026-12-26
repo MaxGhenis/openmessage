@@ -12,6 +12,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -141,14 +142,31 @@ func submitV2Text(
 	conversationID string,
 	body string,
 ) *mcp.CallToolResult {
+	return submitV2TextWithSnapshot(ctx, a, v2, args, conversationID, body, nil)
+}
+
+func submitV2TextWithSnapshot(
+	ctx context.Context,
+	a *app.App,
+	v2 *V2Dependencies,
+	args map[string]any,
+	conversationID string,
+	body string,
+	initialLegacyConv *db.Conversation,
+) *mcp.CallToolResult {
 	key, err := v2IdempotencyKey(args)
 	if err != nil {
 		return errorResult(err.Error())
 	}
+	var legacySnapshot *db.Conversation
+	if !v2.V2Primary {
+		legacySnapshot = initialLegacyConv
+	}
 	submission, err := v2.submitText(ctx, a, v2wire.TextInput{
-		ConversationID: conversationID,
-		Body:           body,
-		IdempotencyKey: key,
+		ConversationID:            conversationID,
+		InitialLegacyConversation: legacySnapshot,
+		Body:                      body,
+		IdempotencyKey:            key,
 	})
 	if err != nil {
 		return errorResult(fmt.Sprintf("failed to submit message: %v", err))

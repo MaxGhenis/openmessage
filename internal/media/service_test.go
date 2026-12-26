@@ -23,6 +23,20 @@ import (
 
 var mediaTestTime = time.Date(2026, time.July, 13, 12, 0, 0, 0, time.UTC)
 
+func TestAnUnnamedDocumentGetsAnEnding(t *testing.T) {
+	env := newMediaTestEnvironment(t)
+	seedMediaMessage(t, env, "message-zip", []sqlite.MessageAttachment{{RemoteID: "remote-zip", MIME: "application/zip"}})
+	downloader := &scriptedDownloader{steps: []downloadStep{byteStreamStep([]byte("PK\x03\x04"), "application/zip")}}
+	service := newMediaTestService(t, env, availableDownloadRegistry(downloader))
+	descriptor, err := service.Resolve(context.Background(), DownloadCommand{AccountID: "account-1", MessageID: "message-zip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.Filename != "attachment.zip" || descriptor.MIME != "application/octet-stream" || descriptor.Disposition != DispositionForcedDownload {
+		t.Fatalf("Resolve() descriptor = %+v", descriptor)
+	}
+}
+
 func TestResolveDownloadsBlobFirstAndReturnsSafeDescriptor(t *testing.T) {
 	env := newMediaTestEnvironment(t)
 	seedMediaMessage(t, env, "message-happy", []sqlite.MessageAttachment{{

@@ -617,6 +617,68 @@ func TestHandleMessage_NotifiesOnlyFreshIncomingMessages(t *testing.T) {
 	}
 }
 
+func TestHandleMessage_SavedReplayIsSilent(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	old := &libgm.WrappedMessage{Message: &gmproto.Message{
+		MessageID: "700", ConversationID: "2916", Timestamp: 1000 * 1000, Type: 3,
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Image from phone"}},
+		}},
+	}}
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.handleMessage(old)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "700", ConversationID: "4100", TimestampMS: 86400000, Body: "new message",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.OnIncomingMessage = func(*db.Message) { t.Error("replay notified as incoming") }
+	h.OnPhoneRespondingChange = func(bool) { t.Error("replay changed phone state") }
+	h.OnPendingMedia = func(string, string) { t.Error("replay scheduled media refresh") }
+	h.OnMessagesChange = func(string) { t.Error("replay announced message change") }
+	h.OnConversationsChange = func() { t.Error("replay announced conversation change") }
+	h.handleMessage(old)
+}
+
+func TestHandleMessageChecksEditsOnlyOnFirstLiveDelivery(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var checks []string
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.OnGoogleEditCandidates = func(convID, id string, candidates []*db.Message) {
+		if convID != "c" || len(candidates) != 1 || candidates[0].MessageID != "a" {
+			t.Fatalf("check %s/%s with candidates %v", convID, id, candidates)
+		}
+		checks = append(checks, id)
+	}
+	deliver := func(id string, ms int64, old bool) {
+		h.handleMessage(&libgm.WrappedMessage{IsOld: old, Message: &gmproto.Message{
+			MessageID: id, ConversationID: "c", Timestamp: ms * 1000,
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: id}},
+			}},
+		}})
+	}
+	deliver("a", 1000, false)
+	deliver("history", 1001, true)
+	deliver("history", 1001, false)
+	deliver("b", 1001, false)
+	deliver("b", 1001, false)
+	if !slices.Equal(checks, []string{"b"}) {
+		t.Fatalf("edit checks = %v, want only b once", checks)
+	}
+}
+
 func TestHandleMessage_SchedulesPendingMediaRefreshForUndownloadedMMS(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
@@ -1101,5 +1163,89 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 	h.handleMessage(mkMsg("18902", "", "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1300))
 	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
+	}
+}
+
+func TestHandleMessage_ReconcilesContentlessOutgoingStatusAndDropsEmptyStubs(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-stub", Name: "Stub Test", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	mkMsg := func(id, wireTmpID, body string, isMe bool, status gmproto.MessageStatusType, ts int64) *libgm.WrappedMessage {
+		var info []*gmproto.MessageInfo
+		if body != "" {
+			info = []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+			}}
+		}
+		return &libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID: id, ConversationID: "c-stub", Timestamp: ts * 1000, TmpID: wireTmpID,
+				SenderParticipant: &gmproto.Participant{IsMe: isMe, FullName: "P", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+				MessageStatus:     &gmproto.MessageStatus{Status: status},
+				MessageInfo:       info,
+			},
+		}
+	}
+
+	// 1. Existing message receives contentless OUTGOING_DELIVERED, OUTGOING_FAILED_GENERIC, OUTGOING_AWAITING_RETRY, OUTGOING_COMPLETE.
+	if _, _, err := store.ClaimOutgoingSendKey("k_live_stub", "c-stub"); err != nil {
+		t.Fatal(err)
+	}
+	localLive, err := store.ReserveGoogleTmpAliasForSendKey("wire-live-stub", "k_live_stub", "k_live_stub", "c-stub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKeyForWire("k_live_stub", "wire-live-stub", localLive, db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	h.handleMessage(mkMsg("canon-live-1", "wire-live-stub", "hello live", true, gmproto.MessageStatusType_OUTGOING_SENDING, 1000))
+
+	h.handleMessage(mkMsg("canon-live-1", "", "", true, gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 1100))
+	if k, err := store.GetOutgoingSendKey("k_live_stub"); err != nil || k.DeliveryStatus != db.OutgoingSendDeliveryFailed {
+		t.Fatalf("after contentless OUTGOING_FAILED_GENERIC: (%+v, %v), want failed", k, err)
+	}
+
+	h.handleMessage(mkMsg("canon-live-1", "", "", true, gmproto.MessageStatusType_OUTGOING_AWAITING_RETRY, 1200))
+	if k, err := store.GetOutgoingSendKey("k_live_stub"); err != nil || k.DeliveryStatus != db.OutgoingSendDeliveryRetrying {
+		t.Fatalf("after contentless OUTGOING_AWAITING_RETRY: (%+v, %v), want retrying", k, err)
+	}
+
+	h.handleMessage(mkMsg("canon-live-1", "", "", true, gmproto.MessageStatusType_OUTGOING_DELIVERED, 1300))
+	if k, err := store.GetOutgoingSendKey("k_live_stub"); err != nil || k.DeliveryStatus != db.OutgoingSendDeliveryDelivered {
+		t.Fatalf("after contentless OUTGOING_DELIVERED: (%+v, %v), want delivered", k, err)
+	}
+	if m, err := store.GetMessageByID("canon-live-1"); err != nil || m == nil || m.Body != "hello live" || m.Status != "OUTGOING_DELIVERED" {
+		t.Fatalf("canon-live-1 after contentless updates = (%+v, %v)", m, err)
+	}
+
+	// 2. Tagged contentless OUTGOING_FAILED_GENERIC before any canonical body frame updates delivery_status without creating an empty stub row.
+	if _, _, err := store.ClaimOutgoingSendKey("k_live_early", "c-stub"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveGoogleTmpAliasForSendKey("wire-live-early", "k_live_early", "k_live_early", "c-stub"); err != nil {
+		t.Fatal(err)
+	}
+	h.handleMessage(mkMsg("canon-live-early", "wire-live-early", "", true, gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 2000))
+	if k, err := store.GetOutgoingSendKey("k_live_early"); err != nil || k.DeliveryStatus != db.OutgoingSendDeliveryFailed {
+		t.Fatalf("tagged contentless failure before body = (%+v, %v), want failed", k, err)
+	}
+	if m, err := store.GetMessageByID("canon-live-early"); err != nil || m != nil {
+		t.Fatalf("tagged contentless frame should not insert empty row, got (%+v, %v)", m, err)
+	}
+
+	// 3. Unrelated empty stub (unknown message ID, no alias) is still dropped.
+	h.handleMessage(mkMsg("canon-unrelated-stub", "", "", true, gmproto.MessageStatusType_OUTGOING_COMPLETE, 3000))
+	if m, err := store.GetMessageByID("canon-unrelated-stub"); err != nil || m != nil {
+		t.Fatalf("unrelated empty stub should be skipped, got (%+v, %v)", m, err)
 	}
 }

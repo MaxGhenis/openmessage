@@ -451,6 +451,27 @@ func TestBumpConversationRecencyIsMonotoneAndMissingRowIsNoOp(t *testing.T) {
 	}
 }
 
+// A send can raise the chat's time between a caller's read and its write.
+func TestUpsertConversationKeepsATimeRaisedSinceTheRowWasRead(t *testing.T) {
+	clock := newMessageTestClock(messageTestTimeMS)
+	store, _ := openMessageTestRepository(t, clock.Now)
+	seedMessageAccount(t, store, "account-a", "signal")
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+
+	stale, err := store.GetConversation("conversation-a")
+	mustRepositoryRead(t, "GetConversation", err)
+	mustRepositoryWrite(t, "BumpConversationRecency",
+		store.BumpConversationRecency("conversation-a", messageTestTimeMS+5_000))
+	stale.Title = "New title"
+	mustRepositoryWrite(t, "UpsertConversation", store.UpsertConversation(stale))
+
+	got, err := store.GetConversation("conversation-a")
+	mustRepositoryRead(t, "GetConversation", err)
+	if got.Title != "New title" || got.LastMessageAtMS != messageTestTimeMS+5_000 {
+		t.Fatalf("title %q at %d, want the new title at %d", got.Title, got.LastMessageAtMS, messageTestTimeMS+5_000)
+	}
+}
+
 func TestProjectAndImportPreserveEditedState(t *testing.T) {
 	clock := newMessageTestClock(messageTestTimeMS)
 	store, repository := openMessageTestRepository(t, clock.Now)

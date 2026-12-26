@@ -110,29 +110,6 @@ final class BackendManager: ObservableObject {
         return container
     }
 
-    /// Migrate session and DB from old data dir (~/.local/share/openmessage) if present.
-    private func migrateOldDataIfNeeded() {
-        let oldDir = NSHomeDirectory() + "/.local/share/openmessage"
-        let newDir = dataDir
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: oldDir + "/session.json"),
-              !fm.fileExists(atPath: newDir + "/session.json") else { return }
-        for file in ["session.json", "messages.db", "messages.db-shm", "messages.db-wal"] {
-            let src = oldDir + "/" + file
-            let dst = newDir + "/" + file
-            if fm.fileExists(atPath: src) {
-                try? fm.copyItem(atPath: src, toPath: dst)
-            }
-        }
-        logger.info("Migrated data from \(oldDir) to \(newDir)")
-    }
-
-    /// Whether a session file exists (i.e. phone is already paired).
-    var hasSession: Bool {
-        migrateOldDataIfNeeded()
-        return FileManager.default.fileExists(atPath: dataDir + "/session.json")
-    }
-
     var baseURL: URL {
         URL(string: "http://127.0.0.1:\(port)")!
     }
@@ -179,8 +156,6 @@ final class BackendManager: ObservableObject {
         stopErrorMessage = nil
         launcher = nil
         adoptedBackend = nil
-
-        migrateOldDataIfNeeded()
 
         state = .starting
         healthCheckTask?.cancel()

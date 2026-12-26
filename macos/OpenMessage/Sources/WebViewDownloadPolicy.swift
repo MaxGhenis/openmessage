@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 enum WebViewNavigationActionDecision: Equatable, Sendable {
     case allow
@@ -8,11 +9,23 @@ enum WebViewNavigationActionDecision: Equatable, Sendable {
 }
 
 enum WebViewDownloadPolicy {
+    @MainActor
+    static func decision(for action: WKNavigationAction, in webView: WKWebView) -> WebViewNavigationActionDecision {
+        navigationActionDecision(
+            shouldPerformDownload: action.shouldPerformDownload,
+            isLinkActivated: action.navigationType == .linkActivated,
+            hasTargetFrame: action.targetFrame != nil,
+            url: action.request.url,
+            pageURL: webView.url
+        )
+    }
+
     static func navigationActionDecision(
         shouldPerformDownload: Bool,
         isLinkActivated: Bool,
         hasTargetFrame: Bool,
-        url: URL?
+        url: URL?,
+        pageURL: URL?
     ) -> WebViewNavigationActionDecision {
         if shouldPerformDownload {
             return .download
@@ -22,9 +35,19 @@ enum WebViewDownloadPolicy {
                 // Blob/data URLs belong to the webview process and cannot be opened externally.
                 return .cancel
             }
+            if isReceivedFile(url, on: pageURL) {
+                // Only this web view has the cookie the backend asks for, so
+                // the browser would show an error instead of the file.
+                return .download
+            }
             return .openExternally(url)
         }
         return .allow
+    }
+
+    private static func isReceivedFile(_ url: URL, on pageURL: URL?) -> Bool {
+        guard let pageURL, url.path.hasPrefix("/api/media/") else { return false }
+        return url.scheme == pageURL.scheme && url.host == pageURL.host && url.port == pageURL.port
     }
 
     static func shouldDownloadResponse(

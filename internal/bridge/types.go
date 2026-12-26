@@ -72,6 +72,7 @@ type MessageEvent struct {
 	Body                 string
 	Attachments          []Attachment
 	ReplyToRemoteID      string
+	MentionsMe           bool
 	OccurredAt           time.Time
 }
 
@@ -218,12 +219,34 @@ const (
 	SignalEditWindow   = 24 * time.Hour
 )
 
+// SendEvidence values classify transport-level delivery observations for an
+// outgoing send attempt.
+const (
+	SendEvidenceNone      = ""
+	SendEvidenceSending   = "sending"
+	SendEvidenceRetrying  = "retrying"
+	SendEvidenceDelivered = "delivered"
+	SendEvidenceFailed    = "failed"
+)
+
 // IsFailedSendStatus reports whether a message send status represents a
 // terminal failure or cancellation.
 func IsFailedSendStatus(status string) bool {
 	s := strings.ToUpper(strings.TrimSpace(status))
 	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
 		strings.Contains(s, "CANCEL")
+}
+
+// IsRetryingSendStatus reports whether a message send status indicates an
+// active transport-level retry or fallback (rather than an initial SENDING
+// snapshot) that can supersede an earlier failed state.
+func IsRetryingSendStatus(status string) bool {
+	if IsFailedSendStatus(status) {
+		return false
+	}
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(s, "RESENDING") || strings.Contains(s, "AWAITING_RETRY") ||
+		strings.Contains(s, "NOT_DELIVERED")
 }
 
 // IsSendingSendStatus reports whether a message send status indicates an
@@ -235,12 +258,39 @@ func IsSendingSendStatus(status string) bool {
 	s := strings.ToUpper(strings.TrimSpace(status))
 	return strings.Contains(s, "SENDING") || strings.Contains(s, "PENDING") ||
 		strings.Contains(s, "QUEUED") || strings.Contains(s, "YET_TO_SEND") ||
-		strings.Contains(s, "RESENDING") || strings.Contains(s, "VALIDATING") ||
-		strings.Contains(s, "SEND_AFTER_PROCESSING") || strings.Contains(s, "NOT_DELIVERED")
+		strings.Contains(s, "RESENDING") || strings.Contains(s, "AWAITING_RETRY") ||
+		strings.Contains(s, "VALIDATING") || strings.Contains(s, "SEND_AFTER_PROCESSING") ||
+		strings.Contains(s, "NOT_DELIVERED")
 }
 
 // IsNonEditableSendStatus reports whether a message send status indicates a
 // failed or still-in-flight delivery that must not be edited.
 func IsNonEditableSendStatus(status string) bool {
 	return IsFailedSendStatus(status) || IsSendingSendStatus(status)
+}
+
+// ClassifySendEvidence maps a message or receipt status string to transport
+// delivery evidence:
+//   - SendEvidenceDelivered ("delivered") means transport-accepted/confirmed
+//     (Google OUTGOING_COMPLETE, OUTGOING_DELIVERED, OUTGOING_DISPLAYED;
+//     WhatsApp/Signal delivered, read, including WhatsApp Sender receipts),
+//     not necessarily recipient-read. Pre-receipt local send statuses
+//     (OUTGOING_SENT, "sent") return SendEvidenceNone because a subsequent
+//     failure frame or ServerError receipt can still arrive.
+//   - SendEvidenceFailed ("failed") matches terminal failure/cancel statuses.
+//   - SendEvidenceSending ("sending") matches in-flight/resending statuses
+//     (such as Google OUTGOING_RESENDING or OUTGOING_AWAITING_RETRY).
+func ClassifySendEvidence(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "OUTGOING_COMPLETE", "OUTGOING_DELIVERED", "OUTGOING_DISPLAYED",
+		"DELIVERED", "READ", "OUTGOING_READ":
+		return SendEvidenceDelivered
+	}
+	if IsFailedSendStatus(status) {
+		return SendEvidenceFailed
+	}
+	if IsSendingSendStatus(status) {
+		return SendEvidenceSending
+	}
+	return SendEvidenceNone
 }

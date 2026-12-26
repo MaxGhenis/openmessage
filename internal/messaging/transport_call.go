@@ -154,12 +154,16 @@ func (t *transportCalls) settle(record *transportCallRecord) {
 }
 
 // abandon gives up on a call unless it already returned, in which case its
-// result is waiting and abandon reports false.
-func (t *transportCalls) abandon(record *transportCallRecord, reason string, now time.Time) bool {
+// result is waiting and abandon reports false. When onAbandon is non-nil, it
+// runs atomically with the abandonment decision before the lock is released.
+func (t *transportCalls) abandon(record *transportCallRecord, reason string, now time.Time, onAbandon func()) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if record.returned {
 		return false
+	}
+	if onAbandon != nil {
+		onAbandon()
 	}
 	record.abandoned = true
 	t.abandoned++
@@ -234,6 +238,18 @@ func callTransport[T any](
 	timeout time.Duration,
 	call func(context.Context) (T, error),
 ) (T, error) {
+	return callTransportWithAbandonHook(s, ctx, item, operation, timeout, call, nil)
+}
+
+func callTransportWithAbandonHook[T any](
+	s *MessageService,
+	ctx context.Context,
+	item sqlite.OutboxItem,
+	operation string,
+	timeout time.Duration,
+	call func(context.Context) (T, error),
+	onAbandon func(),
+) (T, error) {
 	if timeout <= 0 {
 		timeout = defaultTransportCallTimeout
 	}
@@ -285,7 +301,7 @@ func callTransport[T any](
 		graceTimer.Stop()
 	}
 
-	if !s.transport.abandon(record, reason, s.clock.Now()) {
+	if !s.transport.abandon(record, reason, s.clock.Now(), onAbandon) {
 		outcome := <-done
 		s.transport.settle(record)
 		return outcome.value, outcome.err

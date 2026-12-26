@@ -373,3 +373,45 @@ func TestListContactsFromConversationsPrefilter(t *testing.T) {
 		}
 	})
 }
+
+func TestSenderNumbersByNameFindsWhoSentUnderAName(t *testing.T) {
+	store := newTestStore(t)
+	for _, msg := range []*Message{
+		{MessageID: "older", ConversationID: "conv-a", SenderName: "Peggy", SenderNumber: "+15550000001", Body: "hi", TimestampMS: 1000},
+		{MessageID: "newer", ConversationID: "conv-b", SenderName: "PEGGY Sue", SenderNumber: "+15550000002", Body: "hi", TimestampMS: 3000},
+		{MessageID: "older-again", ConversationID: "conv-a", SenderName: "Peggy", SenderNumber: "+15550000001", Body: "hi", TimestampMS: 2000},
+		{MessageID: "owner", ConversationID: "conv-a", SenderName: "Peggy", SenderNumber: "+15550009999", Body: "hi", TimestampMS: 4000, IsFromMe: true},
+		{MessageID: "no-number", ConversationID: "conv-c", SenderName: "Peggy", Body: "hi", TimestampMS: 5000},
+		{MessageID: "someone-else", ConversationID: "conv-d", SenderName: "Margaret", SenderNumber: "+15550000003", Body: "hi", TimestampMS: 6000},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatalf("upsert %s: %v", msg.MessageID, err)
+		}
+	}
+
+	got, err := store.SenderNumbersByName(" peggy ", 10)
+	if err != nil {
+		t.Fatalf("SenderNumbersByName: %v", err)
+	}
+	if want := []string{"+15550000002", "+15550000001"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("numbers = %v, want %v (newest first, once each, never the owner's or an empty one)", got, want)
+	}
+
+	got, err = store.SenderNumbersByName("peggy", 1)
+	if err != nil {
+		t.Fatalf("SenderNumbersByName with limit 1: %v", err)
+	}
+	if want := []string{"+15550000002"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("numbers with limit 1 = %v, want %v", got, want)
+	}
+
+	for _, tc := range []struct {
+		query string
+		limit int
+	}{{"", 10}, {"   ", 10}, {"peggy", 0}} {
+		got, err := store.SenderNumbersByName(tc.query, tc.limit)
+		if err != nil || got != nil {
+			t.Fatalf("SenderNumbersByName(%q, %d) = %v, %v; want nil, nil", tc.query, tc.limit, got, err)
+		}
+	}
+}

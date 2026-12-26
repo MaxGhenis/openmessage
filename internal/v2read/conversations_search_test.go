@@ -167,3 +167,66 @@ func TestSearchConversationsByMetadataTreatsLikeMetacharactersLiterally(t *testi
 	}
 	assertConversationIDs(t, got, "conversation-percent")
 }
+
+// The account owner is in nearly every chat, so their own names and number must
+// not return them all. Each finds a chat that holds nobody else.
+func TestSearchConversationsByMetadataSkipsTheOwner(t *testing.T) {
+	store, _, source := openSourceTestStore(t)
+	seedSearchFixture(t, store)
+	self, err := store.GetIdentity("identity-self")
+	if err != nil {
+		t.Fatal(err)
+	}
+	self.DisplayName = "Robin Owner"
+	if err := store.UpsertIdentity(self); err != nil {
+		t.Fatal(err)
+	}
+	owner := func(conversationID string) sqlite.ConversationParticipant {
+		return sqlite.ConversationParticipant{
+			AccountID:      "search-account",
+			ConversationID: conversationID,
+			IdentityID:     "identity-self",
+			Role:           sqlite.ParticipantRoleMember,
+			DisplayName:    "Bobbie in this chat",
+			IsActive:       true,
+		}
+	}
+	if err := store.ReplaceConversationParticipants("conversation-direct", []sqlite.ConversationParticipant{{
+		AccountID:      "search-account",
+		ConversationID: "conversation-direct",
+		IdentityID:     "identity-alice",
+		Role:           sqlite.ParticipantRoleMember,
+		IsActive:       true,
+	}, owner("conversation-direct")}); err != nil {
+		t.Fatal(err)
+	}
+	queries := []string{"robin", "bobbie", "5550009999"}
+	for _, query := range queries {
+		got, err := source.SearchConversationsByMetadata(query, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Errorf("searching the owner's %q found %d chats with other people, want none", query, len(got))
+		}
+	}
+
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conversation-note",
+		AccountID:            "search-account",
+		RemoteConversationID: "remote-note",
+		Kind:                 sqlite.ConversationKindDirect,
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      100,
+	})
+	if err := store.ReplaceConversationParticipants("conversation-note", []sqlite.ConversationParticipant{owner("conversation-note")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range queries {
+		got, err := source.SearchConversationsByMetadata(query, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertConversationIDs(t, got, "conversation-note")
+	}
+}

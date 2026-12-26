@@ -62,6 +62,11 @@ func TestIdentityKey(t *testing.T) {
 		{name: "signal platform comparison remains exact", accountID: "signal-primary", platform: "Signal", raw: "ABCDEF12-3456-7890-ABCD-EF1234567890", want: Identity{AccountID: "signal-primary", Kind: "username", Canonical: "ABCDEF12-3456-7890-ABCD-EF1234567890"}},
 		{name: "whatsapp jid", accountID: "whatsapp-primary", platform: "whatsapp", raw: " USER@S.WHATSAPP.NET ", want: Identity{AccountID: "whatsapp-primary", Kind: "jid", Canonical: "user@s.whatsapp.net"}},
 		{name: "email", accountID: "gchat-archive", platform: "gchat", raw: " Friend@Example.COM ", want: Identity{AccountID: "gchat-archive", Kind: "email", Canonical: "friend@example.com"}},
+		{name: "email that starts with a number", accountID: "google-primary", platform: "sms", raw: " +15550000001@One.example ", want: Identity{AccountID: "google-primary", Kind: "email", Canonical: "+15550000001@one.example"}},
+		{name: "same number at another domain", accountID: "google-primary", platform: "google", raw: "+15550000001@two.example", want: Identity{AccountID: "google-primary", Kind: "email", Canonical: "+15550000001@two.example"}},
+		{name: "email with digits in its domain", accountID: "google-primary", platform: "sms", raw: "+15550000001@163.example", want: Identity{AccountID: "google-primary", Kind: "email", Canonical: "+15550000001@163.example"}},
+		{name: "email that starts with a plus and no number", accountID: "google-primary", platform: "sms", raw: "+news@x.example", want: Identity{AccountID: "google-primary", Kind: "email", Canonical: "+news@x.example"}},
+		{name: "whatsapp jid that starts with a plus stays a number", accountID: "whatsapp-primary", platform: "whatsapp", raw: "+15550000001@s.whatsapp.net", want: Identity{AccountID: "whatsapp-primary", Kind: "e164", Canonical: "+15550000001"}},
 		{name: "legacy participant", accountID: "imessage-archive", platform: "imessage", raw: "legacy-participant:42", want: Identity{AccountID: "imessage-archive", Kind: "legacy_participant", Canonical: "legacy-participant:42"}},
 		{name: "username preserves case", accountID: "signal-primary", platform: "signal", raw: " MixedCaseHandle ", want: Identity{AccountID: "signal-primary", Kind: "username", Canonical: "MixedCaseHandle"}},
 	}

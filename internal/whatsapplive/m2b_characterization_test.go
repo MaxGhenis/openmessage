@@ -137,7 +137,7 @@ func TestLegacySendMediaTransportContractIsPreserved(t *testing.T) {
 	}
 }
 
-func TestLegacySendMediaUploadErrorContractIsPreserved(t *testing.T) {
+func TestLegacySendMediaSaysWhenNothingWentOut(t *testing.T) {
 	bridge := connectedMediaTestBridge()
 
 	originalUpload := uploadMedia
@@ -166,8 +166,16 @@ func TestLegacySendMediaUploadErrorContractIsPreserved(t *testing.T) {
 	if err.Error() != "upload WhatsApp media: legacy upload failure" {
 		t.Fatalf("SendMedia() error text = %q, want unchanged legacy text", err.Error())
 	}
-	if errors.Is(err, ErrSendNotDispatched) {
-		t.Fatalf("legacy SendMedia() error gained the v2-only marker: %v", err)
+	if !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("SendMedia() error = %v, want ErrSendNotDispatched", err)
+	}
+
+	clientIsConnected = func(*whatsmeow.Client) bool { return false }
+	for mime, data := range map[string]string{"image/png": "png-bytes", "image/gif": "GIF89a"} {
+		_, err := bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte(data), "file", mime, "", "")
+		if !errors.Is(err, whatsmeow.ErrNotConnected) || !errors.Is(err, ErrSendNotDispatched) {
+			t.Fatalf("SendMediaContext(%s) while disconnected = %v, want ErrNotConnected and ErrSendNotDispatched", mime, err)
+		}
 	}
 }
 

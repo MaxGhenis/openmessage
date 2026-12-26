@@ -12,17 +12,9 @@ const primaryRegressionSpecs = new Set([
   // These controls submit v2 conversation IDs to handlers whose mutation
   // dependencies are still the legacy store, so the primary read model cannot
   // observe (and in several cases cannot resolve) the mutation.
-  'lets you leave a WhatsApp group from the thread header',
   'starts a new WhatsApp chat with a number from the platform picker',
-  'favorites conversations from the header and row context menu',
-  'keeps global search active when favoriting a search result',
   'new message surfaces existing routes for the same number',
   'forwards text and media messages',
-  'lets you mute a thread from the header notification menu',
-  'supports mentions-only notifications from the conversation context menu',
-  // Draft display/deletion still use the legacy fixture successfully, but the
-  // primary router intentionally rejects /api/drafts/send in favor of v2 outbox.
-  'sends an AI draft from the thread banner',
 ]);
 
 async function openConversation(page, name) {
@@ -112,6 +104,38 @@ async function installFakeNotifications(page) {
   });
 }
 
+// Puts chats where the fixtures start them: not a favorite, notifying, in
+// Recent. Every test shares the server, so the chats go back after the test too,
+// and the tabs it made go away.
+const changedChats = new Set();
+const madeTabs = new Set();
+
+async function resetChats(request, ...ids) {
+  for (const id of ids) {
+    changedChats.add(id);
+    for (const [route, data] of [
+      ['favorite', { favorite: false }],
+      ['notification-mode', { notification_mode: 'all' }],
+      ['tab', { tab: '' }],
+    ]) {
+      const response = await request.post(`/api/conversations/${id}/${route}`, { data });
+      expect(response.status(), `${route} of ${id}`).toBe(200);
+    }
+  }
+}
+
+test.afterEach(async ({ page, request }) => {
+  // A stubbed request can still be waiting for the server when a test ends.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await resetChats(request, ...changedChats);
+  changedChats.clear();
+  for (const id of madeTabs) {
+    const response = await request.delete(`/api/tabs/${id}`);
+    expect(response.status(), `delete tab ${id}`).toBe(200);
+  }
+  madeTabs.clear();
+});
+
 test.beforeEach(async ({ page, request }, testInfo) => {
   test.fixme(
     primaryRegressionSpecs.has(testInfo.title),
@@ -121,7 +145,6 @@ test.beforeEach(async ({ page, request }, testInfo) => {
     data: {
       body: hikingDraft,
       conversation_id: 'conv1',
-      draft_id: 'draft1',
     },
   });
   await page.goto('/');
@@ -521,11 +544,11 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#sidebar-source-filters')).toContainText('Signal');
   // One duplicate WhatsApp direct chat coalesces into a multi-route row in
   // the primary lane, so the WhatsApp chip counts one fewer thread.
-  await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /WhatsApp 7/i })).toBeVisible();
 
-  await page.getByRole('button', { name: /WhatsApp 6/i }).click();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
 
-  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(6);
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(7);
   await expect(page.locator('#conversation-list')).toContainText('Weekend Hiking Group');
   await expect(page.locator('#conversation-list')).toContainText('Lisa Rodriguez');
   await expect(page.locator('#conversation-list')).toContainText('Jordan Rivera');
@@ -767,18 +790,189 @@ test('lets you scroll the platforms screen when pairing cards expand', async ({ 
     .toBeGreaterThan(30);
 });
 
-test('lets you leave a WhatsApp group from the thread header', async ({ page }) => {
-  page.on('dialog', (dialog) => dialog.accept());
-
-  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
-  await openConversation(page, 'Weekend Hiking Group');
-
+// Opens the one fixture group with a WhatsApp ID. The page asks before it
+// leaves; the result collects what it asked.
+async function openLeavableGroup(page) {
+  const questions = [];
+  page.on('dialog', (dialog) => {
+    questions.push(dialog.message());
+    dialog.accept();
+  });
+  // The outbox button shows once the page knows which store serves it.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  await openConversation(page, 'Pottery Class');
   await expect(page.locator('#chat-header-leave-group-btn')).toBeVisible();
+  return questions;
+}
+
+test('lets you leave a WhatsApp group from the thread header', async ({ page, request }) => {
+  await resetChats(request, await conversationIDNamed(page, 'Pottery Class'));
+  await page.reload();
+  await page.getByRole('button', { name: /WhatsApp 7/i }).click();
+  const questions = await openLeavableGroup(page);
+
   await page.locator('#chat-header-leave-group-btn').click();
 
-  await expect(page.locator('#thread-feedback')).toContainText('Left WhatsApp group.');
-  await expect(page.locator('#conversation-list')).not.toContainText('Weekend Hiking Group');
+  await expect(page.locator('#thread-feedback')).toHaveText('Left the group. The chat is in Archive.');
+  expect(questions).toEqual(['Leave Pottery Class on WhatsApp? The chat moves to Archive.']);
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
   await expect(page.getByRole('button', { name: /WhatsApp 6/i })).toBeVisible();
+
+  // A reload drops what the page itself remembers.
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-item').first()).toBeVisible();
+  await expect(page.locator('#conversation-list')).not.toContainText('Pottery Class');
+  await page.locator('#sidebar-tabs .sidebar-tab[data-tab="archive"]').click();
+  await openConversation(page, 'Pottery Class');
+  await expect(page.locator('#messages-area')).toContainText('The kiln is free on Thursday');
+});
+
+test('asks nothing about leaving a group until the page knows where the chat will go', async ({ page }) => {
+  await page.route('**/api/status', route => route.abort());
+  await page.reload();
+  let asked = false;
+  page.on('dialog', (dialog) => {
+    asked = true;
+    dialog.dismiss();
+  });
+  await openConversation(page, 'Pottery Class');
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('OpenMessage is still starting up. Try again in a moment.');
+  expect(asked).toBe(false);
+});
+
+test('says what went wrong when you leave a WhatsApp group', async ({ page }) => {
+  const answers = [
+    { status: 502, json: { error: 'leave WhatsApp group: info query timed out' } },
+    { json: { success: true, archived: false } },
+  ];
+  await page.route('**/api/whatsapp/leave-group', route => route.fulfill(answers.shift()));
+  await openLeavableGroup(page);
+  const feedback = page.locator('#thread-feedback');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText('leave WhatsApp group: info query timed out');
+  await expect(page.locator('#chat-header-name')).toHaveText('Pottery Class');
+
+  await page.locator('#chat-header-leave-group-btn').click();
+  await expect(feedback).toHaveText("Left the group, but couldn't move the chat to Archive.");
+});
+
+test.describe('while the page cannot read the app status', () => {
+  const askAgain = page => page.evaluate(() => window.dispatchEvent(new Event('online')));
+  const inPage = (page, ms) => page.evaluate(ms => new Promise(done => setTimeout(done, ms)), ms);
+  let answer; // changes the server's answer, or null when there is none
+  let pending;
+
+  test.beforeEach(async ({ page }) => {
+    answer = status => status;
+    pending = 0;
+    await page.route('**/api/status', async route => {
+      if (!answer) return route.abort();
+      pending += 1;
+      try {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: answer ? answer(await response.json()) : {} });
+      } finally {
+        pending -= 1;
+      }
+    });
+    await page.reload(); // so that every status request comes through here
+  });
+
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' }));
+
+  async function loseStatus(page) {
+    await expect.poll(() => pending).toBe(0); // an earlier answer would end the outage
+    await inPage(page, 100); // the page uses the last one
+    answer = null;
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+  }
+
+  async function findStatus(page) {
+    answer = status => status;
+    await askAgain(page);
+    await expect(page.locator('#compose-bar')).not.toHaveClass(/is-queueing-route/);
+  }
+
+  for (const [platform, name] of [['Google Messages', 'David Kim'], ['WhatsApp', 'Mia Torres'], ['Signal', 'Priya Shah']]) {
+    test(`the message box keeps its file, reply and text on ${platform}`, async ({ page }) => {
+      await openConversation(page, name);
+      const compose = page.locator('#compose-input');
+      const theirs = page.locator('#messages-area .msg.received').last();
+      await theirs.hover();
+      await theirs.locator('.action-reply').click();
+      await page.locator('#file-input').setInputFiles({ name: 'kept.png', mimeType: 'image/png', buffer: makeSolidPNG(40, 30) });
+      await compose.fill('Still here');
+      const kept = async () => {
+        await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+        await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+        await expect(compose).toBeEnabled();
+        await expect(compose).toHaveValue('Still here');
+      };
+      await kept();
+      await loseStatus(page);
+      await expect(page.locator('#connection-banner')).toBeVisible();
+      await expect(page.locator('#connection-banner')).toContainText('Google Messages sync is paused');
+      await kept();
+      await findStatus(page);
+      await kept();
+    });
+  }
+
+  test('a new message waits, and goes once the status is back', async ({ page }) => {
+    await openConversation(page, 'Mia Torres');
+    await loseStatus(page);
+    const text = `Sent meanwhile ${Date.now()}`;
+    let sends = 0;
+    page.on('request', request => {
+      if (/\/api\/(send|v1\/outbox\/messages)$/.test(request.url()) && request.postData().includes(text)) sends += 1;
+    });
+    const compose = page.locator('#compose-input');
+    await compose.fill(text);
+    await compose.press('Enter');
+    await expect(compose).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).toHaveText('Message queued. It will send when WhatsApp reconnects.');
+    const waiting = page.locator('#messages-area .msg.sent[data-msg-id^="tmp_"]').filter({ hasText: text });
+    await expect(waiting).toHaveCount(1);
+    // Another failed answer makes the page look at the queue again.
+    const failed = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/status'));
+    await askAgain(page);
+    await failed;
+    await inPage(page, 400); // it looks 250 ms after the answer
+    expect(sends).toBe(0);
+    await findStatus(page);
+    await expect(waiting).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: text })).toHaveCount(1);
+    expect(sends).toBe(1);
+  });
+
+  test('the message box turns off when the account was unlinked meanwhile', async ({ page }) => {
+    await openConversation(page, 'Mia Torres');
+    const compose = page.locator('#compose-input');
+    await expect(compose).toBeEnabled();
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+    // Loading the chats or the messages again redraws the box too, so hold both back.
+    let load;
+    const loading = new Promise(resolve => { load = resolve; });
+    await page.route(/\/api\/conversations(\/[^/]+\/messages)?\?/, async route => {
+      await loading;
+      await route.continue();
+    });
+    await loseStatus(page);
+    await expect(compose).toBeEnabled();
+    answer = status => ({
+      ...status,
+      connected: false,
+      google: { ...status.google, connected: false, paired: true }, // the test server sends no Google status
+      whatsapp: { ...status.whatsapp, connected: false, paired: false },
+      signal: { ...status.signal, connected: false },
+    });
+    await askAgain(page);
+    await expect(compose).toBeDisabled();
+    load();
+  });
 });
 
 test('search matches conversations, participants, and updates platform chip counts', async ({ page }) => {
@@ -1083,8 +1277,6 @@ test('opens contact details from the thread header name', async ({ page }) => {
 });
 
 test('shows the group member count and member list from the header', async ({ page }) => {
-  // Weekend Plans rather than Weekend Hiking Group: the leave-group test
-  // earlier in this file removes the hiking group from the shared server.
   await openConversation(page, 'Weekend Plans');
 
   await expect(page.locator('#chat-header-status')).toHaveText('2 members');
@@ -1283,21 +1475,10 @@ test('keeps sidebar search and tabs tightly stacked', async ({ page }) => {
 });
 
 test('favorites conversations from the header and row context menu', async ({ page, request }) => {
-  await request.post('/api/conversations/conv1/favorite', { data: { favorite: false } });
-  await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
-  await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
+  await resetChats(request, 'conv1', 'conv2');
   await page.reload();
 
   await openConversation(page, 'Sarah Chen');
-  await request.post('/_e2e/messages', {
-    data: {
-      conversation_id: 'conv2',
-      body: `Favorite badge check ${Date.now()}`,
-      sender_name: 'Marcus Johnson',
-      sender_number: '+12125550106',
-      timestamp_ms: 1738956601000,
-    },
-  });
 
   const headerFavorite = page.locator('#chat-header-favorite-btn');
   await expect(headerFavorite).toHaveAttribute('aria-pressed', 'false');
@@ -1319,13 +1500,11 @@ test('favorites conversations from the header and row context menu', async ({ pa
     .toBe(true);
 
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
-  await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
 
   const marcusFavorite = page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"]');
   await expect(marcusFavorite).toBeVisible();
-  await expect(marcusFavorite.locator('.favorite-unread')).toHaveText('1');
 
   await marcusFavorite.click();
   await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
@@ -1339,6 +1518,239 @@ test('favorites conversations from the header and row context menu', async ({ pa
   await page.locator('#chat-header-favorite-btn').click();
   await expect(page.locator('#favorites-rail .favorite-chip[title="Sarah Chen"]')).toHaveCount(0);
 });
+
+async function markChatsRead(request) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  for (const { ConversationID, UnreadCount } of conversations) {
+    if (!UnreadCount) continue;
+    const response = await request.post('/api/mark-read', { data: { conversation_id: ConversationID } });
+    expect(response.status()).toBe(200);
+  }
+}
+
+// Adds a message to Marcus Johnson's chat just after its newest one: it is new
+// whatever times other tests used there, and the list keeps its order.
+async function receiveFromMarcus(page, request, body) {
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const [newest] = await (await request.get(`/api/conversations/${encodeURIComponent(id)}/messages?limit=1`)).json();
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv2',
+      body,
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: newest.TimestampMS + 1,
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+}
+
+async function storedUnreadCount(request, name) {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  return conversations.find(conversation => conversation.Name === name).UnreadCount;
+}
+
+test('a message in another chat counts as unread until that chat is opened', async ({ page, request }) => {
+  await markChatsRead(request);
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+
+  await receiveFromMarcus(page, request, `Unread check ${Date.now()}`);
+  await expect(row.locator('.convo-unread')).toHaveText('1');
+  await expect(page).toHaveTitle('(1) OpenMessage');
+
+  await row.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+  await expect.poll(() => storedUnreadCount(request, 'Marcus Johnson')).toBe(0);
+
+  // Reload on another chat, so that the page doesn't open this one again.
+  await openConversation(page, 'Sarah Chen');
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(row.locator('.convo-unread')).toHaveCount(0);
+  await expect(page).toHaveTitle('OpenMessage');
+});
+
+test('shows unread counts on a conversation row and its favorite chip', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await request.post('/api/mark-read', { data: { conversation_id: 'conv2' } });
+  await page.reload();
+
+  await openConversation(page, 'Sarah Chen');
+  await receiveFromMarcus(page, request, `Favorite badge check ${Date.now()}`);
+
+  const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
+  await expect(marcusRow.locator('.convo-unread')).toHaveText('1');
+  await marcusRow.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Add to favorites', { exact: true }).click();
+  await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"] .favorite-unread')).toHaveText('1');
+  await markChatsRead(request);
+});
+
+test('archives a chat from its row menu and brings it back', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const tab = name => page.locator(`#sidebar-tabs .sidebar-tab[data-tab="${name}"]`);
+  const chooseFromMenu = async label => {
+    await row.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+
+  await chooseFromMenu('Archive');
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Archive.');
+  await expect(row).toHaveCount(0);
+
+  // A reload drops what the page itself remembers of the move.
+  await page.reload();
+  await expect(rows.first()).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await tab('archive').click();
+  await expect(row).toBeVisible();
+
+  await chooseFromMenu('Move to Recent');
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Recent.');
+  await expect(row).toHaveCount(0);
+  await page.reload();
+  await expect(row).toBeVisible();
+  await tab('archive').click();
+  await expect(tab('archive')).toHaveClass(/active/);
+  await expect(row).toHaveCount(0);
+});
+
+test('a new message brings an archived chat back to Recent', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const chat = await page.evaluate(async () => {
+    const conversations = await (await fetch('/api/conversations?limit=200')).json();
+    return conversations.find(conversation => conversation.Name === 'Marcus Johnson');
+  });
+  const row = page.locator(`#conversation-list .convo-item[data-id="${chat.ConversationID}"]`);
+  await row.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Archive', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Archive.');
+  await expect(row).toHaveCount(0);
+
+  // Just later than the last one, so the chat keeps its place among the others.
+  const inbound = `Back from Archive ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+      timestamp_ms: chat.LastMessageTS + 1,
+    },
+  });
+  await expect(row).toContainText(inbound);
+});
+
+test('a chat filed under a new tab stays there until the tab is deleted', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  await page.reload();
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const menuItem = label => page.locator('#context-menu .context-menu-item').getByText(label, { exact: true });
+  const recent = page.locator('#sidebar-tabs .sidebar-tab[data-tab=""]');
+  const recentCount = async () => Number(await recent.locator('.sidebar-tab-count').textContent());
+  await expect(row).toBeVisible();
+  const before = await recentCount();
+
+  const answer = page.waitForResponse(res => new URL(res.url()).pathname === '/api/tabs' && res.request().method() === 'POST');
+  await page.locator('#sidebar-tab-add').click();
+  await page.locator('.sidebar-tab-input').fill('Work');
+  await page.locator('.sidebar-tab-input').press('Enter');
+  const { tab_id: tabID } = await (await answer).json();
+  madeTabs.add(tabID);
+  const work = page.locator(`#sidebar-tabs .sidebar-tab[data-tab="${tabID}"]`);
+  await expect(work).toHaveClass(/active/);
+  await expect(rows).toHaveCount(0);
+
+  await recent.click();
+  await row.click({ button: 'right' });
+  await menuItem('Move to: Work').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved to Work.');
+  await expect(row).toHaveCount(0);
+
+  // A reload drops what the page itself remembers of the move.
+  await page.reload();
+  await expect(work.locator('.sidebar-tab-count')).toHaveText('1');
+  await expect(rows.first()).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(await recentCount()).toBe(before - 1);
+  await work.click();
+  await expect(row).toBeVisible();
+  await expect(rows).toHaveCount(1);
+
+  page.once('dialog', dialog => dialog.accept());
+  await work.click({ button: 'right' });
+  await menuItem('Delete tab').click();
+  await expect(work).toHaveCount(0);
+  await expect(row).toBeVisible();
+  await page.reload();
+  await expect(row).toBeVisible();
+  await expect(work).toHaveCount(0);
+  expect(await recentCount()).toBe(before);
+});
+
+test('a chat whose tab is gone is in Recent once the page knows the tabs', async ({ page, request }) => {
+  await resetChats(request, 'conv2');
+  const id = await conversationIDNamed(page, 'Marcus Johnson');
+  const { tab_id: tabID } = await (await request.post('/api/tabs', { data: { name: 'Work' } })).json();
+  madeTabs.add(tabID);
+  const moved = await request.post('/api/conversations/conv2/tab', { data: { tab: tabID } });
+  expect(moved.status()).toBe(200);
+  // The page is told of no tabs, so the chat's tab is one that doesn't exist.
+  const isTabs = url => url.pathname === '/api/tabs';
+  await page.route(isTabs, route => route.fulfill({ json: [] }));
+  const tabs = await holdRequests(page, isTabs);
+  await page.reload();
+  const rows = page.locator('#conversation-list .convo-item');
+  const row = page.locator(`#conversation-list .convo-item[data-id="${id}"]`);
+  const count = page.locator('#sidebar-tabs .sidebar-tab[data-tab=""] .sidebar-tab-count');
+  await expect(rows.first()).toBeVisible();
+  // Only the tabs' answer may draw the list again, not a later list.
+  const lists = await holdRequests(page, url => url.pathname === '/api/conversations');
+  await expect(row).toHaveCount(0);
+  const before = Number(await count.textContent());
+
+  await tabs.release();
+  await expect(row).toBeVisible();
+  await expect(count).toHaveText(String(before + 1));
+  await row.click({ button: 'right' });
+  const items = page.locator('#context-menu .context-menu-item');
+  await expect(items.getByText('Archive', { exact: true })).toBeVisible();
+  await expect(items.getByText('Move to Recent', { exact: true })).toHaveCount(0);
+  await lists.release();
+});
+
+// Holds the matching requests until release(), so a test can look at the page
+// while they are on the way. Held requests go on to the routes set up before.
+async function holdRequests(page, match) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const handler = async route => { await held; await route.fallback(); };
+  await page.route(match, handler);
+  return {
+    release: async () => {
+      release();
+      await page.unroute(match, handler);
+    },
+  };
+}
+
+const listedIDs = page => page.locator('#conversation-list .convo-item')
+  .evaluateAll(rows => rows.map(row => row.dataset.id).join(' '));
 
 async function showFavorites(page, count) {
   await page.route(url => url.pathname === '/api/conversations', async route => {
@@ -1454,10 +1866,66 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 601, threeRows, 200);
   await expectLayout(1100, 600, oneRow, 300);
   await expectLayout(820, 360, oneRow, 45);
-  // On a phone, an open thread covers the list.
+  // On a phone in portrait, an open thread covers the list, and the rail wraps up to three rows.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#chat-back-btn').click();
-  await expectLayout(390, 844, oneRow, 500);
+  await expectLayout(390, 844, threeRows, 408);
+  // While search results show, the keyboard is usually up and the layout can't
+  // see it, so the rail keeps to one row. The rail follows the list on screen,
+  // not the search box: focus alone, or a search still waiting for its
+  // results, changes nothing, and the rail doesn't move when focus leaves.
+  const results = page.locator('#conversation-list .convo-item');
+  await page.locator('#search-input').focus();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(threeRows);
+  const listBefore = await listedIDs(page);
+  const search = await holdRequests(page, url => url.pathname === '/api/search');
+  const searchAsked = page.waitForRequest(req => new URL(req.url()).pathname === '/api/search');
+  await page.locator('#search-input').fill('Jordan');
+  await searchAsked;
+  expect(await listedIDs(page)).toBe(listBefore);
+  expect(await railHeight()).toBe(threeRows);
+  await search.release();
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(oneRow);
+  await page.locator('#search-input').blur();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(oneRow);
+  // Clearing the search, or pressing Escape, puts the conversations back
+  // straight away, and the rail with them, and asks for a fresh list. All of it
+  // is read in the same step as the event, so a late redraw or a refresh that
+  // was coming anyway can't pass.
+  for (const how of ['clear', 'escape']) {
+    const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+    const after = await page.locator('#search-input').evaluate((input, how) => {
+      const realFetch = window.fetch;
+      const asked = [];
+      window.fetch = (...args) => {
+        asked.push(new URL(args[0], location.href).pathname);
+        return realFetch(...args);
+      };
+      if (how === 'clear') {
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+      window.fetch = realFetch;
+      return {
+        asked: asked.filter(path => path === '/api/conversations').length,
+        query: input.value,
+        ids: [...document.querySelectorAll('#conversation-list .convo-item')].map(row => row.dataset.id).join(' '),
+        rail: document.querySelector('#favorites-rail').getBoundingClientRect().height,
+      };
+    }, how);
+    expect(after, how).toEqual({ asked: 1, query: '', ids: listBefore, rail: threeRows });
+    await list.release();
+    await page.locator('#search-input').fill('Jordan');
+    await expect(results).toHaveCount(5);
+    expect(await railHeight()).toBe(oneRow);
+  }
+  await page.locator('#search-input').fill('');
+  await expect.poll(railHeight).toBe(threeRows);
 
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.locator('#outbox-toggle-btn').click();
@@ -1465,10 +1933,193 @@ test('many favorites scroll inside the rail and leave room for conversations', a
   await expectLayout(1100, 800, oneRow, 45);
   await page.locator('#outbox-tray-close').click();
   await expectLayout(1100, 800, threeRows, 350);
+  // A desktop has no on-screen keyboard, so search results keep three rows.
+  await page.locator('#search-input').fill('Jordan');
+  await expect(results).toHaveCount(5);
+  expect(await railHeight()).toBe(threeRows);
+});
+
+// On a phone, search results stay put while focus moves.
+const showPhoneSearchResults = async (page, width, height) => {
+  const rail = await showFavorites(page, 40);
+  await page.setViewportSize({ width, height });
+  if (await page.locator('#chat-back-btn').isVisible()) await page.locator('#chat-back-btn').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  const railHeight = () => rail.evaluate(el => el.getBoundingClientRect().height);
+  await expect.poll(railHeight).toBe(142);
+  await page.locator('#search-input').fill('Jordan');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(5);
+  expect(await railHeight()).toBe(50);
+  const firstResult = page.locator('#conversation-list .convo-item').first();
+  return { railHeight, firstResult };
+};
+
+test('on a small phone, naming a new tab leaves the search results where they are', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 360, 640);
+  const resultTop = () => firstResult.evaluate(el => el.getBoundingClientRect().top);
+  const before = await resultTop();
+
+  // The new tab's name box takes focus from the search box, with the keyboard still up.
+  await page.locator('#sidebar-tab-add').click();
+  await expect(page.locator('.sidebar-tab-input')).toBeFocused();
+  await page.waitForTimeout(400);
+  expect(await railHeight()).toBe(50);
+  expect(await resultTop()).toBe(before);
+});
+
+test('acting on a chat or a tab during a search keeps the results', async ({ page }) => {
+  const { railHeight, firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const results = await listedIDs(page);
+  const resultsStay = async action => {
+    await expect(page.locator('#search-input'), action).toHaveValue('Jordan');
+    expect(await listedIDs(page), action).toBe(results);
+    expect(await railHeight(), action).toBe(50);
+  };
+  // The server's answers are made up here, so no chat or tab really changes.
+  const answer = (path, status, json) => page.route(
+    url => path.test(url.pathname),
+    (route, req) => (req.method() === 'POST' ? route.fulfill({ status, json }) : route.fallback()),
+  );
+  const feedback = page.locator('#thread-feedback');
+  const chooseFromMenu = async label => {
+    await firstResult.click({ button: 'right' });
+    await page.locator('#context-menu .context-menu-item').getByText(label, { exact: true }).click();
+  };
+  const nameNewTab = async name => {
+    await page.locator('#sidebar-tab-add').click();
+    await page.locator('.sidebar-tab-input').fill(name);
+    await page.locator('.sidebar-tab-input').press('Enter');
+  };
+
+  await answer(/^\/api\/conversations\/[^/]+\/notification-mode$/, 200, { notification_mode: 'muted' });
+  await chooseFromMenu('Mute notifications');
+  await expect(feedback).toContainText('Notifications set to muted.');
+  await resultsStay('mute');
+
+  await answer(/^\/api\/conversations\/[^/]+\/tab$/, 200, {});
+  await chooseFromMenu('Archive');
+  await expect(feedback).toContainText('Moved to Archive.');
+  await resultsStay('move to a tab');
+
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(5);
+  await resultsStay('start selecting');
+  await page.locator('#bulk-cancel-btn').click();
+  await expect(page.locator('#conversation-list .convo-select-box')).toHaveCount(0);
+  await resultsStay('stop selecting');
+
+  await answer(/^\/api\/tabs$/, 500, { error: 'No room for another tab' });
+  await nameNewTab('Work');
+  await expect(feedback).toContainText('No room for another tab');
+  await expect(page.locator('#sidebar-tab-add')).toBeVisible();
+  await resultsStay('fail to create a tab');
+
+  await answer(/^\/api\/tabs$/, 200, { tab_id: 'tab-work', name: 'Work' });
+  await nameNewTab('Work');
+  await expect(page.locator('.sidebar-tab.active')).toContainText('Work');
+  await resultsStay('create a tab');
+
+  // Leaving the search shows the tab that was just made, which is empty. The
+  // fresh list is held back, so it can't cover up results that came back.
+  const list = await holdRequests(page, url => url.pathname === '/api/conversations');
+  await page.locator('#search-input').fill('');
+  await expect(page.locator('#conversation-list .convo-item')).toHaveCount(0);
+  // Once the search is over, the same actions don't bring its results back.
+  await page.locator('#select-toggle-btn').click();
+  await expect(page.locator('#bulk-bar')).toBeVisible();
+  expect(await listedIDs(page)).toBe('');
+  const listed = page.waitForResponse(res => new URL(res.url()).pathname === '/api/conversations');
+  await list.release();
+  await listed;
+});
+
+// Answers a search with change(results, query), given the server's results for "Jordan".
+const answerSearch = (page, change) => page.route(url => url.pathname === '/api/search', async route => {
+  const url = new URL(route.request().url());
+  const query = url.searchParams.get('q');
+  url.searchParams.set('q', 'Jordan');
+  const response = await route.fetch({ url: url.href });
+  await route.fulfill({ response, json: change(await response.json(), query) });
+});
+
+test('the menu of a search result knows its tab and notification setting', async ({ page }) => {
+  // The result gets a tab and a setting here, so no chat has to change.
+  await answerSearch(page, ([first]) => [{ ...first, tab: 'archive', notification_mode: 'muted' }]);
+  await page.locator('#search-input').fill('Jordan');
+  const results = page.locator('#conversation-list .convo-item');
+  await expect(results).toHaveCount(1);
+  await results.click({ button: 'right' });
+  const items = page.locator('#context-menu .context-menu-item');
+  await expect(items.filter({ hasText: /^\s*Move to Recent\s*$/ })).toHaveCount(1);
+  await expect(items.filter({ hasText: /^\s*Archive\s*$/ })).toHaveCount(0);
+  await expect(items.filter({ hasText: 'Mute notifications' })).toContainText('Current');
+});
+
+test('only selected chats that are listed count and move', async ({ page }) => {
+  // The server's answer is made up here, so no chat really moves.
+  const moves = [];
+  await page.route(url => url.pathname === '/api/conversations/move', (route, req) => {
+    moves.push(req.postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  let firstID;
+  await answerSearch(page, (results, query) => {
+    firstID = results[0].ConversationID;
+    return { Jordan: results, 'Jordan R': results.slice(0, 1) }[query] || [];
+  });
+  const rows = page.locator('#conversation-list .convo-item');
+  const count = page.locator('#bulk-count');
+  const targets = page.locator('#context-menu .context-menu-item');
+  const search = async (text, results) => {
+    await page.locator('#search-input').fill(text);
+    await expect(rows).toHaveCount(results);
+  };
+
+  await search('Jordan', 5);
+  await page.locator('#select-toggle-btn').click();
+  await page.locator(`#conversation-list .convo-item[data-id="${firstID}"]`).click();
+  await page.locator(`#conversation-list .convo-item:not([data-id="${firstID}"])`).first().click();
+  await expect(count).toHaveText('2 selected');
+
+  // A narrower search lists only one of them, and only that one moves.
+  await search('Jordan R', 1);
+  await expect(count).toHaveText('1 selected');
+  await page.locator('#bulk-move-btn').click();
+  // Results come from every tab, so the tab that was open before is offered too.
+  await targets.getByText('Move to Recent', { exact: true }).click();
+  await expect(page.locator('#thread-feedback')).toContainText('Moved 1 thread to Recent.');
+  expect(moves).toEqual([{ ids: [firstID], tab: '' }]);
+
+  // A search without results has nothing to move.
+  await page.locator('#select-toggle-btn').click();
+  await rows.first().click();
+  await expect(count).toHaveText('1 selected');
+  await search('qqzzqq', 0);
+  await expect(count).toHaveText('0 selected');
+  await expect(page.locator('#bulk-move-btn')).toBeDisabled();
+
+  // Without a search, the chat is listed again and still selected. It is
+  // already in the open tab, so that one isn't offered.
+  await page.locator('#search-input').fill('');
+  await expect(count).toHaveText('1 selected');
+  await page.locator('#bulk-move-btn').click();
+  await expect(targets.getByText('Archive', { exact: true })).toBeVisible();
+  await expect(targets.getByText('Move to Recent', { exact: true })).toHaveCount(0);
+});
+
+test('on a phone, one click on a search result opens it', async ({ page }) => {
+  const { firstResult } = await showPhoneSearchResults(page, 390, 844);
+  const resultID = await firstResult.getAttribute('data-id');
+  await page.locator('#search-input').focus();
+  // Pressing the mouse takes focus from the search box before the click lands.
+  await firstResult.click();
+  await expect(page.locator('.sidebar')).toBeHidden();
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => new URL(location.href).searchParams.get('conversation'))).toBe(resultID);
 });
 
 test('keeps global search active when favoriting a search result', async ({ page, request }) => {
-  await request.post('/api/conversations/conv2/favorite', { data: { favorite: false } });
+  await resetChats(request, 'conv2');
   await page.reload();
 
   await page.locator('#search-input').fill('Marcus');
@@ -1483,6 +2134,10 @@ test('keeps global search active when favoriting a search result', async ({ page
   await expect(page.locator('#conversation-list')).toContainText('Marcus Johnson');
   await expect(page.locator('#conversation-list')).not.toContainText('Sarah Chen');
   await expect(page.locator('#favorites-rail .favorite-chip[title="Marcus Johnson"]')).toBeVisible();
+
+  // The results came again from the server, which knows it is a favorite.
+  await marcusRow.click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item').getByText('Remove from favorites', { exact: true })).toBeVisible();
 });
 
 test('inserts emoji into the compose message', async ({ page }) => {
@@ -2033,18 +2688,22 @@ test('compose emoji picker fills available width and height without unnecessary 
 
   // Header height growth while open shrinks picker without overlapping #chat-header, and clearing restores height.
   try {
-    await page.evaluate(() => {
-      const status = document.getElementById('chat-header-status');
-      status.textContent = 'Header line 1\nHeader line 2\nHeader line 3';
-      status.style.whiteSpace = 'pre-line';
-    });
-    await expect.poll(async () => {
-      const m = await measureMetrics();
-      return m.headerBottom > desktopAfterInsert.headerBottom
-        && m.panelHeight < desktopAfterInsert.panelHeight
-        && m.panelTop >= m.headerBottom + 8;
-    }).toBe(true);
-    expectPickerBounds(await measureMetrics(), { minHeight: 550 });
+    // The app writes its own text here on a refresh, so write this again until
+    // it has been measured.
+    await expect(async () => {
+      await page.evaluate(() => {
+        const status = document.getElementById('chat-header-status');
+        status.textContent = 'Header line 1\nHeader line 2\nHeader line 3';
+        status.style.whiteSpace = 'pre-line';
+      });
+      await expect.poll(async () => {
+        const m = await measureMetrics();
+        return m.headerBottom > desktopAfterInsert.headerBottom
+          && m.panelHeight < desktopAfterInsert.panelHeight
+          && m.panelTop >= m.headerBottom + 8;
+      }, { timeout: 1000 }).toBe(true);
+      expectPickerBounds(await measureMetrics(), { minHeight: 550 });
+    }).toPass({ timeout: 10_000 });
   } finally {
     await page.evaluate(() => {
       const status = document.getElementById('chat-header-status');
@@ -2109,7 +2768,9 @@ test('compose emoji picker fills available width and height without unnecessary 
   try {
     await page.evaluate(() => {
       window.__realVVOffsetTopDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'offsetTop');
+      window.__realVVHeightDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
       Object.defineProperty(VisualViewport.prototype, 'offsetTop', { get: () => 120, configurable: true });
+      Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 500, configurable: true });
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
     await expect.poll(async () => (await measureMetrics()).panelTop).toBeGreaterThanOrEqual(124);
@@ -2121,8 +2782,12 @@ test('compose emoji picker fills available width and height without unnecessary 
       if (window.__realVVOffsetTopDesc) {
         Object.defineProperty(VisualViewport.prototype, 'offsetTop', window.__realVVOffsetTopDesc);
         delete window.__realVVOffsetTopDesc;
-        window.visualViewport.dispatchEvent(new Event('resize'));
       }
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+      }
+      window.visualViewport.dispatchEvent(new Event('resize'));
     });
   }
   await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
@@ -2435,7 +3100,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
+  // In a pane under 352px, min(320px, calc(100cqw - 32px)) shrinks the reaction panel to fit inside it while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
   await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
@@ -2692,6 +3357,60 @@ test('forwards text and media messages', async ({ page }) => {
   await expect(forwardedMedia.locator('img[src*="/api/media/"]')).toBeVisible();
 });
 
+test('does not offer to forward the placeholder of a missing attachment', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const bodies = ['Any words', '[Photo]', '[Video]', '[GIF]', '[Audio]', '[Voice note]', '[Sticker]', '[Attachment]',
+    '[Document]', '[Album]', '[View-once message]', '[Sticker pack]', '[Sticker pack: Cats]', '[Sticker pack: Cats\nDogs]'];
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: bodies.map((Body, i) => ({
+      ConversationID: conversationID, MessageID: `placeholder-${i}`, TimestampMS: now - i * 1000,
+      Body, IsFromMe: false, Status: 'received', MediaID: '', MimeType: '', SourcePlatform: 'signal',
+    })),
+  }));
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(bodies.length);
+  for (const [i, body] of bodies.entries()) {
+    const message = page.locator(`#messages-area .msg[data-msg-id="placeholder-${i}"]`);
+    // A line break shows as <br>, so look for the first line only.
+    await expect(message).toContainText(body.split('\n')[0]);
+    await expect(message.locator('.action-forward')).toBeEnabled({ enabled: i === 0 });
+  }
+  const forward = page.locator('#context-menu [data-action="forward-message"]');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-1"]').click({ button: 'right' });
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.locator('#messages-area .msg[data-msg-id="placeholder-0"]').click({ button: 'right' });
+  await expect(forward).toBeEnabled();
+});
+
+test('forwards a file without its placeholder text', async ({ page }) => {
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({
+    json: [{
+      ConversationID: conversationID, MessageID: 'bare-pdf', TimestampMS: Date.now(), Body: '[Document]',
+      IsFromMe: false, Status: 'received', MediaID: 'bare-pdf', MimeType: 'application/pdf', SourcePlatform: 'whatsapp',
+    }],
+  }));
+  await page.route('**/api/media/bare-pdf', route => route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4' }));
+  await openConversation(page, 'Marcus Johnson');
+  // Forward offers Signal chats and uses the outbox only once the status has loaded.
+  await expect(page.locator('#outbox-toggle-btn')).toBeVisible();
+  const message = page.locator('#messages-area .msg[data-msg-id="bare-pdf"]');
+  await expect(message).toContainText('PDF document');
+  await expect(message).not.toContainText('[Document]');
+  await message.hover();
+  await message.locator('.action-forward').click();
+  await expect(page.locator('#forward-preview')).toHaveText('Attachment');
+  await page.locator('#forward-search').fill('Taylor');
+  const sent = page.waitForRequest('**/api/v1/outbox/media');
+  await page.locator('#forward-list .forward-target').filter({ hasText: 'Taylor Price' }).click();
+  const form = (await sent).postDataBuffer().toString('latin1');
+  expect(form).toContain('name="caption"');
+  expect(form).not.toContain('[Document]');
+  await expect(page.locator('#thread-feedback')).toContainText('Forwarded to Taylor Price.');
+});
+
 test('sends a message through the compose box', async ({ page }) => {
   const outbound = `Playwright outbound ${Date.now()}`;
 
@@ -2762,12 +3481,11 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
-  const target = page.locator('#messages-area .msg.received').last();
+// Opens the quick reaction bar of the message that is the target now, even if
+// others arrive after it.
+async function openReactionBar(page, target) {
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
-  const answered = page.waitForResponse(response =>
-    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
   // Hovering a row shows its buttons. The thread follows its newest message until
   // the user scrolls, and Playwright's own scroll doesn't count, so a late render
   // can move this row away after the hover. Then hover it again.
@@ -2780,10 +3498,98 @@ async function reactToLastReceivedMessage(page) {
     }
     await expect(picker).toHaveClass(/\bshow\b/, { timeout: 500 });
   }).toPass();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  return { messageID, message, picker, panel: message.locator('.emoji-full-panel') };
+}
+
+async function reactToLastReceivedMessage(page) {
+  const { message, picker } = await openReactionBar(page, page.locator('#messages-area .msg.received').last());
+  const answered = page.waitForResponse(response =>
+    response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
+  const emoji = (await picker.locator('button').first().textContent()).trim();
+  await picker.locator('button').first().click();
   return { message, emoji, response: await answered };
 }
+
+// Measures against the area's content, not the screen: focus in the search box can
+// scroll the area sideways, and a panel that runs past the edge then looks inside.
+async function expectInsideMessagesArea(locator) {
+  const space = await locator.evaluate(el => {
+    const area = document.getElementById('messages-area');
+    const start = area.getBoundingClientRect().left - area.scrollLeft;
+    const box = el.getBoundingClientRect();
+    return { left: box.left - start, right: start + area.clientWidth - box.right };
+  });
+  expect(space.left).toBeGreaterThanOrEqual(0);
+  expect(space.right).toBeGreaterThanOrEqual(0);
+}
+
+for (const width of [360, 300]) {
+  for (const [kind, thread, body] of [
+    ['a sent message', 'Paged Thread', 'Paged message 150'],
+    ['a received message', 'Paged Thread', 'Paged message 149'],
+    ['a group message', 'Strategy Lab', 'recent logistics outage'],
+  ]) {
+    test(`fits the reaction bar and the full panel beside ${kind} at ${width}px`, async ({ page }) => {
+      await openConversation(page, thread);
+      await page.setViewportSize({ width, height: 780 });
+      const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: body }));
+      const more = picker.getByRole('button', { name: 'More reactions' });
+
+      await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+      await expectInsideMessagesArea(picker);
+      await expectInsideMessagesArea(more);
+      await more.click();
+      await expect(panel).toHaveClass(/\bshow\b/);
+      await expectInsideMessagesArea(panel);
+    });
+  }
+}
+
+test('offers every quick reaction a phone hides in the full panel and sends the one chosen', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/react', async route => {
+    sent.push(route.request().postDataJSON());
+    await route.fulfill({ json: { success: true, state: 'confirmed' } });
+  });
+  await openConversation(page, 'Paged Thread');
+  await page.setViewportSize({ width: 360, height: 780 });
+  const { messageID, picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  const hidden = await picker.locator('button[data-emoji]').evaluateAll(buttons =>
+    buttons.filter(button => getComputedStyle(button).display === 'none').map(button => button.dataset.emoji));
+  expect(hidden.length).toBeGreaterThan(0);
+
+  await picker.locator('.emoji-plus').click();
+  const offered = await panel.locator('.emoji-grid button').evaluateAll(buttons => buttons.map(button => button.dataset.emoji));
+  expect(offered).toEqual(expect.arrayContaining(hidden));
+
+  await panel.locator('.emoji-search input').fill('flame');
+  await panel.locator('.emoji-grid button[data-emoji="🔥"]').click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ message_id: messageID, emoji: '🔥', action: 'add' });
+});
+
+test('shows all twelve quick reactions in a wide pane with a mouse', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openConversation(page, 'Paged Thread');
+  const { picker } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+  await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(12);
+});
+
+test.describe('quick reactions on a wide touch screen', () => {
+  test.use({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true });
+
+  test('shows six and a "+" of about 36px', async ({ page }) => {
+    await openConversation(page, 'Paged Thread');
+    // Too wide for the narrow-pane rule, so only the touch rule can hide the rest.
+    expect(await page.locator('#chat-pane').evaluate(el => el.clientWidth)).toBeGreaterThan(580);
+    const { picker, panel } = await openReactionBar(page, page.locator('#messages-area .msg').filter({ hasText: 'Paged message 149' }));
+    await expect(picker.locator('button[data-emoji]:visible')).toHaveCount(6);
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('width', '36px');
+    await expect(picker.locator('.emoji-plus')).toHaveCSS('height', '36px');
+    await picker.locator('.emoji-plus').tap();
+    await expect(panel).toHaveClass(/\bshow\b/);
+  });
+});
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
@@ -2834,6 +3640,172 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   } finally {
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
   }
+});
+
+// /api/react answers 202 once the first try is refused. The app tries again 5
+// seconds later.
+async function reactThenFailLater(page, request, lastResult) {
+  for (const next_result of ['not_connected', lastResult]) {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result } });
+  }
+  const { response, emoji } = await reactToLastReceivedMessage(page);
+  expect(response.status()).toBe(202);
+  return emoji;
+}
+
+const outboxReactions = page => page.locator('#outbox-tray .outbox-row').filter({ hasText: 'Reaction' });
+
+test('keeps a reaction that is refused later in the outbox until it is dismissed, also from the list on a phone', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  try {
+    const emoji = await reactThenFailLater(page, request, 'rejected');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#chat-back-btn').click();
+    const count = page.locator('#outbox-count');
+    await expect(count).toHaveClass(/\bfailed\b/, { timeout: 15_000 });
+    await expect(count).toBeVisible();
+    await expect(page.locator('#outbox-toggle-btn')).toHaveAttribute('aria-label', /, 1 failed$/);
+
+    // Two refreshes of the list don't remove it.
+    for (let i = 0; i < 2; i++) {
+      const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/outbox');
+      await page.locator('#outbox-toggle-btn').click();
+      await refreshed;
+      if (i === 0) await page.locator('#outbox-tray-close').click();
+    }
+    const row = outboxReactions(page);
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(`Reaction ${emoji}`);
+    await expect(row).toContainText('Sarah Chen');
+    await expect(row).toContainText('Not sent');
+    await row.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(row).toHaveCount(0);
+    await expect(page.locator('#outbox-tray-close')).toBeFocused();
+    await expect(count).not.toHaveClass(/\bfailed\b/);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('says in the open chat on a phone, and in the outbox, that a reaction whose later try got no answer may not have gone out', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  try {
+    await reactThenFailLater(page, request, 'uncertain');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const feedback = page.locator('#thread-feedback');
+    await expect(feedback).toContainText('A reaction may not have gone out', { timeout: 15_000 });
+    await expect(feedback).toBeVisible();
+    await page.locator('#chat-back-btn').click();
+    await page.locator('#outbox-toggle-btn').click();
+    const row = outboxReactions(page);
+    await expect(row).toContainText('May not have gone out');
+    await expect(row).toHaveCount(1);
+    await row.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(row).toHaveCount(0);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('looks a later reaction up again after a failed lookup, and lists only the one that failed', async ({ page }) => {
+  const ids = ['later-refused', 'later-sent'];
+  await page.route('**/api/react', route => route.fulfill({
+    status: 202, json: { success: true, queued: true, outbox_id: ids.shift(), state: 'not_dispatched' },
+  }));
+  let lookups = 0;
+  let sentLookups = 0;
+  // Once both are being looked up, the list never answers again.
+  await page.route(/\/api\/v1\/outbox\?/, route => lookups && sentLookups ? undefined : route.fulfill({ json: [] }));
+  await page.route('**/api/v1/outbox/later-refused', route => {
+    lookups += 1;
+    return lookups <= 3
+      ? route.fulfill({ status: 500, json: { error: 'internal error' } })
+      : route.fulfill({ json: { outbox_id: 'later-refused', state: 'rejected', error_code: 'reaction_target_never_sent' } });
+  });
+  await page.route('**/api/v1/outbox/later-sent', route => {
+    sentLookups += 1;
+    return route.fulfill({ json: { outbox_id: 'later-sent', state: 'confirmed' } });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const message = page.locator('#messages-area .msg.received').last();
+  for (const emoji of ['👍', '🎉']) {
+    await message.evaluate((el, emoji) => window.sendReaction(el.dataset.msgId, emoji), emoji);
+  }
+  await expect(page.locator('#outbox-count')).toHaveClass(/\bfailed\b/, { timeout: 20_000 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(outboxReactions(page)).toHaveCount(1);
+  await expect(outboxReactions(page)).toContainText('Reaction 👍');
+  await expect(outboxReactions(page)).toContainText('The message it reacts to was never sent.');
+});
+
+test('shows the outbox list while a later reaction is still being looked up', async ({ page }) => {
+  let reacted = false;
+  await page.route('**/api/react', route => {
+    reacted = true;
+    return route.fulfill({ status: 202, json: { success: true, queued: true, outbox_id: 'later-slow', state: 'not_dispatched' } });
+  });
+  let lookups = 0;
+  await page.route('**/api/v1/outbox/later-slow', () => { lookups += 1; });
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: reacted
+    ? [{ outbox_id: 'waiting-text', kind: 'text', state: 'queued', summary: 'a waiting text', conversation_id: 'conv1' }]
+    : [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+  // The refresh that starts the lookup shows the list. The next one would hide a wait.
+  await expect(page.locator('#outbox-count')).toHaveText('1', { timeout: 3000 });
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(page.locator('#outbox-tray')).toContainText('a waiting text');
+  // The refreshes don't look it up again meanwhile.
+  await page.waitForTimeout(500);
+  expect(lookups).toBe(1);
+});
+
+test('keeps a dismissed reaction dismissed when a second quick tap is answered late', async ({ page }) => {
+  const keys = [];
+  let answerSecond;
+  const answer = { status: 202, json: { success: true, queued: true, outbox_id: 'later-twice', state: 'not_dispatched' } };
+  await page.route('**/api/react', async route => {
+    keys.push(route.request().postDataJSON().idempotency_key);
+    if (keys.length === 2) await new Promise(resolve => { answerSecond = resolve; });
+    await route.fulfill(answer);
+  });
+  await page.route('**/api/v1/outbox/later-twice', route => route.fulfill({ json: { outbox_id: 'later-twice', state: 'rejected' } }));
+  await page.route(/\/api\/v1\/outbox\?/, route => route.fulfill({ json: [] }));
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg.received').last().evaluate(el => {
+    window.sendReaction(el.dataset.msgId, '👍');
+    window.secondTap = window.sendReaction(el.dataset.msgId, '👍');
+  });
+  const row = outboxReactions(page);
+  await expect(page.locator('#outbox-count')).toHaveClass(/\bfailed\b/);
+  await page.locator('#outbox-toggle-btn').click();
+  await row.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(row).toHaveCount(0);
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/outbox');
+  answerSecond();
+  await page.evaluate(() => window.secondTap);
+  await refreshed;
+  await page.waitForTimeout(1000);
+  await expect(row).toHaveCount(0);
+  await expect(page.locator('#outbox-count')).not.toHaveClass(/\bfailed\b/);
+});
+
+test('removes the translucent reaction when it fails later', async ({ page }) => {
+  let state = 'not_dispatched';
+  await page.route('**/api/react', route => route.fulfill({
+    status: 202, json: { success: true, queued: true, outbox_id: 'later-pill', state },
+  }));
+  await page.route('**/api/v1/outbox/later-pill', route => route.fulfill({ json: { outbox_id: 'later-pill', state } }));
+  const { message, pending } = await openReactionThread(page);
+  await message.evaluate(el => window.sendReaction(el.dataset.msgId, '👍'));
+  await expect(pending).toHaveCount(1);
+  state = 'rejected';
+  await page.locator('#outbox-toggle-btn').click();
+  await expect(outboxReactions(page)).toContainText('Not sent');
+  await expect(pending).toHaveCount(0, { timeout: 1000 });
 });
 
 // Use Alex's seeded conv8 message. Only this page sees the test's stored counts.
@@ -3460,12 +4432,13 @@ test('a send that failed while Google reconnected unseen goes once per reconnect
   const id = (await stored())[0].id;
   expect(id).toBeTruthy();
 
-  // It waits, queued rather than failed.
+  // It waits, queued rather than failed, with a manual Retry button.
   await page.waitForTimeout(3_000);
   expect(keys.length).toBe(1);
   await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
   await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
-  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
 
   // The page applies Google's status again with every WhatsApp, Signal or
   // backfill status. Google hasn't reconnected, so nothing goes.
@@ -3549,6 +4522,132 @@ test('a send that fails after Google already reconnected goes again at once', as
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect(keys).toEqual([id, id]);
 });
+
+// Sends a text that fails with a reconnect error, so it waits for a reconnect.
+// Each later try gets the next of `answers`.
+async function queueWaitingText(page, answers) {
+  const outbound = `Waiting for reconnect ${Date.now()}`;
+  const sends = [];
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON());
+    return route.fulfill([sessionExpired, ...answers][sends.length - 1]);
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+  expect(sends).toHaveLength(1);
+  return { bubble, outbound, sends };
+}
+
+const sentOnRetry = { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-waiting-retried' } };
+const sendOf = ({ message, idempotency_key, send_again }) => ({ message, idempotency_key, send_again });
+
+test('Retry sends a message that waits for a reconnect, from the button, the shortcut and the menu', async ({ page }) => {
+  const { bubble, outbound, sends } = await queueWaitingText(page, [sessionExpired, sessionExpired, sentOnRetry]);
+  const retry = bubble.locator('.msg-retry-send');
+
+  // Still no session, so it waits again.
+  await retry.click();
+  await expect.poll(() => sends.length).toBe(2);
+  await expect(retry).toHaveText('Retry');
+  await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+
+  await bubble.hover();
+  await bubble.locator('.action-retry-send').click();
+  await expect.poll(() => sends.length).toBe(3);
+  await expect(retry).toHaveText('Retry');
+
+  await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+  await page.locator('#context-menu').getByText('Retry send').click();
+  await expect.poll(() => sends.length).toBe(4);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  await expect(retry).toHaveCount(0);
+  // The same message each time, under the same key.
+  expect(sends[0].message).toBe(outbound);
+  expect(sends[0].idempotency_key).toBeTruthy();
+  expect(sends.map(sendOf)).toEqual(Array(4).fill(sendOf(sends[0])));
+});
+
+test('Retry while offline sends the waiting message once the page is back online', async ({ page }) => {
+  const { bubble, sends } = await queueWaitingText(page, [sentOnRetry]);
+  const banner = page.locator('#connection-banner');
+  // Alone, going offline and back on the same Google connection sends nothing.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(500);
+  expect(sends).toHaveLength(1);
+
+  await expect(banner).toBeHidden();
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('No internet connection');
+  await bubble.locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toContainText('It will send when you are back online.');
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  expect(sends).toHaveLength(1);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(banner).toBeHidden();
+  await expect.poll(() => sends.length).toBe(2);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sendOf(sends[1])).toEqual(sendOf(sends[0]));
+});
+
+test('a GIF search that times out does not hold messages', async ({ page }) => {
+  const outbound = `After a slow GIF search ${Date.now()}`;
+  const sends = [];
+  await serveLegacySends(page);
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 502,
+    json: { error: 'search GIFs: context deadline exceeded (Client.Timeout exceeded while awaiting headers)' },
+  }));
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON().message);
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'e2e-after-gif-timeout' } });
+  });
+  await page.reload();
+  await openConversation(page, 'David Kim');
+
+  // The panel shows the network message, so the page read the error as one.
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-status')).toContainText('No internet connection');
+  await expect(page.locator('#connection-banner')).toBeHidden();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sends).toEqual([outbound]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  expect(sends).toEqual([outbound]);
+});
+
+for (const [change, answer, buttonText] of [
+  ['may have gone out', { status: 409, json: { success: false, status: 'FAILED', interrupted_at: 1_700_000_000_000, error: 'The last try failed, but it may have gone out.' } }, 'Send again (may duplicate)'],
+  ['is retried later', { status: 429, json: { error: 'Too many messages. Try again soon.' } }, null],
+]) {
+  test(`a menu opened before a reconnect sends nothing once the message ${change}`, async ({ page }) => {
+    const { bubble, sends } = await queueWaitingText(page, [answer, sentOnRetry]);
+    const retry = bubble.locator('.msg-retry-send');
+    const menu = page.locator('#context-menu');
+    await bubble.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+    await expect(menu).toContainText('Retry send');
+    await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), legacyStatusOnConnection(2));
+    await expect.poll(() => sends.length).toBe(2);
+    if (buttonText) await expect(retry).toHaveText(buttonText);
+    else await expect(retry).toHaveCount(0);
+
+    // The menu still says "Retry send", which gives no warning.
+    await menu.getByText('Retry send').dispatchEvent('click');
+    await page.waitForTimeout(500);
+    expect(sends).toHaveLength(2);
+  });
+}
 
 test('queues a text message while Google Messages needs repair', async ({ page }) => {
   const outbound = `Queued repair ${Date.now()}`;
@@ -4281,11 +5380,15 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {
   const pageErrors = [];
   const blobFailures = [];
+  let leavingPage = false;
   page.on('pageerror', err => pageErrors.push(err.message));
   page.on('requestfailed', req => {
-    if (req.url().startsWith('blob:')) {
-      blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);
-    }
+    const reason = req.failure()?.errorText || 'failed';
+    // A reload cancels any blob that is still loading, such as a video in the thread.
+    if (leavingPage && reason === 'net::ERR_ABORTED') return;
+    // The page first opens the latest chat, which can hold a PDF. Headless Chromium can't show one.
+    if (req.resourceType() === 'document') return;
+    if (req.url().startsWith('blob:')) blobFailures.push(`${req.url()}: ${reason}`);
   });
   page.on('console', msg => {
     if (msg.type() === 'error' && /ERR_FILE_NOT_FOUND|blob:|MEDIA_ERR|Failed to flush/i.test(msg.text())) {
@@ -4307,7 +5410,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     }),
   }));
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await openConversation(page, 'Sarah Chen');
   await page.locator('#file-input').setInputFiles({
     name: 'queued-clip.webm',
@@ -4317,7 +5422,9 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
   await page.locator('#send-btn').click();
   await expect(page.locator('#messages-area .msg').last().locator('video[src^="blob:"]')).toBeVisible();
 
+  leavingPage = true;
   await page.reload();
+  leavingPage = false;
   await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
   await openConversation(page, 'Sarah Chen');
   const latestMessage = page.locator('#messages-area .msg').last();
@@ -4423,7 +5530,8 @@ test('sends a captioned Signal image as one message, not two', async ({ page }) 
 
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect(page.locator('#messages-area')).toContainText(caption);
-  expect(sendMediaRequests).toHaveLength(1);
+  // The queued message shows before its upload starts.
+  await expect.poll(() => sendMediaRequests.length).toBe(1);
   expect(sendTextRequests).toHaveLength(0);
   const body = sendMediaRequests[0].postData() || '';
   if (body) {
@@ -4777,9 +5885,11 @@ test('rerenders when an older visible message changes outside the former tail wi
 test('ignores stale avatar fetches when reusing an avatar node', async ({ page }) => {
   await page.evaluate(() => {
     window.__avatarHydrationTest = { pending: [] };
-    window.__openMessageTestHooks.installAvatarFetchOverride((...args) => new Promise((resolve) => {
-      window.__avatarHydrationTest.pending.push({ args, resolve });
-    }));
+    // The page loads the avatars of its own chats at any time. No chat has these two names.
+    window.__openMessageTestHooks.installAvatarFetchOverride((...args) => {
+      if (!['First Avatar', 'Second Avatar'].includes(args[0])) return Promise.resolve(null);
+      return new Promise(resolve => window.__avatarHydrationTest.pending.push({ args, resolve }));
+    });
 
     const host = document.createElement('div');
     host.id = 'e2e-avatar-host';
@@ -4787,13 +5897,13 @@ test('ignores stale avatar fetches when reusing an avatar node', async ({ page }
     document.body.appendChild(host);
 
     window.__openMessageTestHooks.renderAvatarElement(host, {
-      name: 'Sarah Chen',
+      name: 'First Avatar',
       numbers: ['+14155550105'],
       text: 'S',
       background: '#111827',
     });
     window.__openMessageTestHooks.renderAvatarElement(host, {
-      name: 'Marcus Johnson',
+      name: 'Second Avatar',
       numbers: ['+12125550106'],
       text: 'M',
       background: '#1f2937',
@@ -4805,16 +5915,16 @@ test('ignores stale avatar fetches when reusing an avatar node', async ({ page }
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[0].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
   });
-  await expect
-    .poll(async () => page.evaluate(() => document.querySelector('#e2e-avatar-host img')?.alt || ''))
-    .not.toBe('Sarah Chen photo');
+  // Time enough to paint it, had the page taken the late answer.
+  await page.waitForTimeout(200);
+  await expect(page.locator('#e2e-avatar-host img')).toHaveCount(0);
 
   await page.evaluate(() => {
     window.__avatarHydrationTest.pending[1].resolve('data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=');
   });
   await expect
     .poll(async () => page.evaluate(() => document.querySelector('#e2e-avatar-host img')?.alt || ''))
-    .toBe('Marcus Johnson photo');
+    .toBe('Second Avatar photo');
 });
 
 test('hydrates the full emoji grid only when requested', async ({ page }) => {
@@ -5024,6 +6134,7 @@ test('asks before resending a message whose send was interrupted', async ({ page
   const outbound = `Interrupted send ${Date.now()}`;
   const first = Date.now() - 60_000;
   const second = first + 30_000;
+  const third = second + 10_000;
   const interrupted = at => ({
     status: 409,
     json: { success: false, status: 'INTERRUPTED', interrupted_at: at, error: 'OpenMessage disconnected while this was sending.' },
@@ -5033,7 +6144,8 @@ test('asks before resending a message whose send was interrupted', async ({ page
     interrupted(first),
     { status: 503, json: { error: 'temporarily unavailable' } },
     interrupted(second),
-    { status: 409, json: { success: false, status: 'FAILED', error: 'message send failed for this idempotency key' } },
+    { status: 409, json: { success: false, status: 'SENDING', error: 'message send already in progress' } },
+    { status: 409, json: { success: false, status: 'FAILED', interrupted_at: third, error: 'The last try failed, but it may have gone out.' } },
     { status: 200, json: { success: true, status: 'SUCCESS', message_id: 'e2e-sent-again' } },
   ];
   const asked = [];
@@ -5088,10 +6200,13 @@ test('asks before resending a message whose send was interrupted', async ({ page
   await menu.getByText('Send again (may duplicate)').click();
   await expect.poll(() => asked).toEqual([0, 0, first, first, second]);
 
-  // That send failed for good, so there's nothing left to repeat.
+  // Another tab is sending it, so there's nothing to repeat. Then that send
+  // fails, and it may have gone out, so it's a new question too.
   await expect(retry).toHaveText('Retry');
   await retry.click();
-  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0]);
+  await expect(retry).toHaveText('Send again (may duplicate)');
+  await retry.click();
+  await expect.poll(() => asked).toEqual([0, 0, first, first, second, 0, third]);
   await expect.poll(() => queuedSendCount(page)).toBe(0);
   expect([...keys]).toEqual([key]);
 });
@@ -5183,6 +6298,469 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
   await expect
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
     .toBe(0);
+});
+
+const messageBubble = (page, id) => page.locator(`#messages-area .msg[data-msg-id="${id}"]`);
+
+// Opens David Kim's chat with `items` in the page's queue. The returned show()
+// adds rows to every later read of the chat, and waits until the page has them.
+async function openDavidWithQueue(page, ...items) {
+  const conversationID = await conversationIDNamed(page, 'David Kim');
+  const rows = [];
+  const row = fields => ({
+    ...syntheticOutgoingMessage({ conversationID, timestampMS: Date.now(), status: 'OUTGOING_DELIVERED', ...fields }),
+    ...fields.extra,
+  });
+  await interceptConversationMessages(page, conversationID, async ({ route }) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    return { response, payload, messages: [...rows, ...(Array.isArray(payload) ? payload : payload.messages)] };
+  });
+  await page.evaluate(queue => localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(queue)), items.map(item => ({
+    conversation_id: conversationID, platform: 'sms', type: 'text', status: 'failed', timestamp_ms: Date.now() - 60_000, ...item,
+  })));
+  await page.reload();
+  await openConversation(page, 'David Kim');
+  const show = async (...added) => {
+    const marker = `e2e-marker-${rows.length}`;
+    rows.push(...added.map(row), row({ id: marker, timestampMS: Date.now() + 1000, body: `Marker ${rows.length}` }));
+    await refreshOpenThread(page);
+    await expect(messageBubble(page, marker)).toHaveCount(1);
+    return marker;
+  };
+  return { rows, row, show };
+}
+
+test('a refused text keeps its Retry, also after a reload', async ({ page }) => {
+  const text = `Refused ${Date.now()}`;
+  const refusedAt = Date.now() - 30_000;
+  const asked = [];
+  await serveLegacySends(page);
+  const { rows, row, show } = await openDavidWithQueue(page);
+  // The server keeps a refused first try under the key it was sent with, asks
+  // before it repeats that key, and stores the repeat under another ID.
+  await page.route('**/api/send', route => {
+    const { idempotency_key: key, send_again: again = 0 } = route.request().postDataJSON();
+    asked.push([key, again]);
+    if (asked.length === 1) {
+      rows.push(row({ id: key, status: 'OUTGOING_FAILED:FAILURE_2', body: text }));
+      return route.fulfill({ status: 502, json: { error: 'send failed (Google Messages returned FAILURE_2).' } });
+    }
+    if (!again) return route.fulfill({ status: 409, json: { success: false, status: 'FAILED', interrupted_at: refusedAt, error: 'The last try failed.' } });
+    rows.push(row({ id: 'tmp_om_again', status: 'OUTGOING_SENDING', body: text }));
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'tmp_om_again' } });
+  });
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: text });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+
+  const marker = await show();
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  expect(await queuedSendCount(page)).toBe(1);
+
+  await page.reload();
+  await openConversation(page, 'David Kim');
+  await expect(messageBubble(page, marker)).toHaveCount(1);
+  await expect(bubble).toHaveCount(1);
+  await bubble.locator('.msg-retry-send').click();
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Send again (may duplicate)');
+  await bubble.locator('.msg-retry-send').click();
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  const key = asked[0][0];
+  expect(asked).toEqual([[key, 0], [key, 0], [key, refusedAt]]);
+  // The server's own record of the refused try stays beside the message that went.
+  await expect(messageBubble(page, 'tmp_om_again').locator('.msg-status.status-sending')).toHaveCount(1);
+  await expect(messageBubble(page, key).locator('.msg-status.status-failed')).toHaveCount(1);
+  await expect(bubble).toHaveCount(2);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+// The page was reloaded in mid-send, so it loaded its copy as failed.
+test('a text Google is still sending clears the copy with the same ID', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'On its way', status: 'sending' });
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: 'On its way' });
+  await expect(bubble.locator('.msg-retry-send')).toHaveText('Retry');
+  await show({ id: 'tmp_mine', body: 'On its way', status: 'OUTGOING_SENDING' });
+  await expect(bubble.locator('.msg-status.status-sending')).toHaveCount(1);
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble).toHaveCount(1);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+});
+
+// Each row has the words of the failed message, or is a photo like it, and is newer.
+for (const [beside, fields, item] of [
+  ['a delivered message with another key', { extra: { idempotency_key: 'tmp_first' } }],
+  ['the same words still being sent', { id: 'tmp_first', status: 'OUTGOING_SENDING' }],
+  ['the same words the phone waits to retry', { status: 'OUTGOING_AWAITING_RETRY' }],
+  ['a WhatsApp message that failed later', { status: 'failed', platform: 'whatsapp' }, { platform: 'whatsapp' }],
+  ['a refused message with its own Retry', { status: 'failed', extra: { send_error: 'Not sent.', retry_outbox_id: 'e2e-outbox' } }],
+  ['another photo without a key', { body: '', mediaID: 'e2e-photo', mimeType: 'image/png' }, { type: 'media', body: '', file_name: 'mine.png', mime_type: 'image/png' }],
+]) {
+  test(`a failed message keeps its Retry beside ${beside}`, async ({ page }) => {
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_second', body: 'Same words', ...item });
+    const queued = messageBubble(page, 'tmp_second');
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    const other = { id: 'e2e-first', body: 'Same words', ...fields };
+    await show(other);
+    await expect(messageBubble(page, other.id)).toHaveCount(1);
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    expect(await queuedSendCount(page)).toBe(1);
+  });
+}
+
+for (const [what, item, fields] of [
+  ['photo', { type: 'media', status: 'sending', file_name: 'mine.png', mime_type: 'image/png' }, { mediaID: 'e2e-photo', mimeType: 'image/png' }],
+  ['GIF', { type: 'gif', gif_url: 'https://media.klipy.com/fake/mine.gif' }, { mediaID: 'e2e-gif', mimeType: 'image/gif' }],
+  ['reply whose original has another ID', { body: 'My reply', reply_to_id: 'e2e-original' }, { body: 'My reply', extra: { ReplyToID: 'e2e-original-remote' } }],
+  ['text stamped with an earlier time', { body: 'On time' }, { body: 'On time', timestampMS: Date.now() - 120_000 }],
+]) {
+  test(`its key clears a failed copy of a sent ${what}`, async ({ page }) => {
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', ...item });
+    await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+    await show({ id: 'e2e-sent', ...fields, extra: { idempotency_key: 'tmp_mine', ...fields.extra } });
+    await expect(messageBubble(page, 'e2e-sent')).toHaveCount(1);
+    await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg-retry-send')).toHaveCount(0);
+    await expect.poll(() => queuedSendCount(page)).toBe(0);
+  });
+}
+
+// The answer to the first send was lost, so the page kept its copy. The server
+// has the message, so it repeats nothing for the copy's Retry.
+test('a message the server refused can still be retried after its queued copy goes', async ({ page }) => {
+  const { rows, show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused by the server' });
+  const refused = messageBubble(page, 'e2e-refused');
+  let retried = 0;
+  await page.route('**/api/v1/outbox/messages', route => route.fulfill({
+    json: { outbox_id: 'e2e-outbox', local_message_id: 'e2e-refused', state: 'rejected', deduplicated: true },
+  }));
+  await page.route('**/api/v1/outbox/e2e-outbox/retry', route => {
+    retried += 1;
+    Object.assign(rows.find(row => row.MessageID === 'e2e-refused'), { Status: 'sent', send_error: '', retry_outbox_id: '' });
+    return route.fulfill({ json: {} });
+  });
+  await show({ id: 'e2e-refused', body: 'Refused by the server', status: 'failed', extra: { send_error: 'Not sent.', retry_outbox_id: 'e2e-outbox' } });
+  await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
+  await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+  await refused.locator('.msg-retry-send').click();
+  await expect(refused.locator('.msg-status.status-sent')).toHaveCount(1);
+  await expect(refused.locator('.msg-retry-send')).toHaveCount(0);
+  expect(retried).toBe(1);
+});
+
+// Answers each text sent in the newer store. answer(body) returns an error to
+// send back, or nothing to accept it. Returns the texts asked for and accepted.
+async function serveOutbox(page, answer) {
+  const asked = [];
+  const accepted = [];
+  await page.route('**/api/v1/outbox/messages', route => {
+    const { body, idempotency_key: key } = route.request().postDataJSON();
+    asked.push(body);
+    const error = answer(body);
+    if (error) return route.fulfill({ status: error.status, json: { error: error.text } });
+    accepted.push(body);
+    return route.fulfill({ json: { outbox_id: `outbox-${key}`, local_message_id: `e2e-${key}`, state: 'queued', deduplicated: false } });
+  });
+  return { asked, accepted };
+}
+
+const busy = { status: 504, text: 'upstream gateway busy' }; // tried again on a timer
+const offline = { status: 502, text: 'Google Messages is offline. Check your internet connection, then try again.' }; // waits for a reconnect
+
+async function sendText(page, text) {
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+}
+
+test('a later text waits for an earlier one that is tried again, and other chats do not', async ({ page }) => {
+  const [first, second, elsewhere] = ['first', 'second', 'elsewhere'].map(name => `In order ${name} ${Date.now()}`);
+  let failFirst = true;
+  const { asked, accepted } = await serveOutbox(page, body => failFirst && body === first && busy);
+
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, first);
+  await expect.poll(() => asked).toContain(first);
+  await sendText(page, second);
+  await openConversation(page, 'Marcus Johnson');
+  await sendText(page, elsewhere);
+  await expect.poll(() => accepted).toEqual([elsewhere]);
+
+  failFirst = false;
+  await expect.poll(() => accepted, { timeout: 20_000 }).toEqual([elsewhere, first, second]);
+  await expect.poll(() => queuedSendCount(page)).toBe(0);
+});
+
+test('a text that waits for a reconnect holds no later one back', async ({ page }) => {
+  const [first, second] = ['first', 'second'].map(name => `Reconnect ${name} ${Date.now()}`);
+  let failFirst = true;
+  const { accepted } = await serveOutbox(page, body => failFirst && body === first && offline);
+
+  await openConversation(page, 'Sarah Chen');
+  await sendText(page, first);
+  const retry = page.locator('#messages-area .msg').filter({ hasText: first }).locator('.msg-retry-send');
+  await expect(retry).toBeVisible();
+  await sendText(page, second);
+  await expect.poll(() => accepted).toEqual([second]);
+
+  failFirst = false;
+  await retry.click();
+  await expect.poll(() => accepted).toEqual([second, first]);
+});
+
+test('a later text goes once the earlier one has failed for good', async ({ page }) => {
+  const { asked, accepted } = await serveOutbox(page, body => body === 'Last try' && busy);
+  const elsewhere = await conversationIDNamed(page, 'Marcus Johnson');
+  await openDavidWithQueue(page,
+    // The page closed during its second try, so it's failed after a reload.
+    { id: 'tmp_interrupted', body: 'Interrupted', status: 'sending', attempts: 1, next_attempt_at: Date.now() + 60_000 },
+    { id: 'tmp_last_try', body: 'Last try', status: 'pending', attempts: 6, next_attempt_at: Date.now() + 10_000 },
+    { id: 'tmp_after_it', body: 'After it', status: 'pending' },
+    // This one goes while the last try is still ahead, so the queue has passed "After it" by then.
+    { id: 'tmp_elsewhere', body: 'Elsewhere', status: 'pending', conversation_id: elsewhere });
+  await expect.poll(() => accepted, { timeout: 20_000 }).toEqual(['Elsewhere', 'After it']);
+  expect(asked).toEqual(['Elsewhere', 'Last try', 'After it']);
+  await expect(messageBubble(page, 'tmp_last_try').locator('.msg-retry-send')).toBeVisible();
+});
+
+test('a part that waits for the first part of its send holds no later text back', async ({ page }) => {
+  const { asked, accepted } = await serveOutbox(page, body => body === 'Part one' && offline);
+  await openDavidWithQueue(page,
+    { id: 'tmp_part_one', body: 'Part one', batch_id: 'batch_e2e', batch_index: 0 },
+    { id: 'tmp_part_two', body: 'Part two', batch_id: 'batch_e2e', batch_index: 1, status: 'pending', attempts: 1, next_attempt_at: Date.now() + 60_000 });
+  await messageBubble(page, 'tmp_part_one').locator('.msg-retry-send').click();
+  await expect.poll(() => asked).toEqual(['Part one']);
+  await sendText(page, 'After both');
+  await expect.poll(() => accepted).toEqual(['After both']);
+});
+
+test('Retry says that a text waits for an earlier one', async ({ page }) => {
+  const { asked } = await serveOutbox(page, () => null);
+  await openDavidWithQueue(page,
+    { id: 'tmp_first', body: 'Waiting first', status: 'pending', attempts: 1, next_attempt_at: Date.now() + 60_000 },
+    { id: 'tmp_second', body: 'Retried behind it' });
+  await messageBubble(page, 'tmp_second').locator('.msg-retry-send').click();
+  await expect(page.locator('#thread-feedback')).toHaveText('Waiting for an earlier message in this chat to finish.');
+  expect(asked).toEqual([]);
+});
+
+test('failed messages do not count towards the queue limit', async ({ page }) => {
+  const text = `Past the failed ones ${Date.now()}`;
+  const sends = [];
+  await serveLegacySends(page);
+  await page.route('**/api/send', route => {
+    sends.push(route.request().postDataJSON().message);
+    return route.fulfill({ json: { success: true, status: 'SUCCESS', message_id: 'e2e-past-the-failed' } });
+  });
+  await openDavidWithQueue(page, ...Array.from({ length: 50 }, (_, i) => ({
+    id: `tmp_failed_${i}`, conversation_id: `seed-conversation-${i}`, body: `Failed ${i}`,
+  })));
+  expect(await queuedSendCount(page)).toBe(50);
+  await page.locator('#compose-input').fill(text);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => sends).toEqual([text]);
+  await expect.poll(() => queuedSendCount(page)).toBe(50);
+  await expect(page.locator('#compose-input')).toHaveValue('');
+});
+
+test('a text the phone waits to retry shows as sending', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page);
+  await show({ id: 'e2e-awaiting', body: 'No signal', status: 'OUTGOING_AWAITING_RETRY' });
+  await expect(messageBubble(page, 'e2e-awaiting').locator('.msg-status')).toHaveClass(/status-sending/);
+});
+
+const openMessageMenu = message => message.locator('.msg-time').click({ button: 'right', position: { x: 2, y: 2 } });
+
+for (const [what, item] of [
+  ['failed', {}],
+  ['was interrupted', { status: 'sending' }],
+  ['expired', { status: 'pending', timestamp_ms: Date.now() - 25 * 60 * 60 * 1000 }],
+]) {
+  test(`a message that ${what} can be removed from its menu and stays gone`, async ({ page }) => {
+    let sends = 0;
+    await page.route(/\/api\/(send|v1\/outbox\/messages)$/, route => {
+      sends += 1;
+      return route.fulfill({ status: 500, json: { error: 'not expected' } });
+    });
+    const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind', ...item });
+    const marker = await show();
+    const queued = messageBubble(page, 'tmp_mine');
+    await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+    await openMessageMenu(queued);
+    await page.locator('#context-menu').getByText('Remove failed message').click();
+    await expect(queued).toHaveCount(0);
+    expect(await queuedSendCount(page)).toBe(0);
+
+    await page.reload();
+    await openConversation(page, 'David Kim');
+    await expect(messageBubble(page, marker)).toHaveCount(1);
+    await expect(queued).toHaveCount(0);
+    expect(sends).toBe(0);
+  });
+}
+
+// Remove can't delete the server's own row, which would come back with no Retry.
+test('a refused message that the server keeps has no Remove', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  const queued = messageBubble(page, 'tmp_mine');
+  const menu = page.locator('#context-menu');
+  // This menu opens before the server's row arrives.
+  await openMessageMenu(queued);
+  await expect(menu).toContainText('Remove failed message');
+  await show({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' });
+  await menu.getByText('Remove failed message').click();
+  await expect(menu).toBeHidden();
+  expect(await queuedSendCount(page)).toBe(1);
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+
+  await openMessageMenu(queued);
+  await expect(menu).toContainText('Retry send');
+  await expect(menu).not.toContainText('Remove failed message');
+});
+
+test('Remove waits for a refusal the page has not read yet', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await openMessageMenu(queued);
+  rows.push(
+    row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }),
+    row({ id: 'e2e-read', body: 'Read', timestampMS: Date.now() + 1000 }),
+  );
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(messageBubble(page, 'e2e-read')).toHaveCount(1);
+  await openMessageMenu(queued);
+  await expect(page.locator('#context-menu')).toContainText('Retry send');
+  await expect(page.locator('#context-menu')).not.toContainText('Remove failed message');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+test('Remove stops when you open another chat before its read is back', async ({ page }) => {
+  const { rows, row } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Refused' });
+  await openMessageMenu(messageBubble(page, 'tmp_mine'));
+  rows.push(row({ id: 'tmp_mine', body: 'Refused', status: 'OUTGOING_FAILED:FAILURE_2' }));
+  let answer;
+  const held = new Promise(resolve => { answer = resolve; });
+  await page.route(url => url.pathname.endsWith('/messages'), async route => {
+    await held;
+    await route.fallback();
+  });
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await openConversation(page, 'Sarah Chen');
+  const read = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/messages'));
+  answer();
+  await read;
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  await openConversation(page, 'David Kim');
+  await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+test('Remove leaves a message that another tab is sending', async ({ page }) => {
+  await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Retried elsewhere' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+  // What another tab's Retry leaves: the stored status, and the lock it holds while it sends.
+  await page.evaluate(() => new Promise(locked => {
+    const [item] = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1'));
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{ ...item, status: 'sending', sending_at: Date.now() }]));
+    navigator.locks.request(`openmessage.pendingSend:${item.id}`, { mode: 'shared' }, () => {
+      locked();
+      return new Promise(() => {});
+    });
+  }));
+  await openMessageMenu(queued);
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Another tab is sending this message.');
+  await expect(queued).toHaveCount(1);
+  expect(await queuedSendCount(page)).toBe(1);
+});
+
+for (const [age, timestamp] of [['a new', Date.now()], ['a day-old', Date.now() - 25 * 60 * 60 * 1000]]) {
+  test(`Remove also stops ${age} message that waits in another tab`, async ({ page, context }) => {
+    let sends = 0;
+    await context.route(/\/api\/(send|v1\/outbox\/messages)$/, route => {
+      sends += 1;
+      return route.fulfill({ status: 500, json: { error: 'not expected' } });
+    });
+    await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind', timestamp_ms: timestamp });
+    const other = await context.newPage();
+    await other.goto('/');
+    await openConversation(other, 'David Kim');
+    await expect(messageBubble(other, 'tmp_mine').locator('.msg-retry-send')).toHaveText('Retry');
+
+    // A status answer makes the page ask the browser again, so the browser has to say it too.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    await messageBubble(page, 'tmp_mine').locator('.msg-retry-send').click();
+    await expect(messageBubble(page, 'tmp_mine').locator('.msg-retry-send')).toHaveCount(0);
+    // What a tab that opens just after the others are told would load.
+    await other.evaluate(() => {
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function(id) {
+        window.__storedWhenTold ??= localStorage.getItem('openmessage.pendingSends.v1');
+        return post.call(this, id);
+      };
+    });
+    await openMessageMenu(messageBubble(other, 'tmp_mine'));
+    await other.locator('#context-menu').getByText('Remove failed message').click();
+    await expect(messageBubble(other, 'tmp_mine')).toHaveCount(0);
+    await expect(messageBubble(page, 'tmp_mine')).toHaveCount(0);
+    expect(await other.evaluate(() => window.__storedWhenTold)).not.toContain('tmp_mine');
+
+    await page.evaluate(() => {
+      delete navigator.onLine;
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForTimeout(500);
+    expect(sends).toBe(0);
+    expect(await queuedSendCount(page)).toBe(0);
+    await other.close();
+  });
+}
+
+test('removing an older failed message keeps the place in the thread', async ({ page }) => {
+  const { show } = await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Never mind' });
+  await show(
+    { id: 'e2e-above', body: 'Above', timestampMS: Date.now() - 120_000 },
+    { id: 'e2e-below', body: 'Below' },
+  );
+  await page.addStyleTag({ content: '.msg[data-msg-id="e2e-above"], .msg[data-msg-id="e2e-below"] { min-height: 1600px }' });
+  const area = page.locator('#messages-area');
+  // Scroll up as a person would, for longer than the thread ignores scrolling after it follows the bottom.
+  await area.evaluate(async el => {
+    const until = performance.now() + 500;
+    while (performance.now() < until) {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -300 }));
+      el.querySelector('.msg[data-msg-id="tmp_mine"]').scrollIntoView({ block: 'center' });
+      el.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  });
+  const place = () => area.evaluate(el => ({ top: el.scrollTop, fromBottom: el.scrollHeight - el.scrollTop - el.clientHeight }));
+  const queued = messageBubble(page, 'tmp_mine');
+  await openMessageMenu(queued);
+  const before = await place();
+  expect(before.top).toBeGreaterThan(500);
+  expect(before.fromBottom).toBeGreaterThan(500);
+  await page.locator('#context-menu').getByText('Remove failed message').click();
+  await expect(queued).toHaveCount(0);
+  expect(Math.abs((await place()).top - before.top)).toBeLessThanOrEqual(2);
+});
+
+test('a message waiting for a reconnect has no Remove in its menu', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({ json: legacyStatusOnConnection(1) }));
+  await page.route('**/api/send', route => route.fulfill(sessionExpired));
+  await openDavidWithQueue(page, { id: 'tmp_mine', body: 'Still waiting', status: 'pending' });
+  const queued = messageBubble(page, 'tmp_mine');
+  await expect(queued.locator('.msg-retry-send')).toHaveText('Retry');
+  await expect(queued.locator('.msg-status.status-sending')).toHaveCount(1);
+  await openMessageMenu(queued);
+  await expect(page.locator('#context-menu')).toContainText('Retry send');
+  await expect(page.locator('#context-menu')).not.toContainText('Remove failed message');
 });
 
 test('refreshes the active thread from SSE invalidations', async ({ page, request }) => {
@@ -5521,8 +7099,14 @@ test('suppresses desktop notifications for the active visible thread', async ({ 
 });
 
 test('lets you mute a thread from the header notification menu', async ({ page, request }) => {
-  const inbound = `Muted inbound ${Date.now()}`;
+  const mutedInbound = `Muted inbound ${Date.now()}`;
+  const inbound = `Unmuted inbound ${Date.now()}`;
+  const sarahRow = page.locator('#conversation-list .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Sarah Chen', { exact: true }),
+  }).first();
 
+  await resetChats(request, 'conv1', 'conv2');
+  await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
   await openConversation(page, 'Sarah Chen');
@@ -5531,28 +7115,43 @@ test('lets you mute a thread from the header notification menu', async ({ page, 
   await page.locator('#context-menu .context-menu-item').getByText('Mute notifications', { exact: true }).click();
 
   await expect(page.locator('#thread-feedback')).toContainText('Notifications set to muted.');
-  await expect(page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).locator('.notification-mode-badge')).toBeVisible();
+  await expect(sarahRow.locator('.notification-mode-badge')).toBeVisible();
 
+  // The chat you are looking at never notifies, so look at another one.
+  await openConversation(page, 'Weekend Plans');
   await request.post('/_e2e/messages', {
     data: {
-      body: inbound,
+      body: mutedInbound,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
       sender_number: '+14155550105',
     },
   });
+  await expect(sarahRow).toContainText(mutedInbound);
+  expect(await page.evaluate(() => window.__openMessageNotifications)).toEqual([]);
 
-  await expect(page.locator('#messages-area')).toContainText(inbound);
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(0);
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv2',
+      sender_name: 'Marcus Johnson',
+      sender_number: '+12125550106',
+    },
+  });
+  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([inbound]);
 });
 
 test('supports mentions-only notifications from the conversation context menu', async ({ page, request }) => {
   const mutedInbound = `Checking in ${Date.now()}`;
-  const mentionInbound = `Checking in ${Date.now()}`;
+  const mentionInbound = `A mention ${Date.now()}`;
   const marcusRow = page.locator('#conversation-list .convo-item').filter({ hasText: 'Marcus Johnson' }).first();
 
+  await resetChats(request, 'conv2');
+  await page.reload();
   await installFakeNotifications(page);
   await page.locator('#notif-btn').click();
+  // The page opens the newest chat, and the chat you are looking at never notifies.
+  await openConversation(page, 'Weekend Plans');
 
   await marcusRow.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Notify on mentions only', { exact: true }).click();
@@ -5569,7 +7168,8 @@ test('supports mentions-only notifications from the conversation context menu', 
     },
   });
 
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(0);
+  await expect(marcusRow).toContainText(mutedInbound);
+  expect(await page.evaluate(() => window.__openMessageNotifications)).toEqual([]);
 
   await request.post('/_e2e/messages', {
     data: {
@@ -5581,14 +7181,14 @@ test('supports mentions-only notifications from the conversation context menu', 
     },
   });
 
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.length)).toBe(1);
-  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications[0]?.body || '')).toBe(mentionInbound);
+  await expect.poll(async () => page.evaluate(() => window.__openMessageNotifications.map(shown => shown.body))).toEqual([mentionInbound]);
 });
 
-test('supports message right-click actions', async ({ page }) => {
+test('supports message right-click actions', async ({ page, request }) => {
+  const body = await addSarahMessage(request);
   await openConversation(page, 'Sarah Chen');
 
-  const targetMessage = page.locator('#messages-area .msg.received').filter({ hasText: 'Hey! Are you free for dinner tonight?' }).first();
+  const targetMessage = page.locator('#messages-area .msg.received').filter({ hasText: body });
   await targetMessage.click({ button: 'right' });
   await expect(page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true })).toBeVisible();
   await page.locator('#context-menu .context-menu-item').getByText('Copy text', { exact: true }).click();
@@ -5598,7 +7198,7 @@ test('supports message right-click actions', async ({ page }) => {
   await targetMessage.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
   await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
-  await expect(page.locator('#reply-to-text')).toContainText('Hey! Are you free for dinner tonight?');
+  await expect(page.locator('#reply-to-text')).toContainText(body);
 });
 
 test('preserves draft edits during SSE refresh', async ({ page, request }) => {
@@ -5932,15 +7532,69 @@ test('paging up with the keyboard stops following, so a later resize keeps the p
 
 test('sends an AI draft from the thread banner', async ({ page }) => {
   const draftReply = `Draft sent ${Date.now()}`;
+  let presses = 0;
+  await page.route('**/api/drafts/send', route => (++presses === 1 ? route.abort('failed') : route.continue()));
 
   await openConversation(page, 'Sarah Chen');
   await expect(page.locator('.draft-banner')).toHaveCount(1);
   await page.locator('.draft-text').fill(draftReply);
+  // The page knows which store sends once the app's status is in.
+  await page.waitForFunction(() => window.__openMessageTestHooks?.lastStatusRenderSig());
+  await page.locator('.draft-send-btn').click();
+  // The connection drops, so the page can't say whether that press sent it.
+  await expect(page.locator('#thread-feedback')).toHaveText(
+    "The connection was lost, so this draft may have been sent. It's safe to press Send again: it won't send twice.");
   await page.locator('.draft-send-btn').click();
 
   await expect(page.locator('.draft-banner')).toHaveCount(0);
   await expect(page.locator('#messages-area')).toContainText(draftReply);
 });
+
+for (const when of ['after', 'during']) {
+  test(`a draft sent from a thread search result stays gone when older messages load ${when} the send`, async ({ page }) => {
+    const area = page.locator('#messages-area');
+    const older = 'Hey! Are you free for dinner tonight?';
+    const loadOlder = async () => {
+      await area.evaluate(el => {
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForFunction(() => !!window.__releaseThreadRead);
+      await page.evaluate(() => window.__releaseThreadRead());
+      await expect(area).toContainText(older);
+    };
+
+    await openConversation(page, 'Sarah Chen');
+    // Start the result's view at the match, so there are older messages to load.
+    await page.route('**/messages-around?**before=60**', async route => {
+      const response = await route.fetch();
+      const messages = await response.json();
+      const match = messages.findIndex(message => String(message.Body || '').includes('reservation'));
+      await route.fulfill({ response, json: messages.slice(match) });
+    });
+    // The jump itself can ask for them, so hold them until the test wants them.
+    await holdThreadRead(page, '/messages?before=');
+    await page.locator('#thread-search-input').fill('reservation');
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
+    await expect(area).not.toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
+
+    if (when === 'during') {
+      await page.route('**/api/drafts/send', async route => {
+        await loadOlder();
+        await route.continue();
+      });
+    }
+    await page.locator('.draft-text').fill(`Draft sent from search ${Date.now()}`);
+    await page.locator('.draft-send-btn').click();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+
+    if (when === 'after') await loadOlder();
+    await expect(area).toContainText(older);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+}
 
 test('discards an AI draft from the thread banner', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
@@ -5955,6 +7609,22 @@ test('deselecting shows select-a-conversation state, not onboarding copy', async
   await page.keyboard.press('Escape'); // deselect conversation
   await expect(page.locator('#empty-state-title')).toHaveText('Select a conversation');
   await expect(page.locator('#empty-state-cta')).toBeHidden();
+});
+
+test('a list refresh opens no chat after you close one, and leaves a menu open', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.keyboard.press('Escape'); // blur compose focus if any
+  await page.keyboard.press('Escape'); // deselect conversation
+  await expect(page.locator('#empty-state-title')).toBeVisible();
+  const row = page.locator(`#conversation-list .convo-item[data-id="${await conversationIDNamed(page, 'Marcus Johnson')}"]`);
+  await row.click({ button: 'right' });
+  const inbound = `While no chat is open ${Date.now()}`;
+  await receiveFromMarcus(page, request, inbound);
+  await expect(row).toContainText(inbound);
+  await expect(page.locator('#chat-header')).toBeHidden();
+  await expect(page.locator('#empty-state-title')).toHaveText('Select a conversation');
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await markChatsRead(request);
 });
 
 test('conversation rows are keyboard-activatable', async ({ page }) => {
@@ -5978,6 +7648,297 @@ test('narrow viewport uses single-pane flow with back button', async ({ page }) 
   await expect(page.locator('#chat-back-btn')).toBeVisible();
   await page.locator('#chat-back-btn').click();
   await expect(page.locator('.sidebar')).toBeVisible();
+});
+
+const contactRow = (page, name) => page.locator('#contacts-list .contact-row-name').getByText(name, { exact: true });
+
+async function pressOpenInContacts(page, name) {
+  await page.locator('#contacts-btn').click();
+  // Contacts moves the focus to its search field a moment after it opens.
+  await expect(page.locator('#contacts-search-input')).toBeFocused();
+  await contactRow(page, name).click();
+  await page.locator('#cd-open-convo').click();
+}
+
+// The look-up of a single chat, not its messages.
+const isChatLookup = url => /^\/api\/conversations\/[^/]+$/.test(url.pathname);
+
+test("opens a person's chat from Contacts, even one the list leaves out", async ({ page }) => {
+  const openFromContacts = async (name) => {
+    await pressOpenInContacts(page, name);
+    await expect(page.locator('#contacts-overlay')).not.toHaveClass(/show/);
+    await expect(page.locator('#chat-header-name')).toHaveText(name);
+  };
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
+  await openFromContacts('Sarah Chen');
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+
+  const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+  await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+    json: chats.filter(chat => chat.Name !== 'Rachel Green'),
+  }));
+  await page.reload();
+  await expect(page.locator('#conversation-list .convo-name').first()).toBeVisible();
+  await openFromContacts('Rachel Green');
+});
+
+for (const [what, moveOn] of [
+  ['closing Contacts and opening another chat', async page => {
+    await page.keyboard.press('Escape');
+    await openConversation(page, 'Sarah Chen');
+  }],
+  ['closing Contacts and coming back to the same person', async page => {
+    await page.keyboard.press('Escape');
+    await page.locator('#contacts-btn').click();
+  }],
+  ['picking someone else', page => contactRow(page, 'Sarah Chen').click()],
+  ['moving down the chat list', async page => {
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#chat-header-name')).not.toHaveText('Marcus Johnson');
+  }],
+]) {
+  test(`drops a slow answer from Contacts after ${what}`, async ({ page, request }) => {
+    const name = page.locator('#chat-header-name');
+    const contacts = page.locator('#contacts-overlay');
+    await openConversation(page, 'Marcus Johnson');
+    const lookup = await holdRequests(page, isChatLookup);
+    await pressOpenInContacts(page, 'Rachel Green');
+    await moveOn(page);
+    const before = [await name.textContent(), await contacts.getAttribute('class')];
+
+    const answered = page.waitForResponse(response => isChatLookup(new URL(response.url())));
+    await lookup.release();
+    await (await answered).finished();
+    // A message sent now shows up only after the page has dealt with the answer.
+    const body = `After the answer ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+    });
+    await expect(page.locator('#conversation-list')).toContainText(body);
+    expect([await name.textContent(), await contacts.getAttribute('class')]).toEqual(before);
+  });
+}
+
+test('Contacts opens the newest chat that exists and stops at any other error', async ({ page }) => {
+  const name = page.locator('#chat-header-name');
+  const contacts = page.locator('#contacts-overlay');
+  // Sarah's chat is in the list. Give her a newer one that isn't.
+  const listedID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.route(url => url.pathname.startsWith('/api/people/'), async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), conversation_ids: ['newest', listedID] } });
+  });
+  let answer = { status: 500, json: { error: 'database is locked' } };
+  await page.route(url => url.pathname === '/api/conversations/newest', route => route.fulfill(answer));
+  await page.route(url => url.pathname === '/api/conversations/newest/messages', route => route.fulfill({ json: [] }));
+
+  await openConversation(page, 'Marcus Johnson');
+  await pressOpenInContacts(page, 'Sarah Chen');
+  await expect(contacts.getByRole('status')).toHaveText("Couldn't open this conversation.");
+  await expect(contacts.getByRole('status')).toBeVisible();
+  await expect(name).toHaveText('Marcus Johnson');
+
+  // The button still works, and a chat that isn't there gives way to the next one.
+  answer = { status: 404, json: { error: 'not found' } };
+  await page.locator('#cd-open-convo').click();
+  await expect(name).toHaveText('Sarah Chen');
+  await expect(contacts).toBeHidden();
+
+  // The newer chat wins, though the older one is open and in the list.
+  answer = { json: { ConversationID: 'newest', Name: 'Sarah on her new phone' } };
+  await pressOpenInContacts(page, 'Sarah Chen');
+  await expect(name).toHaveText('Sarah on her new phone');
+  await expect(contacts).toBeHidden();
+});
+
+test('Contacts shows the person picked last, even when an earlier answer comes later', async ({ page }) => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname.startsWith('/api/people/'), async route => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.locator('#contacts-btn').click();
+  const late = page.waitForRequest(request => new URL(request.url()).pathname.startsWith('/api/people/'));
+  await contactRow(page, 'Sarah Chen').click();
+  const lateRequest = await late;
+  await contactRow(page, 'Rachel Green').click();
+  await expect(page.locator('.cd-name')).toHaveText('Rachel Green');
+
+  release();
+  await (await lateRequest.response()).finished();
+  await page.waitForTimeout(200);
+  await expect(page.locator('.cd-name')).toHaveText('Rachel Green');
+});
+
+test.describe('short, narrow screen', () => {
+  test.use({ viewport: { width: 480, height: 320 } });
+
+  test('Contacts leaves room for the list', async ({ page }) => {
+    await page.locator('#contacts-btn').click();
+    await expect(contactRow(page, 'Rachel Green')).toBeVisible();
+    expect((await page.locator('#contacts-list').boundingBox()).height).toBeGreaterThan(100);
+    await contactRow(page, 'Rachel Green').click();
+    await page.locator('#cd-open-convo').scrollIntoViewIfNeeded();
+    await expect(page.locator('#cd-open-convo')).toBeInViewport({ ratio: 1 });
+  });
+});
+
+test('says Contacts could not open a chat after the person is loaded again', async ({ page }) => {
+  await openConversation(page, 'Marcus Johnson');
+  await page.route(isChatLookup, route => route.fulfill({ status: 500, json: { error: 'database is locked' } }));
+  const lookup = await holdRequests(page, isChatLookup);
+  await pressOpenInContacts(page, 'Rachel Green');
+  await contactRow(page, 'Rachel Green').click();
+  await expect(page.locator('#cd-open-convo')).toBeVisible();
+  await lookup.release();
+  await expect(page.locator('#contacts-overlay').getByRole('status')).toHaveText("Couldn't open this conversation.");
+});
+
+test.describe('narrow viewport', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  async function backToList(page) {
+    await page.goBack();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+  }
+
+  async function expectThread(page, name) {
+    await expect(page.locator('.sidebar')).toBeHidden();
+    await expect(page.locator('#chat-header')).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText(name);
+  }
+
+  test('browser back returns from conversation to list and forward reopens it', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await expectThread(page, 'Sarah Chen');
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeTruthy();
+    const threadURL = page.url();
+    await backToList(page);
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+    await expect(page).toHaveURL(threadURL);
+  });
+
+  test("the app's back button steps back in history, so browser forward reopens the conversation", async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-back-btn').click();
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBeNull();
+    await page.goForward();
+    await expectThread(page, 'Sarah Chen');
+  });
+
+  test('browser back from a fresh deep link shows the list in the same document', async ({ page }) => {
+    const sarahID = await conversationIDNamed(page, 'Sarah Chen');
+    // The shared beforeEach has already visited / on the fixture page.
+    const fresh = await page.context().newPage();
+    await fresh.goto(`/?conversation=${encodeURIComponent(sarahID)}`);
+    await expectThread(fresh, 'Sarah Chen');
+    await fresh.evaluate(() => { window.__marker = 1; });
+    await backToList(fresh);
+    expect(await fresh.evaluate(() => window.__marker)).toBe(1);
+    await fresh.close();
+  });
+
+  test('one browser back after reloading a conversation shows the list', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    const entries = await page.evaluate(() => window.history.length);
+    await page.reload();
+    await expectThread(page, 'Sarah Chen');
+    expect(await page.evaluate(() => window.history.length)).toBe(entries);
+    await backToList(page);
+  });
+
+  test('browser forward reopens a conversation found only by search', async ({ page }) => {
+    await page.route('**/api/search?*', route => route.fulfill({
+      json: [{ ConversationID: 'search-only', Name: 'Search Only' }],
+    }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await page.goForward();
+    await expectThread(page, 'Search Only');
+  });
+
+  test('browser back clears an unresolved deep link after opening a conversation', async ({ page }) => {
+    await page.goto('/?conversation=missing');
+    await openConversation(page, 'Sarah Chen');
+    await backToList(page);
+  });
+
+  test('a conversation that was not found does not open by itself after going back to the list', async ({ page, request }) => {
+    const listed = { ConversationID: 'search-only', Name: 'Search Only', LastMessageTS: Date.now() };
+    const refreshList = async body => {
+      await request.post('/_e2e/messages', {
+        data: { body, conversation_id: 'conv1', sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+      });
+      await expect(page.locator('#conversation-list')).toContainText(body);
+    };
+    await page.route('**/api/search?*', route => route.fulfill({ json: [listed] }));
+    await page.route('**/api/conversations/search-only/messages?*', route => route.fulfill({ json: [] }));
+    await page.locator('#search-input').fill('Search Only');
+    await openConversation(page, 'Search Only');
+    await backToList(page);
+    await page.locator('#search-input').fill('');
+    await expect(page.locator('#conversation-list')).toContainText('Sarah Chen');
+
+    // Forward can't find it now. Going back must forget it.
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).searchParams.get('conversation')).toBe('search-only');
+    await refreshList(`Not found ${Date.now()}`);
+    await backToList(page);
+    await page.route('**/api/conversations?limit=200', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: [...await response.json(), listed] });
+    });
+    await refreshList(`Listed now ${Date.now()}`);
+    await expect(page.locator('#conversation-list')).toContainText('Search Only');
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+  });
+
+  test('browser back closes the header notification menu', async ({ page }) => {
+    await openConversation(page, 'Sarah Chen');
+    await page.locator('#chat-header-notification-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#context-menu')).toBeHidden();
+  });
+
+  test('says in view that Contacts could not open a chat', async ({ page }) => {
+    await page.route(isChatLookup, route => route.fulfill({ status: 500, json: { error: 'database is locked' } }));
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expect(page.locator('#chat-header')).toBeHidden();
+    await pressOpenInContacts(page, 'Sarah Chen');
+    const failure = page.locator('#contacts-overlay').getByText("Couldn't open this conversation.");
+    await expect(failure).toBeVisible();
+    await expect(failure).toBeInViewport({ ratio: 1 });
+  });
+
+  test('browser back closes the idle Forward dialog', async ({ page, request }) => {
+    const body = await addSarahMessage(request);
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg.received').filter({ hasText: body });
+    await message.click({ button: 'right' });
+    await page.locator('#context-menu [data-action="forward-message"]').click();
+    await expect(page.locator('#forward-overlay')).toBeVisible();
+    await backToList(page);
+    await expect(page.locator('#forward-overlay')).toBeHidden();
+  });
+});
+
+test('a desktop adds no history entries when conversations open', async ({ page }) => {
+  const entries = await page.evaluate(() => window.history.length);
+  await openConversation(page, 'Sarah Chen');
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#chat-header-name')).toHaveText('Marcus Johnson');
+  expect(await page.evaluate(() => window.history.length)).toBe(entries);
 });
 
 test('service worker keeps APIs network-only and serves the shell offline', async ({ browser, baseURL }) => {
@@ -6005,13 +7966,13 @@ test('service worker keeps APIs network-only and serves the shell offline', asyn
       .toBe(true);
 
     const cacheKeys = await page.evaluate(async () => caches.keys());
-    expect(cacheKeys).toContain('openmessage-static-v2');
+    expect(cacheKeys).toContain('openmessage-static-v3');
     expect(cacheKeys).not.toContain('openmessage-static-old-test');
 
     const apiCached = await page.evaluate(async () => {
       const response = await fetch('/api/status');
       if (!response.ok) return 'api-failed';
-      const cache = await caches.open('openmessage-static-v2');
+      const cache = await caches.open('openmessage-static-v3');
       return !!(await cache.match('/api/status'));
     });
     expect(apiCached).toBe(false);
@@ -6323,6 +8284,44 @@ test('replays a reaction whose response was lost under the same key', async ({ p
   expect(bodies[2].idempotency_key).not.toBe(bodies[0].idempotency_key);
 });
 
+test('uses secondary text in light mode for media without an ID', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  const conversationID = await conversationIDNamed(page, 'Marcus Johnson');
+  const now = Date.now();
+  const messages = ['image/png', 'audio/ogg', 'video/mp4'].map((mime, i) => ({
+    ConversationID: conversationID, MessageID: `no-media-id-${i}`, TimestampMS: now - i,
+    Body: '', IsFromMe: false, Status: 'RECEIVED', MediaID: '', MimeType: mime,
+  }));
+  await page.route(conversationMessagesURLPredicate(conversationID), route => route.fulfill({ json: messages }));
+  await openConversation(page, 'Marcus Johnson');
+
+  const expectSecondaryText = async () => {
+    const secondary = await page.evaluate(() => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--text-secondary)';
+      document.body.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    for (const kind of ['Image', 'Audio', 'Video']) {
+      const placeholder = page.locator('#messages-area').getByText(`${kind} from phone`);
+      await expect(placeholder).toHaveCSS('color', secondary);
+      // The light panel colour, not the dark one the text would be unreadable on.
+      await expect(placeholder).toHaveCSS('background-color', 'rgb(230, 237, 247)');
+    }
+  };
+  await expectSecondaryText();
+
+  // The same with light mode chosen by hand on a dark system.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+  await page.locator('#theme-toggle-btn').click();
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+  await expectSecondaryText();
+});
+
 test('marks an attachment this app has no copy of as unavailable instead of linking it', async ({ page }) => {
   const marcusConversationID = await page.evaluate(async () => {
     const response = await fetch('/api/conversations?limit=200');
@@ -6518,6 +8517,17 @@ async function triggerConversationMessagesSSE(request, legacyConversationID, sen
   expect(response.ok()).toBeTruthy();
 }
 
+// Earlier tests fill Sarah Chen's chat, and a thread loads only the newest 100
+// messages, so a test that needs one there adds its own.
+async function addSarahMessage(request) {
+  const body = `Just for this test ${Date.now()}`;
+  const response = await request.post('/_e2e/messages', {
+    data: { conversation_id: 'conv1', body, sender_name: 'Sarah Chen', sender_number: '+14155550105' },
+  });
+  expect(response.ok()).toBe(true);
+  return body;
+}
+
 function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '', platform = 'sms' }) {
   const message = {
     MessageID: id,
@@ -6534,6 +8544,49 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
   if (mimeType) message.MimeType = mimeType;
   return message;
 }
+
+test('an open thread adds and clears the phone edit label while keeping both messages', async ({ page }) => {
+  await installControlledEventStream(page);
+  await useLegacyPrimaryMode(page);
+  await page.waitForFunction(() => window.__mockSSEOpened);
+  const conversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const timestampMS = Date.now();
+  const original = syntheticOutgoingMessage({
+    id: 'before-edit', conversationID, timestampMS, status: 'OUTGOING_DELIVERED', body: 'Meet at six',
+  });
+  const replacement = syntheticOutgoingMessage({
+    id: 'after-edit', conversationID, timestampMS: timestampMS + 1, status: 'OUTGOING_DELIVERED', body: 'Meet at seven',
+  });
+  let replacedBy;
+  await page.route(conversationMessagesURLPredicate(conversationID), route =>
+    route.fulfill({ json: [replacement, { ...original, replaced_by: replacedBy }] }));
+
+  await openConversation(page, 'Sarah Chen');
+  const rows = page.locator('#messages-area .msg');
+  async function expectBothMessages() {
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toHaveAttribute('data-msg-id', original.MessageID);
+    await expect(rows.last()).toHaveAttribute('data-msg-id', replacement.MessageID);
+    await expect(rows.first()).toBeVisible();
+    await expect(rows.last()).toBeVisible();
+    await expect(rows).toContainText([original.Body, replacement.Body]);
+  }
+  await expectBothMessages();
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+
+  replacedBy = replacement.MessageID;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  const label = rows.first().locator('.msg-time .msg-edited');
+  await expect(label).toBeVisible();
+  await expect(label).toHaveText('Before the edit');
+  await expect(rows.last().locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+
+  replacedBy = undefined;
+  await emitStreamEvent(page, 'messages', { conversation_id: conversationID });
+  await expect(rows.locator('.msg-edited')).toHaveCount(0);
+  await expectBothMessages();
+});
 
 test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
@@ -8488,7 +10541,7 @@ test('resets header avatar backoff when switching contacts and applies valid pol
       return;
     }
     if (pollMode === 'slow-valid') {
-      pollMode = 'fail-next';
+      pollMode = 'fail';
       markSlowStarted();
       await slowGate;
       await route.fulfill({
@@ -8510,12 +10563,8 @@ test('resets header avatar backoff when switching contacts and applies valid pol
       });
       return;
     }
-    if (pollMode === 'fail-next') {
-      pollMode = 'pass-through';
-      await route.fulfill({ status: 500, body: 'transient poll error' });
-      return;
-    }
-    await route.continue();
+    // Every newer poll fails: a good one would rightly replace what the older poll brings.
+    await route.fulfill({ status: 500, body: 'transient poll error' });
   });
 
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -9030,8 +11079,11 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
 
   // Higher-z #auth-overlay traps Tab past Authorize (never entering covered viewer), blocks shortcuts/Escape
   // for fullscreen beneath it, while higher-z #forward-overlay above #auth-overlay still closes on Escape.
-  await inlineImg.click();
-  await expect(overlay).toBeVisible();
+  // The outbox row's answer can redraw the photo during a click, which loses it.
+  await expect(async () => {
+    if (!await overlay.count()) await inlineImg.click({ timeout: 1000 });
+    await expect(overlay).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
   await expect(zoomResetBtn).toHaveText('100%');
   await page.evaluate(() => {
     const auth = document.getElementById('auth-overlay');
@@ -9074,6 +11126,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   }
   await page.keyboard.press('Escape');
   await expect(overlay).toHaveCount(0);
+
+  // The notice about the reaction goes away after six seconds. A test click at that moment can
+  // get lost before it reaches the page, so wait for that first.
+  await expect(page.locator('#thread-feedback')).toBeHidden({ timeout: 10_000 });
 
   // Video lightbox: opens near the inline 0.25s playhead, Space/Enter on video shadow controls
   // toggle playback while keeping lightbox open, Tab/Shift+Tab wraps cleanly in both directions,
@@ -12527,7 +14583,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('New scheduled draft');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await page.locator('#compose-input').fill('');
@@ -12751,11 +14808,16 @@ test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clea
   await page.keyboard.press('Enter');
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await expect(page.locator('#context-menu')).toBeVisible();
-  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  // The date field takes the focus with the click. Later, it would take what you type next.
+  expect(await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).evaluate(el => {
+    el.click();
+    return document.activeElement.id;
+  })).toBe('schedule-custom-input');
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-input').fill('Draft while IDB waits');
   await expect(page.locator('#schedule-btn')).toBeDisabled();
-  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await page.waitForFunction(() => !!window.__resumePendingIDBStore);
+  await page.evaluate(() => window.__resumePendingIDBStore());
   await expect(page.locator('#schedule-btn')).toBeEnabled();
   await expect(page.locator('#schedule-custom')).toBeVisible();
 
@@ -13200,9 +15262,10 @@ const tinyMP4 = Buffer.from(
   'base64',
 );
 
-test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page }) => {
+test('downloads images from hover actions, keyboard focus, and fullscreen viewer, and omits download on text messages', async ({ page, request }) => {
+  const body = await addSarahMessage(request);
   await openConversation(page, 'Sarah Chen');
-  const textMsg = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+  const textMsg = page.locator('#messages-area .msg').filter({ hasText: body });
   // Earlier specs leave photos at the end of this thread. One that finishes
   // loading after the hover takes the thread back to the bottom, away from the
   // pointer, so hover again until the message keeps it.
@@ -13618,6 +15681,100 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
 
+test.describe('ArrowUp while a message is on its way', () => {
+  async function openWithEarlierText(page, request) {
+    const earlier = `Earlier text ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body: earlier, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    await openConversation(page, 'Mia Torres');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: earlier })).toBeVisible();
+    return earlier;
+  }
+
+  async function holdSends(page, pattern) {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route(pattern, async route => {
+      await held;
+      await route.continue();
+    });
+    return release;
+  }
+
+  test('it does not open an older text for the one just sent', async ({ page, request }) => {
+    await openWithEarlierText(page, request);
+    const release = await holdSends(page, /\/api\/(send|v1\/outbox\/messages)$/);
+    const justSent = `Just sent ${Date.now()}`;
+    const compose = page.locator('#compose-input');
+    await compose.fill(justSent);
+    await compose.press('Enter');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: justSent })).toBeVisible();
+    await compose.press('ArrowUp');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('');
+
+    // Once it is sent, the same key opens it.
+    release();
+    await expect(async () => {
+      await compose.press('ArrowUp');
+      await expect(compose).toHaveValue(justSent, { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
+    await compose.press('Escape');
+    await expect(compose).toHaveValue('');
+  });
+
+  test('it still opens the text before a photo', async ({ page, request }) => {
+    const earlier = await openWithEarlierText(page, request);
+    const release = await holdSends(page, /\/api\/(send-media|v1\/outbox\/media)$/);
+    await page.locator('#file-input').setInputFiles({ name: 'on-its-way.png', mimeType: 'image/png', buffer: makeSolidPNG(40, 30) });
+    await page.locator('#send-btn').click();
+    const photo = page.locator('#messages-area .msg.sent').last();
+    await expect(photo.locator('.status-sending')).toHaveCount(1);
+    const compose = page.locator('#compose-input');
+    await compose.press('ArrowUp');
+    await expect(compose).toHaveValue(earlier);
+    await compose.press('Escape');
+    release();
+    await expect(photo.locator('.status-sending')).toHaveCount(0);
+  });
+
+  test('it opens the older text again once a send has been unconfirmed for two minutes', async ({ page, request }) => {
+    let minutesAgo = 1;
+    let earlier = '';
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      const response = await route.fetch();
+      const sent = (await response.json()).find(m => m.Body === earlier);
+      const at = Date.now() - minutesAgo * 60_000;
+      await route.fulfill({
+        response,
+        json: sent ? [
+          // The time it was sent counts, as it does for editing.
+          { ...sent, MessageID: 'never-confirmed', Body: `Never confirmed ${minutesAgo}`, Status: 'sending', TimestampMS: at - 150_000, sent_at_ms: at },
+          { ...sent, TimestampMS: at - 240_000, sent_at_ms: at - 240_000 },
+        ] : [],
+      });
+    });
+    earlier = `Earlier text ${Date.now()}`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body: earlier, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    const compose = page.locator('#compose-input');
+    // The last one is five minutes ahead of this computer's clock.
+    for (const [age, opens] of [[1, ''], [3, earlier], [-5, earlier]]) {
+      minutesAgo = age;
+      await openConversation(page, 'Mia Torres');
+      await expect(page.locator('#messages-area .msg.sent')).toHaveCount(2);
+      await expect(page.locator('#messages-area .msg.sent').last()).toContainText(`Never confirmed ${age}`);
+      await expect(compose).toHaveValue('');
+      await compose.press('ArrowUp');
+      await expect(compose).toHaveValue(opens);
+      // Leave the edit, so that the next round starts with an empty box.
+      if (opens) await compose.press('Escape');
+    }
+  });
+});
+
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
   // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
   const originalBody = `WhatsApp draft typo ${Date.now()}`;
@@ -13871,10 +16028,11 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   }
 
   // Canceling edit via Escape when #compose-accessories is scrollable (due to #scheduled-strip) restores replyToMsg and resets scrollTop so #reply-close stays clickable.
+  const replyTarget = `Reply target before edit ${Date.now()}`;
   await request.post('/_e2e/messages', {
     data: {
       conversation_id: 'wa3',
-      body: 'Reply target before edit',
+      body: replyTarget,
       is_from_me: false,
       sender_name: 'Mia Torres',
       timestamp_ms: Date.now(),
@@ -13900,7 +16058,7 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await openConversation(page, 'Sarah Chen');
   await openConversation(page, 'Mia Torres');
   await expect(page.locator('#scheduled-strip .scheduled-item')).toBeVisible();
-  const replySeedMsg = page.locator('#messages-area .msg.received').filter({ hasText: 'Reply target before edit' });
+  const replySeedMsg = page.locator('#messages-area .msg.received').filter({ hasText: replyTarget });
   await expect(replySeedMsg).toBeVisible();
   await page.setViewportSize({ width: 340, height: 360 });
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
@@ -13954,6 +16112,290 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await ssePatchedMsg.hover();
   await expect(ssePatchedMsg.locator('.action-edit')).toBeVisible();
+});
+
+test.describe('typing while an edit is being sent', () => {
+  // Opens a new message of mine for editing, over an unsent draft, and holds the answer.
+  async function sendHeldEdit(page, request, answer) {
+    const body = `Edit me ${Date.now()}`;
+    const edited = `${body} again`;
+    await request.post('/_e2e/messages', {
+      data: { conversation_id: 'wa3', body, is_from_me: true, sender_name: 'Me', timestamp_ms: Date.now(), status: 'sent' },
+    });
+    await openConversation(page, 'Mia Torres');
+    const compose = page.locator('#compose-input');
+    await compose.fill('Lunch');
+    const message = page.locator('#messages-area .msg.sent').filter({ hasText: body });
+    await message.hover();
+    await message.locator('.action-edit').click();
+    await expect(compose).toHaveValue(body);
+    const sent = [];
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/edit', async route => {
+      sent.push(route.request().postDataJSON().body);
+      await held;
+      await answer(route);
+    });
+    await compose.fill(edited);
+    await compose.press('Enter');
+    await expect.poll(() => sent).toEqual([edited]);
+    return { body, edited, compose, message, sent, release };
+  }
+
+  test('what you type goes in your next message', async ({ page, request }) => {
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => route.continue());
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('Lunch');
+    const typed = ` at ${Date.now()}?`;
+    await compose.press('End');
+    await compose.pressSequentially(typed);
+
+    // The page asks for the chat again after the answer. The box works before that comes.
+    let reload;
+    const reloading = new Promise(resolve => { reload = resolve; });
+    await page.route(/\/api\/conversations(\/[^/]+\/messages)?\?/, async route => {
+      await reloading;
+      await route.fallback();
+    });
+    release();
+    await expect(message.locator('.msg-edited')).toHaveText('Edited');
+    await expect(message).toContainText(edited);
+    await expect(page.locator('#send-btn')).toBeEnabled();
+    await expect(compose).toHaveValue(`Lunch${typed}`);
+    await compose.press('Enter');
+    await expect(compose).toHaveValue('');
+    await expect(page.locator('#messages-area .msg.sent').filter({ hasText: `Lunch${typed}` })).toHaveCount(1);
+    reload();
+    const next = page.locator('#messages-area .msg.sent:not([data-msg-id^="tmp_"]):not([data-msg-id^="pending-"])').filter({ hasText: `Lunch${typed}` });
+    await expect(next).toHaveCount(1);
+    await expect(page.locator('#messages-area .msg').filter({ hasText: `Lunch${typed}` })).toHaveCount(1);
+    await expect(message).toContainText(edited);
+    expect(sent).toEqual([edited]);
+  });
+
+  test('a refresh from before a second edit does not bring the first text back', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    const twice = `${edited}, twice`;
+    let answerOld;
+    const old = new Promise(resolve => { answerOld = resolve; });
+    let answerNew;
+    const fresh = new Promise(resolve => { answerNew = resolve; });
+    let secondAnswered = false;
+    let oldReads = 0;
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      const isOld = !secondAnswered;
+      const response = await route.fetch();
+      const rows = await response.json();
+      const mine = rows.find(m => String(m.Body).startsWith(body));
+      if (isOld) {
+        oldReads += 1;
+        mine.Body = edited;
+        rows.push({ ...mine, MessageID: 'whatsapp:old-read', Body: 'Only in the old answer' });
+        await old;
+      } else {
+        mine.Body = `${twice}, as stored`;
+        await fresh;
+      }
+      return route.fulfill({ response, json: rows });
+    });
+    release();
+    await expect(message).toContainText(edited);
+    await expect.poll(() => oldReads).toBeGreaterThan(0);
+
+    await page.unroute('**/api/edit');
+    await page.route('**/api/edit', async route => {
+      const response = await route.fetch();
+      secondAnswered = true;
+      await route.fulfill({ response });
+    });
+    await message.hover();
+    await message.locator('.action-edit').click();
+    await expect(compose).toHaveValue(edited);
+    await compose.fill(twice);
+    await compose.press('Enter');
+    await expect(message).toContainText(twice);
+
+    answerOld();
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Only in the old answer' })).toHaveCount(1);
+    await expect(message).toContainText(twice);
+    // What the server says after the edit counts again.
+    answerNew();
+    await expect(message).toContainText(`${twice}, as stored`);
+    await compose.fill('');
+  });
+
+  test('a search result asked for before the edit was accepted shows the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let reads = 0;
+    await page.route('**/messages-around?**', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      rows.find(m => String(m.Body).startsWith(body)).Body = body;
+      reads += 1;
+      await shown;
+      await route.fulfill({ response, json: rows });
+    });
+    await page.locator('#thread-search-input').fill(body);
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect.poll(() => reads).toBe(1);
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    await compose.fill('');
+  });
+
+  test('older messages asked for before the edit was accepted have the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    // The jump shows a later message only, so the edited one comes with the older messages.
+    let mine;
+    await page.route('**/messages-around?**', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      mine = { ...rows.find(m => String(m.Body).startsWith(body)), Body: body };
+      const later = { ...mine, MessageID: 'whatsapp:later', Body: 'Later message', TimestampMS: mine.TimestampMS + 1000 };
+      await route.fulfill({ response, json: [later] });
+    });
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let reads = 0;
+    await page.route('**/messages?before=**', async route => {
+      reads += 1;
+      await shown;
+      await route.fulfill({ json: [mine] });
+    });
+    await page.locator('#thread-search-input').fill(body);
+    await page.locator('#thread-search-results .thread-search-result').first().click();
+    await expect(page.locator('#messages-area')).toContainText('Later message');
+    await expect(message).toHaveCount(0);
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => reads).toBe(1);
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    await compose.fill('');
+  });
+
+  test('a chat opened again before the edit was accepted shows the new text', async ({ page, request }) => {
+    const { body, edited, compose, message, release } = await sendHeldEdit(page, request, route => route.continue());
+    let show;
+    const shown = new Promise(resolve => { show = resolve; });
+    let showLater;
+    const shownLater = new Promise(resolve => { showLater = resolve; });
+    let accepted = false;
+    let reads = 0;
+    await page.route(/\/api\/conversations\/[^/]+\/messages\?/, async route => {
+      const early = !accepted;
+      const response = await route.fetch();
+      const rows = await response.json();
+      if (early) {
+        rows.find(m => String(m.Body).startsWith(body)).Body = body;
+        reads += 1;
+      }
+      await (early ? shown : shownLater);
+      await route.fulfill({ response, json: rows });
+    });
+    await openConversation(page, 'Mia Torres');
+    await expect.poll(() => reads).toBeGreaterThan(0); // a refresh can come along
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    accepted = true;
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    show();
+    await expect(message).toContainText(edited);
+    showLater();
+    await compose.fill('');
+  });
+
+  test('an edit that fails opens again, and what you typed comes back after it', async ({ page, request }) => {
+    let fail = true;
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => (fail
+      ? route.fulfill({ status: 502, json: { error: 'The edit was refused' } })
+      : route.continue()));
+    await compose.fill('Dinner instead?');
+    await compose.press('Escape');
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+    release();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#thread-feedback')).toContainText('The edit was refused');
+    await expect(compose).toHaveValue(edited);
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+
+    fail = false;
+    await compose.press('Enter');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('Dinner instead?');
+    await expect(message).toContainText(edited);
+    expect(sent).toEqual([edited, edited]);
+    await compose.fill('');
+  });
+
+  test('an edit that fails while another chat is open opens again when you go back', async ({ page, request }) => {
+    let fail = true;
+    const { edited, compose, message, sent, release } = await sendHeldEdit(page, request, route => (fail
+      ? route.fulfill({ status: 502, json: { error: 'The edit was refused' } })
+      : route.continue()));
+    await openConversation(page, 'David Kim');
+    await expect(page.locator('#attach-btn')).toBeDisabled();
+    release();
+    await expect(page.locator('#attach-btn')).toBeEnabled(); // the page has read the answer
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(compose).toHaveValue('');
+
+    // It opens only in its own chat, not in the next one you open.
+    await openConversation(page, 'Sarah Chen');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+
+    await openConversation(page, 'Mia Torres');
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(compose).toHaveValue(edited);
+    await expect(page.locator('#thread-feedback')).toContainText('The edit was refused');
+    fail = false;
+    await compose.press('Enter');
+    await expect(message).toContainText(edited);
+    await expect(compose).toHaveValue('Lunch');
+    expect(sent).toEqual([edited, edited]);
+
+    // It opens again only once.
+    await openConversation(page, 'David Kim');
+    await openConversation(page, 'Mia Torres');
+    await expect(compose).toHaveValue('Lunch');
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await compose.fill('');
+  });
+
+  test('a reply you pick meanwhile is kept if the edit fails because the connection is gone', async ({ page, request }) => {
+    const status = await (await request.get('/api/status')).json();
+    await page.route('**/api/status', route => route.fulfill({ json: status }));
+    const { compose, message, release } = await sendHeldEdit(page, request, route => (
+      route.fulfill({ status: 503, json: { error: 'WhatsApp is not connected' } })));
+    await message.hover();
+    await message.locator('.action-reply').click();
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+
+    status.whatsapp = { ...status.whatsapp, connected: false, paired: true };
+    // The page asks for the status again, and redraws the box when the connection has changed.
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+    release();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+    await page.locator('#edit-close').click();
+    await expect(compose).toHaveValue('Lunch');
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+    await expect(page.locator('#compose-bar')).toHaveClass(/is-queueing-route/);
+    await compose.fill('');
+  });
 });
 
 test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {
@@ -14061,7 +16503,7 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       body: latestTailMsg,
       is_from_me: true,
       sender_name: 'Me',
-      timestamp_ms: nowMS + 5_000,
+      timestamp_ms: nowMS,
       status: 'sent',
     },
   });
@@ -14087,7 +16529,6 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
 
   // 5. Centered search ArrowUp re-picks from the reloaded tail if a newer message arrived before reload completes.
   const newerDuringReloadMsg = `Signal even newer tail ${Date.now()}`;
-  let tailFetchCount = 0;
   await page.route('**/messages-around?**', async route => {
     const resp = await route.fetch();
     const list = await resp.json();
@@ -14096,34 +16537,43 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       : list;
     await route.fulfill({ response: resp, json: filtered });
   });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: latestTailMsg })).toHaveCount(0);
+  await page.unroute('**/messages-around?**');
+
+  // The page doesn't refresh the thread while it shows a search result, so the
+  // first read from here on is the one ArrowUp makes.
+  let tailFetchCount = 0;
+  let stored = null;
   await page.route('**/messages?limit=*', async route => {
     tailFetchCount += 1;
     if (tailFetchCount === 1) {
       const resp = await route.fetch();
-      await route.fulfill({ response: resp });
-      await request.post('/_e2e/messages', {
+      // Store the newer message before the page gets this older answer, so the reload finds it.
+      stored = await request.post('/_e2e/messages', {
         data: {
           conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
           body: newerDuringReloadMsg,
           is_from_me: true,
           sender_name: 'Me',
-          timestamp_ms: nowMS + 10_000,
+          timestamp_ms: nowMS + 1,
           status: 'sent',
         },
       });
+      await route.fulfill({ response: resp });
       return;
     }
     await route.continue();
   });
-  await page.locator('#thread-search-input').fill(olderSearchHit);
-  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
-  await page.locator('#thread-search-results .thread-search-result').first().click();
-  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
-  await page.unroute('**/messages-around?**');
   await compose.click();
   await compose.fill('');
   await compose.press('ArrowUp');
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  expect(stored?.ok()).toBe(true);
+  expect(tailFetchCount).toBeGreaterThan(1);
   await expect(compose).toHaveValue(newerDuringReloadMsg);
   await page.unroute('**/messages?limit=*');
   await compose.press('Escape');
@@ -14215,13 +16665,14 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
 
   await page.locator('#conversation-list .convo-item').filter({ hasText: 'Sarah Chen' }).first().click();
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(1);
+  const otherID = await page.locator(`#messages-area .msg[data-msg-id]:not([data-msg-id="${bareID}"])`).last().getAttribute('data-msg-id');
 
   phase = 'after_repair';
   await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
 
   await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-e2e-replaced"]')).toHaveCount(1);
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(0);
-  await expect(page.locator('#messages-area')).toContainText('Hey! Are you free for dinner tonight?');
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${otherID}"]`)).toHaveCount(1);
 });
 
 test('keeps confirmed non-tmp OUTGOING_SENT message when shifted below newest 100', async ({ page, request }) => {
@@ -15664,4 +18115,569 @@ test('the viewer says why a video could not be converted', async ({ page }) => {
     await page.keyboard.press('Escape');
     await expect(viewer).toHaveCount(0);
   }
+});
+
+test('thread feedback uses neutral info tone for confirmations and red error tone for errors', async ({ page }) => {
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+  const feedback = page.locator('#thread-feedback');
+  const readReceiptsBtn = page.locator('#read-receipts-btn');
+  const favBtn = page.locator('#chat-header-favorite-btn');
+  await expect(readReceiptsBtn).toBeVisible();
+  await expect(favBtn).toBeVisible();
+
+  await page.route('**/api/conversations/*/favorite', route => route.fulfill({
+    status: 500,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'database busy' }),
+  }));
+
+  const expectedByTheme = {
+    dark: {
+      info: { color: 'rgb(237, 242, 251)', bg: 'rgba(92, 124, 255, 0.08)' },
+      error: { color: 'rgb(255, 155, 140)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+    light: {
+      info: { color: 'rgb(17, 24, 39)', bg: 'rgba(49, 92, 255, 0.05)' },
+      error: { color: 'rgb(168, 63, 48)', bg: 'rgba(220, 80, 60, 0.08)' },
+    },
+  };
+
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toContainText('Read receipts enabled.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+    const infoStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(infoStyle).toEqual(expectedByTheme[theme].info);
+
+    await readReceiptsBtn.click();
+    await expect(feedback).toContainText('Read receipts paused.');
+    await expect(feedback).toHaveAttribute('data-tone', 'info');
+
+    await favBtn.click();
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    const errorStyle = await feedback.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, color: s.color };
+    });
+    expect(errorStyle).toEqual(expectedByTheme[theme].error);
+  }
+});
+
+// Private text must not follow a chat that Google turned into a group (#380).
+// Each test starts and leaves Rachel Green's chat as the private one the seed made.
+test.describe('a chat whose people change', () => {
+  const [rachel, emily, david] = ['+16505550111', '+13105550107', '+14085550108'];
+  const notSent = 'Not sent. The people in this chat changed. Check who it goes to, then retry.';
+
+  const setPeople = async (request, name, ...numbers) => {
+    const response = await request.post('/_e2e/people', { form: { conversation_id: 'conv7', name, numbers: numbers.join(',') } });
+    expect(response.ok(), await response.text()).toBe(true);
+  };
+  const resetPeople = ({ request }) => setPeople(request, 'Rachel Green', rachel);
+  test.beforeEach(resetPeople);
+  test.afterEach(resetPeople);
+
+  const nextSend = page => page.waitForResponse('**/api/v1/outbox/messages');
+  const recipientsSent = response => response.request().postDataJSON().expected_recipients;
+  const storedBodies = page => page.evaluate(async () => {
+    const id = new URLSearchParams(location.search).get('conversation');
+    const response = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return (await response.json()).map(message => message.Body);
+  });
+
+  test('refuses a private message once the chat is a group, and Retry sends it there', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Just for Rachel ${Date.now()}`;
+    const header = page.locator('#chat-header-name');
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill(outbound);
+    await setPeople(request, group, rachel, emily);
+    // The list knows already, but the person goes by the header.
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+    await expect(header).toHaveText('Rachel Green');
+
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    expect(await answer.json()).toEqual({ error: 'recipients_changed' });
+    await expect(header).toHaveText(group);
+    await expect(bubble).toContainText(notSent);
+    expect(await storedBodies(page)).not.toContain(outbound);
+
+    // The people change once more before Retry, which goes by the header too.
+    await setPeople(request, 'Emily Zhang', emily);
+    const refusedAgain = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    const second = await refusedAgain;
+    expect(recipientsSent(second)).toBe('group');
+    expect(second.status()).toBe(409);
+    await expect(header).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(recipientsSent(accepted)).not.toBe(recipientsSent(answer));
+    expect(accepted.ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+    await expect(bubble.locator('.msg-status.status-failed')).toHaveCount(0);
+  });
+
+  test('refuses a private message once the chat is with someone else', async ({ page, request }) => {
+    const outbound = `Only for Rachel ${Date.now()}`;
+    await openConversation(page, 'Rachel Green');
+    await setPeople(request, 'Emily Zhang', emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText('Emily Zhang');
+    expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  for (const stored of [true, false]) test(`knows who a new chat reaches when the list leaves it out and the server ${stored ? 'has' : 'lacks'} it`, async ({ page }) => {
+    await openConversation(page, 'Rachel Green');
+    const id = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+    const { recipients } = await page.evaluate(async chat => (await fetch(`/api/conversations/${encodeURIComponent(chat)}`)).json(), id);
+    expect(recipients).toMatch(/^direct:[0-9a-f]{32}$/);
+    const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+      json: chats.filter(chat => chat.ConversationID !== id),
+    }));
+    if (!stored) await page.route(url => url.pathname === `/api/conversations/${encodeURIComponent(id)}`, route => route.fulfill({ status: 404, json: { error: 'not found' } }));
+    let answer;
+    const picked = new Promise(resolve => { answer = resolve; });
+    await page.route('**/api/new-conversation', async route => {
+      await picked;
+      await route.fulfill({ json: { conversation_id: id, name: 'Rachel Green' } });
+    });
+    await page.goto('/');
+    await page.locator('#new-msg-btn').click();
+    await page.locator('#new-msg-phone').fill('+14155550123');
+    await expect(page.locator('#new-msg-go')).toHaveText('Start conversation');
+    await page.locator('#new-msg-go').click();
+    await expect(page.locator('#new-msg-go')).toBeDisabled();
+    // Picking another platform while waiting doesn't change what was asked for.
+    await page.locator('.new-msg-platform-chip[data-platform="signal"]').click();
+    answer();
+
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+    await page.locator('#compose-input').fill(`New chat ${Date.now()}`);
+    const sent = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect(recipientsSent(await sent)).toBe(stored ? recipients : undefined);
+  });
+
+  test('shows who is in a refused chat when the list does not load, so Retry can send', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `List is old ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({ status: 500, json: { error: 'busy' } }));
+    await setPeople(request, group, rachel, emily);
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    expect(recipientsSent(await sent)).toBe('group');
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+
+  test('shows who is in a refused chat that the list leaves out, so Retry can send', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Older chat ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    await openConversation(page, 'Rachel Green');
+    // The page loads the 200 newest chats, so one opened from search may not be there.
+    const chats = await page.evaluate(async () => (await fetch('/api/conversations?limit=200')).json());
+    await page.route(url => url.pathname === '/api/conversations', route => route.fulfill({
+      json: chats.filter(chat => chat.Name !== 'Rachel Green'),
+    }));
+    await setPeople(request, group, rachel, emily);
+
+    await page.locator('#compose-input').fill(outbound);
+    const refused = nextSend(page);
+    await page.locator('#send-btn').click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(bubble).toContainText(notSent);
+
+    const sent = nextSend(page);
+    await bubble.locator('.msg-retry-send').click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+
+  test('names the newest group when the chat changes again while the page looks it up', async ({ page, request }) => {
+    const [first, second] = ['First', 'Second'].map(name => `${name} group ${Date.now()}`);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill('Just for Rachel');
+    await setPeople(request, first, rachel, emily);
+    let release;
+    const changedAgain = new Promise(resolve => { release = resolve; });
+    const lookedUp = new Promise(resolve => {
+      page.route(url => /^\/api\/conversations\/[^/]+$/.test(url.pathname), async route => {
+        const response = await route.fetch();
+        resolve();
+        await changedAgain;
+        await route.fulfill({ response });
+      });
+    });
+    await page.locator('#send-btn').click();
+    await lookedUp;
+    await setPeople(request, second, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(second, { exact: true })).toBeVisible();
+    release();
+    await expect(page.locator('#chat-header-name')).toHaveText(second);
+  });
+
+  test('does not send a queued private message to a chat that became a group before the phone came back', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const outbound = `Queued for Rachel ${Date.now()}`;
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: outbound });
+    const statusWhen = connected => ({
+      v2_primary: true,
+      connected,
+      google: { connected, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    });
+    let status = statusWhen(false);
+    await page.route('**/api/status', route => route.fulfill({ json: status }));
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.locator('#compose-input').fill(outbound);
+    await page.locator('#send-btn').click();
+    await expect(page.locator('#thread-feedback')).toContainText('Message queued.');
+
+    // Seeing the group doesn't change who the waiting message was for.
+    await setPeople(request, group, rachel, emily);
+    await page.reload();
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(bubble.locator('.msg-status.status-sending')).toBeVisible();
+    await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+
+    const refused = nextSend(page);
+    status = statusWhen(true);
+    await page.evaluate(next => window.__openMessageTestHooks.applyAppStatus(next), status);
+    expect((await refused).status()).toBe(409);
+    await expect(bubble).toContainText(notSent);
+    expect(await storedBodies(page)).not.toContain(outbound);
+  });
+
+  test('refuses a forward to a chat that became a group, and waits for its new name', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const targets = page.locator('#forward-list .forward-target');
+    const body = await addSarahMessage(request);
+    await openConversation(page, 'Sarah Chen');
+    const message = page.locator('#messages-area .msg').filter({ hasText: body });
+    // Photos that earlier tests left in this thread can load after the hover and move it
+    // away from the pointer, so hover again until the button takes the click.
+    await expect(async () => {
+      await message.hover();
+      await message.locator('.action-forward').click({ timeout: 1000 });
+    }).toPass();
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+
+    // The dialog still names the chat as it was when it opened.
+    const lists = [];
+    let hold = true;
+    await page.route(url => url.pathname === '/api/conversations', async route => {
+      if (hold) await new Promise(resolve => { lists.push(resolve); });
+      await route.continue();
+    });
+    const refused = nextSend(page);
+    await targets.filter({ hasText: 'Rachel Green' }).click();
+    const answer = await refused;
+    expect(recipientsSent(answer)).toMatch(/^direct:[0-9a-f]{32}$/);
+    expect(answer.status()).toBe(409);
+    await expect.poll(() => lists.length).toBeGreaterThan(0);
+    // The list may come back in another order, so nothing can be picked until it does.
+    await page.evaluate(() => new Promise(resolve => { setTimeout(resolve, 200); }));
+    expect(await targets.first().isDisabled()).toBe(true);
+    hold = false;
+    lists.forEach(release => release());
+    await expect(page.locator('#forward-status')).toHaveText(notSent);
+
+    const sent = nextSend(page);
+    await targets.filter({ hasText: group }).click();
+    const accepted = await sent;
+    expect(recipientsSent(accepted)).toBe('group');
+    expect(accepted.ok()).toBe(true);
+  });
+
+  test('refuses an AI draft once the chat is a group, and the next Send goes there', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const answer = () => page.waitForResponse('**/api/drafts/send');
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+    await setPeople(request, group, rachel, emily);
+    await expect(page.locator('#conversation-list .convo-name').getByText(group, { exact: true })).toBeVisible();
+    await expect(page.locator('#chat-header-name')).toHaveText('Rachel Green');
+
+    const refused = answer();
+    await send.click();
+    expect((await refused).status()).toBe(409);
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    await expect(page.locator('#thread-feedback')).toContainText(notSent);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+    expect(await storedBodies(page)).not.toContain(edited);
+
+    const sent = answer();
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+  });
+
+  const openDraft = async (page, request, edited) => {
+    const seeded = await request.post('/_e2e/drafts', { data: { conversation_id: 'conv7', body: 'From the agent' } });
+    expect(seeded.ok()).toBe(true);
+    await openConversation(page, 'Rachel Green');
+    await page.locator('.draft-text').fill(edited);
+  };
+
+  test('names the group and keeps the edited AI draft when the list and drafts fail to load after a refusal', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    const edited = `Edited for Rachel ${Date.now()}`;
+    const send = page.locator('.draft-banner .draft-send-btn');
+    const isDraftsRead = url => url.pathname === '/api/drafts';
+    await openDraft(page, request, edited);
+    await page.route(url => url.pathname === '/api/conversations', route => route.abort('failed'));
+    await page.route(isDraftsRead, route => route.abort('failed'));
+    await setPeople(request, group, rachel, emily);
+
+    await send.click();
+    await expect(page.locator('#chat-header-name')).toHaveText(group);
+    // The messages are back without the draft. The page asks for it again.
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+    await expect(page.locator('.draft-banner')).toHaveCount(0);
+    await page.unroute(isDraftsRead);
+    await expect(page.locator('.draft-text')).toHaveValue(edited);
+
+    const sent = page.waitForResponse('**/api/drafts/send');
+    await send.click();
+    expect((await sent).ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(edited);
+  });
+
+  test('says nothing in another chat when an AI draft is refused late', async ({ page, request }) => {
+    const group = `Now a group ${Date.now()}`;
+    await openDraft(page, request, 'Edited for Rachel');
+    await setPeople(request, group, rachel, emily);
+    let release;
+    const switched = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/drafts/send', async route => {
+      await switched;
+      await route.continue();
+    });
+    await page.locator('.draft-banner .draft-send-btn').click();
+    await openConversation(page, 'Sarah Chen');
+
+    // The page logs a refusal after it has shown any warning.
+    const answer = page.waitForResponse('**/api/drafts/send');
+    const logged = page.waitForEvent('console', message => message.text().startsWith('Failed to send draft'));
+    release();
+    expect((await answer).status()).toBe(409);
+    await logged;
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await openConversation(page, group);
+    await expect(page.locator('.draft-banner')).toHaveCount(1);
+  });
+
+  test('still sends to an open group when another person joins it', async ({ page, request }) => {
+    const group = `Growing group ${Date.now()}`;
+    const outbound = `Hello all ${Date.now()}`;
+    await setPeople(request, group, rachel, emily);
+    await openConversation(page, group);
+    await setPeople(request, group, rachel, emily, david);
+
+    await page.locator('#compose-input').fill(outbound);
+    const sent = nextSend(page);
+    await page.locator('#send-btn').click();
+    const answer = await sent;
+    expect(answer.request().postDataJSON().expected_recipients).toBe('group');
+    expect(answer.ok()).toBe(true);
+    await expect.poll(() => storedBodies(page)).toContain(outbound);
+  });
+});
+
+test.describe('a refused send', () => {
+  const signedOut = 'Not sent. The app was signed out of Signal. Reconnect it, then retry.';
+  const isRetry = url => /^\/api\/v1\/outbox\/[^/]+\/retry$/.test(url.pathname);
+  const bubble = (page, text) => page.locator('#messages-area .msg').filter({ hasText: text });
+
+  async function sendWithResult(page, request, result) {
+    const text = `Sent with ${result} ${Date.now()}`;
+    await openConversation(page, 'Taylor Price');
+    const armed = await request.post('/_e2e/bridges/signal-primary/next-result', { data: { next_result: result } });
+    expect(armed.ok()).toBe(true);
+    await page.locator('#compose-input').fill(text);
+    await page.locator('#send-btn').click();
+    return { text, message: bubble(page, text) };
+  }
+
+  test('says why, and Retry sends the same message now', async ({ page, request }) => {
+    const { text, message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    await expect(message).not.toContainText('scripted');
+
+    const later = `Written later ${Date.now()}`;
+    await page.locator('#compose-input').fill(later);
+    await page.locator('#send-btn').click();
+    await expect(page.locator('#messages-area .msg').last()).toContainText(later);
+
+    await page.reload();
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    let requests = 0;
+    await page.route(isRetry, route => { requests += 1; return route.continue(); });
+    await message.locator('.msg-retry-send').dblclick();
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+    await expect(page.locator('#messages-area .msg').last()).toContainText(text);
+    await expect(message).toHaveCount(1);
+    expect(requests).toBe(1);
+  });
+
+  test('says nothing wrong when another window already retried it', async ({ page, request }) => {
+    const { text, message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const other = await page.context().newPage();
+    await other.goto('/');
+    await openConversation(other, 'Taylor Price');
+    const otherMessage = bubble(other, text);
+    await expect(otherMessage.locator('.msg-retry-send')).toBeVisible();
+
+    // The other window hasn't heard about the first Retry yet.
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    const held = await holdRequests(other, conversationMessagesURLPredicate(chat));
+    try {
+      await message.locator('.msg-retry-send').click();
+      await expect(message.locator('.msg-send-error')).toHaveCount(0);
+      const answer = other.waitForResponse(response => isRetry(new URL(response.url())));
+      await otherMessage.locator('.msg-retry-send').click();
+      expect((await answer).status()).toBe(409);
+    } finally {
+      await held.release();
+    }
+    await expect(otherMessage.locator('.msg-send-error')).toHaveCount(0);
+    await expect(otherMessage).toHaveCount(1);
+    await other.waitForTimeout(300);
+    expect(await other.locator('#thread-feedback').textContent()).toBe('');
+    await other.close();
+  });
+
+  test('believes the reloaded message when the answer to Retry is lost', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    let reach = false;
+    await page.route(isRetry, async route => {
+      if (reach) await route.fetch();
+      await route.abort('failed');
+    });
+
+    await message.locator('.msg-retry-send').click();
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't retry this message.");
+    await expect(message.locator('.msg-send-error')).toContainText(signedOut);
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+
+    reach = true;
+    await message.locator('.msg-retry-send').click();
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+    await expect(message).toHaveCount(1);
+    await page.waitForTimeout(300);
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+  });
+
+  test("says it can't tell when the answer to Retry and the reload are both lost", async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    await page.route(conversationMessagesURLPredicate(chat), route => route.abort('failed'));
+    await page.route(isRetry, async route => {
+      await route.fetch();
+      await route.abort('failed');
+    });
+
+    await message.locator('.msg-retry-send').click();
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't check whether that was sent. Pressing Retry again won't send it twice.");
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.reload();
+    await expect(message).toHaveCount(1);
+    await expect(message.locator('.msg-send-error')).toHaveCount(0);
+  });
+
+  test('says nothing about a Retry once its chat was closed and opened again', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    await expect(message.locator('.msg-retry-send')).toBeVisible();
+    const chat = await conversationIDNamed(page, 'Taylor Price');
+    const loads = [];
+    const isLoad = conversationMessagesURLPredicate(chat);
+    await page.route(isRetry, async route => {
+      // From here on, so that the first load held is the one after the Retry.
+      await page.route(isLoad, load => { loads.push(load); });
+      await route.abort('failed');
+    });
+
+    const retry = await message.locator('.msg-retry-send').elementHandle();
+    await retry.click();
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    await openConversation(page, 'Sarah Chen');
+    const before = loads.splice(0);
+    await openConversation(page, 'Taylor Price');
+    await expect.poll(() => loads.length).toBeGreaterThan(0);
+    for (const route of before) await route.abort('failed').catch(() => {});
+    // The page turns the old button back on as it decides whether to say something.
+    await expect.poll(() => retry.evaluate(button => button.disabled)).toBe(false);
+    expect(await page.locator('#thread-feedback').textContent()).toBe('');
+
+    await page.unroute(isLoad);
+    for (const route of loads) await route.continue();
+    await expect(message.locator('.msg-retry-send')).toBeEnabled();
+  });
+
+  test('gives up on a Retry that gets no answer', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'signed_out');
+    const retry = message.locator('.msg-retry-send');
+    await expect(retry).toBeVisible();
+    await page.clock.install();
+    await page.route(isRetry, () => {});
+    const asked = page.waitForRequest(sent => isRetry(new URL(sent.url())));
+    await retry.click();
+    await asked;
+    await expect(retry).toBeDisabled();
+
+    await page.clock.fastForward(15_000);
+    await expect(page.locator('#thread-feedback')).toHaveText("Couldn't retry this message.");
+    await expect(retry).toBeEnabled();
+  });
+
+  test('offers no Retry when it could reach other people', async ({ page, request }) => {
+    const { message } = await sendWithResult(page, request, 'other_people');
+    await expect(message.locator('.msg-send-error')).toContainText("couldn't confirm this chat still has the same people");
+    await expect(message.locator('.msg-retry-send')).toHaveCount(0);
+  });
 });

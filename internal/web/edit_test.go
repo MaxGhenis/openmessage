@@ -129,6 +129,7 @@ func TestLegacyEditEndpointAndStatusCapabilities(t *testing.T) {
 		{name: "wa not editable", platform: "whatsapp", err: whatsapplive.ErrEditNotEditable, wantCode: http.StatusBadRequest},
 		{name: "wa expired", platform: "whatsapp", err: whatsapplive.ErrEditWindowExpired, wantCode: http.StatusBadRequest},
 		{name: "sig missing reply", platform: "signal", err: signallive.ErrReplyTargetNotFound, wantCode: http.StatusBadRequest},
+		{name: "sig reply elsewhere", platform: "signal", err: db.ErrReplyTargetElsewhere, wantCode: http.StatusBadRequest},
 		{name: "wa transient transport", platform: "whatsapp", err: errors.New("socket timeout"), wantCode: http.StatusBadGateway},
 		{name: "sig transient transport", platform: "signal", err: errors.New("daemon unavailable"), wantCode: http.StatusBadGateway},
 	} {

@@ -42,6 +42,7 @@ var reactionSendClientFor = func(cli *client.Client) reactionSendClient {
 }
 
 type readSendClient interface {
+	FetchMessages(ctx context.Context, conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
 	MarkRead(ctx context.Context, conversationID, messageID string) error
 }
 
@@ -181,6 +182,7 @@ var mediaSendClientFor = func(cli *client.Client) mediaSendClient {
 // wrapped as ErrPhoneNotResponding so lookups stay DispatchNotCalled and close
 // phoneSilence; HTTP 401, 5xx retry timeouts, stalled bodies, *url.Error, and
 // *libgm.ResponsePayloadError are never misclassified as ErrPhoneNotResponding.
+// It never returns a nil conversation without an error (errNoLookupData).
 func (a *Adapter) getConversationBounded(
 	callCtx context.Context,
 	parentCtx context.Context,
@@ -190,6 +192,9 @@ func (a *Adapter) getConversationBounded(
 	conversation, err := getConv(callCtx, conversationID)
 	if isPhoneWaitDeadline(callCtx, parentCtx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 		return nil, fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
+	}
+	if err == nil && conversation == nil {
+		return nil, errNoLookupData
 	}
 	return conversation, err
 }
@@ -233,6 +238,45 @@ func (a *Adapter) refuseMovedThread(
 			"the phone's Google thread for this conversation now names other people "+
 				"(this conversation: %s, %d %s; the phone's thread: %s, %d %s; %d in common), "+
 				"so the app sent nothing",
+			check.StoredKind, check.StoredPeers, peopleNoun(check.StoredPeers),
+			check.RemoteKind, check.RemotePeers, peopleNoun(check.RemotePeers),
+			check.Shared,
+		),
+	}
+}
+
+// refuseMovedThreadForCaption is the post-image counterpart to
+// refuseMovedThread: the media payload has already succeeded, so it surfaces
+// DispatchUncertain with a diagnostic stating the image went out and only the
+// caption was withheld.
+func (a *Adapter) refuseMovedThreadForCaption(
+	accountID string,
+	ref bridge.ConversationRef,
+	conversation *gmproto.Conversation,
+) *bridge.OpError {
+	check := ingest.CheckGoogleSendTarget(accountID, ref, conversation)
+	if !check.Contradicts {
+		return nil
+	}
+	if a.host != nil {
+		a.host.Logger.Warn().
+			Str("operation", "send_media").
+			Str("stored_kind", check.StoredKind).
+			Str("phone_kind", check.RemoteKind).
+			Int("stored_peers", check.StoredPeers).
+			Int("phone_peers", check.RemotePeers).
+			Int("shared_peers", check.Shared).
+			Msg("Refused a Google media caption after image send: the phone's thread for this conversation now names other people")
+	}
+	return &bridge.OpError{
+		Class:       bridge.FailureRecipientMismatch,
+		Operation:   "send_media_caption_not_sent",
+		Fingerprint: "google_caption_conversation_roster_mismatch",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause: fmt.Errorf(
+			"the image was sent, but the phone's Google thread for this conversation now names other people "+
+				"(this conversation: %s, %d %s; the phone's thread: %s, %d %s; %d in common), "+
+				"so the app withheld the caption",
 			check.StoredKind, check.StoredPeers, peopleNoun(check.StoredPeers),
 			check.RemoteKind, check.RemotePeers, peopleNoun(check.RemotePeers),
 			check.Shared,
@@ -315,14 +359,6 @@ func (a *Adapter) SendText(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchTextError("google_text_context_done", err)
 	}
-	if conversation == nil {
-		failure := a.classifyTextTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
-	}
 	if refused := a.refuseMovedThread("send_text", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
@@ -344,7 +380,9 @@ func (a *Adapter) SendText(
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("send Google text: %w", err),
 			"google_text_send_failed",
-			"",
+			// Google may have taken an earlier try of this call, so even a
+			// sign-in error can't prove that nothing went out.
+			bridge.DispatchUncertain,
 		)
 		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
@@ -429,14 +467,6 @@ func (a *Adapter) SendReaction(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchReactionError("google_reaction_context_done", err)
 	}
-	if conversation == nil {
-		failure := a.classifyReactionTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
-	}
 	if refused := a.refuseMovedThread("send_reaction", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
@@ -501,15 +531,74 @@ func (a *Adapter) SendReaction(
 	return bridge.SendResult{}, nil
 }
 
-// MarkRead advances the remote Google Messages read cursor through the
-// connected libgm client retained by the lifecycle-owned App generation.
-func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+var ErrGoogleReadReceiptClientChanged = errors.New("Google read receipt transport client changed")
+
+func (a *Adapter) connectedReadClient(expected any, pinned bool) (*client.Client, error) {
 	if a == nil || a.host == nil || !a.host.Connected.Load() {
-		return notConnectedReadError()
+		return nil, notConnectedReadError()
 	}
 	cli := a.host.GetClient()
 	if cli == nil || cli.GM == nil {
-		return notConnectedReadError()
+		return nil, notConnectedReadError()
+	}
+	if pinned && cli.GM != expected {
+		return nil, bridge.OpError{
+			Class: bridge.FailureUnsupported, Dispatch: bridge.DispatchNotCalled,
+			Operation: "mark_read", Fingerprint: "google_read_receipt_client_changed",
+			Cause: ErrGoogleReadReceiptClientChanged,
+		}
+	}
+	return cli, nil
+}
+
+func (a *Adapter) ListReadMessagesWithClient(ctx context.Context, expected any, conversationID string) ([]bridge.GoogleReadMessage, error) {
+	cli, err := a.connectedReadClient(expected, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectDisplacedRemoteID("list_messages", conversationID); err != nil {
+		return nil, err
+	}
+	if held := a.holdIfPhoneSilent("list_messages"); held != nil {
+		return nil, *held
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancel()
+	// A speculative lookup must never hold outgoing texts or retire a connection.
+	resp, err := readSendClientFor(cli).FetchMessages(ctx, conversationID, 50, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("Google returned no message list")
+	}
+	messages := make([]bridge.GoogleReadMessage, len(resp.GetMessages()))
+	for i, m := range resp.GetMessages() {
+		messages[i] = bridge.GoogleReadMessage{
+			ID: m.GetMessageID(), TimestampUS: m.GetTimestamp(),
+			FromMe: client.MessageIsFromMe(m), System: strings.HasPrefix(client.MessageStatusString(m), "TOMBSTONE"),
+		}
+	}
+	return messages, nil
+}
+
+func (a *Adapter) MarkReadWithClient(ctx context.Context, client any, conversationID, messageID string) error {
+	return a.markRead(ctx, client, true, bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: conversationID},
+		Messages:     []bridge.MessageRef{{RemoteID: messageID}},
+	})
+}
+
+// MarkRead advances the remote Google Messages read cursor through the
+// connected libgm client retained by the lifecycle-owned App generation.
+func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+	return a.markRead(ctx, nil, false, req)
+}
+
+func (a *Adapter) markRead(ctx context.Context, expected any, pinned bool, req bridge.ReadReceiptRequest) error {
+	cli, err := a.connectedReadClient(expected, pinned)
+	if err != nil {
+		return err
 	}
 	transport := readSendClientFor(cli)
 	if transport == nil {
@@ -545,7 +634,7 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 		if isPhoneWaitDeadline(readCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 			err = fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
 		}
-		failure := a.classifyReadTransportError(
+		failure := a.classifyReadTransportError(cli,
 			fmt.Errorf("mark Google conversation read: %w", err),
 			"google_mark_read_failed",
 		)
@@ -553,12 +642,17 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			// The receipt may have reached the phone, and retrying it would
 			// hold the dispatch loop for another full timeout, so it is not
 			// retried (the same call the dispatcher's own bound makes).
-			a.phoneUnanswered("mark_read", "")
+			// Automatic web receipts (pinned) never hold outgoing texts.
+			if !pinned {
+				a.phoneUnanswered("mark_read", "")
+			}
 			failure.Dispatch = bridge.DispatchUncertain
 		}
 		return failure
 	}
-	a.phoneAnswered("")
+	if !pinned {
+		a.phoneAnswered("")
+	}
 	return nil
 }
 
@@ -677,8 +771,9 @@ func (a *Adapter) SendMedia(
 	// Unlike SendText/SendReaction, SendMedia has a 5-minute upload budget in
 	// the dispatcher, so we bound each phone RPC (GetConversation, SendMessage,
 	// optional caption) individually to WholeCallTimeout (45 s) while letting
-	// UploadMedia use the full upload budget (reserving WholeCallTimeout at
-	// the tail of ctx's deadline when enough headroom exists).
+	// UploadMedia use the full upload budget (reserving WholeCallTimeout for
+	// each call up to SendMessage at the tail of ctx's deadline, when enough
+	// headroom exists).
 	lookupCtx, cancelLookup := context.WithTimeout(ctx, a.lookupTimeout())
 	conversation, err := a.getConversationBounded(lookupCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	cancelLookup()
@@ -690,14 +785,15 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
-	a.phoneAnswered(req.RequestID)
-	if conversation == nil {
-		failure := a.classifyMediaTransportError(
-			errors.New("get Google conversation: transport returned no conversation"),
-			"google_conversation_get_failed",
-			bridge.DispatchNotCalled,
-		)
-		return bridge.SendResult{}, failure
+	// An upload can run for up to five minutes, long enough for the chat to
+	// change. A ref without a kind has nothing to check again.
+	recheckAfterUpload := req.Conversation.Kind != ""
+	if recheckAfterUpload {
+		// Another required lookup runs after UploadMedia; reopen the silence gate
+		// without clearing this intent's failure count until both lookups succeed.
+		a.phoneAnswered("")
+	} else {
+		a.phoneAnswered(req.RequestID)
 	}
 	if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
@@ -708,7 +804,12 @@ func (a *Adapter) SendMedia(
 	uploadCtx := ctx
 	var cancelUpload context.CancelFunc
 	if deadline, ok := bridge.TransportDeadline(ctx); ok {
-		reserve := deadline.Add(-a.lookupTimeout())
+		// Leave time for each phone call that follows the upload.
+		tail := a.lookupTimeout()
+		if recheckAfterUpload {
+			tail *= 2
+		}
+		reserve := deadline.Add(-tail)
 		if time.Until(reserve) <= 0 {
 			return bridge.SendResult{}, preDispatchMediaError(
 				"google_media_upload_budget_exhausted",
@@ -742,6 +843,28 @@ func (a *Adapter) SendMedia(
 		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
+	if recheckAfterUpload {
+		// Check the recipients against the phone again right before sending.
+		recheckCtx, cancelRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+		refreshed, err := a.getConversationBounded(recheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+		cancelRecheck()
+		if err != nil {
+			failure := a.classifyMediaTransportError(
+				fmt.Errorf("recheck Google conversation after media upload: %w", err),
+				"google_conversation_get_failed",
+				bridge.DispatchNotCalled,
+			)
+			return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
+		}
+		a.phoneAnswered(req.RequestID)
+		if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, refreshed); refused != nil {
+			return bridge.SendResult{}, *refused
+		}
+		if err := ctx.Err(); err != nil {
+			return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
+		}
+		conversation = refreshed
+	}
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
 	payload := app.BuildSendMediaPayloadWithTmpID(
 		req.Conversation.RemoteID,
@@ -757,7 +880,7 @@ func (a *Adapter) SendMedia(
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("send Google media: %w", err),
 			"google_media_send_failed",
-			"",
+			bridge.DispatchUncertain, // as for a text
 		)
 		return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 	}
@@ -784,13 +907,63 @@ func (a *Adapter) SendMedia(
 			),
 		}
 	}
-	// The image is out. Its echo can come while the caption's own call below
-	// still runs, so the caller is told now rather than when SendMedia returns.
+	// The image is out. Register the pre-caption gate before reporting
+	// MediaSent so a concurrent dispatcher timeout cannot miss the boundary.
+	caption := strings.TrimSpace(req.Caption)
+	var allowCaption func() bool
+	if caption != "" && req.Conversation.ExactPeers && req.StartPreCaptionCheck != nil {
+		allowCaption = req.StartPreCaptionCheck()
+	}
+	// Its echo can come while the caption's own call below still runs, so the
+	// caller is told now rather than when SendMedia returns.
 	if req.MediaSent != nil {
 		req.MediaSent()
 	}
 
-	if caption := strings.TrimSpace(req.Caption); caption != "" {
+	if caption != "" {
+		if req.Conversation.ExactPeers {
+			// The image SendMessage can take up to WholeCallTimeout; revalidate
+			// exact-peer recipients before sending the separate caption payload.
+			// Because the image was already delivered, always surface DispatchUncertain
+			// on failure so the dispatcher never treats the operation as undispatched
+			// or automatically re-sends the image.
+			captionRecheckCtx, cancelCaptionRecheck := context.WithTimeout(ctx, a.lookupTimeout())
+			refreshed, err := a.getConversationBounded(captionRecheckCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+			cancelCaptionRecheck()
+			if err != nil {
+				failure := a.classifyMediaTransportError(
+					fmt.Errorf("recheck Google conversation before media caption: %w", err),
+					"google_caption_conversation_get_failed",
+					bridge.DispatchUncertain,
+				)
+				failure.Operation = "send_media_caption_not_sent"
+				failure.Dispatch = bridge.DispatchUncertain
+				return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
+			}
+			a.phoneAnswered("")
+			if refused := a.refuseMovedThreadForCaption(req.AccountID, req.Conversation, refreshed); refused != nil {
+				return bridge.SendResult{}, *refused
+			}
+			if err := ctx.Err(); err != nil {
+				return bridge.SendResult{}, bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_media_caption_not_sent",
+					Fingerprint: "google_caption_context_done",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       err,
+				}
+			}
+			participantID, sim = app.ExtractSIMAndParticipant(refreshed)
+		}
+		if allowCaption != nil && !allowCaption() {
+			return bridge.SendResult{}, bridge.OpError{
+				Class:       bridge.FailureTransient,
+				Operation:   "send_media_caption_not_sent",
+				Fingerprint: "google_caption_context_done",
+				Dispatch:    bridge.DispatchUncertain,
+				Cause:       context.DeadlineExceeded,
+			}
+		}
 		replyToID := ""
 		if req.ReplyTo != nil {
 			replyToID = req.ReplyTo.RemoteID
@@ -813,9 +986,9 @@ func (a *Adapter) SendMedia(
 				"",
 			)
 			// The media send has already succeeded, so the overall request cannot
-			// truthfully be classified as not dispatched even if a wrapped caption
-			// error carries that narrower certainty.
-			failure.Dispatch = ""
+			// truthfully be classified as refused or not dispatched, whatever the
+			// caption's error says.
+			failure.Dispatch = bridge.DispatchUncertain
 			return bridge.SendResult{}, a.classifyUnansweredSend(failure, err)
 		}
 		if captionResponse == nil {
@@ -929,13 +1102,13 @@ func preDispatchReadError(fingerprint string, cause error) bridge.OpError {
 	}
 }
 
-func (a *Adapter) classifyReadTransportError(err error, fingerprint string) bridge.OpError {
+func (a *Adapter) classifyReadTransportError(cli *client.Client, err error, fingerprint string) bridge.OpError {
 	failure := a.classifyTransportError(err, "mark_read", fingerprint)
 	// Deliberate idempotent-read divergence: even after libgm's transport call,
 	// repeating a read receipt is harmless, so failures stay retryable as
 	// DispatchNotCalled instead of becoming uncertain like text/media sends.
 	failure.Dispatch = bridge.DispatchNotCalled
-	a.reportIfAuthIndicting(failure)
+	a.reportAuthErrorForClient(cli, failure)
 	return failure
 }
 
@@ -1005,11 +1178,15 @@ func (a *Adapter) classifyMediaTransportError(
 // hiccup retrying every ~5s would otherwise bounce the Google connection
 // indefinitely — the over-reconnect throttle vector the runbook warns about.
 func (a *Adapter) reportIfAuthIndicting(failure bridge.OpError) {
+	a.reportAuthErrorForClient(nil, failure)
+}
+
+func (a *Adapter) reportAuthErrorForClient(cli *client.Client, failure bridge.OpError) {
 	switch failure.Class {
 	case bridge.FailureCredentialsExpired,
 		bridge.FailureReauthRequired,
 		bridge.FailureUpgradeRequired:
-		a.ReportError(failure)
+		a.reportErrorForClient(cli, failure)
 	}
 }
 

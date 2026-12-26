@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -185,6 +186,17 @@ func (w *Worker) googleConversationEventTarget(
 	if len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers) {
 		return stored, nil
 	}
+	if consistent, filterErr := w.rostersConsistentExcludingPendingSelf(
+		accountID,
+		stored.ConversationID,
+		direct,
+		eventPeers,
+		storedPeers,
+	); filterErr != nil {
+		return sqlite.Conversation{}, filterErr
+	} else if consistent {
+		return stored, nil
+	}
 
 	// The event's roster names a different thread than the stored binding:
 	// the device-local ID space has been re-keyed under this remote ID.
@@ -297,6 +309,75 @@ func rostersConsistent(direct bool, eventPeers, storedPeers []sqlite.Identity) b
 		}
 	}
 	return false
+}
+
+func (w *Worker) rostersConsistentExcludingPendingSelf(
+	accountID string,
+	conversationID string,
+	direct bool,
+	eventPeers []sqlite.Identity,
+	storedPeers []sqlite.Identity,
+) (bool, error) {
+	selfIDs, selfKeys, err := w.store.PendingExpectedSelfExclusions(accountID, conversationID)
+	if err != nil {
+		return false, err
+	}
+	if len(selfIDs) == 0 && len(selfKeys) == 0 {
+		return false, nil
+	}
+	excludePhoneCanonicals := make(map[string]struct{}, len(selfKeys))
+	for k := range selfKeys {
+		if kind, canonical, ok := strings.Cut(k, "\x1f"); ok {
+			canonical = strings.TrimSpace(canonical)
+			if (kind == "e164" || kind == "phone") && canonical != "" {
+				excludePhoneCanonicals[canonical] = struct{}{}
+			}
+		}
+	}
+	isExcluded := func(peer sqlite.Identity) bool {
+		if _, drop := selfIDs[peer.IdentityID]; drop {
+			return true
+		}
+		if len(selfKeys) == 0 {
+			return false
+		}
+		trimmed := strings.TrimSpace(peer.CanonicalValue)
+		rawKey := string(peer.Kind) + "\x1f" + trimmed
+		if _, drop := selfKeys[rawKey]; drop {
+			return true
+		}
+		if key, kerr := v2keys.IdentityKey(accountID, "sms", trimmed); kerr == nil {
+			if _, drop := selfKeys[key.Kind+"\x1f"+key.Canonical]; drop {
+				return true
+			}
+			if (key.Kind == "e164" || key.Kind == "phone") && key.Canonical != "" {
+				if _, drop := excludePhoneCanonicals[key.Canonical]; drop {
+					return true
+				}
+			}
+		}
+		if (peer.Kind == sqlite.IdentityKind("e164") || peer.Kind == sqlite.IdentityKind("phone")) && trimmed != "" {
+			if _, drop := excludePhoneCanonicals[trimmed]; drop {
+				return true
+			}
+		}
+		return false
+	}
+	filter := func(peers []sqlite.Identity) []sqlite.Identity {
+		out := make([]sqlite.Identity, 0, len(peers))
+		for _, peer := range peers {
+			if !isExcluded(peer) {
+				out = append(out, peer)
+			}
+		}
+		return out
+	}
+	filteredEvent := filter(eventPeers)
+	filteredStored := filter(storedPeers)
+	if len(filteredEvent) == 0 || len(filteredStored) == 0 {
+		return false, nil
+	}
+	return rostersConsistent(direct, filteredEvent, filteredStored), nil
 }
 
 // findThreadByRoster finds the existing thread a roster names: the sole-peer

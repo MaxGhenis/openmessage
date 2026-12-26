@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -136,11 +137,15 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		ConversationID string `json:"conversation_id"`
-		Body           string `json:"body"`
-		ReplyToID      string `json:"reply_to_id,omitempty"`
-		IdempotencyKey string `json:"idempotency_key"`
-		NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
+		ConversationID  string   `json:"conversation_id"`
+		Body            string   `json:"body"`
+		ReplyToID       string   `json:"reply_to_id,omitempty"`
+		IdempotencyKey  string   `json:"idempotency_key"`
+		NotBeforeMS     *int64   `json:"not_before_ms,omitempty"`
+		ExpectedIsGroup *bool    `json:"expected_is_group,omitempty"`
+		ExpectedPeers   []string `json:"expected_peers,omitempty"`
+
+		ExpectedRecipients string `json:"expected_recipients,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -166,11 +171,15 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 	}
 
 	input := v2wire.TextInput{
-		ConversationID: conversationID,
-		Body:           request.Body,
-		ReplyToID:      strings.TrimSpace(request.ReplyToID),
-		IdempotencyKey: idempotencyKey,
-		NotBefore:      notBefore,
+		ConversationID:  conversationID,
+		Body:            request.Body,
+		ReplyToID:       strings.TrimSpace(request.ReplyToID),
+		IdempotencyKey:  idempotencyKey,
+		NotBefore:       notBefore,
+		ExpectedIsGroup: request.ExpectedIsGroup,
+		ExpectedPeers:   request.ExpectedPeers,
+
+		ExpectedRecipients: request.ExpectedRecipients,
 	}
 	var submission messaging.Submission
 	if a.primary {
@@ -185,34 +194,118 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, submissionResponse(submission))
 }
 
-func (a *v1API) isWhatsAppConversation(conversationID string) bool {
+// sendDraft queues a stored AI draft as submitText queues the compose box. It
+// goes to the conversation stored with the draft, and the draft's ID is its
+// key, so pressing Send twice sends once. Accepted, it returns the conversation.
+func (a *v1API) sendDraft(w http.ResponseWriter, r *http.Request, draftID, body, recipients string) (string, bool) {
+	if !a.canSubmit() {
+		a.logger.Error().Msg("V2 draft send dependencies are not configured")
+		httpError(w, "Sending is starting up — try again.", http.StatusServiceUnavailable)
+		return "", false
+	}
+	draft, err := a.legacy.GetDraft(draftID)
+	if err != nil {
+		a.writeDraftError(w, err)
+		return "", false
+	}
+	if draft == nil {
+		httpError(w, "This draft is no longer here. It may already have been sent.", http.StatusNotFound)
+		return "", false
+	}
+	if recipients == "" {
+		// A page opened before an update names nobody, so it may not show who is here now.
+		chat, err := v2read.New(a.v2.V2Store).GetConversation(draft.ConversationID)
+		if err != nil {
+			a.writeDraftError(w, err)
+			return "", false
+		}
+		// A draft from before v2 has its chat's old ID. No reload shows it: the send answers 404.
+		if chat.Recipients != "" && chat.ConversationID == draft.ConversationID {
+			httpError(w, "Reload this page to see who is in this chat, then send the draft.", http.StatusConflict)
+			return "", false
+		}
+	}
+	submission, err := v2wire.SubmitTextV2(r.Context(), a.nativeDeps(), v2wire.TextInput{
+		ConversationID: draft.ConversationID,
+		Body:           body,
+		IdempotencyKey: draft.DraftID,
+
+		ExpectedRecipients: recipients,
+	})
+	if err != nil {
+		a.writeDraftError(w, err)
+		return "", false
+	}
+	if submission.State == messaging.OutboxCanceled || submission.State == messaging.OutboxRejected {
+		// An earlier press queued this send, and it ended without going out.
+		httpError(w, "This draft's first send was canceled or failed. Copy its text into the message box to send it.", http.StatusConflict)
+		return "", false
+	}
+	if err := a.legacy.DeleteDraft(draft.DraftID); err != nil {
+		// The message is queued, and its key stops a second one.
+		a.logger.Error().Err(err).Str("draft_id", draft.DraftID).Msg("Failed to delete a sent draft")
+	}
+	writeJSON(w, submissionResponse(submission))
+	return draft.ConversationID, true
+}
+
+// writeDraftError answers with v1ErrorResponse's status and a sentence: the
+// draft banner shows the text as it comes, where the compose box has its own.
+func (a *v1API) writeDraftError(w http.ResponseWriter, err error) {
+	code, _ := v1ErrorResponse(err)
+	message := "Couldn't send this draft. Try again."
+	switch {
+	case errors.Is(err, v2wire.ErrRecipientsChanged):
+		message = v2wire.ErrRecipientsChanged.Error() // The page has its own sentence for this one.
+	case errors.Is(err, messaging.ErrIdempotencyConflict):
+		message = "This draft's first send had different text. Check the chat before sending it again."
+	case errors.Is(err, sqlite.ErrDisplacedConversation):
+		message = "This conversation's thread now belongs to another chat, so it can't send."
+	case code == http.StatusConflict:
+		message = "This conversation changed. Open it again, then send the draft."
+	case code == http.StatusNotFound:
+		message = "This draft's conversation is no longer here."
+	case code == http.StatusNotImplemented:
+		message = "This conversation can't send right now."
+	}
+	a.logger.Warn().Err(err).Msg("V2 draft send failed")
+	httpError(w, message, code)
+}
+
+var afterMediaPreflightHook func(conversationID string)
+
+func (a *v1API) preflightMediaConversation(conversationID string) (bool, *db.Conversation) {
 	if strings.HasPrefix(conversationID, "whatsapp:") {
-		return true
+		return true, nil
+	}
+	var legacyConv *db.Conversation
+	if !a.primary && a.legacy != nil {
+		if conv, err := a.legacy.GetConversation(conversationID); err == nil && conv != nil {
+			legacyConv = conv
+		}
 	}
 	if a.v2 != nil && a.v2.V2Store != nil {
 		if conv, err := a.v2.V2Store.GetConversation(conversationID); err == nil {
 			if a.v2.Registry != nil {
 				if snap, ok := a.v2.Registry.Snapshot(conv.AccountID); ok {
-					return snap.Platform == bridge.PlatformWhatsApp
+					return snap.Platform == bridge.PlatformWhatsApp, legacyConv
 				}
 			}
 			if acct, err := a.v2.V2Store.GetAccount(conv.AccountID); err == nil {
 				if acct.BridgeKey == "whatsmeow" || acct.BridgeKey == "whatsapp" {
-					return true
+					return true, legacyConv
 				}
 			}
 			return conv.AccountID == "whatsapp" ||
 				conv.AccountID == "whatsapp-primary" ||
 				strings.HasPrefix(conv.AccountID, "whatsapp:") ||
-				strings.HasPrefix(conv.AccountID, "whatsapp-")
+				strings.HasPrefix(conv.AccountID, "whatsapp-"), legacyConv
 		}
 	}
-	if a.legacy != nil {
-		if conv, err := a.legacy.GetConversation(conversationID); err == nil && conv != nil {
-			return conv.SourcePlatform == "whatsapp"
-		}
+	if legacyConv != nil {
+		return legacyConv.SourcePlatform == "whatsapp", legacyConv
 	}
-	return false
+	return false, nil
 }
 
 func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +348,11 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	if a.isWhatsAppConversation(conversationID) {
+	isWhatsApp, legacyConv := a.preflightMediaConversation(conversationID)
+	if afterMediaPreflightHook != nil {
+		afterMediaPreflightHook(conversationID)
+	}
+	if isWhatsApp {
 		sniff := make([]byte, 64)
 		n, readErr := file.Read(sniff)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
@@ -273,14 +370,16 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	input := v2wire.MediaInput{
-		ConversationID: conversationID,
-		Content:        file,
-		Filename:       header.Filename,
-		MIME:           mimeType,
-		Caption:        strings.TrimSpace(r.FormValue("caption")),
-		ReplyToID:      strings.TrimSpace(r.FormValue("reply_to_id")),
-		IdempotencyKey: idempotencyKey,
-		NotBefore:      notBefore,
+		ConversationID:            conversationID,
+		InitialLegacyConversation: legacyConv,
+		Content:                   file,
+		Filename:                  header.Filename,
+		MIME:                      mimeType,
+		Caption:                   strings.TrimSpace(r.FormValue("caption")),
+		ReplyToID:                 strings.TrimSpace(r.FormValue("reply_to_id")),
+		IdempotencyKey:            idempotencyKey,
+		NotBefore:                 notBefore,
+		ExpectedRecipients:        r.FormValue("expected_recipients"),
 	}
 	var submission messaging.Submission
 	if a.primary {
@@ -304,6 +403,8 @@ type reactionRequest struct {
 	Emoji          string `json:"emoji"`
 	Action         string `json:"action"` // "add", "remove", "switch"; default "add"
 	IdempotencyKey string `json:"idempotency_key"`
+
+	ExpectedRecipients string `json:"expected_recipients"`
 }
 
 func (request reactionRequest) input(idempotencyKey string) v2wire.ReactionInput {
@@ -313,6 +414,8 @@ func (request reactionRequest) input(idempotencyKey string) v2wire.ReactionInput
 		Emoji:          request.Emoji,
 		Action:         request.Action,
 		IdempotencyKey: idempotencyKey,
+
+		ExpectedRecipients: request.ExpectedRecipients,
 	}
 }
 
@@ -528,11 +631,36 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled(w) || !a.serviceAvailable(w) {
 		return
 	}
-	deliveries, err := a.v2.Service.ListPending(r.Context(), messaging.ListPendingQuery{
+	requestedConversationID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	conversationID := requestedConversationID
+	adoptedLegacyRead := false
+	if !a.primary && requestedConversationID != "" && a.legacy != nil && a.v2 != nil && a.v2.V2Store != nil {
+		resolved, err := v2wire.ResolveConversationIDForRead(a.legacy, a.v2.V2Store, requestedConversationID)
+		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+			writeJSON(w, []v1PendingResponse{})
+			return
+		}
+		if err != nil {
+			a.writeError(w, err)
+			return
+		}
+		adoptedLegacyRead = resolved != requestedConversationID
+		conversationID = resolved
+	}
+	query := messaging.ListPendingQuery{
 		AccountID:      strings.TrimSpace(r.URL.Query().Get("account_id")),
-		ConversationID: strings.TrimSpace(r.URL.Query().Get("conversation_id")),
+		ConversationID: conversationID,
 		Limit:          queryIntClamped(r, "limit", 100, 500),
-	})
+	}
+	if adoptedLegacyRead {
+		filter, err := v2wire.AdoptedPendingRowFilter(a.legacy, a.v2.V2Store, requestedConversationID, conversationID)
+		if err != nil {
+			a.writeError(w, err)
+			return
+		}
+		query.Filter = filter
+	}
+	deliveries, err := a.v2.Service.ListPending(r.Context(), query)
 	if err != nil {
 		a.writeError(w, err)
 		return
@@ -589,7 +717,7 @@ func (a *v1API) v2Cancel(ctx context.Context, id string) (messaging.Delivery, er
 }
 
 func (a *v1API) v2Retry(ctx context.Context, id string) (messaging.Delivery, error) {
-	return a.v2.Service.RetryNotDispatched(ctx, id)
+	return a.v2.Service.Retry(ctx, id)
 }
 
 func (a *v1API) v2Repair(ctx context.Context, id string) (messaging.Delivery, error) {
@@ -795,9 +923,13 @@ func (a *v1API) nativeDeps() v2wire.NativeDeps {
 	}
 }
 
+func (a *v1API) canSubmit() bool {
+	return (a.primary || a.legacy != nil) &&
+		a.v2 != nil && a.v2.Service != nil && a.v2.V2Store != nil && a.v2.Registry != nil
+}
+
 func (a *v1API) submitDependenciesAvailable(w http.ResponseWriter) bool {
-	legacyAvailable := a.primary || a.legacy != nil
-	if legacyAvailable && a.v2.Service != nil && a.v2.V2Store != nil && a.v2.Registry != nil {
+	if a.canSubmit() {
 		return true
 	}
 	a.internalUnavailable(w, "v2 submission dependencies are not configured")
@@ -876,17 +1008,23 @@ func (a *v1API) writeError(w http.ResponseWriter, err error) {
 
 func v1ErrorResponse(err error) (int, string) {
 	switch {
+	case errors.Is(err, db.ErrSavedMessageTarget):
+		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, v2wire.ErrReplyTargetUnavailable):
 		return http.StatusUnprocessableEntity, "reply_target_unavailable"
 	case errors.Is(err, v2wire.ErrReactionTargetUnavailable):
 		return http.StatusUnprocessableEntity, "reaction_target_unavailable"
+	case errors.Is(err, v2wire.ErrRecipientsChanged):
+		return http.StatusConflict, v2wire.ErrRecipientsChanged.Error()
 	case errors.Is(err, messaging.ErrIdempotencyConflict):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, messaging.ErrInvalidState):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, sqlite.ErrConversationIdentityConflict):
-		// The legacy mirror refuses a thread a migrated v2 store already keys
-		// by hash; the message names that v2 conversation.
+		// Fires when the legacy mirror cannot safely adopt or mirror a thread
+		// (another account / changed platform, displaced Google binding, legacy
+		// ID differing from its normalized key, shadowing legacy-ID row,
+		// multiple candidate owners, or a concurrent delete).
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, v2wire.ErrPlatformNotSendable),
 		errors.Is(err, messaging.ErrUnsupported),
@@ -1042,6 +1180,7 @@ func writeBlobMediaReaderResponse(
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
+		filename = media.AttachmentFilename(filename, declaredMIME)
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
 		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)

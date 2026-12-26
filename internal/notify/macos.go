@@ -20,7 +20,7 @@ type commandRunner func(name string, args ...string) error
 type MacOSNotifier struct {
 	logger               zerolog.Logger
 	enabled              bool
-	store                *db.Store
+	conversation         func(id string) (*db.Conversation, error)
 	mentionNames         []string
 	run                  commandRunner
 	baseURL              string
@@ -31,11 +31,13 @@ type MacOSNotifier struct {
 	order []string
 }
 
-func NewMacOSNotifier(logger zerolog.Logger, enabled bool, baseURL string, store *db.Store, identityName string) *MacOSNotifier {
+// NewMacOSNotifier takes the lookup that gives a message's conversation, whose
+// notification mode decides. With no lookup, or no conversation, it notifies.
+func NewMacOSNotifier(logger zerolog.Logger, enabled bool, baseURL string, conversation func(id string) (*db.Conversation, error), identityName string) *MacOSNotifier {
 	notifier := &MacOSNotifier{
 		logger:       logger,
 		enabled:      enabled,
-		store:        store,
+		conversation: conversation,
 		mentionNames: mentionNamesForIdentity(identityName),
 		run: func(name string, args ...string) error {
 			return exec.Command(name, args...).Run()
@@ -108,10 +110,10 @@ func (n *MacOSNotifier) ShowAccepted(message *db.Message) {
 }
 
 func (n *MacOSNotifier) notificationAllowed(message *db.Message) bool {
-	if n == nil || message == nil || n.store == nil {
+	if n == nil || message == nil || n.conversation == nil {
 		return true
 	}
-	conversation, err := n.store.GetConversation(message.ConversationID)
+	conversation, err := n.conversation(message.ConversationID)
 	if err != nil || conversation == nil {
 		return true
 	}

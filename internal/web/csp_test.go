@@ -56,18 +56,20 @@ func uiPage(t *testing.T) string {
 }
 
 // TestUIScriptDirectiveAllowsOnlyTheHashedPageScript pins the policy: script
-// runs only from same-origin files or as the page's own inline script,
+// runs only from same-origin files or as the page's own inline scripts,
 // matched by hash. 'unsafe-inline' would let injected markup run code again.
 func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
 	// The emoji catalog is the one script file. TestEmojiDataIsOnlyData keeps
 	// code out of it.
 	page := strings.Replace(uiPage(t), `<script src="/emoji-data.js"></script>`, "", 1)
-	if strings.Count(strings.ToLower(page), "<script") != 1 {
-		t.Fatalf("index.html has %d script elements; the CSP hashes every inline one, but review any new script", strings.Count(strings.ToLower(page), "<script"))
+	if n := strings.Count(strings.ToLower(page), "<script"); n != 2 {
+		t.Fatalf("index.html has %d script elements; the CSP hashes every inline one, but review any new script", n)
 	}
-	start := strings.Index(page, "<script>") + len("<script>")
-	end := strings.LastIndex(page, "</script>")
-	want := "script-src 'self' " + cspHashOf(page[start:end])
+	scripts := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllStringSubmatch(page, -1)
+	if len(scripts) != 2 {
+		t.Fatal("expected inline theme and application scripts")
+	}
+	want := "script-src 'self' " + cspHashOf(scripts[0][1]) + " " + cspHashOf(scripts[1][1])
 	if scriptSrcDirective != want {
 		t.Fatalf("script-src = %q, want %q", scriptSrcDirective, want)
 	}

@@ -341,11 +341,12 @@ func (s *Service) descriptorForRow(row sqlite.MessageAttachment) (Descriptor, er
 		return Descriptor{}, fmt.Errorf("describe media: close blob: %w", closeErr)
 	}
 
-	resolvedMIME, disposition := ResolveServing(firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream"), sniff)
+	declaredMIME := firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream")
+	resolvedMIME, disposition := ResolveServing(declaredMIME, sniff)
 	return Descriptor{
 		Ref:         ref,
 		MIME:        resolvedMIME,
-		Filename:    SanitizeFilename(row.Filename),
+		Filename:    AttachmentFilename(row.Filename, declaredMIME),
 		Size:        ref.Size,
 		Disposition: disposition,
 	}, nil

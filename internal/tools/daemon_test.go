@@ -67,7 +67,7 @@ func v2DaemonHandler(t *testing.T, deliveryState string) http.Handler {
 }
 
 func TestDaemonSendToConversationConfirmed(t *testing.T) {
-	options := Options{Daemon: daemonClientFor(t, v2DaemonHandler(t, "confirmed"))}
+	options := Options{V2Primary: true, Daemon: daemonClientFor(t, v2DaemonHandler(t, "confirmed"))}
 	handler := daemonSendToConversationHandler(options)
 
 	req := mcp.CallToolRequest{}

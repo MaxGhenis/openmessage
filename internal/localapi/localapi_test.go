@@ -104,6 +104,57 @@ func TestRawStatusAdoptsAcceptedToken(t *testing.T) {
 	}
 }
 
+// The MCP stdio server runs several tool calls at once, and each may ask the
+// one shared client for the app's status. When the app's token changes, they
+// all find the new one together. Each call must still succeed, and under
+// -race no read or write of the token may go unguarded. A call that read the
+// old token can see the 401 after another call adopted the new token, so it
+// must retry the new token, not skip it as already tried.
+func TestConcurrentStatusCallsAllAdoptTheNewToken(t *testing.T) {
+	var accepted atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer app-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		accepted.Add(1)
+		io.WriteString(w, `{"connected":true}`)
+	}))
+	t.Cleanup(server.Close)
+	client := &Client{BaseURL: server.URL, HTTP: server.Client(), Token: "old-token", TokenDirs: []string{writeToken(t, "app-token")}}
+
+	const calls = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, calls)
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func(raw bool) {
+			defer wg.Done()
+			if raw {
+				if _, err := client.RawStatus(context.Background()); err != nil {
+					errs <- err
+				}
+				return
+			}
+			if _, _, err := client.Status(context.Background()); err != nil {
+				errs <- err
+			}
+		}(i%2 == 1)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("status call failed: %v", err)
+	}
+	if got := client.currentToken(); got != "app-token" {
+		t.Fatalf("token = %q, want app-token", got)
+	}
+	if got := accepted.Load(); got < calls {
+		t.Fatalf("accepted requests = %d, want at least one per call (%d)", got, calls)
+	}
+}
+
 func TestStatusNeverOffersTokensToANonLoopbackDaemon(t *testing.T) {
 	var offered []string
 	client := &Client{

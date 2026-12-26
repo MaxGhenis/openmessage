@@ -17,12 +17,14 @@ import (
 // (signalQuoteSpec). Outgoing reports that this account sent the message;
 // resolveQuoteSpec does not read it and still takes an empty AuthorID as this
 // account. ProvisionalRemoteID reports that RemoteID is still the request ID
-// of this account's send; resolveQuoteSpec does not read it either.
+// of this account's send, and UnderRequestID that the store has no other ID for
+// it; resolveQuoteSpec reads neither.
 type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
 	Outgoing            bool
 	ProvisionalRemoteID bool
+	UnderRequestID      bool
 	SentAt              time.Time
 	Text                string
 	HasAttachment       bool
@@ -125,15 +127,23 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 
 // replyQuoteSpec builds the quote for a durable send. A target the dispatcher
 // described is quoted from that description and needs no legacy row; any
-// other is looked up in the legacy store by RemoteID.
+// other is looked up in the legacy store by RemoteID, and refused with
+// db.ErrReplyTargetElsewhere when it is a message of another conversation,
+// since the quote carries that message's text. The dispatcher finds the
+// targets it describes in the conversation itself.
 //
 // One described target still quotes from its legacy row: a legacy message ID
 // ("signal:" prefix) the legacy store holds. Of the v2 writers only the
 // legacy-primary mirror (v2wire.MirrorReplyTarget) keys a message that way,
 // and its copy carries no sender or attachment, so the legacy row stays the
 // better source there, exactly as before.
-func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteSpec, error) {
+func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
+		if id := strings.TrimSpace(reply.RemoteID); id != "" && b.store != nil {
+			if err := b.store.CheckReplyTarget(conversationID, id, "signal:"+id); err != nil {
+				return signalQuoteSpec{}, err
+			}
+		}
 		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
 	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)

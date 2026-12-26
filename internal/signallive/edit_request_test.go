@@ -200,7 +200,7 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 }
 
 // An edit can arrive before the message it edits. The edited text stays, so
-// the mention flag must be the edit's too.
+// the mention flag must be the edit's too, and the alert shows that text.
 func TestSignalEarlyEditDecidesTheMentionFlag(t *testing.T) {
 	const account = "+15551230000"
 	mentions := map[bool][]signalMention{true: {{Number: account}}}
@@ -211,13 +211,15 @@ func TestSignalEarlyEditDecidesTheMentionFlag(t *testing.T) {
 		}
 		defer store.Close()
 		b := &Bridge{account: account, connected: true, store: store, logger: zerolog.Nop()}
+		var alert string
+		b.callbacks.OnIncomingMessage = func(m *db.Message) { alert = m.Body }
 		if err := b.handleEditMessage(account, &signalEnvelope{
 			Source: "+15551234567", Timestamp: 1700090001000,
 			EditMessage: &signalEditMessage{
 				TargetSentTimestamp: 1700090000000,
 				DataMessage:         &signalDataMessage{Timestamp: 1700090001000, Message: "edited", Mentions: mentions[edited]},
 			},
-		}, true); err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.handleDataMessage(account, &signalEnvelope{
@@ -229,6 +231,9 @@ func TestSignalEarlyEditDecidesTheMentionFlag(t *testing.T) {
 		messages, err := store.GetMessagesByConversation("signal:+15551234567", 10)
 		if err != nil || len(messages) != 1 || messages[0].Body != "edited" || messages[0].MentionsMe != edited {
 			t.Errorf("messages = %+v, %v; want only the edit, with mentions_me = %v", messages, err, edited)
+		}
+		if alert != "edited" {
+			t.Errorf("the alert shows %q, want the edit", alert)
 		}
 	}
 }
@@ -258,7 +263,7 @@ func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 				Message:   "edited early",
 			},
 		},
-	}, true); err != nil {
+	}); err != nil {
 		t.Fatalf("handleEditMessage(early): %v", err)
 	}
 	if err := b.handleDataMessage("+15551230000", &signalEnvelope{
@@ -305,7 +310,7 @@ func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 				Message:     "original unedited",
 			},
 		},
-	}, true); err != nil {
+	}); err != nil {
 		t.Fatalf("handleSentMessage(late echo): %v", err)
 	}
 	lateEchoGot, err := store.GetMessageByID("signal:1700091000000")
@@ -330,7 +335,7 @@ func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 				},
 			},
 		},
-	}, true); err != nil {
+	}); err != nil {
 		t.Fatalf("handleSentEditMessage(early): %v", err)
 	}
 	if err := b.handleSentMessage("+15551230000", &signalEnvelope{
@@ -343,7 +348,7 @@ func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 				Message:     "self original",
 			},
 		},
-	}, true); err != nil {
+	}); err != nil {
 		t.Fatalf("handleSentMessage(late base): %v", err)
 	}
 	selfMerged, err := store.GetMessageByID("signal:1700092000000")

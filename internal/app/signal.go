@@ -143,7 +143,11 @@ func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 func (a *App) SendSignalReadReceiptWithClient(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return err
+			return bridge.OpError{
+				Operation: "send_read_receipt",
+				Dispatch:  bridge.DispatchNotCalled,
+				Cause:     err,
+			}
 		}
 	}
 	bridge := a.GetSignal()

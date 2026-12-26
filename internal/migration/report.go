@@ -36,6 +36,7 @@ type Report struct {
 	ReadState         ReadStateReport                   `json:"read_state"`
 	Reactions         ReactionReport                    `json:"reactions"`
 	Dropped           DroppedDimensions                 `json:"dropped_dimensions"`
+	LegacyTabs        int64                             `json:"legacy_tabs"` // custom tabs, which stay in the legacy store
 	SignalLocalRows   int64                             `json:"signal_local_rows"`
 	Media             MediaReport                       `json:"media"`
 	MessageCollisions []MessageCollision                `json:"message_collisions"`
@@ -144,7 +145,6 @@ type DroppedDimensions struct {
 	Drafts                    int64 `json:"drafts"`
 	ContactMetaCRM            int64 `json:"contact_meta_crm"`
 	OutgoingSendKeys          int64 `json:"outgoing_send_keys"`
-	Tabs                      int64 `json:"tabs"`
 	// MalformedMessages counts legacy message rows with no message_id — no
 	// stable identity or content to migrate, dropped rather than aborting.
 	MalformedMessages int64 `json:"malformed_messages"`

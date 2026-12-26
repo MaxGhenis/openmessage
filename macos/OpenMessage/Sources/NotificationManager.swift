@@ -13,24 +13,53 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         let permission: String
     }
 
-    private struct ConversationSummary: Decodable {
+    struct ConversationSummary: Decodable {
         let conversationID: String
-        let lastMessageTS: Int64
+        private let lastMessageTS: Int64
+        private let lastIncomingTS: Int64?
         let name: String?
+        let notificationMode: String?
 
         enum CodingKeys: String, CodingKey {
             case conversationID = "ConversationID"
             case lastMessageTS = "LastMessageTS"
+            case lastIncomingTS = "last_incoming_ts"
             case name = "Name"
+            case notificationMode = "notification_mode"
+        }
+
+        /// The time to watch for new messages. Your own send raises the chat's
+        /// time, which would then hide a message written before yours that arrives
+        /// after it. It is 0 when nobody has written to you lately. The older
+        /// store doesn't say when a message last came in.
+        var newestTS: Int64 { lastIncomingTS ?? lastMessageTS }
+
+        /// The time to remember for this chat, where `previous` is the one from the
+        /// last scan, or 0 without one. If nobody has written lately, the old time
+        /// stays, so your own send can't hide a reply that is still on its way.
+        func seenTS(after previous: Int64) -> Int64 {
+            previous == 0 && newestTS == 0 ? lastMessageTS : max(previous, newestTS)
+        }
+
+        var isMuted: Bool { notificationMode == "muted" }
+        var isMentionsOnly: Bool { notificationMode == "mentions" }
+
+        /// The messages newer than `since` that this chat notifies for.
+        func notifiable(_ messages: [MessageSummary], since: Int64, identityName: String) -> [MessageSummary] {
+            guard !isMuted else { return [] }
+            return messages.filter {
+                !$0.isFromMe && $0.timestampMS > since && (!isMentionsOnly || $0.mentions(identityName: identityName))
+            }
         }
     }
 
-    private struct MessageSummary: Decodable {
+    struct MessageSummary: Decodable {
         let messageID: String
         let timestampMS: Int64
         let isFromMe: Bool
         let body: String?
         let senderName: String?
+        let mentionsMe: Bool?
 
         enum CodingKeys: String, CodingKey {
             case messageID = "MessageID"
@@ -38,7 +67,34 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             case isFromMe = "IsFromMe"
             case body = "Body"
             case senderName = "SenderName"
+            case mentionsMe = "mentions_me"
         }
+
+        /// Whether the message mentions you: the service said so, or the text has
+        /// your full or first name as a word of its own. The page has the same
+        /// rule, in messageMentionsIdentity (index.html).
+        func mentions(identityName: String) -> Bool {
+            if mentionsMe == true { return true }
+            let words = identityName.split(whereSeparator: \.isWhitespace)
+            guard let body, let first = words.first else { return false }
+            let fullName = identityName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [fullName, String(first)].contains { name in
+                name.utf16.count >= 3 && body.range(
+                    of: "(^|[^a-z0-9])\(NSRegularExpression.escapedPattern(for: name))([^a-z0-9]|$)",
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+            }
+        }
+    }
+
+    private struct IdentityStatus: Decodable {
+        let identity_name: String?
+    }
+
+    /// Your name in the status route's answer, or nil when that is an error.
+    nonisolated static func identityName(statusCode: Int?, data: Data) -> String? {
+        guard statusCode == 200, let status = try? JSONDecoder().decode(IdentityStatus.self, from: data) else { return nil }
+        return status.identity_name ?? ""
     }
 
     private struct PlatformStatus: Decodable {
@@ -61,10 +117,11 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private let silenceLatchKey = "silenceNotifiedEpisodes"
     private var smsLatch: SilenceNotificationLatch
     private let smsLatchKey = "smsStoppedNotifiedEpisodes"
-    private var lastSeenTimestamps: [String: Int64] = [:]
+    private var chatTimes = ChatTimes()
     private var seenMessageIDs = Set<String>()
     private var seenMessageOrder: [String] = []
     private var preferenceEnabled: Bool
+    private var identityName = ""
     // Platform keys currently in a notified "needs attention" state, so we alert
     // on the rising edge only (once per outage) and re-arm after recovery. The
     // failure this guards against is a platform silently dying for days — the
@@ -72,10 +129,13 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private var alertedBrokenPlatforms = Set<String>()
 
     private let recentConversationLimit = 50
-    private let recentMessageLimit = 10
+    // The backend returns the oldest first, so a new message can come after many
+    // that you sent or that don't notify.
+    private let messageLimit = 1000
     private let reconnectDelay: Duration = .seconds(2)
     private let healthCheckInterval: Duration = .seconds(300)
-    private let seenMessageCap = 500
+    /// More than one read returns, or a second read could count a message again.
+    private let seenMessageCap = 2000
     private let preferenceKey = "desktopNotificationsEnabled"
 
     init(baseURL: URL, dataDirectory: String) {
@@ -421,20 +481,31 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private func scanRecentConversations(notify: Bool) async {
         do {
+            // Before the list, so that it counts even when the list can't be read.
+            if !notify { chatTimes.start(at: Int64(Date().timeIntervalSince1970 * 1000)) }
             let conversations = try await fetchRecentConversations()
+            guard notify else {
+                for conversation in conversations {
+                    let previous = chatTimes.readTo[conversation.conversationID] ?? 0
+                    chatTimes.read(conversation.conversationID, to: conversation.seenTS(after: previous))
+                }
+                return
+            }
+            var askedForName = false
             for conversation in conversations {
-                let previousTS = lastSeenTimestamps[conversation.conversationID] ?? 0
-                if !notify || previousTS == 0 {
-                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
+                guard let since = chatTimes.unread(conversation.conversationID, newest: conversation.newestTS) else {
+                    chatTimes.meet(conversation.conversationID, at: conversation.seenTS(after: 0))
                     continue
                 }
-                guard conversation.lastMessageTS > previousTS else {
-                    lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
-                    continue
+                if !conversation.isMuted {
+                    if conversation.isMentionsOnly && !askedForName {
+                        askedForName = true
+                        await refreshIdentityName()
+                    }
+                    // If the messages can't be read, the next scan tries again.
+                    guard await fetchAndNotify(conversation, since: since) else { continue }
                 }
-
-                await fetchAndNotify(conversationID: conversation.conversationID, name: conversation.name ?? "OpenMessage", since: previousTS)
-                lastSeenTimestamps[conversation.conversationID] = max(previousTS, conversation.lastMessageTS)
+                chatTimes.read(conversation.conversationID, to: conversation.newestTS)
             }
         } catch {
             logger.debug("Notification scan error: \(error)")
@@ -450,20 +521,31 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         return try JSONDecoder().decode([ConversationSummary].self, from: data)
     }
 
-    private func fetchAndNotify(conversationID: String, name: String, since: Int64) async {
+    /// The name to look for in messages. If it can't be read, the last one stays.
+    private func refreshIdentityName() async {
+        var request = LocalControlAuth.request(apiURL(pathComponents: ["api", "status"]), dataDirectory: dataDirectory)
+        request.timeoutInterval = 5 // the other chats wait for this
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let name = Self.identityName(statusCode: (response as? HTTPURLResponse)?.statusCode, data: data) else { return }
+        identityName = name
+    }
+
+    /// Returns false when the messages couldn't be read.
+    private func fetchAndNotify(_ conversation: ConversationSummary, since: Int64) async -> Bool {
+        let conversationID = conversation.conversationID
+        let name = conversation.name ?? "OpenMessage"
         do {
             let url = apiURL(
                 pathComponents: ["api", "conversations", conversationID, "messages"],
                 queryItems: [
                     URLQueryItem(name: "after", value: String(since)),
-                    URLQueryItem(name: "limit", value: String(recentMessageLimit)),
+                    URLQueryItem(name: "limit", value: String(messageLimit)),
                 ]
             )
             let (data, _) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDirectory))
             let messages = try JSONDecoder().decode([MessageSummary].self, from: data)
 
-            let incoming = messages
-                .filter { !$0.isFromMe && $0.timestampMS > since }
+            let incoming = conversation.notifiable(messages, since: since, identityName: identityName)
                 .filter { rememberMessage(id: $0.messageID) }
                 .sorted { lhs, rhs in
                     if lhs.timestampMS != rhs.timestampMS {
@@ -473,7 +555,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 }
 
             guard !incoming.isEmpty else {
-                return
+                return true
             }
 
             if incoming.count == 1, let latest = incoming.last {
@@ -482,7 +564,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                     body: latest.body ?? "New message",
                     conversationID: conversationID
                 )
-                return
+                return true
             }
 
             sendNotification(
@@ -490,8 +572,10 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
                 body: "\(incoming.count) new messages",
                 conversationID: conversationID
             )
+            return true
         } catch {
             logger.debug("Notification fetch error: \(error)")
+            return false
         }
     }
 

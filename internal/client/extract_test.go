@@ -66,6 +66,7 @@ func TestExtractMediaInfo_Characterization(t *testing.T) {
 				DecryptionKey:          []byte{0x10, 0x20},
 				ThumbnailMediaID:       "thumb-only",
 				ThumbnailDecryptionKey: []byte{0x10, 0x20},
+				ThumbnailOnly:          true,
 			},
 		},
 		{
@@ -139,6 +140,9 @@ func TestExtractMediaInfo_TextAndImage(t *testing.T) {
 	}
 	if info.MediaID != "mid-456" {
 		t.Errorf("expected MediaID 'mid-456', got %q", info.MediaID)
+	}
+	if info.ActionMessageID != "act-2" {
+		t.Errorf("expected ActionMessageID 'act-2', got %q", info.ActionMessageID)
 	}
 }
 

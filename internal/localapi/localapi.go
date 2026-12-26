@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -78,10 +79,27 @@ func CandidateDataDirs() []string {
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
-	Token   string
+	// Token is the control token each request carries. Set it before the
+	// client is shared: Status and RawStatus replace it under tokenMu when
+	// the daemon refuses it, and concurrent callers read it under tokenMu.
+	Token string
 	// TokenDirs are the data directories whose control tokens Status tries
 	// when the daemon refuses Token. Nil means CandidateDataDirs().
 	TokenDirs []string
+
+	tokenMu sync.Mutex
+}
+
+func (c *Client) currentToken() string {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	return c.Token
+}
+
+func (c *Client) setToken(token string) {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
+	c.Token = token
 }
 
 // NewClient returns a Client for baseURL with a conservative default timeout.
@@ -136,10 +154,11 @@ func (s DaemonStatus) ReactionsViaOutbox() bool {
 // this client authenticate too.
 func (c *Client) Status(ctx context.Context) (DaemonStatus, bool, error) {
 	var status DaemonStatus
-	reachable, err := c.getJSON(ctx, "/api/status", &status)
+	token := c.currentToken()
+	reachable, err := c.getJSONWithToken(ctx, "/api/status", &status, token)
 	if IsUnauthorized(err) {
 		var adopted DaemonStatus
-		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted); ok {
+		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted, token); ok {
 			return adopted, true, adoptErr
 		}
 	}
@@ -151,10 +170,11 @@ func (c *Client) Status(ctx context.Context) (DaemonStatus, bool, error) {
 // It finds an accepted token the same way Status does.
 func (c *Client) RawStatus(ctx context.Context) (map[string]any, error) {
 	raw := map[string]any{}
-	_, err := c.getJSON(ctx, "/api/status", &raw)
+	token := c.currentToken()
+	_, err := c.getJSONWithToken(ctx, "/api/status", &raw, token)
 	if IsUnauthorized(err) {
 		adopted := map[string]any{}
-		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted); ok {
+		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted, token); ok {
 			if adoptErr != nil {
 				return nil, adoptErr
 			}
@@ -167,11 +187,13 @@ func (c *Client) RawStatus(ctx context.Context) (map[string]any, error) {
 	return raw, nil
 }
 
-// adoptAcceptedToken tries the control token of each TokenDirs entry against
-// /api/status and keeps the first the daemon accepts, decoding that status
-// response into target. Tokens only ever go to a daemon on this machine: a
-// non-loopback BaseURL is never offered one.
-func (c *Client) adoptAcceptedToken(ctx context.Context, target any) (bool, error) {
+// adoptAcceptedToken tries the control token of each TokenDirs entry other
+// than refused against /api/status and keeps the first the daemon accepts,
+// decoding that status response into target. Another caller may have
+// adopted that token already; trying it again is harmless. Tokens only ever
+// go to a daemon on this machine: a non-loopback BaseURL is never offered
+// one.
+func (c *Client) adoptAcceptedToken(ctx context.Context, target any, refused string) (bool, error) {
 	if !c.baseURLIsLoopback() {
 		return false, nil
 	}
@@ -179,7 +201,7 @@ func (c *Client) adoptAcceptedToken(ctx context.Context, target any) (bool, erro
 	if dirs == nil {
 		dirs = CandidateDataDirs()
 	}
-	tried := map[string]bool{c.Token: true}
+	tried := map[string]bool{refused: true}
 	for _, dir := range dirs {
 		token := LoadControlToken(dir)
 		if token == "" || tried[token] {
@@ -200,7 +222,7 @@ func (c *Client) adoptAcceptedToken(ctx context.Context, target any) (bool, erro
 			response.Body.Close()
 			continue
 		}
-		c.Token = token
+		c.setToken(token)
 		return true, decodeResponse(response, target)
 	}
 	return false, nil
@@ -221,11 +243,13 @@ func (c *Client) baseURLIsLoopback() bool {
 
 // TextSubmission is a durable text send routed at POST /api/v1/outbox/messages.
 type TextSubmission struct {
-	ConversationID string `json:"conversation_id"`
-	Body           string `json:"body"`
-	ReplyToID      string `json:"reply_to_id,omitempty"`
-	IdempotencyKey string `json:"idempotency_key"`
-	NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
+	ConversationID  string   `json:"conversation_id"`
+	Body            string   `json:"body"`
+	ReplyToID       string   `json:"reply_to_id,omitempty"`
+	IdempotencyKey  string   `json:"idempotency_key"`
+	NotBeforeMS     *int64   `json:"not_before_ms,omitempty"`
+	ExpectedIsGroup *bool    `json:"expected_is_group,omitempty"`
+	ExpectedPeers   []string `json:"expected_peers,omitempty"`
 }
 
 // MediaSubmission is a durable media send routed at POST /api/v1/outbox/media.
@@ -465,9 +489,11 @@ const ensureConversationTimeout = 55 * time.Second
 
 // ConversationTarget mirrors the daemon's /api/new-conversation response.
 type ConversationTarget struct {
-	ConversationID string `json:"conversation_id"`
-	Name           string `json:"name"`
-	SourcePlatform string `json:"source_platform,omitempty"`
+	ConversationID string   `json:"conversation_id"`
+	Name           string   `json:"name"`
+	SourcePlatform string   `json:"source_platform,omitempty"`
+	IsGroup        *bool    `json:"is_group,omitempty"`
+	ExpectedPeers  []string `json:"expected_peers,omitempty"`
 }
 
 // EnsureConversation resolves or creates a conversation on the running daemon
@@ -790,11 +816,19 @@ func (c *Client) postJSONWithClient(ctx context.Context, httpClient *http.Client
 // getJSON performs a GET and decodes the response. The bool reports whether
 // anything answered the request at all.
 func (c *Client) getJSON(ctx context.Context, path string, target any) (bool, error) {
+	return c.getJSONWithToken(ctx, path, target, c.currentToken())
+}
+
+// getJSONWithToken is getJSON with the token the caller read, so a caller
+// that gets a 401 knows which token the daemon refused.
+func (c *Client) getJSONWithToken(ctx context.Context, path string, target any, token string) (bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
 		return false, err
 	}
-	c.authorize(request)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
 	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return false, err
@@ -806,8 +840,8 @@ func (c *Client) getJSON(ctx context.Context, path string, target any) (bool, er
 }
 
 func (c *Client) authorize(request *http.Request) {
-	if c.Token != "" {
-		request.Header.Set("Authorization", "Bearer "+c.Token)
+	if token := c.currentToken(); token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 }
 

@@ -1,6 +1,7 @@
 package cmd_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -242,6 +243,46 @@ func TestBuiltBinaryV2FlagOffDoesNotCreateV2Directory(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(dataDir, "v2")); !os.IsNotExist(err) {
 		t.Fatalf("flag OFF created v2 directory or returned unexpected error: %v", err)
+	}
+}
+
+// v0.2.9's instructions start an MCP server with plain "serve".
+func TestBuiltBinaryPlainServeAnswersMCP(t *testing.T) {
+	binary, dataDir := buildTestBinary(t)
+	cmd := exec.Command(binary, "serve", "--demo")
+	cmd.Env = append(os.Environ(),
+		"OPENMESSAGES_DATA_DIR="+dataDir,
+		"OPENMESSAGES_PORT="+reserveTCPPort(t),
+		"OPENMESSAGES_MACOS_NOTIFICATIONS=0",
+		"OPENMESSAGE_TELEMETRY=0",
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stopProcess(t, cmd)
+	if _, err := stdin.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	answer := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdout).ReadString('\n')
+		answer <- line
+	}()
+	select {
+	case line := <-answer:
+		if !strings.Contains(line, `"serverInfo"`) {
+			t.Fatalf("plain serve answered %q, want an MCP reply", line)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("plain serve didn't answer MCP")
 	}
 }
 

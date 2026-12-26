@@ -109,12 +109,26 @@ func TestScheduledMessageCancelAndFail(t *testing.T) {
 	// Failure path: claim, then mark failed with an error + attempt count.
 	mk("f1")
 	store.ClaimScheduledMessage("f1")
+	if ok, err := store.CancelScheduledMessage("f1"); err != nil || ok {
+		t.Errorf("cancelling a message that is being sent must fail, ok=%v err=%v", ok, err)
+	}
 	if err := store.MarkScheduledMessageFailed("f1", "route unavailable"); err != nil {
 		t.Fatalf("mark failed: %v", err)
 	}
 	got, _ := store.GetScheduledMessage("f1")
 	if got.Status != ScheduleStatusFailed || got.Attempts != 1 || got.LastError != "route unavailable" {
 		t.Errorf("after failure = %+v", got)
+	}
+
+	// A failed message stays listed until it is dismissed.
+	if list, err := store.ListScheduledMessages("c1"); err != nil || len(list) != 1 || list[0].ID != "f1" {
+		t.Errorf("listed before dismissing = %+v, err=%v, want f1", list, err)
+	}
+	if ok, err := store.CancelScheduledMessage("f1"); err != nil || !ok {
+		t.Errorf("dismissing a failed message should succeed, ok=%v err=%v", ok, err)
+	}
+	if list, err := store.ListScheduledMessages("c1"); err != nil || len(list) != 0 {
+		t.Errorf("listed after dismissing = %+v, err=%v, want none", list, err)
 	}
 
 	// Transient revert: claim, revert to pending — becomes due again.

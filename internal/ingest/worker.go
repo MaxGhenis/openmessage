@@ -435,8 +435,9 @@ func (w *Worker) handleRecord(
 	// One progress record spans every retry of this frame.
 	progress := &historyFrameProgress{}
 	err := retryTransient(ctx, func() error {
-		var err error
-		changed, err = w.processRecordAttempt(ctx, inboxID, record, progress)
+		attemptChanged, err := w.processRecordAttempt(ctx, inboxID, record, progress)
+		// A retry finds what an earlier attempt stored and reports no change.
+		changed = changed || attemptChanged
 		return err
 	})
 	if err == nil || ctx.Err() != nil {
@@ -676,7 +677,7 @@ func (w *Worker) applyEvents(
 	googleSnapshotOrder := make([]string, 0)
 	// contradicted holds remote conversation IDs whose snapshot in this frame
 	// says the bound thread is a different thread now; history files nothing
-	// under them.
+	// under them and reads no receipt for them.
 	contradicted := make(map[string]bool)
 	for _, event := range events {
 		if event.Kind != bridge.EventConversation {
@@ -727,7 +728,6 @@ func (w *Worker) applyEvents(
 	}
 
 	messageCount := 0
-	projected := false
 	for _, event := range events {
 		if event.Kind != bridge.EventMessage {
 			continue
@@ -792,10 +792,15 @@ func (w *Worker) applyEvents(
 				continue
 			}
 			if messageCount == 0 {
+				// A frame can hold more than this message, and a restart reads
+				// only frames that aren't marked. So the mark comes last, below.
+				projection.LeaveInboxOpen = true
 				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
 					return false, err
 				}
-				projected = true
+				if err := w.faultAt("message-projected"); err != nil {
+					return false, err
+				}
 				w.counters.account(accountID).projected.Add(1)
 			} else {
 				if err := w.messages.ImportMessage(ctx, projection); err != nil {
@@ -1002,7 +1007,8 @@ func (w *Worker) applyEvents(
 		if event.Kind != bridge.EventReceipt {
 			continue
 		}
-		if !event.Receipt.Actor.IsSelf {
+		if !event.Receipt.Actor.IsSelf ||
+			contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Receipt.RemoteConversationID)] {
 			w.counters.account(accountID).receiptsDropped.Add(1)
 			continue
 		}
@@ -1021,19 +1027,20 @@ func (w *Worker) applyEvents(
 			w.counters.account(accountID).receiptsSelf.Add(1)
 			changed = true
 		} else {
-			// The conversation or local device is not known yet. That is an
-			// ordering gap, not a defect: drop the cursor advance benignly
-			// rather than quarantining a valid frame.
+			// The conversation, the local device or every message it names is
+			// not known yet. That is an ordering gap, not a defect: drop the
+			// cursor advance benignly rather than quarantining a valid frame.
 			w.counters.account(accountID).receiptsDropped.Add(1)
 		}
 	}
 
-	if !projected {
-		if err := w.messages.MarkInboxProcessed(ctx, inboxID, accountID); err != nil {
-			return false, err
-		}
+	// Everything in the frame is stored, so a failure from here on still
+	// reports the change.
+	err := w.faultAt("frame-applied")
+	if err == nil {
+		err = w.messages.MarkInboxProcessed(ctx, inboxID, accountID)
 	}
-	return changed, nil
+	return changed, err
 }
 
 func (w *Worker) refreshConversation(
@@ -2221,6 +2228,7 @@ func (w *Worker) messageProjection(
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
+			MentionsMe:       event.MentionsMe,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
 		},
@@ -2275,36 +2283,40 @@ func (w *Worker) advanceReadCursor(
 		return false, err
 	}
 
-	var lastReadMessageID *string
-	for index := len(event.RemoteMessageIDs) - 1; index >= 0; index-- {
-		remoteID := strings.TrimSpace(event.RemoteMessageIDs[index])
-		if remoteID == "" {
-			continue
-		}
-		message, getErr := w.messages.GetMessageByRemote(
-			ctx,
-			accountID,
-			conversation.ConversationID,
-			remoteID,
-		)
-		if errors.Is(getErr, sqlite.ErrNotFound) {
-			break
-		}
-		if getErr != nil {
-			return false, getErr
-		}
-		lastReadMessageID = &message.MessageID
-		break
-	}
 	readAtMS := event.OccurredAt.UnixMilli()
 	if readAtMS <= 0 {
 		return false, fmt.Errorf("receipt occurrence time is not positive")
+	}
+	// A receipt that names messages reads as far as the newest one stored here,
+	// not up to its own time: a message that came in between may be unread.
+	var newest *sqlite.Message
+	for _, remoteID := range event.RemoteMessageIDs {
+		if remoteID = strings.TrimSpace(remoteID); remoteID == "" {
+			continue
+		}
+		message, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if newest == nil || message.OccurredAtMS > newest.OccurredAtMS ||
+			(message.OccurredAtMS == newest.OccurredAtMS && message.MessageID > newest.MessageID) {
+			newest = &message
+		}
+	}
+	var lastReadMessageID *string
+	if newest != nil {
+		readAtMS, lastReadMessageID = newest.OccurredAtMS, &newest.MessageID
+	} else if len(event.RemoteMessageIDs) > 0 {
+		return false, nil
 	}
 	updatedAtMS, err := w.nowMS()
 	if err != nil {
 		return false, err
 	}
-	if err := w.store.UpsertReadCursor(sqlite.ReadCursor{
+	if err := w.store.AdvanceReadCursor(ctx, sqlite.ReadCursor{
 		AccountID:         accountID,
 		DeviceID:          device.DeviceID,
 		ConversationID:    conversation.ConversationID,

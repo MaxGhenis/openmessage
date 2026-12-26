@@ -261,6 +261,19 @@ func TestOutboxWritesNeverStampUpdatedAtBelowCreatedAt(t *testing.T) {
 			},
 		},
 		{
+			name: "RetryRejected",
+			arrange: func(f *clockSkewFixture) string {
+				item, token := f.leased("retry-rejected")
+				if err := f.outbox.Reject(f.ctx, item.OutboxID, token, "reauth_required", "send_text", "arrange"); err != nil {
+					f.t.Fatalf("Reject(): %v", err)
+				}
+				return item.OutboxID
+			},
+			write: func(f *clockSkewFixture, outboxID string) error {
+				return f.outbox.RetryRejected(f.ctx, outboxID, "reauth_required", "send_text")
+			},
+		},
+		{
 			name: "Cancel",
 			arrange: func(f *clockSkewFixture) string {
 				return mustEnqueueOutgoingOutbox(f.t, f.outbox, outboxTestItem("cancel"), "body").OutboxID

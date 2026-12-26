@@ -137,16 +137,52 @@ final class PlatformAttentionTests: XCTestCase {
         XCTAssertEqual(PlatformAttention.evaluate(status: parked).map(\.reason), [.needsRepair])
     }
 
+    // A dropped connection alone doesn't call for a new link. The backend says
+    // when one is needed; until then, the alert must not ask for it.
+    func testDroppedWhatsAppOrSignalIsNotARepair() {
+        func alert(_ json: String) -> String? {
+            PlatformAttention.alertText(for: PlatformAttention.evaluate(status: status(json)))
+        }
+        for (key, name) in [("whatsapp", "WhatsApp"), ("signal", "Signal")] {
+            XCTAssertEqual(
+                alert("{\"\(key)\": {\"connected\": false, \"connecting\": true, \"paired\": true}}"),
+                "\(name) is reconnecting."
+            )
+            // Between two tries.
+            XCTAssertEqual(
+                alert("{\"\(key)\": {\"connected\": false, \"connecting\": false, \"paired\": true}}"),
+                "\(name) is disconnected. If it stays that way, open Platforms to see why."
+            )
+        }
+        XCTAssertEqual(
+            alert("{\"signal\": {\"connected\": false, \"paired\": true, \"upgrade_required\": true}}"),
+            "Signal has stopped syncing. signal-cli may need an update. Open Platforms for details."
+        )
+        // Once the backend says so, the alert asks, even while a try is running.
+        XCTAssertEqual(
+            alert("{\"whatsapp\": {\"connected\": false, \"connecting\": true, \"paired\": true, \"logged_out\": true}}"),
+            "WhatsApp was logged out. Open OpenMessage to scan the QR code and reconnect."
+        )
+        XCTAssertEqual(
+            alert("{\"signal\": {\"connected\": false, \"connecting\": true, \"paired\": true, \"needs_reauth\": true}}"),
+            "Signal needs re-pairing — it has stopped syncing."
+        )
+        XCTAssertEqual(
+            alert("{\"signal\": {\"connected\": false, \"paired\": true, \"needs_reauth\": true}}"),
+            "Signal needs re-pairing — it has stopped syncing."
+        )
+    }
+
     func testRepairAndSilenceCombine() {
         let json = status("""
-        {"google": {"connected": true, "paired": true},
-         "whatsapp": {"connected": false, "paired": true},
+        {"google": {"connected": false, "paired": true},
+         "whatsapp": {"connected": true, "paired": true},
          "signal": {"connected": true, "paired": true},
          "freshness": {"signal": {"stale": true, "stale_reason": "silent", "silence": {"silent_ms": 1000}}}}
         """)
         XCTAssertEqual(
             PlatformAttention.alertText(for: PlatformAttention.evaluate(status: json)),
-            "WhatsApp needs re-pairing — it has stopped syncing. Signal has synced nothing for 1 hour."
+            "Google Messages needs re-pairing — it has stopped syncing. Signal has synced nothing for 1 hour."
         )
     }
 

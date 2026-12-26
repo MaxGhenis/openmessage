@@ -21,9 +21,17 @@ var (
 	}
 )
 
+// importsUnavailableWhileV2Serves explains the refusal on a v2-primary install.
+// Every importer writes the legacy store, nothing copies an import into v2, and
+// the message reads come from v2 there. So the tool reported an import that
+// none of them would show.
+const importsUnavailableWhileV2Serves = "not available while v2 is the serving store: " +
+	"imports go to the legacy store, but get_messages and the other message reads come from the v2 store, " +
+	"so none of them would show the imported messages. Nothing was imported."
+
 func importMessagesTool() mcp.Tool {
 	return mcp.NewTool("import_messages",
-		mcp.WithDescription("Import messages from external platforms such as Google Chat Takeout, iMessage, WhatsApp exports, and Signal Desktop"),
+		mcp.WithDescription("Import messages from external platforms such as Google Chat Takeout, iMessage, WhatsApp exports, and Signal Desktop. Unavailable while v2 is the serving store, because message reads would not show the import."),
 		mcp.WithString("source", mcp.Required(), mcp.Description("Source platform: gchat, gchat_conversation, imessage, whatsapp, signal")),
 		mcp.WithString("path", mcp.Description("Path to import data (directory for gchat, Signal support dir for signal, file for gchat_conversation/whatsapp, optional for imessage)")),
 		mcp.WithString("email", mcp.Description("Your email for gchat imports (marks your messages as is_from_me)")),
@@ -33,8 +41,12 @@ func importMessagesTool() mcp.Tool {
 	)
 }
 
-func importMessagesHandler(a *app.App) server.ToolHandlerFunc {
+func importMessagesHandler(a *app.App, configured ...Options) server.ToolHandlerFunc {
+	options := resolvedOptions(a, configured)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if options.V2Primary {
+			return errorResult("import_messages: " + importsUnavailableWhileV2Serves), nil
+		}
 		args := req.GetArguments()
 		source := strArg(args, "source")
 		path := strArg(args, "path")

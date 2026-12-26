@@ -498,3 +498,124 @@ func TestMarkTransportCalledRevalidatesBindingAtomically(t *testing.T) {
 		t.Fatalf("MarkTransportCalled(live matching) err = %v, want nil", err)
 	}
 }
+
+type hookRosterRepository struct {
+	base            rosterRepository
+	afterListPeers  func()
+	firedAfterPeers bool
+}
+
+func (r *hookRosterRepository) ListConversationPeerIdentities(accountID, conversationID string) ([]sqlite.Identity, error) {
+	peers, err := r.base.ListConversationPeerIdentities(accountID, conversationID)
+	if err == nil && !r.firedAfterPeers && r.afterListPeers != nil {
+		r.firedAfterPeers = true
+		r.afterListPeers()
+	}
+	return peers, err
+}
+
+func (r *hookRosterRepository) ListSelfIdentities(accountID string) ([]sqlite.Identity, error) {
+	return r.base.ListSelfIdentities(accountID)
+}
+
+func TestDispatchHandlesConcurrentSelfDiscoveryBetweenPeerAndSelfReads(t *testing.T) {
+	now := time.UnixMilli(1700000000000)
+	clock := &manualClock{now: now}
+	store := openMessagingTestStore(t, now)
+	const (
+		accountID = "account-1"
+		convID    = "conversation-1"
+		aliceID   = "id-alice-concurrent-self"
+		ownerID   = "id-owner-concurrent-self"
+	)
+	for _, id := range []sqlite.Identity{
+		{
+			IdentityID: aliceID, AccountID: accountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550001111", RawValue: "+15550001111", DisplayName: "Alice", IsSelf: false,
+			MetadataJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+		},
+		{
+			IdentityID: ownerID, AccountID: accountID, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+15550009797", RawValue: "+15550009797", DisplayName: "Me", IsSelf: false,
+			MetadataJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+		},
+	} {
+		if err := store.UpsertIdentity(id); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", id.DisplayName, err)
+		}
+	}
+	if err := store.ReplaceConversationParticipants(convID, []sqlite.ConversationParticipant{
+		{AccountID: accountID, ConversationID: convID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, DisplayName: "Alice", IsActive: true},
+		{AccountID: accountID, ConversationID: convID, IdentityID: ownerID, Role: sqlite.ParticipantRoleMember, DisplayName: "Me", IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(): %v", err)
+	}
+
+	textSender := &scriptedTextSender{
+		steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "gm-concurrent-self-ok", AcceptedAt: now}}},
+	}
+	registry := &scriptedRegistry{
+		platform:  bridge.PlatformGoogle,
+		sender:    textSender,
+		available: true,
+	}
+	service := newMessagingTestService(t, store, registry, clock)
+	// Simulate ingest marking ownerID IsSelf=true strictly BETWEEN
+	// ListConversationPeerIdentities and ListSelfIdentities during dispatch.
+	hook := &hookRosterRepository{
+		base: service.roster,
+		afterListPeers: func() {
+			if err := store.UpsertIdentity(sqlite.Identity{
+				IdentityID: ownerID, AccountID: accountID, Kind: sqlite.IdentityKind("e164"),
+				CanonicalValue: "+15550009797", RawValue: "+15550009797", DisplayName: "Me", IsSelf: true,
+				MetadataJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli() + 500,
+			}); err != nil {
+				t.Errorf("UpsertIdentity(owner concurrent self): %v", err)
+			}
+		},
+	}
+	service.roster = hook
+
+	sub, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: CommonCommand{
+			AccountID:                    accountID,
+			ConversationID:               convID,
+			ExpectedRemoteConversationID: "remote-conversation",
+			ExpectedTarget: &sqlite.ExpectedTarget{
+				Kind:                 sqlite.ConversationKindDirect,
+				RemoteConversationID: "remote-conversation",
+				PeerIdentityIDs:      []string{aliceID, ownerID},
+				PeerKeys:             []string{"e164\x1f+15550001111", "e164\x1f+15550009797"},
+				ExactPeers:           false,
+			},
+			IdempotencyKey: "concurrent-self-discovery-key",
+		},
+		Body: "hello alice across concurrent self discovery",
+	})
+	if err != nil {
+		t.Fatalf("SendText(): %v", err)
+	}
+	if _, err := service.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue(): %v", err)
+	}
+	if !hook.firedAfterPeers {
+		t.Fatal("hookRosterRepository.afterListPeers did not fire")
+	}
+	delivery, err := service.Get(context.Background(), sub.OutboxID)
+	if err != nil {
+		t.Fatalf("Get(): %v", err)
+	}
+	if delivery.State != OutboxConfirmed {
+		t.Fatalf("delivery = %+v, want confirmed", delivery)
+	}
+	if len(textSender.requests) != 1 {
+		t.Fatalf("len(textSender.requests) = %d, want 1", len(textSender.requests))
+	}
+	convRef := textSender.requests[0].Conversation
+	if len(convRef.Peers) != 1 || convRef.Peers[0].Canonical != "+15550001111" {
+		t.Fatalf("dispatched ConversationRef.Peers = %+v, want only Alice", convRef.Peers)
+	}
+	if len(convRef.Self) != 1 || convRef.Self[0].Canonical != "+15550009797" {
+		t.Fatalf("dispatched ConversationRef.Self = %+v, want learned owner", convRef.Self)
+	}
+}
