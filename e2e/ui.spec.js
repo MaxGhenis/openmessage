@@ -3184,7 +3184,8 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop).not.toHaveClass(/show/);
   await expect(composePanel).toHaveClass(/show/);
 
-  // Pressing on a tile and releasing outside the panel cleans up gesture state without leaking a click or double-inserting.
+  // Pressing on a tile and releasing outside the panel cleans up gesture state without leaking a click,
+  // and the next press immediately clears suppression instead of ignoring clicks for 500ms.
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
   await page.waitForTimeout(450);
@@ -3194,18 +3195,37 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(page.locator('#compose-input')).toHaveValue('🤦');
   await page.locator('#compose-emoji-btn').click();
   await expect(composePanel).toHaveClass(/show/);
+  await composeSearch.fill('grinning');
+  await page.locator('#compose-emoji-grid button[data-emoji="😀"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀');
   await composeSearch.fill('woman facepalm');
   await facepalmTile.click({ button: 'right' });
   await expect(composeVariantPop).toHaveClass(/show/);
   await composeVariantPop.locator('button[data-emoji="🤦"]').click();
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦');
+
+  // Closing the picker during a 400ms hold cancels the timer so the menu doesn't open inside the closed picker.
+  await composeSearch.fill('facepalm');
+  const box2 = await facepalmTile.boundingBox();
+  expect(box2).not.toBeNull();
+  await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('Escape');
+  await expect(composePanel).not.toHaveClass(/show/);
+  await page.waitForTimeout(400);
+  await page.mouse.up();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await page.locator('#compose-emoji-btn').click();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await composeSearch.fill('facepalm');
 
   // Right-click opens the variant popover; selecting a skin-tone + gender variant (🤦🏽‍♂️) inserts it and updates the tile.
   await facepalmTile.click({ button: 'right' });
   await expect(composeVariantPop).toHaveClass(/show/);
   await composeVariantPop.locator('button[data-emoji="🤦🏽‍♂️"]').click();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦🤦🏽‍♂️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏽‍♂️');
 
   // Hold-and-drag onto a variant highlights it and selects on release.
@@ -3219,8 +3239,28 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop.locator('button[data-emoji="🤦‍♀️"]')).toHaveClass(/drag-hover/);
   await page.mouse.up();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦🤦🏽‍♂️🤦‍♀️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️🤦‍♀️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
+
+  // Large variant menus (e.g., 🤼 with 78 variants) allow vertical touch scrolling (`touch-action: pan-y`).
+  await composeSearch.fill('wrestling');
+  const wrestlingTile = page.locator('#compose-emoji-grid button[data-base="🤼"]');
+  await wrestlingTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button')).toHaveCount(78);
+  const popScrollInfo = await composeVariantPop.evaluate((pop) => {
+    pop.scrollTop = 60;
+    return {
+      touchAction: getComputedStyle(pop).touchAction,
+      scrollHeight: pop.scrollHeight,
+      clientHeight: pop.clientHeight,
+      scrollTop: pop.scrollTop,
+    };
+  });
+  expect(popScrollInfo.touchAction).toBe('pan-y');
+  expect(popScrollInfo.scrollHeight).toBeGreaterThan(popScrollInfo.clientHeight);
+  expect(popScrollInfo.scrollTop).toBeGreaterThan(0);
+  await page.keyboard.press('Escape');
 
   // Skin-tone-only emojis (e.g., 👍 in Gestures) also collapse their 6 skin tones behind one tile.
   await composeSearch.fill('thumbs up');
@@ -3232,7 +3272,7 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop).toHaveClass(/show/);
   await expect(composeVariantPop.locator('button')).toHaveCount(6);
   await composeVariantPop.locator('button[data-emoji="👍🏽"]').click();
-  await expect(page.locator('#compose-input')).toHaveValue('🤦🤦🤦🏽‍♂️🤦‍♀️👍🏽');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️🤦‍♀️👍🏽');
   await expect(thumbsTile).toHaveAttribute('data-emoji', '👍🏽');
 
   await composeSearch.fill('idk');
