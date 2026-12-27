@@ -3095,9 +3095,13 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope) error {
 	}
 	if existing != nil {
 		*convo = *existing
-		convo.LastMessageTS = maxInt64(existing.LastMessageTS, maxInt64(messageTimestamp, timestamp))
+		sentTS := maxInt64(messageTimestamp, timestamp)
+		convo.LastMessageTS = maxInt64(existing.LastMessageTS, sentTS)
 		convo.IsGroup = groupID != ""
 		convo.SourcePlatform = "signal"
+		if sentTS >= existing.LastMessageTS {
+			convo.UnreadCount = 0
+		}
 	}
 	if convo.IsGroup {
 		if groupTitle != "" {
