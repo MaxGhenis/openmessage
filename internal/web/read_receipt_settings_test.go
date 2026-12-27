@@ -20,6 +20,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -546,4 +547,262 @@ func (p *settingsTestGooglePhone) MarkReadWithClient(ctx context.Context, client
 	defer p.mu.Unlock()
 	p.marked = append(p.marked, messageID)
 	return nil
+}
+
+func TestReadReceiptOverridesPersistAndDeleteDefault(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenReadReceiptSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+
+	if err := store.SetConversationOverride("WhatsApp", "15550001@s.whatsapp.net", ReadReceiptModeOn); err != nil {
+		t.Fatalf("SetConversationOverride(on): %v", err)
+	}
+	if !store.EffectiveEnabled("whatsapp", "15550001@s.whatsapp.net") {
+		t.Fatal("EffectiveEnabled = false, want true for 'on' override when global_default=false")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	reopened, err := OpenReadReceiptSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("reopen OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if mode := reopened.OverrideMode("whatsapp", "15550001@s.whatsapp.net"); mode != ReadReceiptModeOn {
+		t.Fatalf("reopened OverrideMode = %q, want %q", mode, ReadReceiptModeOn)
+	}
+
+	if _, err := reopened.SetGlobalDefault(true); err != nil {
+		t.Fatalf("SetGlobalDefault(true): %v", err)
+	}
+	if err := reopened.SetConversationOverride("whatsapp", "15550001@s.whatsapp.net", ReadReceiptModeOff); err != nil {
+		t.Fatalf("SetConversationOverride(off): %v", err)
+	}
+	if reopened.EffectiveEnabled("whatsapp", "15550001@s.whatsapp.net") {
+		t.Fatal("EffectiveEnabled = true, want false for 'off' override when global_default=true")
+	}
+
+	if err := reopened.SetConversationOverride("whatsapp", "15550001@s.whatsapp.net", ReadReceiptModeDefault); err != nil {
+		t.Fatalf("SetConversationOverride(default): %v", err)
+	}
+	if mode := reopened.OverrideMode("whatsapp", "15550001@s.whatsapp.net"); mode != ReadReceiptModeDefault {
+		t.Fatalf("OverrideMode after reset = %q, want %q", mode, ReadReceiptModeDefault)
+	}
+	var count int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM read_receipt_overrides`).Scan(&count); err != nil {
+		t.Fatalf("count overrides: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("read_receipt_overrides row count = %d, want 0 after reset to default", count)
+	}
+}
+
+func TestReadReceiptOverridesPreserveAcrossLegacyAndV2Primary(t *testing.T) {
+	legacyStore, err := db.New(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = legacyStore.Close() }()
+
+	remoteID := "whatsapp:15550004444@s.whatsapp.net"
+	if err := legacyStore.UpsertConversation(&db.Conversation{
+		ConversationID: remoteID,
+		Name:           "V2 Switch Contact",
+		SourcePlatform: "whatsapp",
+		LastMessageTS:  1000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = v2Store.Close() }()
+	now := time.Now().UnixMilli()
+	if err := v2Store.UpsertAccount(sqlite.Account{
+		AccountID:   "wa-primary",
+		BridgeKey:   "whatsmeow",
+		DisplayName: "WhatsApp",
+		Enabled:     true,
+		Mode:        sqlite.AccountModeLive,
+		ConfigJSON:  "{}",
+		CreatedAtMS: now,
+		UpdatedAtMS: now,
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	if err := v2Store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "v2-wa-chat",
+		AccountID:            "wa-primary",
+		RemoteConversationID: remoteID,
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "V2 Switch Contact",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          now,
+		UpdatedAtMS:          now,
+	}); err != nil {
+		t.Fatalf("v2 UpsertConversation: %v", err)
+	}
+
+	settings, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+
+	tracker := NewReadReceiptTracker()
+	var sent []string
+	sendWA := func(ctx context.Context, client any, convID string, ids []string, senderID string, readAt time.Time) error {
+		sent = append(sent, convID+":"+strings.Join(ids, ","))
+		return nil
+	}
+
+	legacyHandler := APIHandlerWithOptions(legacyStore, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings:     settings,
+		ReadReceiptTracker:      tracker,
+		SendWhatsAppReadReceipt: sendWA,
+	})
+	v2Handler := APIHandlerWithOptions(legacyStore, nil, zerolog.Nop(), nil, APIOptions{
+		V2:                      &V2Options{V2Store: v2Store},
+		V2Primary:               true,
+		ReadReceiptSettings:     settings,
+		ReadReceiptTracker:      tracker,
+		SendWhatsAppReadReceipt: sendWA,
+	})
+
+	// Set 'on' in legacy mode while global_default is false.
+	setOnReq := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"`+remoteID+`","mode":"on"}}`))
+	setOnRec := httptest.NewRecorder()
+	legacyHandler.ServeHTTP(setOnRec, setOnReq)
+	if setOnRec.Code != http.StatusOK {
+		t.Fatalf("legacy POST /api/settings = %d (%s), want 200", setOnRec.Code, setOnRec.Body.String())
+	}
+
+	// Switch to v2Primary: /api/status must project the override onto v2-wa-chat.
+	statusRec := httptest.NewRecorder()
+	v2Handler.ServeHTTP(statusRec, newLocalAPIRequest(http.MethodGet, "/api/status", nil))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("v2 GET /api/status = %d, want 200", statusRec.Code)
+	}
+	var v2Status struct {
+		ReadReceipts ReadReceiptSettingsSnapshot `json:"read_receipts"`
+	}
+	if err := json.NewDecoder(statusRec.Body).Decode(&v2Status); err != nil {
+		t.Fatalf("decode v2 /api/status: %v", err)
+	}
+	if v2Status.ReadReceipts.Overrides["v2-wa-chat"] != ReadReceiptModeOn {
+		t.Fatalf("v2 /api/status overrides = %+v, want v2-wa-chat=on", v2Status.ReadReceipts.Overrides)
+	}
+
+	// Sending via v2-wa-chat succeeds even though global_default is false.
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform:             "whatsapp",
+		RemoteConversationID: remoteID,
+		RemoteMessageID:      "wa-v2-1",
+		SenderID:             "sender-1",
+		TimestampMS:          1000,
+		Client:               "wa-client",
+	})
+	rrRec := httptest.NewRecorder()
+	v2Handler.ServeHTTP(rrRec, newLocalAPIRequest(http.MethodPost, "/api/read-receipts", strings.NewReader(`{
+		"conversation_id": "v2-wa-chat",
+		"messages": [{"message_id": "m1", "source_id": "wa-v2-1", "timestamp_ms": 1000}]
+	}`)))
+	if rrRec.Code != http.StatusOK {
+		t.Fatalf("v2 POST /api/read-receipts = %d, want 200", rrRec.Code)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent = %v, want 1 dispatched receipt", sent)
+	}
+
+	// Switch override to 'off' in v2Primary, then verify legacy sees it as 'off'.
+	setOffReq := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"v2-wa-chat","mode":"off"}}`))
+	setOffRec := httptest.NewRecorder()
+	v2Handler.ServeHTTP(setOffRec, setOffReq)
+	if setOffRec.Code != http.StatusOK {
+		t.Fatalf("v2 POST /api/settings(off) = %d, want 200", setOffRec.Code)
+	}
+	legacyStatusRec := httptest.NewRecorder()
+	legacyHandler.ServeHTTP(legacyStatusRec, newLocalAPIRequest(http.MethodGet, "/api/status", nil))
+	var legacyStatus struct {
+		ReadReceipts ReadReceiptSettingsSnapshot `json:"read_receipts"`
+	}
+	if err := json.NewDecoder(legacyStatusRec.Body).Decode(&legacyStatus); err != nil {
+		t.Fatalf("decode legacy /api/status: %v", err)
+	}
+	if legacyStatus.ReadReceipts.Overrides[remoteID] != ReadReceiptModeOff {
+		t.Fatalf("legacy /api/status overrides = %+v, want %s=off", legacyStatus.ReadReceipts.Overrides, remoteID)
+	}
+}
+
+func TestReadReceiptOverrideOffFailClosedAndCancelsActiveSend(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "wa-1", Name: "One", SourcePlatform: "whatsapp", LastMessageTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	settings, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	if _, err := settings.SetGlobalDefault(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SetConversationOverride("whatsapp", "wa-on", ReadReceiptModeOn); err != nil {
+		t.Fatal(err)
+	}
+
+	onCtx, stopOn := settings.ContextForConversationSend(context.Background(), "whatsapp", "wa-on")
+	defer stopOn()
+	defCtx, stopDef := settings.ContextForConversationSend(context.Background(), "whatsapp", "wa-1")
+	defer stopDef()
+
+	// Turning global off cancels 'default' chat but keeps 'on' chat alive.
+	if _, err := settings.SetGlobalDefault(false); err != nil {
+		t.Fatal(err)
+	}
+	if defCtx.Err() == nil {
+		t.Fatal("default chat send context was not canceled when global_default=false")
+	}
+	if onCtx.Err() != nil {
+		t.Fatalf("'on' override chat send context was canceled when global_default=false: %v", onCtx.Err())
+	}
+
+	// Turning 'wa-on' to 'off' cancels its active send.
+	if err := settings.SetConversationOverride("whatsapp", "wa-on", ReadReceiptModeOff); err != nil {
+		t.Fatal(err)
+	}
+	if onCtx.Err() == nil {
+		t.Fatal("'on' override chat send context was not canceled when set to 'off'")
+	}
+
+	// Simulate SQLite persistence failure on 'off': must latch in-memory fail-closed and return HTTP 500.
+	if _, err := settings.SetGlobalDefault(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings: settings,
+	})
+	failOffRec := httptest.NewRecorder()
+	handler.ServeHTTP(failOffRec, newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"wa-1","mode":"off"}}`)))
+	if failOffRec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /api/settings(off) on closed db = %d, want 500", failOffRec.Code)
+	}
+	if settings.EffectiveEnabled("whatsapp", "wa-1") {
+		t.Fatal("EffectiveEnabled(wa-1) = true after failed 'off' write, want fail-closed false")
+	}
 }

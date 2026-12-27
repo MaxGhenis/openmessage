@@ -15,23 +15,45 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const readReceiptSettingsFilename = "read_receipts.sqlite3"
+const (
+	readReceiptSettingsFilename = "read_receipts.sqlite3"
 
-// ReadReceiptSettingsSnapshot is the server-wide global read-receipt setting.
-type ReadReceiptSettingsSnapshot struct {
-	GlobalDefault bool `json:"global_default"`
+	ReadReceiptModeDefault = "default"
+	ReadReceiptModeOn      = "on"
+	ReadReceiptModeOff     = "off"
+)
+
+// ReadReceiptOverrideKey identifies a conversation's per-chat override by
+// normalized platform and remote conversation ID.
+type ReadReceiptOverrideKey struct {
+	Platform             string
+	RemoteConversationID string
 }
 
-// ReadReceiptSettingsStore persists the global read-receipt toggle in a
-// dedicated sidecar SQLite database and cancels in-flight dispatch contexts
-// when disabled or closed.
+// ReadReceiptSettingsSnapshot is the server-wide global read-receipt setting
+// and any active per-conversation overrides.
+type ReadReceiptSettingsSnapshot struct {
+	GlobalDefault bool              `json:"global_default"`
+	Overrides     map[string]string `json:"overrides,omitempty"`
+}
+
+type activeReadReceiptSend struct {
+	key    ReadReceiptOverrideKey
+	cancel context.CancelFunc
+}
+
+// ReadReceiptSettingsStore persists the global read-receipt toggle and per-chat
+// overrides in a dedicated sidecar SQLite database and cancels in-flight
+// dispatch contexts when effective consent turns off or the store closes.
 type ReadReceiptSettingsStore struct {
 	mu            sync.Mutex
 	db            *sql.DB
 	globalDefault bool
+	overrides     map[ReadReceiptOverrideKey]string
+	failedOff     map[ReadReceiptOverrideKey]bool
 	closed        bool
 	nextSendID    uint64
-	activeSends   map[uint64]context.CancelFunc
+	activeSends   map[uint64]activeReadReceiptSend
 }
 
 // OpenReadReceiptSettingsStore opens read_receipts.sqlite3 in dataDir (0600),
@@ -78,6 +100,13 @@ func OpenReadReceiptSettingsStore(dataDir string) (*ReadReceiptSettingsStore, er
 		id INTEGER PRIMARY KEY CHECK (id = 1),
 		enabled INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS read_receipt_overrides (
+		platform TEXT NOT NULL,
+		remote_conversation_id TEXT NOT NULL,
+		mode TEXT NOT NULL CHECK (mode IN ('on', 'off')),
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (platform, remote_conversation_id)
 	)`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init read receipt settings schema: %w", err)
@@ -90,10 +119,36 @@ func OpenReadReceiptSettingsStore(dataDir string) (*ReadReceiptSettingsStore, er
 		return nil, fmt.Errorf("load read receipt settings: %w", err)
 	}
 
+	overrides := make(map[ReadReceiptOverrideKey]string)
+	rows, err := db.Query(`SELECT platform, remote_conversation_id, mode FROM read_receipt_overrides`)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("load read receipt overrides: %w", err)
+	}
+	for rows.Next() {
+		var platform, remoteID, mode string
+		if scanErr := rows.Scan(&platform, &remoteID, &mode); scanErr != nil {
+			_ = rows.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("scan read receipt override: %w", scanErr)
+		}
+		if key, ok := normalizeOverrideKey(platform, remoteID); ok && (mode == ReadReceiptModeOn || mode == ReadReceiptModeOff) {
+			overrides[key] = mode
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("iterate read receipt overrides: %w", rowsErr)
+	}
+
 	return &ReadReceiptSettingsStore{
 		db:            db,
-		globalDefault: err == nil && enabledInt != 0,
-		activeSends:   make(map[uint64]context.CancelFunc),
+		globalDefault: enabledInt != 0,
+		overrides:     overrides,
+		failedOff:     make(map[ReadReceiptOverrideKey]bool),
+		activeSends:   make(map[uint64]activeReadReceiptSend),
 	}, nil
 }
 
@@ -131,7 +186,7 @@ func (s *ReadReceiptSettingsStore) GlobalEnabled() bool {
 
 // SetGlobalDefault updates the global toggle using last-write-wins semantics.
 // Disabling read receipts fails closed in memory and cancels active send
-// contexts immediately even if SQLite persistence fails.
+// contexts whose effective consent is now false even if SQLite persistence fails.
 func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool) (ReadReceiptSettingsSnapshot, error) {
 	if s == nil {
 		return ReadReceiptSettingsSnapshot{}, errors.New("read receipt settings store unavailable")
@@ -157,21 +212,138 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool) (ReadReceiptSe
 	if err != nil {
 		if !enabled {
 			s.globalDefault = false
-			s.cancelActiveLocked()
+			s.cancelDisabledLocked()
 		}
 		return s.snapshotLocked(), fmt.Errorf("persist read receipt settings: %w", err)
 	}
 
 	s.globalDefault = enabled
 	if !enabled {
-		s.cancelActiveLocked()
+		s.cancelDisabledLocked()
 	}
 	return s.snapshotLocked(), nil
+}
+
+// SetConversationOverride updates or clears the per-conversation override keyed
+// by normalized (platform, remoteConversationID). If persisting 'off' fails, an
+// in-memory fail-closed pause is latched for that conversation and active sends
+// for it are canceled.
+func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConversationID, mode string) error {
+	if s == nil {
+		return errors.New("read receipt settings store unavailable")
+	}
+	if mode != ReadReceiptModeDefault && mode != ReadReceiptModeOn && mode != ReadReceiptModeOff {
+		return fmt.Errorf("invalid read receipt mode %q", mode)
+	}
+	key, ok := normalizeOverrideKey(platform, remoteConversationID)
+	if !ok {
+		return errors.New("platform and remote_conversation_id are required")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var err error
+	if s.closed || s.db == nil {
+		err = errors.New("read receipt settings store is closed")
+	} else if mode == ReadReceiptModeDefault {
+		_, err = s.db.Exec(
+			`DELETE FROM read_receipt_overrides WHERE platform = ? AND remote_conversation_id = ?`,
+			key.Platform,
+			key.RemoteConversationID,
+		)
+	} else {
+		_, err = s.db.Exec(
+			`INSERT INTO read_receipt_overrides (platform, remote_conversation_id, mode, updated_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(platform, remote_conversation_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at`,
+			key.Platform,
+			key.RemoteConversationID,
+			mode,
+			time.Now().UnixMilli(),
+		)
+	}
+	if err != nil {
+		if mode == ReadReceiptModeOff {
+			s.failedOff[key] = true
+			s.overrides[key] = ReadReceiptModeOff
+			s.cancelDisabledLocked()
+		}
+		return fmt.Errorf("persist conversation read receipt override: %w", err)
+	}
+
+	delete(s.failedOff, key)
+	if mode == ReadReceiptModeDefault {
+		delete(s.overrides, key)
+	} else {
+		s.overrides[key] = mode
+	}
+	s.cancelDisabledLocked()
+	return nil
+}
+
+// OverrideMode returns the effective override mode ('default', 'on', or 'off')
+// for (platform, remoteConversationID).
+func (s *ReadReceiptSettingsStore) OverrideMode(platform, remoteConversationID string) string {
+	if s == nil {
+		return ReadReceiptModeDefault
+	}
+	key, ok := normalizeOverrideKey(platform, remoteConversationID)
+	if !ok {
+		return ReadReceiptModeDefault
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedOff[key] {
+		return ReadReceiptModeOff
+	}
+	if mode, exists := s.overrides[key]; exists {
+		return mode
+	}
+	return ReadReceiptModeDefault
+}
+
+// Overrides returns a copy of all active per-conversation overrides keyed by
+// normalized (platform, remote_conversation_id).
+func (s *ReadReceiptSettingsStore) Overrides() map[ReadReceiptOverrideKey]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.overrides) == 0 && len(s.failedOff) == 0 {
+		return nil
+	}
+	out := make(map[ReadReceiptOverrideKey]string, len(s.overrides)+len(s.failedOff))
+	for k, v := range s.overrides {
+		out[k] = v
+	}
+	for k := range s.failedOff {
+		out[k] = ReadReceiptModeOff
+	}
+	return out
+}
+
+// EffectiveEnabled reports whether outbound read receipts are enabled for
+// (platform, remoteConversationID).
+func (s *ReadReceiptSettingsStore) EffectiveEnabled(platform, remoteConversationID string) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveEnabledLocked(platform, remoteConversationID)
 }
 
 // ContextForSend returns a child context of parent that is canceled
 // synchronously when GlobalEnabled becomes false or Close is called.
 func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (context.Context, context.CancelFunc) {
+	return s.ContextForConversationSend(parent, "", "")
+}
+
+// ContextForConversationSend returns a child context of parent that is canceled
+// synchronously when effective consent for (platform, remoteConversationID) turns
+// false or Close is called.
+func (s *ReadReceiptSettingsStore) ContextForConversationSend(parent context.Context, platform, remoteConversationID string) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -180,15 +352,16 @@ func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (conte
 		cancel()
 		return ctx, cancel
 	}
+	key, _ := normalizeOverrideKey(platform, remoteConversationID)
 	s.mu.Lock()
-	if s.closed || !s.globalDefault {
+	if !s.effectiveEnabledLocked(key.Platform, key.RemoteConversationID) {
 		s.mu.Unlock()
 		cancel()
 		return ctx, cancel
 	}
 	id := s.nextSendID
 	s.nextSendID++
-	s.activeSends[id] = cancel
+	s.activeSends[id] = activeReadReceiptSend{key: key, cancel: cancel}
 	s.mu.Unlock()
 
 	return ctx, func() {
@@ -199,6 +372,33 @@ func (s *ReadReceiptSettingsStore) ContextForSend(parent context.Context) (conte
 	}
 }
 
+func normalizeOverrideKey(platform, remoteConversationID string) (ReadReceiptOverrideKey, bool) {
+	p := normalizeReadReceiptPlatform(platform)
+	r := strings.TrimSpace(remoteConversationID)
+	if p == "" || r == "" {
+		return ReadReceiptOverrideKey{}, false
+	}
+	return ReadReceiptOverrideKey{Platform: p, RemoteConversationID: r}, true
+}
+
+func (s *ReadReceiptSettingsStore) effectiveEnabledLocked(platform, remoteConversationID string) bool {
+	if s.closed {
+		return false
+	}
+	if key, ok := normalizeOverrideKey(platform, remoteConversationID); ok {
+		if s.failedOff[key] {
+			return false
+		}
+		switch s.overrides[key] {
+		case ReadReceiptModeOff:
+			return false
+		case ReadReceiptModeOn:
+			return true
+		}
+	}
+	return s.globalDefault
+}
+
 func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot {
 	return ReadReceiptSettingsSnapshot{
 		GlobalDefault: !s.closed && s.globalDefault,
@@ -206,8 +406,17 @@ func (s *ReadReceiptSettingsStore) snapshotLocked() ReadReceiptSettingsSnapshot 
 }
 
 func (s *ReadReceiptSettingsStore) cancelActiveLocked() {
-	for id, cancel := range s.activeSends {
-		cancel()
+	for id, send := range s.activeSends {
+		send.cancel()
 		delete(s.activeSends, id)
+	}
+}
+
+func (s *ReadReceiptSettingsStore) cancelDisabledLocked() {
+	for id, send := range s.activeSends {
+		if !s.effectiveEnabledLocked(send.key.Platform, send.key.RemoteConversationID) {
+			send.cancel()
+			delete(s.activeSends, id)
+		}
 	}
 }
