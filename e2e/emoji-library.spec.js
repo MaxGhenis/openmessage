@@ -188,6 +188,54 @@ test('reactions keep the original order and Enter sends the first match once', a
   expect(reactions[0]).toMatchObject({ message_id: messageID, emoji: '👌', action: 'add' });
 });
 
+test('Enter in both pickers uses the matched variant for gender queries and pasted skin tones', async ({ page }) => {
+  await openThread(page);
+  const reactions = [];
+  await page.route('**/api/react', async route => {
+    reactions.push(route.request().postDataJSON());
+    await route.fulfill({ json: { ok: true } });
+  });
+
+  const input = page.locator('#compose-input');
+  await page.locator('#compose-emoji-btn').click();
+  const composeSearch = page.locator('#compose-emoji-search');
+  await composeSearch.fill('woman facepalm');
+  await composeSearch.press('Enter');
+  await expect(input).toHaveValue('🤦‍♀️');
+
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+  await composeSearch.fill('👍🏽');
+  await composeSearch.press('Enter');
+  await expect(input).toHaveValue('🤦‍♀️👍🏽');
+
+  // Even when a tile displays a preferred variant, pasting the neutral emoji picks the neutral match.
+  await page.locator('#compose-emoji-panel .emoji-grid button[data-base="👍"]').click({ button: 'right' });
+  await page.locator('#compose-emoji-panel .emoji-variant-popover button[data-emoji="👍🏽"]').click();
+  await expect(input).toHaveValue('🤦‍♀️👍🏽👍🏽');
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+  await composeSearch.fill('👍');
+  await composeSearch.press('Enter');
+  await expect(input).toHaveValue('🤦‍♀️👍🏽👍🏽👍');
+  await page.keyboard.press('Escape');
+
+  const messageID = await page.locator('#messages-area .msg').last().getAttribute('data-msg-id');
+  const targetMsg = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
+
+  const panel1 = await openReactionPicker(targetMsg);
+  await panel1.locator('.emoji-search input').fill('woman facepalm');
+  await panel1.locator('.emoji-search input').press('Enter');
+  await expect(panel1).not.toHaveClass(/show/);
+  await expect.poll(() => reactions.length).toBe(1);
+  expect(reactions[0]).toMatchObject({ message_id: messageID, emoji: '🤦‍♀️', action: 'add' });
+
+  const panel2 = await openReactionPicker(targetMsg);
+  await panel2.locator('.emoji-search input').fill('👍🏽');
+  await panel2.locator('.emoji-search input').press('Enter');
+  await expect(panel2).not.toHaveClass(/show/);
+  await expect.poll(() => reactions.length).toBe(2);
+  expect(reactions[1]).toMatchObject({ message_id: messageID, emoji: '👍🏽', action: 'add' });
+});
+
 test('Enter picks the first match on screen after the list was scrolled', async ({ page }) => {
   await openThread(page);
   await page.locator('#compose-emoji-btn').click();

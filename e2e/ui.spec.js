@@ -3278,6 +3278,97 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toHaveAttribute('data-emoji', '🤷🏾‍♀️');
 });
 
+test('emoji variant popover supports keyboard open, arrow navigation, Escape focus return, and Enter selection', async ({ page }) => {
+  let reactedEmoji = null;
+  await page.route('**/api/react', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    reactedEmoji = body.emoji;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  // Compose picker: Tab to tile, ArrowDown opens menu, arrows navigate grid, Escape returns focus to tile.
+  await page.locator('#compose-emoji-btn').click();
+  const composePanel = page.locator('#compose-emoji-panel');
+  const composeSearch = page.locator('#compose-emoji-search');
+  await composeSearch.fill('facepalm');
+  const facepalmTile = page.locator('#compose-emoji-grid button[data-base="🤦"]');
+  await expect(facepalmTile).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await composeSearch.press('Tab');
+  await expect(facepalmTile).toBeFocused();
+
+  await facepalmTile.press('ArrowDown');
+  const composeVariantPop = composePanel.locator('.emoji-variant-popover');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'true');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦"]')).toBeFocused();
+
+  await page.keyboard.press('ArrowRight');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻"]')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♂️"]')).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦‍♂️"]')).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦"]')).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(composePanel).toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(facepalmTile).toBeFocused();
+
+  // Reopen via Shift+F10, move to a variant, and select with Enter.
+  await facepalmTile.press('Shift+F10');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowRight');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🏻‍♀️');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏻‍♀️');
+
+  // Reaction picker: keyboard open, arrow movement, Escape focus return, and Enter selection.
+  const msg = page.locator('#messages-area .msg').last();
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const reactionPanel = msg.locator('.emoji-full-panel');
+  const reactionSearch = reactionPanel.locator('.emoji-search input');
+  await reactionSearch.fill('shrug');
+  const shrugTile = reactionPanel.locator('.emoji-grid button[data-base="🤷"]');
+  await reactionSearch.press('Tab');
+  await expect(shrugTile).toBeFocused();
+
+  await shrugTile.press('ArrowDown');
+  const reactionVariantPop = reactionPanel.locator('.emoji-variant-popover');
+  await expect(reactionVariantPop).toHaveClass(/show/);
+  await expect(shrugTile).toHaveAttribute('aria-expanded', 'true');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷"]')).toBeFocused();
+
+  await page.keyboard.press('ArrowRight');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏻"]')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(reactionVariantPop).not.toHaveClass(/show/);
+  await expect(reactionPanel).toHaveClass(/show/);
+  await expect(shrugTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(shrugTile).toBeFocused();
+
+  await shrugTile.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏼‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(reactionPanel).not.toHaveClass(/show/);
+  await expect.poll(() => reactedEmoji).toBe('🤷🏼‍♀️');
+});
+
 test('GIF picker keeps room for a full row of tiles in a short pane with a wrapped header', async ({ page }) => {
   await page.route('**/api/status', route => route.fulfill({
     status: 200,

@@ -2266,8 +2266,14 @@ html, body {
 }
 .emoji-variant-popover button:hover,
 .emoji-variant-popover button.active,
-.emoji-variant-popover button.drag-hover {
+.emoji-variant-popover button.drag-hover,
+.emoji-variant-popover button:focus-visible {
   background: var(--accent-dim);
+}
+.emoji-variant-popover button:focus-visible,
+.emoji-full-panel .emoji-grid button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .emoji-variant-popover button.drag-hover {
   transform: scale(1.15);
@@ -7977,6 +7983,16 @@ html[data-theme="light"] .theme-icon-moon {
     return emojiGroups;
   }
 
+  function emojiEverydayAliases(baseText) {
+    return baseText.includes('facepalming') ? 'face palm smh' : baseText.includes('shrugging') ? 'idk dunno' : '';
+  }
+
+  function emojiVariantSearchText(emoji, baseEmoji) {
+    const baseText = EMOJI_NAMES.get(baseEmoji) || '';
+    const emojiText = EMOJI_NAMES.get(emoji) || '';
+    return [EN[baseEmoji], emojiText, emojiEverydayAliases(baseText)].filter(Boolean).join(' ').toLowerCase();
+  }
+
   function emojiSearchName(baseEmoji, name) {
     const baseText = name || EMOJI_NAMES.get(baseEmoji) || '';
     const variants = EMOJI_VARIANTS[baseEmoji];
@@ -7998,8 +8014,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     }
-    const everyday = baseText.includes('facepalming') ? 'face palm smh' : baseText.includes('shrugging') ? 'idk dunno' : '';
-    return [EN[baseEmoji], baseText, ...extraWords, everyday].filter(Boolean).join(' ');
+    return [EN[baseEmoji], baseText, ...extraWords, emojiEverydayAliases(baseText)].filter(Boolean).join(' ');
   }
 
   function fillEmojiGrid(grid) {
@@ -8017,7 +8032,11 @@ html[data-theme="light"] .theme-icon-moon {
         button.dataset.base = baseEmoji;
         button.dataset.emoji = displayEmoji;
         button.dataset.name = searchName;
-        if (hasVariants) button.classList.add('has-variants');
+        if (hasVariants) {
+          button.classList.add('has-variants');
+          button.setAttribute('aria-haspopup', 'menu');
+          button.setAttribute('aria-expanded', 'false');
+        }
         button.setAttribute('aria-label', labelText);
         button.title = labelText;
         button.textContent = displayEmoji;
@@ -15111,14 +15130,26 @@ html[data-theme="light"] .theme-icon-moon {
     fitOpenEmojiGrids();
   }
 
-  function closeAllEmojiVariantPopovers(exceptPanel = null) {
+  function closeEmojiVariantPopover(pop, { restoreFocus = false } = {}) {
+    if (!pop) return;
+    const opener = pop._openerBtn;
+    const shouldRestoreFocus = restoreFocus && opener && (pop.contains(document.activeElement) || document.activeElement === opener);
+    pop.classList.remove('show');
+    pop._openerBtn = null;
+    if (opener && opener.isConnected) {
+      opener.setAttribute('aria-expanded', 'false');
+      if (shouldRestoreFocus) opener.focus();
+    }
+  }
+
+  function closeAllEmojiVariantPopovers(exceptPanel = null, { restoreFocus = false } = {}) {
     document.querySelectorAll('.emoji-variant-popover.show').forEach((pop) => {
       if (exceptPanel && pop.parentElement === exceptPanel) return;
-      pop.classList.remove('show');
+      closeEmojiVariantPopover(pop, { restoreFocus });
     });
   }
 
-  function openEmojiVariantPopover(panel, btn, onSelect) {
+  function openEmojiVariantPopover(panel, btn, onSelect, { focusMenu = false } = {}) {
     if (!panel || !btn) return;
     const baseEmoji = btn.dataset.base || btn.dataset.emoji || '';
     const variants = EMOJI_VARIANTS[baseEmoji];
@@ -15132,6 +15163,11 @@ html[data-theme="light"] .theme-icon-moon {
       pop.setAttribute('aria-label', 'Emoji variants');
       panel.appendChild(pop);
     }
+    if (pop._openerBtn && pop._openerBtn !== btn && pop._openerBtn.isConnected) {
+      pop._openerBtn.setAttribute('aria-expanded', 'false');
+    }
+    pop._openerBtn = btn;
+    btn.setAttribute('aria-expanded', 'true');
     const activeEmoji = btn.dataset.emoji || baseEmoji;
     const buttons = variants.map((variant) => {
       const vBtn = document.createElement('button');
@@ -15146,7 +15182,7 @@ html[data-theme="light"] .theme-icon-moon {
       vBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (panel === $composeEmojiPanel) setComposeEmojiPointerGuard(false);
-        pop.classList.remove('show');
+        closeEmojiVariantPopover(pop);
         setPreferredEmojiVariant(baseEmoji, variant);
         onSelect(variant);
       });
@@ -15165,6 +15201,10 @@ html[data-theme="light"] .theme-icon-moon {
     top = Math.max(4, Math.min(top, Math.max(4, panelRect.height - popRect.height - 4)));
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
+    if (focusMenu) {
+      const focusTarget = pop.querySelector('button.active') || pop.querySelector('button');
+      if (focusTarget) focusTarget.focus();
+    }
   }
 
   function attachEmojiVariantHandlers(panel, onSelect, { isCompose = false } = {}) {
@@ -15227,7 +15267,7 @@ html[data-theme="light"] .theme-icon-moon {
       if (vBtn) {
         const chosen = vBtn.dataset.emoji;
         const pop = panel.querySelector(':scope > .emoji-variant-popover');
-        if (pop) pop.classList.remove('show');
+        closeEmojiVariantPopover(pop);
         if (isCompose) setComposeEmojiPointerGuard(false);
         if (chosen) {
           setPreferredEmojiVariant(baseEmoji, chosen);
@@ -15325,6 +15365,60 @@ html[data-theme="light"] .theme-icon-moon {
       }
       closeAllEmojiVariantPopovers();
     }, true);
+    panel.addEventListener('keydown', (e) => {
+      const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
+      const vBtn = e.target && e.target.closest ? e.target.closest('.emoji-variant-popover button') : null;
+      if (vBtn && pop && pop.contains(vBtn)) {
+        const navKeys = ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'];
+        if (!navKeys.includes(e.key)) return;
+        const buttons = Array.from(pop.querySelectorAll('button'));
+        const idx = buttons.indexOf(vBtn);
+        if (idx < 0 || !buttons.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const cols = Math.max(1, buttons.filter((b) => Math.abs(b.offsetTop - buttons[0].offsetTop) < 4).length);
+        let nextIdx = idx;
+        if (e.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % buttons.length;
+        } else if (e.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + buttons.length) % buttons.length;
+        } else if (e.key === 'ArrowDown') {
+          const row = Math.floor(idx / cols);
+          const lastRow = Math.floor((buttons.length - 1) / cols);
+          nextIdx = row < lastRow ? Math.min(idx + cols, buttons.length - 1) : idx % cols;
+        } else if (e.key === 'ArrowUp') {
+          const row = Math.floor(idx / cols);
+          if (row > 0) {
+            nextIdx = idx - cols;
+          } else {
+            const lastRowStart = Math.floor((buttons.length - 1) / cols) * cols;
+            nextIdx = Math.min(lastRowStart + (idx % cols), buttons.length - 1);
+          }
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = buttons.length - 1;
+        }
+        buttons[nextIdx].focus();
+        return;
+      }
+      const tileBtn = e.target && e.target.closest ? e.target.closest('.emoji-grid button') : null;
+      if (!tileBtn) return;
+      const openKey = (e.key === 'ArrowDown' && !e.ctrlKey && !e.metaKey && !e.shiftKey) ||
+        e.key === 'ContextMenu' ||
+        (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey);
+      if (openKey && tileBtn.classList.contains('has-variants')) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetGestureState();
+        openEmojiVariantPopover(panel, tileBtn, onSelect, { focusMenu: true });
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
   }
 
   // Build emoji full panel from DOM nodes (no inline handlers; the CSP
@@ -18821,10 +18915,31 @@ html[data-theme="light"] .theme-icon-moon {
     document.querySelectorAll('.emoji-full-panel.show .emoji-grid').forEach(fitEmojiGridButtons);
   }
 
+  function resolveSearchMatchEmoji(btn, rawQuery) {
+    const displayEmoji = btn.dataset.emoji || btn.textContent.trim();
+    const baseEmoji = btn.dataset.base || displayEmoji;
+    const variants = EMOJI_VARIANTS[baseEmoji];
+    const query = String(rawQuery || '').toLowerCase().trim();
+    if (!query || !variants || variants.length < 2) return displayEmoji;
+    if (displayEmoji.toLowerCase() === query) return displayEmoji;
+    const exactVariant = variants.find((v) => v.toLowerCase() === query);
+    if (exactVariant) return exactVariant;
+    const tokens = query.split(/\s+/);
+    const displayMatches = displayEmoji.toLowerCase().startsWith(query) ||
+      tokens.every((tok) => emojiVariantSearchText(displayEmoji, baseEmoji).includes(tok));
+    if (displayMatches) return displayEmoji;
+    const matchedVariant = variants.find((v) =>
+      v.toLowerCase().startsWith(query) ||
+      tokens.every((tok) => emojiVariantSearchText(v, baseEmoji).includes(tok))
+    );
+    return matchedVariant || displayEmoji;
+  }
+
   function handleEmojiSearchKeydown(e) {
     if (e.key !== 'Enter' || e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
         e.isComposing || e.keyCode === 229 || !e.currentTarget.value.trim()) return;
-    const grid = e.currentTarget.closest('.emoji-full-panel').querySelector('.emoji-grid');
+    const panel = e.currentTarget.closest('.emoji-full-panel');
+    const grid = panel.querySelector('.emoji-grid');
     // The first match on screen, in case the list was scrolled since the search.
     // A row counts while at least half of it shows.
     const top = grid.getBoundingClientRect().top;
@@ -18834,6 +18949,20 @@ html[data-theme="light"] .theme-icon-moon {
     });
     if (!firstMatch) return;
     e.preventDefault();
+    const matchedEmoji = resolveSearchMatchEmoji(firstMatch, e.currentTarget.value);
+    const currentEmoji = firstMatch.dataset.emoji || firstMatch.textContent.trim();
+    if (matchedEmoji && matchedEmoji !== currentEmoji) {
+      if (panel === $composeEmojiPanel) {
+        setComposeEmojiPointerGuard(false);
+        insertComposeEmoji(matchedEmoji);
+        return;
+      }
+      const resolvedId = emojiPanelMessageID(panel || firstMatch, '');
+      if (resolvedId) {
+        sendReaction(resolvedId, matchedEmoji);
+        return;
+      }
+    }
     firstMatch.click();
   }
 
@@ -23551,7 +23680,7 @@ html[data-theme="light"] .theme-icon-moon {
       // Close any open emoji pickers or full panels
       const openVariantPopovers = document.querySelectorAll('.emoji-variant-popover.show');
       if (openVariantPopovers.length) {
-        closeAllEmojiVariantPopovers();
+        closeAllEmojiVariantPopovers(null, { restoreFocus: true });
         return;
       }
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
