@@ -41,7 +41,7 @@ tag. If the image fails, the release still goes out. A fork publishes to its own
 ## 4. Diagnostics
 
 - Open Settings and export/copy diagnostics after a clean launch.
-- Confirm `/api/diagnostics` includes `schema_version`, `generated_at_iso`, `backend`, `memory`, `capabilities`, platform counts, and bridge status snapshots.
+- Confirm `/api/diagnostics` includes `schema_version`, `generated_at_iso`, `backend`, `memory`, `capabilities`, platform counts, and bridge status snapshots. It must not show the account number, account address or name.
 - Attach diagnostics to issues when investigating crashes, backend exits, dropped connections, stale media, or missing notifications.
 - Do not paste message bodies, contact exports, or database dumps into public issues.
 

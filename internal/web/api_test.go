@@ -2399,7 +2399,7 @@ func TestGoogleAccountSwitchErrorIsUserFacing(t *testing.T) {
 
 func TestDiagnosticsEndpointIncludesCountsStatusAndReleaseSnapshot(t *testing.T) {
 	ts := newTestServerWithOptions(t, APIOptions{
-		IdentityName: "Max",
+		IdentityName: "Test Person",
 		IsConnected: func() bool {
 			return true
 		},
@@ -2425,7 +2425,7 @@ func TestDiagnosticsEndpointIncludesCountsStatusAndReleaseSnapshot(t *testing.T)
 			return map[string]any{
 				"connected": false,
 				"paired":    true,
-				"account":   "+15551234567",
+				"account":   "+12025550101",
 				"receive_recovery": map[string]any{
 					"pending_count":     1,
 					"last_issue_at":     1700000001123,
@@ -2505,8 +2505,8 @@ func TestDiagnosticsEndpointIncludesCountsStatusAndReleaseSnapshot(t *testing.T)
 	if payload["connected"] != true {
 		t.Fatalf("connected = %v, want true", payload["connected"])
 	}
-	if payload["identity_name"] != "Max" {
-		t.Fatalf("identity_name = %v, want Max", payload["identity_name"])
+	if payload["identity_name"] != "hidden" {
+		t.Fatalf("identity_name = %v, want hidden", payload["identity_name"])
 	}
 	if payload["conversation_count"] != float64(2) {
 		t.Fatalf("conversation_count = %v, want 2", payload["conversation_count"])
