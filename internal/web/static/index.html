@@ -2186,6 +2186,8 @@ html, body {
 .emoji-full-panel .emoji-grid {
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-auto-rows: max-content;
+  align-content: start;
   gap: 2px;
   padding: 8px;
   min-height: 0;
@@ -7315,6 +7317,7 @@ html[data-theme="light"] .theme-icon-moon {
   </div>
 </div>
 
+<script async src="/emoji-data.js?v=b50c9a2d"></script>
 <script>
 (function() {
   'use strict';
@@ -7824,6 +7827,58 @@ html[data-theme="light"] .theme-icon-moon {
     '❤️':'red heart love','☮️':'peace','✝️':'cross christian','☪️':'star crescent islam','♈':'aries zodiac','♉':'taurus zodiac','♊':'gemini zodiac','♋':'cancer zodiac','♌':'leo zodiac','♍':'virgo zodiac','♎':'libra zodiac','♏':'scorpio zodiac','♐':'sagittarius zodiac','♑':'capricorn zodiac','♒':'aquarius zodiac','♓':'pisces zodiac','🆔':'id','☢️':'radioactive','☣️':'biohazard','🆚':'versus vs','💯':'hundred perfect score','💢':'anger','♨️':'hot springs','🚫':'prohibited no forbidden','❗':'exclamation','❓':'question','‼️':'double exclamation','⁉️':'exclamation question','⚠️':'warning','♻️':'recycling recycle','✅':'check mark yes done','❎':'cross mark no','❌':'cross mark no wrong','⭕':'circle','🔴':'red circle','🟠':'orange circle','🟡':'yellow circle','🟢':'green circle','🔵':'blue circle','🟣':'purple circle','⚫':'black circle','⚪':'white circle','🔺':'red triangle up','🔻':'red triangle down','▶️':'play','⏸️':'pause','⏹️':'stop','⏺️':'record','⏩':'fast forward','⏪':'rewind','➡️':'right arrow','⬅️':'left arrow','⬆️':'up arrow','⬇️':'down arrow','🔀':'shuffle','🔁':'repeat loop','🎵':'music note','🎶':'music notes','➕':'plus add','➖':'minus subtract','✖️':'multiply','➗':'divide','♾️':'infinity','💲':'dollar sign','™️':'trademark','©️':'copyright','®️':'registered','✔️':'check mark','🔘':'radio button','🔈':'speaker low','🔇':'mute','🔉':'speaker medium','🔊':'speaker loud','🔔':'bell notification','🔕':'bell slash mute','💬':'speech bubble chat','💭':'thought bubble','♠️':'spade','♣️':'club','♥️':'heart suit','♦️':'diamond suit','🃏':'joker','🎴':'flower playing card',
     '🏁':'checkered flag race','🚩':'red flag','🎌':'crossed flags','🏴':'black flag','🏳️':'white flag','🏳️‍🌈':'rainbow pride flag','🏳️‍⚧️':'transgender flag','🏴‍☠️':'pirate flag','🇺🇸':'usa america united states','🇬🇧':'uk britain england','🇫🇷':'france','🇩🇪':'germany','🇯🇵':'japan','🇰🇷':'korea south','🇨🇳':'china','🇮🇳':'india','🇧🇷':'brazil','🇨🇦':'canada','🇦🇺':'australia','🇲🇽':'mexico','🇮🇹':'italy','🇪🇸':'spain','🇷🇺':'russia','🇿🇦':'south africa','🇳🇬':'nigeria','🇦🇷':'argentina','🇨🇴':'colombia','🇵🇪':'peru','🇨🇱':'chile','🇻🇪':'venezuela','🇪🇨':'ecuador','🇹🇷':'turkey flag','🇸🇦':'saudi arabia','🇦🇪':'uae emirates','🇮🇱':'israel','🇪🇬':'egypt','🇰🇪':'kenya','🇹🇿':'tanzania','🇪🇹':'ethiopia','🇬🇭':'ghana','🇹🇭':'thailand','🇻🇳':'vietnam','🇵🇭':'philippines','🇮🇩':'indonesia','🇲🇾':'malaysia','🇸🇬':'singapore','🇳🇿':'new zealand','🇫🇮':'finland','🇸🇪':'sweden','🇳🇴':'norway','🇩🇰':'denmark','🇳🇱':'netherlands','🇧🇪':'belgium','🇨🇭':'switzerland','🇦🇹':'austria','🇵🇱':'poland','🇨🇿':'czech','🇭🇺':'hungary','🇷🇴':'romania','🇬🇷':'greece','🇵🇹':'portugal','🇮🇪':'ireland','🇮🇸':'iceland','🇺🇦':'ukraine','🇵🇰':'pakistan','🇧🇩':'bangladesh','🇱🇰':'sri lanka','🇳🇵':'nepal','🇹🇼':'taiwan','🇭🇰':'hong kong','🇯🇲':'jamaica','🇨🇺':'cuba','🇵🇷':'puerto rico','🇵🇦':'panama','🇨🇷':'costa rica','🇮🇶':'iraq','🇮🇷':'iran','🇦🇫':'afghanistan','🇲🇦':'morocco',
   };
+
+  // Keep the original groups first, then add only new emoji in catalog order.
+  // The catalog loads in the background, so a slow or failed request can't hold
+  // up the app. Until it arrives, both pickers are empty.
+  let emojiGroups = [];
+  function loadedEmojiGroups() {
+    if (emojiGroups.length || typeof OPENMESSAGE_EMOJI_DATA === 'undefined') return emojiGroups;
+    const names = new Map(OPENMESSAGE_EMOJI_DATA.flatMap(group => group.emojis));
+    const original = new Set(EMOJI_CATEGORIES.flatMap(group => group.emojis));
+    for (const { name, emojis } of EMOJI_CATEGORIES) {
+      emojiGroups.push({ name, emojis: emojis.map(emoji => [emoji, names.get(emoji)]) });
+    }
+    for (const { name, emojis } of OPENMESSAGE_EMOJI_DATA) {
+      const extra = emojis.filter(([emoji]) => !original.has(emoji));
+      if (extra.length) emojiGroups.push({ name, emojis: extra });
+    }
+    return emojiGroups;
+  }
+
+  function emojiSearchName(emoji, name) {
+    const everyday = name.includes('facepalming') ? 'face palm smh' : name.includes('shrugging') ? 'idk dunno' : '';
+    return [EN[emoji], name, everyday].filter(Boolean).join(' ');
+  }
+
+  function fillEmojiGrid(grid) {
+    if (!grid || grid.childElementCount) return;
+    loadedEmojiGroups().forEach(cat => {
+      const label = document.createElement('div');
+      label.className = 'emoji-cat-label';
+      label.textContent = cat.name;
+      grid.appendChild(label);
+      cat.emojis.forEach(([emoji, name]) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.emoji = emoji;
+        button.dataset.name = emojiSearchName(emoji, name);
+        button.setAttribute('aria-label', name);
+        button.title = name;
+        button.textContent = emoji;
+        grid.appendChild(button);
+      });
+    });
+  }
+
+  // Fills a picker that was opened before the catalog arrived.
+  document.querySelector('script[src^="/emoji-data.js"]').addEventListener('load', () => {
+    document.querySelectorAll('.emoji-full-panel.show').forEach(panel => {
+      const search = panel.querySelector('.emoji-search input');
+      filterEmojiGrid(panel.querySelector('.emoji-grid'), search.value);
+      search.parentElement.scrollIntoView({ block: 'nearest' });
+    });
+  });
 
   // ─── Avatar Colors ───
   // Pleasant, muted palette that works on both dark and light backgrounds
@@ -14860,27 +14915,11 @@ html[data-theme="light"] .theme-icon-moon {
     const input = document.createElement('input');
     input.type = 'text';
     input.placeholder = 'Search emoji...';
+    input.addEventListener('keydown', handleEmojiSearchKeydown);
     search.appendChild(input);
     const grid = document.createElement('div');
     grid.className = 'emoji-grid';
     grid.id = 'emoji-grid-' + messageId;
-    EMOJI_CATEGORIES.forEach(cat => {
-      const label = document.createElement('div');
-      label.className = 'emoji-cat-label';
-      label.textContent = cat.name;
-      grid.appendChild(label);
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.dataset.emoji = emoji;
-        button.dataset.name = name;
-        button.setAttribute('aria-label', name);
-        button.title = name;
-        button.textContent = emoji;
-        grid.appendChild(button);
-      });
-    });
     panel.replaceChildren(search, grid);
   }
 
@@ -18275,30 +18314,13 @@ html[data-theme="light"] .theme-icon-moon {
   function buildComposeEmojiPanel() {
     if (!$composeEmojiPanel || $composeEmojiPanel.dataset.hydrated === 'true') return;
     let html = '<div class="emoji-search"><input type="text" id="compose-emoji-search" placeholder="Search emoji..." aria-label="Search emoji" autocomplete="off"></div>';
-    html += '<div class="emoji-grid" id="compose-emoji-grid">';
-    EMOJI_CATEGORIES.forEach(cat => {
-      html += `<div class="emoji-cat-label">${escapeHtml(cat.name)}</div>`;
-      cat.emojis.forEach(emoji => {
-        const name = EN[emoji] || emoji;
-        html += `<button type="button" data-emoji="${escapeHtml(emoji)}" data-name="${escapeHtml(name)}" aria-label="${escapeHtml(name)}" title="${escapeHtml(name)}">${escapeHtml(emoji)}</button>`;
-      });
-    });
-    html += '</div>';
+    html += '<div class="emoji-grid" id="compose-emoji-grid"></div>';
     $composeEmojiPanel.innerHTML = html;
     $composeEmojiPanel.dataset.hydrated = 'true';
     const search = document.getElementById('compose-emoji-search');
     if (search) {
       search.addEventListener('input', () => filterComposeEmojis(search.value));
-      search.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.repeat && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
-          const firstMatch = Array.from($composeEmojiPanel.querySelectorAll('.emoji-grid button'))
-            .find(btn => btn.style.display !== 'none');
-          if (firstMatch) {
-            e.preventDefault();
-            insertComposeEmoji(firstMatch.dataset.emoji || firstMatch.textContent.trim());
-          }
-        }
-      });
+      search.addEventListener('keydown', handleEmojiSearchKeydown);
     }
     $composeEmojiPanel.addEventListener('touchstart', (e) => {
       if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
@@ -18357,26 +18379,44 @@ html[data-theme="light"] .theme-icon-moon {
       const scaled = Math.max(10, Math.floor((baseFontSize * cw) / sw));
       btn.style.fontSize = `${scaled}px`;
     }
-    for (const [btn] of overflowing) {
-      let size = parseFloat(btn.style.fontSize) || baseFontSize;
-      while (size > 10 && btn.clientWidth > 0 && btn.scrollWidth > btn.clientWidth) {
-        size -= 1;
-        btn.style.fontSize = `${size}px`;
-      }
-      btn.dataset.fittedWidth = gridWidthKey;
+    // Measure every button, then shrink every one that is still too wide.
+    // Alternating button by button would lay out the whole grid each time.
+    let tooWide = overflowing.map(([btn]) => btn);
+    while (tooWide.length) {
+      tooWide = tooWide.filter(btn =>
+        parseFloat(btn.style.fontSize) > 10 && btn.clientWidth > 0 && btn.scrollWidth > btn.clientWidth);
+      for (const btn of tooWide) btn.style.fontSize = `${parseFloat(btn.style.fontSize) - 1}px`;
     }
+    for (const [btn] of overflowing) btn.dataset.fittedWidth = gridWidthKey;
   }
 
   function fitOpenEmojiGrids() {
     document.querySelectorAll('.emoji-full-panel.show .emoji-grid').forEach(fitEmojiGridButtons);
   }
 
+  function handleEmojiSearchKeydown(e) {
+    if (e.key !== 'Enter' || e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
+        e.isComposing || e.keyCode === 229 || !e.currentTarget.value.trim()) return;
+    const grid = e.currentTarget.closest('.emoji-full-panel').querySelector('.emoji-grid');
+    // The first match on screen, in case the list was scrolled since the search.
+    // A row counts while at least half of it shows.
+    const top = grid.getBoundingClientRect().top;
+    const firstMatch = Array.from(grid.querySelectorAll('button')).find(btn => {
+      const box = btn.getBoundingClientRect();
+      return btn.style.display !== 'none' && box.top + box.height / 2 >= top;
+    });
+    if (!firstMatch) return;
+    e.preventDefault();
+    firstMatch.click();
+  }
+
   function filterEmojiGrid(grid, value) {
     if (!grid) return;
+    fillEmojiGrid(grid);
     const query = String(value || '').toLowerCase().trim();
     grid.querySelectorAll('button').forEach(btn => {
       const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query);
+      const match = !query || name.includes(query) || btn.dataset.emoji.startsWith(query);
       btn.style.display = match ? '' : 'none';
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
@@ -18388,6 +18428,8 @@ html[data-theme="light"] .theme-icon-moon {
       }
       label.style.display = anyVisible ? '' : 'none';
     });
+    if (grid.dataset.query !== query) grid.scrollTop = 0;
+    grid.dataset.query = query;
     fitEmojiGridButtons(grid);
   }
 
@@ -21424,8 +21466,10 @@ html[data-theme="light"] .theme-icon-moon {
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
-        if (input) { input.value = ''; input.focus(); }
+        if (input) input.value = '';
+        // Fill the panel first: it grows upward, and the focus then brings the search into view.
         filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
+        if (input) input.focus();
       }
     }
   };

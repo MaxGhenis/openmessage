@@ -2660,7 +2660,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   };
 
   const expectFilteredNoScrollbars = async () => {
-    for (const query of ['party', 'heart']) {
+    for (const query of ['party', 'fire']) {
       await search.fill(query);
       const filtered = await measureMetrics();
       expect(filtered.visibleButtons).toBeGreaterThan(0);
@@ -2859,12 +2859,12 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(narrowAfterWrap.panelHeight).toBeLessThan(narrowOpen.panelHeight);
   expectPickerBounds(narrowAfterWrap, { minHeight: 500 });
 
-  // Unmapped emoji in compose picker falls back to the emoji itself rather than 'emoji' or empty string,
+  // An emoji without our own keywords takes its name from the catalog,
   // and no two distinct emojis share an aria-label while ambiguous keywords still match both variants.
-  const composeUnmapped = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
-  await expect(composeUnmapped).toHaveAttribute('title', '🇵🇾');
-  await expect(composeUnmapped).toHaveAttribute('aria-label', '🇵🇾');
-  await expect(composeUnmapped).toHaveAttribute('data-name', '🇵🇾');
+  const composeNamed = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(composeNamed).toHaveAttribute('title', 'flag: Paraguay');
+  await expect(composeNamed).toHaveAttribute('aria-label', 'flag: Paraguay');
+  await expect(composeNamed).toHaveAttribute('data-name', 'flag: Paraguay');
   const composeDupLabels = await page.evaluate(() => {
     const byLabel = new Map();
     for (const btn of document.querySelectorAll('#compose-emoji-grid button')) {
@@ -2903,7 +2903,7 @@ test('compose emoji picker fills available width and height without unnecessary 
       Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 320, configurable: true });
       window.visualViewport.dispatchEvent(new Event('resize'));
     });
-    await search.fill('heart');
+    await search.fill('fire');
     await expect.poll(async () => page.evaluate(() => {
       const grid = document.getElementById('compose-emoji-grid');
       const wideBtn = grid.querySelector('button[data-emoji="❤️‍🔥"]');
@@ -3008,7 +3008,10 @@ test('compose emoji picker fills available width and height without unnecessary 
       const s = getComputedStyle(b);
       return s.overflowX === 'hidden' && s.overflowY === 'hidden';
     });
-    const overflowingButtons = buttons.filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth).map(b => b.dataset.emoji);
+    // Shrinking stops at 10 px. A sequence this system's font draws as several glyphs can still be wider than that.
+    const overflowingButtons = buttons
+      .filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth && parseFloat(getComputedStyle(b).fontSize) > 10)
+      .map(b => b.dataset.emoji);
     const unlabeledButtons = buttons.filter((b) => {
       const title = b.getAttribute('title') || '';
       const aria = b.getAttribute('aria-label') || '';
@@ -3051,10 +3054,10 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionUnfiltered.overflowingButtons).toEqual([]);
   expect(reactionUnfiltered.unlabeledButtons).toEqual([]);
   expect(reactionUnfiltered.duplicateAriaLabels).toEqual([]);
-  const reactionUnmapped = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
-  await expect(reactionUnmapped).toHaveAttribute('title', '🇵🇾');
-  await expect(reactionUnmapped).toHaveAttribute('aria-label', '🇵🇾');
-  await expect(reactionUnmapped).toHaveAttribute('data-name', '🇵🇾');
+  const reactionNamed = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(reactionNamed).toHaveAttribute('title', 'flag: Paraguay');
+  await expect(reactionNamed).toHaveAttribute('aria-label', 'flag: Paraguay');
+  await expect(reactionNamed).toHaveAttribute('data-name', 'flag: Paraguay');
 
   // Force one reaction glyph wider than its cell to verify fitEmojiGridButtons actually shrinks it to fit.
   try {
@@ -3110,16 +3113,16 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionNarrow.overflowingButtons).toEqual([]);
   await page.setViewportSize({ width: 420, height: 820 });
 
-  for (const query of ['party', 'heart', '🇵🇾']) {
+  for (const query of ['party', 'heart', 'paraguay', '🇵🇾']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
     expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
     expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
     expect(reactionFiltered.overflowingButtons).toEqual([]);
-    if (query === 'party' || query === '🇵🇾') {
+    if (query !== 'heart') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
-    if (query === '🇵🇾') {
+    if (query === 'paraguay' || query === '🇵🇾') {
       expect(reactionFiltered.visibleButtons).toBe(1);
     }
   }
