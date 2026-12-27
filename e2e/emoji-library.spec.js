@@ -89,6 +89,9 @@ async function searchAndSelectOk(panel) {
   await search.fill('🇵🇾');
   await expect(grid.locator('button:visible')).toHaveCount(1);
   await expect(grid.locator('button[data-emoji="🇵🇾"]')).toBeVisible();
+  // Not an emoji that only contains it, such as ❤️‍🔥, which comes earlier in the list.
+  await search.fill('🔥');
+  await expect(grid.locator('button:visible').first()).toHaveAttribute('data-emoji', '🔥');
 
   await search.fill('applau');
   await expect(grid.locator('button[data-emoji="👏"]')).toBeVisible();
@@ -136,8 +139,8 @@ test('reactions keep the original order and Enter sends the first match once', a
   await searchAndSelectOk(panel);
   await expect(panel).not.toHaveClass(/show/);
   await expect.poll(() => reactions.length).toBeGreaterThan(0);
-  // The page sends requests in order, so a second reaction would arrive before this answer.
-  await page.evaluate(() => fetch('/manifest.webmanifest', { cache: 'no-store' }).then(() => {}));
+  // Leave time for a second one.
+  await page.waitForTimeout(500);
   expect(reactions).toHaveLength(1);
   expect(reactions[0]).toMatchObject({ message_id: messageID, emoji: '👌', action: 'add' });
 });
@@ -152,7 +155,8 @@ test('Enter picks the first match on screen after the list was scrolled', async 
     const matches = [...grid.querySelectorAll('button')].filter(btn => btn.style.display !== 'none');
     const rowTop = matches[80].getBoundingClientRect().top;
     const first = matches.find(btn => btn.getBoundingClientRect().top === rowTop);
-    grid.scrollTop += rowTop - grid.getBoundingClientRect().top;
+    // Cut off the row's top 10 of 36 pixels: it still counts as on screen.
+    grid.scrollTop += rowTop - grid.getBoundingClientRect().top + 10;
     return { emoji: first.dataset.emoji, isFirstMatch: first === matches[0] };
   });
   expect(onScreen.isFirstMatch).toBe(false);
@@ -163,6 +167,33 @@ test('Enter picks the first match on screen after the list was scrolled', async 
   await search.fill('hand');
   expect(await grid.evaluate(grid => grid.scrollTop)).toBe(0);
 });
+
+for (const late of [false, true]) {
+  test(`the reaction search stays in view when the ${late ? 'late ' : ''}list fills the panel`, async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 520 });
+    let release = () => {};
+    if (late) {
+      const arrived = new Promise(resolve => { release = resolve; });
+      await page.route(/\/emoji-data\.js/, async route => {
+        await arrived;
+        await route.continue();
+      });
+    }
+    await page.goto('/', { waitUntil: 'commit' });
+    await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+    await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+    const panel = await openReactionPicker(page.locator('#messages-area .msg').last());
+    const search = panel.locator('.emoji-search input');
+    await expect(search).toBeFocused();
+    release();
+    await expect(panel.locator('.emoji-grid button').first()).toBeAttached();
+    await expect.poll(() => search.evaluate(input => {
+      const area = document.getElementById('messages-area').getBoundingClientRect();
+      const box = input.getBoundingClientRect();
+      return box.top >= area.top && box.bottom <= area.bottom;
+    })).toBe(true);
+  });
+}
 
 test('a slow catalog holds up neither the app nor an open picker', async ({ page }) => {
   let release;

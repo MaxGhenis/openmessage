@@ -7874,7 +7874,9 @@ html[data-theme="light"] .theme-icon-moon {
   // Fills a picker that was opened before the catalog arrived.
   document.querySelector('script[src^="/emoji-data.js"]').addEventListener('load', () => {
     document.querySelectorAll('.emoji-full-panel.show').forEach(panel => {
-      filterEmojiGrid(panel.querySelector('.emoji-grid'), panel.querySelector('.emoji-search input').value);
+      const search = panel.querySelector('.emoji-search input');
+      filterEmojiGrid(panel.querySelector('.emoji-grid'), search.value);
+      search.parentElement.scrollIntoView({ block: 'nearest' });
     });
   });
 
@@ -18397,10 +18399,12 @@ html[data-theme="light"] .theme-icon-moon {
         e.isComposing || e.keyCode === 229 || !e.currentTarget.value.trim()) return;
     const grid = e.currentTarget.closest('.emoji-full-panel').querySelector('.emoji-grid');
     // The first match on screen, in case the list was scrolled since the search.
-    // A row cut off by a few pixels still counts.
-    const top = grid.getBoundingClientRect().top - 4;
-    const firstMatch = Array.from(grid.querySelectorAll('button'))
-      .find(btn => btn.style.display !== 'none' && btn.getBoundingClientRect().top >= top);
+    // A row counts while at least half of it shows.
+    const top = grid.getBoundingClientRect().top;
+    const firstMatch = Array.from(grid.querySelectorAll('button')).find(btn => {
+      const box = btn.getBoundingClientRect();
+      return btn.style.display !== 'none' && box.top + box.height / 2 >= top;
+    });
     if (!firstMatch) return;
     e.preventDefault();
     firstMatch.click();
@@ -18412,7 +18416,7 @@ html[data-theme="light"] .theme-icon-moon {
     const query = String(value || '').toLowerCase().trim();
     grid.querySelectorAll('button').forEach(btn => {
       const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query) || btn.dataset.emoji.includes(query);
+      const match = !query || name.includes(query) || btn.dataset.emoji.startsWith(query);
       btn.style.display = match ? '' : 'none';
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
@@ -21462,8 +21466,10 @@ html[data-theme="light"] .theme-icon-moon {
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
-        if (input) { input.value = ''; input.focus(); }
+        if (input) input.value = '';
+        // Fill the panel first: it grows upward, and the focus then brings the search into view.
         filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
+        if (input) input.focus();
       }
     }
   };
