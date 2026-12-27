@@ -574,7 +574,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return payload
 	}
-	diagnosticsPayload := func() map[string]any {
+	diagnosticsPayload := func() (map[string]any, error) {
 		now := time.Now()
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
@@ -630,7 +630,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		payload["conversation_counts"] = convCounts
 		payload["message_counts"] = msgCounts
 		payload["latest_message_ts"] = latestByPlatform
-		return payload
+		return redactDiagnostics(payload)
 	}
 	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string) (string, error) {
 		resolvedID, err := store.RecordOutgoingMessageForWireTmpID(message, wireTmpID, deleteDraftID)
@@ -3652,7 +3652,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	})
 
 	mux.HandleFunc("/api/diagnostics", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, diagnosticsPayload())
+		payload, err := diagnosticsPayload()
+		if err != nil {
+			httpError(w, "could not prepare diagnostics", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, payload)
 	})
 
 	mux.HandleFunc("/api/google/reconnect", func(w http.ResponseWriter, r *http.Request) {
