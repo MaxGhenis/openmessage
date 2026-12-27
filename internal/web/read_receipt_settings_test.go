@@ -954,3 +954,68 @@ func TestReadReceiptProjectionFailureOmitsStatusAndErrorsSettings(t *testing.T) 
 	default:
 	}
 }
+
+func TestDiagnosticsOmitsReadReceiptOverrides(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	const phone = "15551234567"
+	const convID = "whatsapp:" + phone + "@s.whatsapp.net"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID,
+		Name:           "WA Peer",
+		SourcePlatform: "whatsapp",
+		LastMessageTS:  1000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	settings, err := OpenReadReceiptSettingsStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore(): %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings: settings,
+	})
+
+	saveReq := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"`+convID+`","mode":"off"}}`))
+	saveRec := httptest.NewRecorder()
+	handler.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/settings = %d (%s), want 200", saveRec.Code, saveRec.Body.String())
+	}
+
+	// Confirm /api/status still projects the override while /api/diagnostics omits it.
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, newLocalAPIRequest(http.MethodGet, "/api/status", nil))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d, want 200", statusRec.Code)
+	}
+	if !strings.Contains(statusRec.Body.String(), convID) {
+		t.Fatalf("GET /api/status missing expected override for %q: %s", convID, statusRec.Body.String())
+	}
+
+	diagRec := httptest.NewRecorder()
+	handler.ServeHTTP(diagRec, newLocalAPIRequest(http.MethodGet, "/api/diagnostics", nil))
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diagnostics = %d, want 200", diagRec.Code)
+	}
+	diagRaw := diagRec.Body.String()
+	if strings.Contains(diagRaw, convID) || strings.Contains(diagRaw, phone) {
+		t.Fatalf("GET /api/diagnostics leaked override chat ID or phone number: %s", diagRaw)
+	}
+	var diagPayload struct {
+		ReadReceipts map[string]any `json:"read_receipts"`
+	}
+	if err := json.Unmarshal(diagRec.Body.Bytes(), &diagPayload); err != nil {
+		t.Fatalf("decode /api/diagnostics: %v", err)
+	}
+	if _, hasOverrides := diagPayload.ReadReceipts["overrides"]; hasOverrides {
+		t.Fatalf("/api/diagnostics included read_receipts.overrides: %+v", diagPayload.ReadReceipts)
+	}
+}

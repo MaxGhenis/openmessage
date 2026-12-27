@@ -624,6 +624,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		runtime.ReadMemStats(&mem)
 
 		payload := statusPayload(currentConnected())
+		if snap, ok := payload["read_receipts"].(ReadReceiptSettingsSnapshot); ok {
+			// Diagnostics may be copied into public bug reports, so omit per-chat
+			// override keys (which can contain chat IDs or phone numbers).
+			payload["read_receipts"] = ReadReceiptSettingsSnapshot{
+				GlobalDefault: snap.GlobalDefault,
+			}
+		}
 		payload["schema_version"] = 1
 		payload["generated_at"] = now.UnixMilli()
 		payload["generated_at_iso"] = now.UTC().Format(time.RFC3339Nano)

@@ -1230,15 +1230,21 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
 
     // Hold /api/read-receipts in flight so switching to Always off aborts it.
     let releaseReadReceipt;
+    let readReceiptStarted;
     const held = new Promise(resolve => { releaseReadReceipt = resolve; });
+    const started = new Promise(resolve => { readReceiptStarted = resolve; });
     await page.route('**/api/read-receipts', async (route) => {
-      await held;
+      if (route.request().method() === 'POST') {
+        readReceiptStarted();
+        await held;
+      }
       await route.continue().catch(() => {});
     });
     const aborted = page.waitForEvent('requestfailed', req => req.url().endsWith('/api/read-receipts'));
     await openConversation(page, 'Lisa Rodriguez');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('#messages-area')).toContainText(`In-flight cancel ${now}`);
+    await started;
     await page.locator('#chat-header-name').click();
     await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
     await aborted;
@@ -1277,10 +1283,26 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
     await page.unroute('**/api/settings');
 
-    // With global off and chat Always on, a failed reset to Default must resume checking for receipts.
+    // With global off and chat Always on, a failed reset to Default must block new messages while pending and resume checking once the reset fails.
     await page.keyboard.press('Escape');
     await setLocalReadReceipts(page, false);
     await request.delete('/_e2e/read-receipts');
+    await page.locator('#chat-header-name').click();
+    let releaseReset;
+    let resetStarted;
+    const resetHeld = new Promise(resolve => { releaseReset = resolve; });
+    const resetStartedPromise = new Promise(resolve => { resetStarted = resolve; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        resetStarted();
+        await resetHeld;
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'reset failed' });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="default"]').click();
+    await resetStartedPromise;
     const pendingMsg = await postSyntheticMessage(request, {
       conversation_id: 'conv5',
       body: `Resume after failed reset ${now}`,
@@ -1289,15 +1311,13 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       timestamp_ms: now + 1,
     });
     await expect(page.locator('#messages-area')).toContainText(`Resume after failed reset ${now}`);
-    await page.locator('#chat-header-name').click();
-    await page.route('**/api/settings', async (route) => {
-      if (route.request().method() === 'POST') {
-        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'reset failed' });
-        return;
-      }
-      await route.continue();
-    });
-    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="default"]').click();
+    await page.waitForTimeout(200);
+    const receiptsWhilePending = (await (await request.get('/_e2e/read-receipts')).json())
+      .filter(c => c.platform === 'whatsapp')
+      .flatMap(c => c.message_ids);
+    expect(receiptsWhilePending).not.toContain(pendingMsg.source_id);
+
+    releaseReset();
     await expect(feedback).toContainText('reset failed');
     await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
     await page.unroute('**/api/settings');
@@ -1308,5 +1328,88 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
         return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
       })
       .toContain(pendingMsg.source_id);
+  });
+
+  test('hides control until settings load and suppresses new checks while global pause is pending', async ({ page, request }) => {
+    const now = Date.now() + 120000;
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    const popover = page.locator('#contact-popover');
+    const waConvoId = await popover.locator('.contact-popover-rr').getAttribute('data-rr-convo-id');
+    expect(waConvoId).toBeTruthy();
+    const setOffRes = await request.post('/api/settings', {
+      data: { read_receipts: { conversation_id: waConvoId, mode: 'off' } },
+    });
+    expect(setOffRes.ok()).toBe(true);
+
+    // Strip read_receipts from the first /api/status response so settings have not loaded yet.
+    let stripFirstStatus = true;
+    let releaseSecondStatus;
+    const secondStatusGate = new Promise(resolve => { releaseSecondStatus = resolve; });
+    await page.route('**/api/status', async (route) => {
+      if (stripFirstStatus) {
+        stripFirstStatus = false;
+        const res = await route.fetch();
+        const json = await res.json();
+        delete json.read_receipts;
+        await route.fulfill({ response: res, json });
+        return;
+      }
+      await secondStatusGate;
+      await route.continue();
+    });
+
+    await page.goto('/');
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
+
+    // Once /api/status delivers read_receipts, the control appears with Always off selected.
+    releaseSecondStatus();
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(popover.locator('.rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/status');
+    await page.keyboard.press('Escape');
+
+    // Reset to Default, turn global ON, then hold global OFF in flight and ensure a new message does not send a receipt.
+    const resetDefaultRes = await request.post('/api/settings', {
+      data: { read_receipts: { conversation_id: waConvoId, mode: 'default' } },
+    });
+    expect(resetDefaultRes.ok()).toBe(true);
+    await setLocalReadReceipts(page, true);
+    await request.delete('/_e2e/read-receipts');
+
+    let releaseGlobalPause;
+    let globalPauseStarted;
+    const globalPauseHeld = new Promise(resolve => { releaseGlobalPause = resolve; });
+    const globalPauseStartedPromise = new Promise(resolve => { globalPauseStarted = resolve; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        globalPauseStarted();
+        await globalPauseHeld;
+      }
+      await route.continue();
+    });
+
+    await page.locator('#read-receipts-btn').click();
+    await globalPauseStartedPromise;
+    const msgDuringGlobalPause = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Pending global pause ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`Pending global pause ${now}`);
+    await page.waitForTimeout(200);
+    const receiptsDuringGlobalPause = (await (await request.get('/_e2e/read-receipts')).json())
+      .filter(c => c.platform === 'whatsapp')
+      .flatMap(c => c.message_ids);
+    expect(receiptsDuringGlobalPause).not.toContain(msgDuringGlobalPause.source_id);
+
+    releaseGlobalPause();
+    await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await page.unroute('**/api/settings');
   });
 });

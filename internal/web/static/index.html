@@ -7569,8 +7569,10 @@ html[data-theme="light"] .theme-icon-moon {
   let pendingReadReceiptRecheck = false;
   let readReceiptsEnabled = false;
   let readReceiptOverrides = new Map();
-  const readReceiptOverridePending = new Set();
+  let readReceiptSettingsLoaded = false;
+  const readReceiptOverridePending = new Map();
   let readReceiptToggleInFlight = false;
+  let readReceiptGlobalPausePending = false;
   let readReceiptSettingsChanges = 0;
   let seenCheckTimer = null;
   let seenScrollTimer = null;
@@ -11324,13 +11326,27 @@ html[data-theme="light"] .theme-icon-moon {
     return readReceiptsEnabled === true;
   }
 
+  function isReadReceiptPausePending(convoId = activeConvoId) {
+    const id = String(convoId || '').trim();
+    if (id && readReceiptOverridePending.has(id)) {
+      const pendingMode = readReceiptOverridePending.get(id);
+      if (pendingMode === 'off' || (pendingMode === 'default' && (readReceiptsEnabled !== true || readReceiptGlobalPausePending))) {
+        return true;
+      }
+    }
+    if (readReceiptGlobalPausePending && conversationReadReceiptMode(id) === 'default') {
+      return true;
+    }
+    return false;
+  }
+
   function readReceiptDefaultLabel() {
     return readReceiptsEnabled === true ? 'Default (On)' : 'Default (Off)';
   }
 
   function readReceiptControlHTML(convoId) {
     const id = String(convoId || '').trim();
-    if (!id) return '';
+    if (!id || !readReceiptSettingsLoaded) return '';
     const mode = conversationReadReceiptMode(id);
     const defaultLabel = readReceiptDefaultLabel();
     const ariaDisabled = readReceiptOverridePending.has(id) ? 'true' : 'false';
@@ -11454,6 +11470,7 @@ html[data-theme="light"] .theme-icon-moon {
   function applyReadReceiptSettings(settings) {
     if (!settings || typeof settings.global_default !== 'boolean') return;
     const wasActiveEnabled = readReadReceiptsPreference(activeConvoId);
+    readReceiptSettingsLoaded = true;
     readReceiptsEnabled = settings.global_default === true;
     const nextOverrides = new Map();
     if (settings.overrides && typeof settings.overrides === 'object') {
@@ -11466,7 +11483,13 @@ html[data-theme="light"] .theme-icon-moon {
     readReceiptOverrides = nextOverrides;
     syncReadReceiptsButton();
     if ($contactPopover && !$contactPopover.hidden && activeConversation) {
-      syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+      if (supportsPerChatReadReceiptOverride(sourcePlatformOf(activeConversation))
+        && !$contactPopover.querySelector('.contact-popover-rr')) {
+        $contactPopover.insertAdjacentHTML('beforeend', readReceiptControlHTML(activeConversation.ConversationID));
+        wireReadReceiptControl($contactPopover, activeConversation.ConversationID);
+      } else {
+        syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+      }
     }
     const nowActiveEnabled = readReadReceiptsPreference(activeConvoId);
     if (nowActiveEnabled !== wasActiveEnabled) {
@@ -11489,6 +11512,9 @@ html[data-theme="light"] .theme-icon-moon {
     readReceiptToggleInFlight = true;
     const nextEnabled = readReceiptsEnabled !== true;
     const pausedBeforeSave = !nextEnabled && conversationReadReceiptMode(activeConvoId) === 'default';
+    if (!nextEnabled) {
+      readReceiptGlobalPausePending = true;
+    }
     if (pausedBeforeSave) {
       pauseReadReceiptsInTab();
     }
@@ -11516,6 +11542,7 @@ html[data-theme="light"] .theme-icon-moon {
           applyChangedReadReceiptSettings(current.read_receipts);
         }
       } catch {}
+      readReceiptGlobalPausePending = false;
       if (pausedBeforeSave && readReadReceiptsPreference(activeConvoId)) {
         scheduleVisibleReadReceiptCheck(80);
       }
@@ -11530,6 +11557,7 @@ html[data-theme="light"] .theme-icon-moon {
         : (rawMessage || 'Unable to update read-receipt setting.');
       showThreadFeedback(feedback, 'request', 'error');
     } finally {
+      readReceiptGlobalPausePending = false;
       readReceiptToggleInFlight = false;
     }
   }
@@ -11544,7 +11572,7 @@ html[data-theme="light"] .theme-icon-moon {
     if (pausedBeforeSave) {
       pauseReadReceiptsInTab();
     }
-    readReceiptOverridePending.add(id);
+    readReceiptOverridePending.set(id, mode);
     if ($contactPopover && !$contactPopover.hidden && activeConversation) {
       syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
     }
@@ -11575,6 +11603,7 @@ html[data-theme="light"] .theme-icon-moon {
           refreshedFromServer = true;
         }
       } catch {}
+      readReceiptOverridePending.delete(id);
       if (pausedBeforeSave && activeConvoId === id && readReadReceiptsPreference(id)) {
         scheduleVisibleReadReceiptCheck(80);
       }
@@ -14304,7 +14333,7 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function canSendVisibleReadReceipts() {
-    if (!readReadReceiptsPreference() || !activeThreadHasCommitted || !threadIsOnScreen()) return false;
+    if (!readReadReceiptsPreference() || isReadReceiptPausePending() || !activeThreadHasCommitted || !threadIsOnScreen()) return false;
     return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
 
@@ -14440,7 +14469,7 @@ html[data-theme="light"] .theme-icon-moon {
       });
     });
 
-    if (!claims.length || !readReadReceiptsPreference(convoId)) return;
+    if (!claims.length || !readReadReceiptsPreference(convoId) || isReadReceiptPausePending(convoId)) return;
     if (activeReadReceiptController) {
       if (activeReadReceiptConvoId === convoId) {
         pendingReadReceiptRecheck = true;
