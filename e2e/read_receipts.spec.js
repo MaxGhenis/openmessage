@@ -1220,7 +1220,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await setLocalReadReceipts(page, true);
     const now = Date.now() + 110000;
 
-    await postSyntheticMessage(request, {
+    const cancelMsg = await postSyntheticMessage(request, {
       conversation_id: 'conv5',
       body: `In-flight cancel ${now}`,
       sender_name: 'Lisa Rodriguez',
@@ -1228,19 +1228,27 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       timestamp_ms: now,
     });
 
-    // Hold /api/read-receipts in flight so switching to Always off aborts it.
+    // Hold /api/read-receipts for cancelMsg in flight so switching to Always off aborts it.
     let releaseReadReceipt;
     let readReceiptStarted;
     const held = new Promise(resolve => { releaseReadReceipt = resolve; });
     const started = new Promise(resolve => { readReceiptStarted = resolve; });
+    const isCancelReceiptReq = (req) => {
+      if (req.method() !== 'POST' || !req.url().endsWith('/api/read-receipts')) return false;
+      try {
+        return askedMessageIDs([req.postDataJSON()]).includes(cancelMsg.v2_message_id);
+      } catch {
+        return false;
+      }
+    };
     await page.route('**/api/read-receipts', async (route) => {
-      if (route.request().method() === 'POST') {
+      if (isCancelReceiptReq(route.request())) {
         readReceiptStarted();
         await held;
       }
       await route.continue().catch(() => {});
     });
-    const aborted = page.waitForEvent('requestfailed', req => req.url().endsWith('/api/read-receipts'));
+    const aborted = page.waitForEvent('requestfailed', isCancelReceiptReq);
     await openConversation(page, 'Lisa Rodriguez');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('#messages-area')).toContainText(`In-flight cancel ${now}`);
@@ -1287,6 +1295,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await page.keyboard.press('Escape');
     await setLocalReadReceipts(page, false);
     await request.delete('/_e2e/read-receipts');
+    const captured = await captureReadReceiptRequests(page);
     await page.locator('#chat-header-name').click();
     let releaseReset;
     let resetStarted;
@@ -1312,16 +1321,14 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     });
     await expect(page.locator('#messages-area')).toContainText(`Resume after failed reset ${now}`);
     await page.waitForTimeout(200);
-    const receiptsWhilePending = (await (await request.get('/_e2e/read-receipts')).json())
-      .filter(c => c.platform === 'whatsapp')
-      .flatMap(c => c.message_ids);
-    expect(receiptsWhilePending).not.toContain(pendingMsg.source_id);
+    expect(askedMessageIDs(captured)).not.toContain(pendingMsg.v2_message_id);
 
     releaseReset();
     await expect(feedback).toContainText('reset failed');
     await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
     await page.unroute('**/api/settings');
     await page.keyboard.press('Escape');
+    await expect.poll(() => askedMessageIDs(captured)).toContain(pendingMsg.v2_message_id);
     await expect
       .poll(async () => {
         const list = await (await request.get('/_e2e/read-receipts')).json();
@@ -1365,9 +1372,8 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await expect(popover).toBeVisible();
     await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
 
-    // Once /api/status delivers read_receipts, the control appears with Always off selected.
+    // Once /api/status delivers read_receipts (triggered by opening the popover), the control appears with Always off selected.
     releaseSecondStatus();
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await expect(popover.locator('.rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
     await page.unroute('**/api/status');
     await page.keyboard.press('Escape');
@@ -1380,6 +1386,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await setLocalReadReceipts(page, true);
     await request.delete('/_e2e/read-receipts');
 
+    const captured = await captureReadReceiptRequests(page);
     let releaseGlobalPause;
     let globalPauseStarted;
     const globalPauseHeld = new Promise(resolve => { releaseGlobalPause = resolve; });
@@ -1403,10 +1410,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     });
     await expect(page.locator('#messages-area')).toContainText(`Pending global pause ${now}`);
     await page.waitForTimeout(200);
-    const receiptsDuringGlobalPause = (await (await request.get('/_e2e/read-receipts')).json())
-      .filter(c => c.platform === 'whatsapp')
-      .flatMap(c => c.message_ids);
-    expect(receiptsDuringGlobalPause).not.toContain(msgDuringGlobalPause.source_id);
+    expect(askedMessageIDs(captured)).not.toContain(msgDuringGlobalPause.v2_message_id);
 
     releaseGlobalPause();
     await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');

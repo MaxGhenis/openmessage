@@ -10031,6 +10031,9 @@ html[data-theme="light"] .theme-icon-moon {
     if ($contactPopover.hidden) {
       closeMessageAndComposePopovers();
       renderContactPopover();
+      if (!readReceiptSettingsLoaded) {
+        checkStatus();
+      }
     } else {
       closeContactPopover();
     }
@@ -11543,7 +11546,7 @@ html[data-theme="light"] .theme-icon-moon {
         }
       } catch {}
       readReceiptGlobalPausePending = false;
-      if (pausedBeforeSave && readReadReceiptsPreference(activeConvoId)) {
+      if (!nextEnabled && readReadReceiptsPreference(activeConvoId)) {
         scheduleVisibleReadReceiptCheck(80);
       }
       syncReadReceiptsButton();
