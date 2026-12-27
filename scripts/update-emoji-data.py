@@ -42,7 +42,14 @@ def main():
         output.extend("    " + json.dumps(entry, ensure_ascii=False) + "," for entry in group["emojis"])
         output.append("  ] },")
     output.append("];")
-    OUTPUT.write_text("\n".join(output) + "\n", encoding="utf-8")
+    catalog = "\n".join(output) + "\n"
+    OUTPUT.write_text(catalog, encoding="utf-8")
+    # The page and the service worker ask for the catalog by its hash.
+    version = hashlib.sha256(catalog.encode("utf-8")).hexdigest()[:8]
+    for name in ("index.html", "sw.js"):
+        path = OUTPUT.with_name(name)
+        text = path.read_text(encoding="utf-8")
+        path.write_text(re.sub(r"(/emoji-data\.js\?v=)[0-9a-f]{8}", r"\g<1>" + version, text), encoding="utf-8")
     print(f"Generated {sum(len(group['emojis']) for group in groups)} emoji entries")
 
 

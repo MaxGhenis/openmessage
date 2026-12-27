@@ -10,7 +10,7 @@ const SHARE_TARGET_MAX_STORED_BYTES = 100 * 1024 * 1024;
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
-  '/emoji-data.js',
+  '/emoji-data.js?v=b50c9a2d',
   '/favicon.svg',
   '/platform-signal.svg',
   '/platform-whatsapp.svg',

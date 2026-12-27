@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -61,7 +62,7 @@ func uiPage(t *testing.T) string {
 func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
 	// The emoji catalog is the one script file. TestEmojiDataIsOnlyData keeps
 	// code out of it.
-	page := strings.Replace(uiPage(t), `<script src="/emoji-data.js"></script>`, "", 1)
+	page := strings.Replace(uiPage(t), `<script async src="`+emojiDataURL(t)+`"></script>`, "", 1)
 	if n := strings.Count(strings.ToLower(page), "<script"); n != 2 {
 		t.Fatalf("index.html has %d script elements; the CSP hashes every inline one, but review any new script", n)
 	}
@@ -111,6 +112,29 @@ func TestUIScriptDirectiveAllowsOnlyTheHashedPageScript(t *testing.T) {
 // it and let code follow), a group of emoji, one emoji with its name,
 // and the lines that open and close the list.
 var emojiDataLine = regexp.MustCompile(`^(?://[ -~]*|const OPENMESSAGE_EMOJI_DATA = \[|  \{ name: "[^"\\]+", emojis: \[|    \["[^"\\]+", "[^"\\]+"\],|  \] \},|\];)$`)
+
+// emojiDataURL is the catalog's address: its version is the file's own hash, so
+// a changed catalog has a new address and no cache can serve the old one.
+func emojiDataURL(t *testing.T) string {
+	t.Helper()
+	data, err := staticFS.ReadFile("static/emoji-data.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("/emoji-data.js?v=%x", sum[:4])
+}
+
+// TestServiceWorkerCachesThisEmojiCatalog keeps the offline copy the one the page asks for.
+func TestServiceWorkerCachesThisEmojiCatalog(t *testing.T) {
+	worker, err := staticFS.ReadFile("static/sw.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "'" + emojiDataURL(t) + "',"; !strings.Contains(string(worker), want) {
+		t.Errorf("sw.js doesn't cache %s; run scripts/update-emoji-data.py", want)
+	}
+}
 
 // TestEmojiDataIsOnlyData keeps code out of the one script file the page loads.
 func TestEmojiDataIsOnlyData(t *testing.T) {

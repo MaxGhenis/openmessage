@@ -85,6 +85,11 @@ async function searchAndSelectOk(panel) {
   await expect(upsideDown).toHaveAttribute('title', 'upside-down face');
   await expect(upsideDown).toHaveAccessibleName('upside-down face');
 
+  // Pasting an emoji finds it, though its names don't include it.
+  await search.fill('🇵🇾');
+  await expect(grid.locator('button:visible')).toHaveCount(1);
+  await expect(grid.locator('button[data-emoji="🇵🇾"]')).toBeVisible();
+
   await search.fill('applau');
   await expect(grid.locator('button[data-emoji="👏"]')).toBeVisible();
   for (const [words, emoji] of [['face palm', '🤦'], ['smh', '🤦'], ['idk', '🤷'], ['dunno', '🤷']]) {
@@ -118,35 +123,76 @@ test('compose keeps the original order and Enter inserts the first match at the 
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
 });
 
-test('reactions keep the original order and Enter sends the first match', async ({ page }) => {
+test('reactions keep the original order and Enter sends the first match once', async ({ page }) => {
   await openThread(page);
-  let reaction;
+  const reactions = [];
   await page.route('**/api/react', async route => {
-    reaction = route.request().postDataJSON();
+    reactions.push(route.request().postDataJSON());
     await route.fulfill({ json: { ok: true } });
   });
-  const message = page.locator('#messages-area .msg').last();
-  const messageID = await message.getAttribute('data-msg-id');
-  const panel = await openReactionPicker(message);
+  // By ID, so a message that arrives meanwhile can't take its place.
+  const messageID = await page.locator('#messages-area .msg').last().getAttribute('data-msg-id');
+  const panel = await openReactionPicker(page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`));
   await searchAndSelectOk(panel);
-  await expect.poll(() => reaction).toMatchObject({
-    message_id: messageID,
-    emoji: '👌',
-    action: 'add',
-  });
   await expect(panel).not.toHaveClass(/show/);
+  await expect.poll(() => reactions.length).toBeGreaterThan(0);
+  // The page sends requests in order, so a second reaction would arrive before this answer.
+  await page.evaluate(() => fetch('/manifest.webmanifest', { cache: 'no-store' }).then(() => {}));
+  expect(reactions).toHaveLength(1);
+  expect(reactions[0]).toMatchObject({ message_id: messageID, emoji: '👌', action: 'add' });
+});
+
+test('Enter picks the first match on screen after the list was scrolled', async ({ page }) => {
+  await openThread(page);
+  await page.locator('#compose-emoji-btn').click();
+  const grid = page.locator('#compose-emoji-grid');
+  const search = page.locator('#compose-emoji-search');
+  await search.fill('skin tone');
+  const onScreen = await grid.evaluate(grid => {
+    const matches = [...grid.querySelectorAll('button')].filter(btn => btn.style.display !== 'none');
+    const rowTop = matches[80].getBoundingClientRect().top;
+    const first = matches.find(btn => btn.getBoundingClientRect().top === rowTop);
+    grid.scrollTop += rowTop - grid.getBoundingClientRect().top;
+    return { emoji: first.dataset.emoji, isFirstMatch: first === matches[0] };
+  });
+  expect(onScreen.isFirstMatch).toBe(false);
+  await search.press('Enter');
+  await expect(page.locator('#compose-input')).toHaveValue(onScreen.emoji);
+
+  // A new search starts at the top again.
+  await search.fill('hand');
+  expect(await grid.evaluate(grid => grid.scrollTop)).toBe(0);
+});
+
+test('a slow catalog holds up neither the app nor an open picker', async ({ page }) => {
+  let release;
+  const arrived = new Promise(resolve => { release = resolve; });
+  await page.route(/\/emoji-data\.js/, async route => {
+    await arrived;
+    await route.continue();
+  });
+  await page.goto('/', { waitUntil: 'commit' });
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await page.locator('#compose-emoji-btn').click();
+  const search = page.locator('#compose-emoji-search');
+  await search.fill('ok');
+  await expect(page.locator('#compose-emoji-grid button')).toHaveCount(0);
+  release();
+  await expect(page.locator('#compose-emoji-grid button:visible').first()).toHaveAttribute('data-emoji', '👌');
+  await search.press('Enter');
+  await expect(page.locator('#compose-input')).toHaveValue('👌');
 });
 
 test('a catalog 404 leaves both grids empty and the composer can still send', async ({ page }) => {
-  await page.route('**/emoji-data.js', route => route.fulfill({ status: 404 }));
+  await page.route(/\/emoji-data\.js/, route => route.fulfill({ status: 404 }));
   await openThread(page);
   await page.locator('#compose-emoji-btn').click();
-  await expect(page.locator('#compose-emoji-search')).toBeVisible();
+  await expect(page.locator('#compose-emoji-search')).toBeFocused();
   await expect(page.locator('#compose-emoji-grid button')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
   const panel = await openReactionPicker(page.locator('#messages-area .msg').last());
-  await expect(panel.locator('.emoji-search input')).toBeVisible();
+  await expect(panel.locator('.emoji-search input')).toBeFocused();
   await expect(panel.locator('.emoji-grid button')).toHaveCount(0);
   await page.keyboard.press('Escape');
 
@@ -167,7 +213,7 @@ test.describe('offline emoji catalog', () => {
     await page.goto('/');
     await page.evaluate(() => navigator.serviceWorker.ready);
     await expect.poll(() => page.evaluate(async () => {
-      const response = await caches.match('/emoji-data.js');
+      const response = await caches.match(document.querySelector('script[src^="/emoji-data.js"]').src);
       return !!response && response.ok;
     })).toBe(true);
     await context.setOffline(true);
