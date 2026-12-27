@@ -9931,7 +9931,7 @@ html[data-theme="light"] .theme-icon-moon {
       ${showFilter ? '<input type="search" class="contact-popover-filter" id="contact-popover-filter" placeholder="Search members..." aria-label="Search members" autocomplete="off">' : ''}
       <div class="contact-popover-members" id="contact-popover-members" role="list" aria-label="Group members"></div>
       ${routePlatforms.length ? `<div class="contact-popover-routes">${routePlatforms.map(platform => platformBadgeHTML(platform)).join('')}</div>` : ''}
-      ${isReadReceiptPlatform(sourcePlatformOf(activeConversation)) ? readReceiptControlHTML(activeConversation.ConversationID) : ''}
+      ${supportsPerChatReadReceiptOverride(sourcePlatformOf(activeConversation)) ? readReceiptControlHTML(activeConversation.ConversationID) : ''}
     `;
     wireReadReceiptControl($contactPopover, activeConversation.ConversationID);
     const $members = document.getElementById('contact-popover-members');
@@ -10012,7 +10012,7 @@ html[data-theme="light"] .theme-icon-moon {
         <div class="contact-popover-name">${escapeHtml(activeConversation.Name || 'Unknown')}</div>
         ${rows || '<div class="contact-popover-row"><span class="contact-popover-number">No contact number stored</span></div>'}
         ${routePlatforms.length ? `<div class="contact-popover-routes">${routePlatforms.map(platform => platformBadgeHTML(platform)).join('')}</div>` : ''}
-        ${isReadReceiptPlatform(sourcePlatformOf(activeConversation)) ? readReceiptControlHTML(activeConversation.ConversationID) : ''}
+        ${supportsPerChatReadReceiptOverride(sourcePlatformOf(activeConversation)) ? readReceiptControlHTML(activeConversation.ConversationID) : ''}
       `;
       wireContactPopoverCopyButtons($contactPopover, { closeOnCopy: true });
       wireReadReceiptControl($contactPopover, activeConversation.ConversationID);
@@ -11360,13 +11360,17 @@ html[data-theme="light"] .theme-icon-moon {
     const mode = conversationReadReceiptMode(id);
     const defaultLabel = readReceiptDefaultLabel();
     const busy = readReceiptOverridePending.has(id);
+    const focusedBtn = document.activeElement && wrap.contains(document.activeElement)
+      ? document.activeElement.closest('.rr-segmented-btn')
+      : null;
     wrap.querySelectorAll('.rr-segmented-btn').forEach(btn => {
       const value = btn.dataset.rrMode || 'default';
       const active = value === mode;
+      const focusTarget = focusedBtn ? btn === focusedBtn : active;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-checked', active ? 'true' : 'false');
       btn.setAttribute('aria-disabled', busy ? 'true' : 'false');
-      btn.setAttribute('tabindex', active ? '0' : '-1');
+      btn.setAttribute('tabindex', focusTarget ? '0' : '-1');
       if (value === 'default') btn.textContent = defaultLabel;
     });
   }
@@ -11391,7 +11395,6 @@ html[data-theme="light"] .theme-icon-moon {
         }
         e.preventDefault();
         e.stopPropagation();
-        if (readReceiptOverridePending.has(id)) return;
         const currentBtn = e.target && e.target.closest ? e.target.closest('.rr-segmented-btn') : null;
         let idx = buttons.indexOf(currentBtn);
         if (idx < 0) idx = buttons.findIndex(b => b.getAttribute('aria-checked') === 'true');
@@ -11410,8 +11413,6 @@ html[data-theme="light"] .theme-icon-moon {
         if (!targetBtn) return;
         buttons.forEach(b => b.setAttribute('tabindex', b === targetBtn ? '0' : '-1'));
         targetBtn.focus();
-        const mode = targetBtn.dataset.rrMode || 'default';
-        setConversationReadReceiptMode(id, mode).catch(() => {});
       });
     }
   }
@@ -11487,7 +11488,8 @@ html[data-theme="light"] .theme-icon-moon {
     if (readReceiptToggleInFlight) return;
     readReceiptToggleInFlight = true;
     const nextEnabled = readReceiptsEnabled !== true;
-    if (!nextEnabled && conversationReadReceiptMode(activeConvoId) === 'default') {
+    const pausedBeforeSave = !nextEnabled && conversationReadReceiptMode(activeConvoId) === 'default';
+    if (pausedBeforeSave) {
       pauseReadReceiptsInTab();
     }
     try {
@@ -11499,8 +11501,11 @@ html[data-theme="light"] .theme-icon-moon {
         throw new Error('Invalid read-receipt settings response');
       }
       applyChangedReadReceiptSettings(snap);
+      const hasAlwaysOnOverride = Array.from(readReceiptOverrides.values()).includes('on');
       showThreadFeedback(
-        readReceiptsEnabled ? 'Read receipts enabled.' : 'Read receipts paused.',
+        readReceiptsEnabled
+          ? 'Read receipts enabled.'
+          : (hasAlwaysOnOverride ? 'Read receipts paused, except in chats set to Always on.' : 'Read receipts paused.'),
         'request',
         'info'
       );
@@ -11511,6 +11516,9 @@ html[data-theme="light"] .theme-icon-moon {
           applyChangedReadReceiptSettings(current.read_receipts);
         }
       } catch {}
+      if (pausedBeforeSave && readReadReceiptsPreference(activeConvoId)) {
+        scheduleVisibleReadReceiptCheck(80);
+      }
       syncReadReceiptsButton();
       const rawMessage = (err && err.message) || '';
       const isBrowserNetworkErr = /^(failed to fetch|load failed|networkerror)/i.test(rawMessage)
@@ -11530,8 +11538,10 @@ html[data-theme="light"] .theme-icon-moon {
     const id = String(convoId || '').trim();
     if (!id || !['default', 'on', 'off'].includes(mode)) return;
     if (readReceiptOverridePending.has(id)) return;
+    const prevMode = conversationReadReceiptMode(id);
     const nextEffective = mode === 'on' ? true : (mode === 'off' ? false : readReceiptsEnabled === true);
-    if (!nextEffective && activeConvoId === id) {
+    const pausedBeforeSave = !nextEffective && activeConvoId === id;
+    if (pausedBeforeSave) {
       pauseReadReceiptsInTab();
     }
     readReceiptOverridePending.add(id);
@@ -11557,17 +11567,26 @@ html[data-theme="light"] .theme-icon-moon {
         }
       }
     } catch (err) {
+      let refreshedFromServer = false;
       try {
         const current = await fetchJSON('/api/settings');
         if (current && current.read_receipts) {
           applyChangedReadReceiptSettings(current.read_receipts);
+          refreshedFromServer = true;
         }
       } catch {}
+      if (pausedBeforeSave && activeConvoId === id && readReadReceiptsPreference(id)) {
+        scheduleVisibleReadReceiptCheck(80);
+      }
       const rawMessage = (err && err.message) || '';
       const isBrowserNetworkErr = /^(failed to fetch|load failed|networkerror)/i.test(rawMessage)
         || isConnectivityErrorMessage(rawMessage);
+      const serverMatchesRequested = (refreshedFromServer || prevMode !== mode)
+        && conversationReadReceiptMode(id) === mode;
       const feedback = isBrowserNetworkErr
-        ? 'Could not reach the server. Chat read-receipt setting unchanged.'
+        ? (serverMatchesRequested
+            ? 'Connection interrupted, but the server already reflects that chat read-receipt setting.'
+            : 'Could not reach the server. Chat read-receipt setting unchanged.')
         : (rawMessage || 'Unable to update chat read-receipt setting.');
       showThreadFeedback(feedback, 'request', 'error');
     } finally {
@@ -14273,6 +14292,10 @@ html[data-theme="light"] .theme-icon-moon {
 
   function isReadReceiptPlatform(platform) {
     return platform === 'whatsapp' || platform === 'signal' || platform === 'sms';
+  }
+
+  function supportsPerChatReadReceiptOverride(platform) {
+    return platform === 'whatsapp' || platform === 'signal';
   }
 
   function threadIsOnScreen() {

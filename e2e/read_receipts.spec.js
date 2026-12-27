@@ -1098,7 +1098,7 @@ test('Google burst rule does not claim newer messages sitting below the viewport
 });
 
 test.describe('per-chat read-receipt overrides in contact popover', () => {
-  test('tri-state radio control persists across reload, supports keyboard navigation, and overrides global default', async ({ page, request }) => {
+  test('hides control for SMS, navigates with arrows without saving, saves on Enter/Space/click, and overrides global default', async ({ page, request }) => {
     const captured = await captureReadReceiptRequests(page);
     const now = Date.now() + 100000;
 
@@ -1117,11 +1117,17 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       timestamp_ms: now + 1,
     });
 
+    // SMS chat (Sarah Chen) must not show the per-chat override control.
+    await page.locator('#chat-header-name').click();
+    const popover = page.locator('#contact-popover');
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
     // Global default is off; open Lisa Rodriguez and open #contact-popover.
     await openConversation(page, 'Lisa Rodriguez');
     await expect(page.locator('#messages-area')).toContainText(`Per-chat WA ${now}`);
     await page.locator('#chat-header-name').click();
-    const popover = page.locator('#contact-popover');
     await expect(popover).toBeVisible();
 
     const defaultBtn = popover.locator('.rr-segmented-btn[data-rr-mode="default"]');
@@ -1129,10 +1135,22 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     const offBtn = popover.locator('.rr-segmented-btn[data-rr-mode="off"]');
     await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
 
-    // Keyboard ArrowRight moves focus & selects Always on.
+    // Arrow keys only move focus without saving or sending receipts.
     await defaultBtn.focus();
     await page.keyboard.press('ArrowRight');
     await expect(onBtn).toBeFocused();
+    await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
+    await expect(onBtn).toHaveAttribute('aria-checked', 'false');
+    await page.keyboard.press('ArrowRight');
+    await expect(offBtn).toBeFocused();
+    await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('ArrowLeft');
+    await expect(onBtn).toBeFocused();
+    await page.waitForTimeout(200);
+    expect(captured).toHaveLength(0);
+
+    // Pressing Enter saves Always on and sends the visible WhatsApp receipt.
+    await page.keyboard.press('Enter');
     await expect(onBtn).toHaveAttribute('aria-checked', 'true');
     await expect
       .poll(async () => {
@@ -1140,6 +1158,13 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
         return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
       })
       .toContain(waMsg.source_id);
+
+    // Turning global off while a chat is Always on notes the exception in feedback.
+    await page.keyboard.press('Escape');
+    await setLocalReadReceipts(page, true);
+    await page.locator('#read-receipts-btn').click();
+    await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#thread-feedback')).toContainText('Read receipts paused, except in chats set to Always on.');
 
     // Reload page: Always on persists for Lisa Rodriguez, while Taylor Price remains paused.
     const statusLoaded = page.waitForResponse(res => res.url().endsWith('/api/status') && res.ok());
@@ -1156,7 +1181,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await page.waitForTimeout(250);
     expect(askedMessageIDs(captured)).not.toContain(sigMsg.v2_message_id);
 
-    // Turn global default ON, then set Taylor Price to Always off via popover.
+    // Turn global default ON, verify sigMsg sends, then set Taylor Price to Always off FIRST.
     await setLocalReadReceipts(page, true);
     await expect
       .poll(async () => {
@@ -1165,6 +1190,15 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       })
       .toContain(sigMsg.source_id);
 
+    await page.locator('#chat-header-name').click();
+    await expect(popover).toBeVisible();
+    await offBtn.focus();
+    await page.keyboard.press('Space');
+    await expect(offBtn).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+
+    // Now post and display a new Signal message on screen; no receipt may go out.
+    captured.length = 0;
     const sigMsg2 = await postSyntheticMessage(request, {
       conversation_id: 'signal:+14155550115',
       body: `Per-chat Signal blocked ${now}`,
@@ -1172,18 +1206,17 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       sender_number: '+14155550115',
       timestamp_ms: now + 2,
     });
-    await page.locator('#chat-header-name').click();
-    await expect(popover).toBeVisible();
-    await popover.locator('.rr-segmented-btn[data-rr-mode="off"]').click();
-    await expect(offBtn).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('#messages-area')).toContainText(`Per-chat Signal blocked ${now}`);
+    await expect(page.locator(`.msg[data-msg-id="${sigMsg2.v2_message_id}"] > .msg-body`)).toBeInViewport();
     await page.waitForTimeout(250);
+    expect(askedMessageIDs(captured)).not.toContain(sigMsg2.v2_message_id);
     const sigReceipts = (await (await request.get('/_e2e/read-receipts')).json())
       .filter(c => c.platform === 'signal')
       .flatMap(c => c.message_ids);
     expect(sigReceipts).not.toContain(sigMsg2.source_id);
   });
 
-  test('shows mobile-visible error feedback on save failure and aborts in-flight receipt when switched to Always off', async ({ page, request }) => {
+  test('reports failure accurately, keeps selected option, resumes check on failed reset, and aborts in-flight receipt on Always off', async ({ page, request }) => {
     await setLocalReadReceipts(page, true);
     const now = Date.now() + 110000;
 
@@ -1212,7 +1245,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     releaseReadReceipt();
     await page.unroute('**/api/read-receipts');
 
-    // Simulate a 500 from /api/settings when attempting Always on; verify mobile-visible #thread-feedback error.
+    // Simulate a 500 from /api/settings when attempting Always on; verify mobile-visible error and that Always off stays selected.
     await page.route('**/api/settings', async (route) => {
       if (route.request().method() === 'POST') {
         await route.fulfill({ status: 500, contentType: 'text/plain', body: 'db write failed' });
@@ -1225,6 +1258,55 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await expect(feedback).toHaveClass(/active/);
     await expect(feedback).toHaveAttribute('data-tone', 'error');
     await expect(feedback).toContainText('db write failed');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'false');
     await page.unroute('**/api/settings');
+
+    // Connection drop after the server saved reports that the server already reflects the setting.
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fetch();
+        await route.abort();
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    await expect(feedback).toContainText('server already reflects');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/settings');
+
+    // With global off and chat Always on, a failed reset to Default must resume checking for receipts.
+    await page.keyboard.press('Escape');
+    await setLocalReadReceipts(page, false);
+    await request.delete('/_e2e/read-receipts');
+    const pendingMsg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Resume after failed reset ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now + 1,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`Resume after failed reset ${now}`);
+    await page.locator('#chat-header-name').click();
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'reset failed' });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="default"]').click();
+    await expect(feedback).toContainText('reset failed');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/settings');
+    await page.keyboard.press('Escape');
+    await expect
+      .poll(async () => {
+        const list = await (await request.get('/_e2e/read-receipts')).json();
+        return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+      })
+      .toContain(pendingMsg.source_id);
   });
 });

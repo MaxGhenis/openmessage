@@ -341,26 +341,35 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 	}
 	var settingsMu sync.Mutex
-	projectReadReceiptSnapshot := func() ReadReceiptSettingsSnapshot {
+	projectReadReceiptSnapshot := func() (ReadReceiptSettingsSnapshot, error) {
 		if opts.ReadReceiptSettings == nil {
-			return ReadReceiptSettingsSnapshot{}
+			return ReadReceiptSettingsSnapshot{}, nil
 		}
 		snap := opts.ReadReceiptSettings.Snapshot()
 		raw := opts.ReadReceiptSettings.Overrides()
 		if len(raw) == 0 {
-			return snap
+			return snap, nil
 		}
 		projected := make(map[string]string, len(raw))
 		if opts.V2Primary && opts.V2 != nil && opts.V2.V2Store != nil {
-			if accounts, err := opts.V2.V2Store.ListAccounts(); err == nil {
-				for key, mode := range raw {
-					for _, acct := range accounts {
-						if platformForV2BridgeKey(acct.BridgeKey) != key.Platform {
+			accounts, err := opts.V2.V2Store.ListAccounts()
+			if err != nil {
+				return ReadReceiptSettingsSnapshot{}, err
+			}
+			for key, mode := range raw {
+				for _, acct := range accounts {
+					if platformForV2BridgeKey(acct.BridgeKey) != key.Platform {
+						continue
+					}
+					conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, key.RemoteConversationID)
+					if err != nil {
+						if errors.Is(err, sqlite.ErrNotFound) {
 							continue
 						}
-						if conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, key.RemoteConversationID); err == nil && conv.ConversationID != "" {
-							projected[conv.ConversationID] = mode
-						}
+						return ReadReceiptSettingsSnapshot{}, err
+					}
+					if conv.ConversationID != "" {
+						projected[conv.ConversationID] = mode
 					}
 				}
 			}
@@ -372,7 +381,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if len(projected) > 0 {
 			snap.Overrides = projected
 		}
-		return snap
+		return snap, nil
 	}
 	publishSettings := func(snap ReadReceiptSettingsSnapshot) {
 		if opts.Events != nil {
@@ -536,7 +545,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
-		payload["read_receipts"] = projectReadReceiptSnapshot()
+		if snap, err := projectReadReceiptSnapshot(); err == nil {
+			payload["read_receipts"] = snap
+		}
 		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
 		hasWhatsAppMediaSender := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || opts.SendWhatsAppMediaContextWithID != nil
 		canSendWhatsAppMedia := hasWhatsAppMediaSender || (opts.V2 != nil && opts.V2Primary)
@@ -3237,8 +3248,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			snap, err := projectReadReceiptSnapshot()
+			if err != nil {
+				httpError(w, "load read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			writeJSON(w, map[string]any{
-				"read_receipts": projectReadReceiptSnapshot(),
+				"read_receipts": snap,
 			})
 		case http.MethodPost:
 			if opts.ReadReceiptSettings == nil {
@@ -3283,8 +3299,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					httpError(w, "load conversation: "+err.Error(), http.StatusInternalServerError)
 					return
 				}
-				if convPlatform != "whatsapp" && convPlatform != "signal" && convPlatform != "sms" {
-					httpError(w, "read receipts are not supported for this platform", http.StatusBadRequest)
+				if convPlatform != "whatsapp" && convPlatform != "signal" {
+					httpError(w, "per-chat read receipt overrides are not supported for this platform", http.StatusBadRequest)
 					return
 				}
 			}
@@ -3303,8 +3319,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				err = opts.ReadReceiptSettings.SetConversationOverride(convPlatform, convRemoteID, convMode)
 				pausedConvTemporarily = err != nil && convMode == ReadReceiptModeOff
 			}
-			snap := projectReadReceiptSnapshot()
-			if err == nil || globalUpdated || pausedGlobalTemporarily || pausedConvTemporarily {
+			snap, projErr := projectReadReceiptSnapshot()
+			if projErr == nil && (err == nil || globalUpdated || pausedGlobalTemporarily || pausedConvTemporarily) {
 				publishSettings(snap)
 			}
 			settingsMu.Unlock()
@@ -3319,6 +3335,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					return
 				}
 				httpError(w, "save read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if projErr != nil {
+				httpError(w, "load read receipt settings: "+projErr.Error(), http.StatusInternalServerError)
 				return
 			}
 			writeJSON(w, map[string]any{

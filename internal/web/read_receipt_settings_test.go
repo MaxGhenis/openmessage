@@ -806,3 +806,151 @@ func TestReadReceiptOverrideOffFailClosedAndCancelsActiveSend(t *testing.T) {
 		t.Fatal("EffectiveEnabled(wa-1) = true after failed 'off' write, want fail-closed false")
 	}
 }
+
+func TestReadReceiptOverridesRejectSMSAndIgnoreLegacySMSRows(t *testing.T) {
+	dir := t.TempDir()
+	settings, err := OpenReadReceiptSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	if err := settings.SetConversationOverride("sms", "google-conv-1", ReadReceiptModeOn); err == nil {
+		t.Fatal("SetConversationOverride(sms) = nil, want error")
+	}
+	// Even if an old sms row is present on disk, reopen must ignore it and keep SMS on global_default.
+	if _, err := settings.db.Exec(
+		`INSERT INTO read_receipt_overrides (platform, remote_conversation_id, mode, updated_at) VALUES ('sms', 'google-conv-1', 'on', 1)`,
+	); err != nil {
+		t.Fatalf("insert legacy sms row: %v", err)
+	}
+	if err := settings.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenReadReceiptSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("reopen OpenReadReceiptSettingsStore: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if reopened.EffectiveEnabled("sms", "google-conv-1") {
+		t.Fatal("EffectiveEnabled(sms) = true with global_default=false, want false")
+	}
+	if len(reopened.Overrides()) != 0 {
+		t.Fatalf("Overrides() = %+v, want empty when only legacy sms row exists", reopened.Overrides())
+	}
+
+	store, err := db.New(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "google-conv-1",
+		Name:           "SMS Peer",
+		SourcePlatform: "sms",
+		LastMessageTS:  1000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(sms): %v", err)
+	}
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		ReadReceiptSettings: reopened,
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"google-conv-1","mode":"on"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/settings for sms = %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestReadReceiptProjectionFailureOmitsStatusAndErrorsSettings(t *testing.T) {
+	legacyStore, err := db.New(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer func() { _ = legacyStore.Close() }()
+
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	now := time.Now().UnixMilli()
+	if err := v2Store.UpsertAccount(sqlite.Account{
+		AccountID:   "wa-primary",
+		BridgeKey:   "whatsmeow",
+		DisplayName: "WhatsApp",
+		Enabled:     true,
+		Mode:        sqlite.AccountModeLive,
+		ConfigJSON:  "{}",
+		CreatedAtMS: now,
+		UpdatedAtMS: now,
+	}); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	if err := v2Store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "v2-wa-chat",
+		AccountID:            "wa-primary",
+		RemoteConversationID: "whatsapp:15550005555@s.whatsapp.net",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "WA Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          now,
+		UpdatedAtMS:          now,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	settings, err := OpenReadReceiptSettingsStore("")
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+	if err := settings.SetConversationOverride("whatsapp", "whatsapp:15550005555@s.whatsapp.net", ReadReceiptModeOn); err != nil {
+		t.Fatalf("SetConversationOverride: %v", err)
+	}
+
+	events := NewEventBroker()
+	subID, subCh := events.Subscribe()
+	defer events.Unsubscribe(subID)
+
+	handler := APIHandlerWithOptions(legacyStore, nil, zerolog.Nop(), nil, APIOptions{
+		V2:                  &V2Options{V2Store: v2Store},
+		V2Primary:           true,
+		Events:              events,
+		ReadReceiptSettings: settings,
+	})
+
+	// Closing v2Store causes ListAccounts() to return a non-ErrNotFound error.
+	if err := v2Store.Close(); err != nil {
+		t.Fatalf("v2Store.Close: %v", err)
+	}
+
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, newLocalAPIRequest(http.MethodGet, "/api/status", nil))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d, want 200", statusRec.Code)
+	}
+	var statusPayload map[string]any
+	if err := json.NewDecoder(statusRec.Body).Decode(&statusPayload); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if _, exists := statusPayload["read_receipts"]; exists {
+		t.Fatalf("/api/status included read_receipts on lookup error: %+v", statusPayload["read_receipts"])
+	}
+
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, newLocalAPIRequest(http.MethodGet, "/api/settings", nil))
+	if getRec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/settings = %d, want 500", getRec.Code)
+	}
+
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"global_default":true}}`)))
+	if postRec.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /api/settings = %d, want 500", postRec.Code)
+	}
+	select {
+	case evt := <-subCh:
+		t.Fatalf("unexpected SSE event when projection failed: %+v", evt)
+	default:
+	}
+}

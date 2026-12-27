@@ -235,6 +235,10 @@ func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConve
 	if mode != ReadReceiptModeDefault && mode != ReadReceiptModeOn && mode != ReadReceiptModeOff {
 		return fmt.Errorf("invalid read receipt mode %q", mode)
 	}
+	p := normalizeReadReceiptPlatform(platform)
+	if p != "" && !supportsPerChatReadReceiptOverridePlatform(p) {
+		return fmt.Errorf("per-chat read receipt overrides are not supported for platform %q", p)
+	}
 	key, ok := normalizeOverrideKey(platform, remoteConversationID)
 	if !ok {
 		return errors.New("platform and remote_conversation_id are required")
@@ -372,10 +376,14 @@ func (s *ReadReceiptSettingsStore) ContextForConversationSend(parent context.Con
 	}
 }
 
+func supportsPerChatReadReceiptOverridePlatform(platform string) bool {
+	return platform == "whatsapp" || platform == "signal"
+}
+
 func normalizeOverrideKey(platform, remoteConversationID string) (ReadReceiptOverrideKey, bool) {
 	p := normalizeReadReceiptPlatform(platform)
 	r := strings.TrimSpace(remoteConversationID)
-	if p == "" || r == "" {
+	if !supportsPerChatReadReceiptOverridePlatform(p) || r == "" {
 		return ReadReceiptOverrideKey{}, false
 	}
 	return ReadReceiptOverrideKey{Platform: p, RemoteConversationID: r}, true
