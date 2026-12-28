@@ -442,4 +442,10 @@ test('a reaction search keeps its matches and the search field on screen in a lo
   await search.fill('s');
   await expect(search).toBeInViewport(onScreen);
   await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport(onScreen);
+
+  // Matches from two categories take two rows, and the panel gets shorter again.
+  await search.fill('wave');
+  await expect(panel.locator('.emoji-grid button[data-base="👋"]')).toBeInViewport(onScreen);
+  await expect(panel.locator('.emoji-grid button[data-base="🌊"]')).toBeInViewport(onScreen);
+  await expect(search).toBeInViewport(onScreen);
 });
