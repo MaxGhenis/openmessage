@@ -404,10 +404,14 @@ func runGoogleAccountPairing(cli *client.Client, sessionPath string, cookies map
 	ctx, stop := pairSignalContext()
 	defer stop()
 	err := withGaiaConfirmTimeout(ctx, gaiaConfirmTimeout, gaiaCancelGrace, func(ctx context.Context) error {
-		return cli.GM.DoGaiaPairing(ctx, func(emoji string) {
-			fmt.Println("EMOJI:", emoji)
-			fmt.Println("Tap this emoji in Google Messages on your phone.")
-		})
+		emoji, session, err := cli.GM.StartGaiaPairing(ctx, ctx, nil)
+		if err != nil {
+			return err
+		}
+		fmt.Println("EMOJI:", emoji)
+		fmt.Println("Tap this emoji in Google Messages on your phone.")
+		_, err = cli.GM.FinishGaiaPairing(ctx, session)
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("google account pairing: %w", err)

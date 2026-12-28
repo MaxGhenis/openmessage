@@ -40,7 +40,8 @@ func (r *realGMClient) GetOrCreateConversation(req *gmproto.GetOrCreateConversat
 }
 
 func (r *realGMClient) ListContacts() (*gmproto.ListContactsResponse, error) {
-	return r.gm.ListContacts(context.Background())
+	// First page only, as before libgm v0.2612 added the page token.
+	return r.gm.ListContacts(context.Background(), "")
 }
 
 func (r *realGMClient) GetParticipantThumbnail(participantIDs ...string) (*gmproto.GetThumbnailResponse, error) {

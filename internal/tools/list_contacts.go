@@ -83,7 +83,8 @@ func fetchAndCacheContacts(a *app.App) error {
 	if cli == nil {
 		return fmt.Errorf("not connected")
 	}
-	resp, err := cli.GM.ListContacts(context.Background())
+	// First page only, as before libgm v0.2612 added the page token.
+	resp, err := cli.GM.ListContacts(context.Background(), "")
 	if err != nil {
 		return err
 	}
