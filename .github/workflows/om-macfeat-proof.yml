@@ -1,0 +1,37 @@
+name: Mac web view features
+
+on:
+  push:
+    branches:
+      - 'test/om-*-small'
+
+permissions:
+  contents: read
+
+jobs:
+  webview:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build the fixture server
+        run: GOWORK=off go build -o "$RUNNER_TEMP/e2e-server" ./cmd/e2e-server
+
+      - name: Run the WebKit checks
+        env:
+          OPENMESSAGE_E2E_SERVER: ${{ runner.temp }}/e2e-server
+          OPENMESSAGE_SNAPSHOTS: ${{ runner.temp }}/webview-snapshots
+        run: swift test --package-path macos/OpenMessage --filter NewFeaturesWebViewTests
+
+      - name: Upload failed checks
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webview-snapshots
+          path: ${{ runner.temp }}/webview-snapshots
+          if-no-files-found: ignore
