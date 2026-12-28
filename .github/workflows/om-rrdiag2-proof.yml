@@ -1,0 +1,65 @@
+name: Repeated receipt tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [diagnose]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: The tests as they are on main, repeated on one server
+        if: matrix.arm == 'main-repeated'
+        run: |
+          git checkout -q e4e95e36503c295ebbf636c605f4ffd7c67954c6 -- e2e/read_receipts.spec.js
+          bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --repeat-each=5 --reporter=line && echo "PROBE main repeat=5 PASS" || echo "PROBE main repeat=5 FAILS TOO"
+      - name: Changed tests, 20 rounds, each on a fresh server
+        if: matrix.arm == 'fresh-server-20'
+        run: |
+          for i in $(seq 20); do bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --reporter=line > /tmp/out 2>&1 || { echo "PROBE round $i FAILS"; tail -60 /tmp/out; exit 1; }; done
+          echo "PROBE fresh=20 PASS"
+      - name: Show what the page asks and the server answers
+        if: matrix.arm == 'diagnose'
+        run: |
+          python3 - <<'PY'
+          p = "e2e/read_receipts.spec.js"; s = open(p).read()
+          a = "    // Pressing Enter saves Always on and sends the visible WhatsApp receipt.\n    await page.keyboard.press('Enter');\n"
+          assert s.count(a) == 1
+          dump = '''    const say = (...x) => console.log('DIAG', ...x);
+              say('want', waMsg.source_id, waMsg.v2_message_id, now);
+              page.on('response', async r => { if (r.url().includes('/api/read-receipts') || r.url().endsWith('/api/settings')) say(r.request().method(), r.url().split('/').pop(), r.request().postData(), '->', r.status(), (await r.text().catch(() => '')).slice(0, 500)); });
+              page.on('requestfailed', r => say('FAILED', r.url().split('/').pop(), r.failure()?.errorText));
+              const look = () => page.evaluate(() => {
+                const area = document.querySelector('#messages-area').getBoundingClientRect(), pop = document.querySelector('#contact-popover').getBoundingClientRect();
+                const box = r => [r.top, r.bottom].map(Math.round).join('-');
+                return { area: box(area), popover: box(pop), msgs: [...document.querySelectorAll('.msg[data-msg-id]')].slice(-7).map(m => [m.className.slice(0, 40), box(m.getBoundingClientRect()), m._renderedMessage?.TimestampMS, m._renderedMessage?.source_id || m._renderedMessage?.SourceID, m.textContent.trim().slice(0, 40)].join(' | ')) };
+              });
+              say('before', JSON.stringify(await look(), null, 1));
+          '''
+          s = s.replace(a, dump + a)
+          m = "      .toContain(waMsg.source_id);\n"; assert s.count(m) >= 1; i = s.index(m, s.index("DIAG"))
+          j = s.rindex("    await expect\n", 0, i)
+          s = s[:j] + "    await page.waitForTimeout(2500);\n    say('after', JSON.stringify(await look(), null, 1));\n    say('server', JSON.stringify(await (await request.get('/_e2e/read-receipts')).json()));\n" + s[j:]
+          open(p, "w").write(s)
+          PY
+          node --check e2e/read_receipts.spec.js
+          bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --repeat-each=2 --reporter=line; echo "PROBE diagnose done"
