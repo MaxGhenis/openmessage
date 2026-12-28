@@ -10,8 +10,8 @@
 # To update it for a release, see docs/release-checklist.md.
 
 cask "openmessage" do
-  version "0.3.0"
-  sha256 "dd867ba497d4ac92c41b4bba4f1a8164c5294461426d80a34957648a02e59a10"
+  version "0.3.1"
+  sha256 "18be4edd43fcdad42b657dee05622c73dddefcc6f4fe9a970736dbd6b64ab321"
 
   url "https://github.com/MaxGhenis/openmessage/releases/download/v#{version}/OpenMessage.dmg"
   name "OpenMessage"
