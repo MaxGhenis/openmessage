@@ -1,0 +1,26 @@
+name: Homebrew install of v0.3.1 (temporary)
+on:
+  push:
+    branches: ['test/om-cask031-small']
+permissions:
+  contents: read
+jobs:
+  brew:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install from this branch's cask and start the app
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          brew --version | head -1
+          git checkout -q -B probe
+          brew tap maxghenis/openmessage "$PWD"
+          grep -E 'version|sha256' "$(brew --repository maxghenis/openmessage)/Casks/openmessage.rb"
+          brew trust maxghenis/openmessage 2>/dev/null || true
+          brew install --cask maxghenis/openmessage/openmessage
+          v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/OpenMessage.app/Contents/Info.plist); echo "installed $v"; test "$v" = 0.3.1
+          spctl --assess --type execute --verbose=2 /Applications/OpenMessage.app 2>&1 | grep 'Notarized Developer ID'
+          brew uninstall --cask maxghenis/openmessage/openmessage; test ! -e /Applications/OpenMessage.app; echo "BREW OK"
