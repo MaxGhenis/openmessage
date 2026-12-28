@@ -371,6 +371,24 @@ func (s *Store) MarkConversationRead(id string) error {
 	return err
 }
 
+// MarkConversationReadUpTo clears unread_count when no non-tombstone incoming
+// message in the conversation is newer than upToMS.
+func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
+	_, err := s.db.Exec(`
+		UPDATE conversations SET unread_count = 0
+		WHERE conversation_id = ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM messages
+		    WHERE messages.conversation_id = conversations.conversation_id
+		      AND is_from_me = 0
+		      AND timestamp_ms > ?
+		      AND COALESCE(status, '') NOT LIKE 'TOMBSTONE_%'
+		      AND COALESCE(status, '') NOT LIKE 'MESSAGE_STATUS_TOMBSTONE_%'
+		  )
+	`, id, upToMS)
+	return err
+}
+
 func (s *Store) SetConversationNotificationMode(id, mode string) error {
 	normalized, err := ParseNotificationMode(mode)
 	if err != nil {

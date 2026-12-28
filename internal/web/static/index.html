@@ -7515,7 +7515,7 @@ html[data-theme="light"] .theme-icon-moon {
   let seenScrollTimer = null;
   // For the open chat: the newest message time the user saw, the newest one that needs
   // no more sending, and whether a request, or the wait after a failed one, is under way.
-  let seenInChat = null; // { upToMS, sentMS, seenIDs, sentIDs, busy }
+  let seenInChat = null; // { upToMS, sentMS, busy }
   let browserOnline = browserReportsOnline();
   let googleStatus = {
     connected: false,
@@ -14130,60 +14130,15 @@ html[data-theme="light"] .theme-icon-moon {
     return height * uncovered >= Math.min(r.height, viewRect.bottom - viewRect.top) / 2;
   }
 
-  function seenIncomingOnScreen() {
+  function newestTimeOnScreen() {
     const viewRect = visibleThreadRect();
-    if (!viewRect) return { upToMS: 0, msgID: '' };
+    if (!viewRect) return 0;
     const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
     const timeOf = msgEl => Number(msgEl?._renderedMessage?.TimestampMS || 0);
     const lowest = nodes.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect));
-    if (lowest < 0) return { upToMS: 0, msgID: '' };
     const ms = timeOf(nodes[lowest]);
     // WhatsApp times are whole seconds. Leave out a time that the next message down shares.
-    const upToMS = ms && timeOf(nodes[lowest + 1]) === ms ? ms - 1 : ms;
-    const msgID = messageIDString(nodes[lowest]?._renderedMessage);
-    return { upToMS, msgID };
-  }
-
-  function newestIncomingMessageInThread() {
-    for (let i = loadedMessages.length - 1; i >= 0; i -= 1) {
-      const msg = loadedMessages[i];
-      if (msg && !msg._pendingSend && !msg.IsFromMe) {
-        return { msg, index: i };
-      }
-    }
-    return null;
-  }
-
-  function newestServerMessageTimestamp() {
-    for (let i = loadedMessages.length - 1; i >= 0; i -= 1) {
-      const msg = loadedMessages[i];
-      if (msg && !msg._pendingSend) {
-        return Number(msg.TimestampMS || 0);
-      }
-    }
-    return 0;
-  }
-
-  function clearLocalUnreadState(convoId, requestLastTS, expectedIncomingID) {
-    const targetConvo = allConversations.find(c => c.ConversationID === convoId)
-      || (activeConversation && activeConversation.ConversationID === convoId ? activeConversation : null);
-    if (!targetConvo || !(targetConvo.UnreadCount > 0)) return;
-    if (Number(targetConvo.LastMessageTS || 0) > requestLastTS) return;
-    if (activeConvoId === convoId) {
-      const newestIncoming = newestIncomingMessageInThread();
-      const currentIncomingID = messageIDString(newestIncoming && newestIncoming.msg);
-      if (currentIncomingID && expectedIncomingID && currentIncomingID !== expectedIncomingID) return;
-    }
-    targetConvo.UnreadCount = 0;
-    if (activeConversation && activeConversation.ConversationID === convoId) {
-      activeConversation.UnreadCount = 0;
-    }
-    if (Array.isArray(shownSearchResults)) {
-      const searchConvo = shownSearchResults.find(c => c.ConversationID === convoId);
-      if (searchConvo) searchConvo.UnreadCount = 0;
-    }
-    redrawConversationList();
-    if (shownSearchResults) updateTitleUnreadCount(allConversations);
+    return ms && timeOf(nodes[lowest + 1]) === ms ? ms - 1 : ms;
   }
 
   function scheduleSeenCheck(delay) {
@@ -14198,56 +14153,19 @@ html[data-theme="light"] .theme-icon-moon {
   async function markSeenMessagesRead() {
     if (state.v2Primary === null || !activeConversation) return;
     const seen = seenInChat;
-    if (threadIsOnScreen()) {
-      const onScreen = seenIncomingOnScreen();
-      seen.upToMS = Math.max(seen.upToMS, onScreen.upToMS);
-      if (onScreen.msgID) seen.seenIDs.add(onScreen.msgID);
-    }
-    if (!(activeConversation.UnreadCount > 0) || seen.busy) return;
-
-    const isV2 = state.v2Primary === true;
-    let bodyPayload;
-    let upToMS = seen.upToMS;
-    let targetIncomingID = '';
-
-    if (isV2) {
-      if (upToMS <= seen.sentMS) return;
-      bodyPayload = { conversation_id: activeConvoId, up_to_ms: upToMS };
-    } else {
-      if (!activeThreadHasCommitted) return;
-      const newestIncoming = newestIncomingMessageInThread();
-      const newestIncomingTS = Number(newestIncoming && newestIncoming.msg && newestIncoming.msg.TimestampMS || 0);
-      targetIncomingID = messageIDString(newestIncoming && newestIncoming.msg);
-      if (!(newestIncomingTS > 0) || !targetIncomingID) return;
-      if (newestIncoming.index >= lastRenderedWindowEnd) return;
-      if (newestServerMessageTimestamp() < Number(activeConversation.LastMessageTS || 0)) return;
-      const hasSeenNewest = seen.upToMS > newestIncomingTS
-        || (seen.upToMS === newestIncomingTS && seen.seenIDs.has(targetIncomingID));
-      if (!hasSeenNewest) return;
-      if (seen.sentIDs.has(targetIncomingID) || seen.sentMS > newestIncomingTS) return;
-      upToMS = Math.max(seen.upToMS, newestIncomingTS);
-      bodyPayload = { conversation_id: activeConvoId };
-    }
-
-    const convoId = activeConvoId;
-    const requestLastTS = Number(activeConversation.LastMessageTS || 0);
+    if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
+    if (!(activeConversation.UnreadCount > 0) || seen.busy || seen.upToMS <= seen.sentMS) return;
     seen.busy = true;
+    const upToMS = seen.upToMS;
     const res = await fetch(API + '/api/mark-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS),
-      body: JSON.stringify(bodyPayload),
+      body: JSON.stringify({ conversation_id: activeConvoId, up_to_ms: upToMS }),
     }).catch(() => null);
     // A 4xx answer would be the same next time, so only other failures are tried again.
-    if (res && res.status < 500) {
-      seen.sentMS = Math.max(seen.sentMS, upToMS);
-      if (targetIncomingID) seen.sentIDs.add(targetIncomingID);
-      if (!isV2 && res.ok) {
-        clearLocalUnreadState(convoId, requestLastTS, targetIncomingID);
-      }
-    } else {
-      await new Promise(resolve => setTimeout(resolve, 5000));
-    }
+    if (res && res.status < 500) seen.sentMS = upToMS;
+    else await new Promise(resolve => setTimeout(resolve, 5000));
     seen.busy = false;
     // Send what the user saw meanwhile, or what failed, unless another chat is open.
     if (seen === seenInChat) markSeenMessagesRead();
@@ -14387,7 +14305,7 @@ html[data-theme="light"] .theme-icon-moon {
       clearTimeout(readReceiptTimer);
       readReceiptTimer = null;
       pendingReadReceiptRecheck = false;
-      seenInChat = { upToMS: 0, sentMS: 0, seenIDs: new Set(), sentIDs: new Set(), busy: false };
+      seenInChat = { upToMS: 0, sentMS: 0, busy: false };
       if (activeReadReceiptController) {
         activeReadReceiptController.abort();
         activeReadReceiptController = null;
@@ -21183,10 +21101,7 @@ html[data-theme="light"] .theme-icon-moon {
       applyAppStatus(status);
       if (readReceiptSettingsChanges === settingsChangesBefore) applyReadReceiptSettings(status.read_receipts);
       if (v2PrimaryChanged || capabilitiesChanged || activeAccountChanged()) {
-        if (v2PrimaryChanged) {
-          syncOutboxMode();
-          if (activeConversation && activeConversation.UnreadCount > 0) scheduleSeenCheck(80);
-        }
+        if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
       }
     } catch {

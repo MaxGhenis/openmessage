@@ -586,129 +586,18 @@ test('pausing receipts leaves the count to clear and sends no receipt', async ({
   expect(await sentReceipts(request)).toEqual([]);
 });
 
-async function enableLegacyPrimary(page) {
+test('with the older store the page sends up_to_ms when a message is seen', async ({ page, request }) => {
   await page.route('**/api/status', async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...(await response.json()), v2_primary: false } });
   });
   await page.reload();
-}
-
-test('with the older store the page marks seen chats read without up_to_ms and sends no receipt', async ({ page, request }) => {
-  await enableLegacyPrimary(page);
-  await openChat(page, taylor);
-  const chatID = (await storedChat(request, taylor)).ConversationID;
-  const marks = recordMarks(page);
-  await receive(request, taylor);
-  await expect.poll(() => marks.length).toBe(1);
-  expect(marks).toEqual([{ conversation_id: chatID }]);
-  expect(times(marks)).toEqual([]);
-  await expectCleared(page, request, taylor);
-  expect(await sentReceipts(request)).toEqual([]);
-});
-
-test('with the older store an off-screen message stays unread until scrolled into view', async ({ page, request }) => {
-  await receive(request, lisa, { body: tall });
-  await enableLegacyPrimary(page);
   await openChat(page, lisa);
-  const chatID = (await storedChat(request, lisa)).ConversationID;
-  await expectCleared(page, request, lisa);
   const marks = recordMarks(page);
-  await scrollBy(page, -500);
-  const { id } = await receive(request, lisa, { body: tall });
-  await expect(message(page, id)).toBeAttached();
-  await expectStaysUnread(page, request, lisa);
-  expect(marks).toEqual([]);
-  await scrollBy(page, 5000);
-  await expect.poll(() => marks.length).toBe(1);
-  expect(marks).toEqual([{ conversation_id: chatID }]);
-  await expectCleared(page, request, lisa);
-});
-
-test('with the older store an unfocused or hidden message stays unread until focus returns', async ({ page, request }) => {
-  await enableLegacyPrimary(page);
-  await openChat(page, lisa);
-  const chatID = (await storedChat(request, lisa)).ConversationID;
-  const marks = recordMarks(page);
-  await setFocus(page, false);
-  const { id } = await receive(request, lisa);
+  const { id, at } = await receive(request, lisa);
   await expect(message(page, id)).toBeInViewport();
-  await expectStaysUnread(page, request, lisa);
-  expect(marks).toEqual([]);
-  await setFocus(page, true);
+  await expect.poll(() => times(marks)).toContain(at);
   await expectCleared(page, request, lisa);
-  expect(marks).toEqual([{ conversation_id: chatID }]);
-
-  await page.evaluate(() => {
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-  });
-  await receive(request, lisa);
-  await expectStaysUnread(page, request, lisa);
-  await page.evaluate(() => {
-    delete document.visibilityState;
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
-  await expectCleared(page, request, lisa);
-  expect(times(marks)).toEqual([]);
-});
-
-test('with the older store a same-timestamp message below the view stays unread until scrolled to it', async ({ page, request }) => {
-  await enableLegacyPrimary(page);
-  await openChat(page, lisa);
-  const chatID = (await storedChat(request, lisa)).ConversationID;
-  await setFocus(page, false);
-  const first = await receive(request, lisa, { body: tall });
-  const second = await receive(request, lisa, { body: tall, timestamp_ms: first.at });
-  await expect(message(page, second.id)).toBeAttached();
-  await expectStaysUnread(page, request, lisa, 2);
-  await page.locator('#messages-area').evaluate(el => {
-    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
-    const upper = Array.from(el.querySelectorAll('.msg.received')).at(-2);
-    el.scrollTop += upper.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom;
-  });
-  await page.waitForTimeout(300);
-  const marks = recordMarks(page);
-  await setFocus(page, true);
-  await expectStaysUnread(page, request, lisa, 2);
-  expect(marks).toEqual([]);
-  await scrollBy(page, 5000);
-  await expectCleared(page, request, lisa);
-  expect(marks).toEqual([{ conversation_id: chatID }]);
-});
-
-test('with the older store a message arriving while viewing a search result stays unread until search is cleared', async ({ page, request }) => {
-  const body = `Legacy search hit ${Date.now()}`;
-  await receive(request, lisa, { body });
-  await enableLegacyPrimary(page);
-  await openChat(page, lisa);
-  const chatID = (await storedChat(request, lisa)).ConversationID;
-  await expectCleared(page, request, lisa);
-  await page.locator('#thread-search-input').fill(body);
-  await page.locator('#thread-search-results .thread-search-result').first().click();
-  await expect(page.locator('#thread-feedback')).toHaveText('Showing thread search result.');
-  const marks = recordMarks(page);
-  await receive(request, lisa);
-  await expectStaysUnread(page, request, lisa);
-  expect(marks).toEqual([]);
-  await page.locator('#thread-search-clear').evaluate(button => button.click());
-  await expectCleared(page, request, lisa);
-  expect(marks).toEqual([{ conversation_id: chatID }]);
-});
-
-test('with the older store local badge clears immediately on mark-read without waiting for list refresh and retries 500', async ({ page, request }) => {
-  await enableLegacyPrimary(page);
-  await openChat(page, lisa);
-  let tries = 0;
-  await page.route('**/api/mark-read', async route => {
-    tries += 1;
-    if (tries === 1) return failMark(route);
-    return route.continue();
-  });
-  await receive(request, lisa);
-  await expect.poll(() => tries).toBe(1);
-  await expectStaysUnread(page, request, lisa);
-  const releaseList = await holdList(page);
-  await expectCleared(page, request, lisa, { timeout: 12_000 });
-  releaseList();
-  expect(tries).toBe(2);
+  expect(Math.max(...times(marks))).toBe(at);
+  expect(await sentReceipts(request)).toEqual([]);
 });

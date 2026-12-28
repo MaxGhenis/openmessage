@@ -619,16 +619,7 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					return "", err
 				}
 			}
-			effectiveTS := m.TimestampMS
-			if echoedID != "" {
-				var echoedTS int64
-				if err := tx.QueryRow(`SELECT timestamp_ms FROM messages WHERE message_id = ? AND conversation_id = ?`, echoedID, m.ConversationID).Scan(&echoedTS); err == nil && echoedTS > effectiveTS {
-					effectiveTS = echoedTS
-				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return "", err
-				}
-			}
-			if err := updateConversationOnOutgoingSendTx(tx, m.ConversationID, effectiveTS, !bridge.IsFailedSendStatus(m.Status)); err != nil {
+			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
 				return "", err
 			}
 			if deleteDraftID != "" {
@@ -683,8 +674,7 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	if err := s.upsertMessageAndIndexTx(tx, &toStore); err != nil {
 		return "", err
 	}
-	isSent := !bridge.IsFailedSendStatus(toStore.Status)
-	if err := updateConversationOnOutgoingSendTx(tx, m.ConversationID, m.TimestampMS, isSent); err != nil {
+	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {
@@ -696,28 +686,6 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		return "", err
 	}
 	return m.MessageID, nil
-}
-
-// updateConversationOnOutgoingSendTx advances last_message_ts forward and
-// clears unread_count when a sent outgoing message is at least as new as both
-// the conversation's latest activity and its newest stored incoming message.
-func updateConversationOnOutgoingSendTx(tx *sql.Tx, conversationID string, ts int64, isSent bool) error {
-	_, err := tx.Exec(`
-		UPDATE conversations
-		SET
-			unread_count = CASE
-				WHEN ? AND ? >= last_message_ts
-				     AND ? >= COALESCE((
-				         SELECT MAX(timestamp_ms) FROM messages
-				         WHERE conversation_id = conversations.conversation_id AND is_from_me = 0
-				     ), 0)
-				THEN 0
-				ELSE unread_count
-			END,
-			last_message_ts = MAX(last_message_ts, ?)
-		WHERE conversation_id = ?
-	`, isSent, ts, ts, ts, conversationID)
-	return err
 }
 
 // StoreWhatsAppEchoAndDeliveryEvidence atomically stores an incoming/self-echo

@@ -790,6 +790,41 @@ func TestMarkReadV2FailureDoesNotFailLegacyResponse(t *testing.T) {
 	}
 }
 
+func TestMarkReadUpToMirrorsUpToMSIntoV2Store(t *testing.T) {
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+
+	ts := newV1RecorderHarness(t, APIOptions{V2: &V2Options{V2Store: v2Store}})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "google-thread-1",
+		Name:           "Alice",
+		SourcePlatform: "sms",
+		UnreadCount:    3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const upToMS int64 = 1_700_000_001_234
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/mark-read", bytes.NewBufferString(fmt.Sprintf(`{"conversation_id":"google-thread-1","up_to_ms":%d}`, upToMS)))
+	req.Header.Set("Content-Type", "application/json")
+	resp := ts.do(t, req)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+
+	cursor, err := v2Store.GetReadCursor("local-primary:google-primary", "google-thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.LastReadAtMS != upToMS || cursor.UpdatedAtMS != upToMS {
+		t.Fatalf("cursor = %+v, want LastReadAtMS and UpdatedAtMS == %d", cursor, upToMS)
+	}
+}
+
 type v1RecorderHarness struct {
 	store   *db.Store
 	handler http.Handler
