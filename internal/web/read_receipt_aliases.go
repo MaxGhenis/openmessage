@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 
@@ -42,26 +43,57 @@ func newReadReceiptPeerLookup(
 	}
 }
 
-// expand returns remoteConversationID followed by any currently verified
-// same-account peer remote conversation IDs, deduplicated.
-func (l *readReceiptPeerLookup) expand(platform, accountID, remoteConversationID string) []string {
+// readReceiptPeerResolver caches per-request WhatsApp session LID mappings and
+// Signal contacts across multiple expand calls (such as settings snapshots).
+type readReceiptPeerResolver struct {
+	lookup            *readReceiptPeerLookup
+	waLoaded          bool
+	waErr             error
+	waLIDToPN         map[string]watypes.JID
+	waPNToLIDs        map[string][]watypes.JID
+	sigContactsLoaded bool
+	sigContacts       map[string]string
+}
+
+func (l *readReceiptPeerLookup) newResolver() *readReceiptPeerResolver {
+	return &readReceiptPeerResolver{lookup: l}
+}
+
+// expand returns remoteConversationID followed by any currently verified,
+// symmetric same-account peer remote conversation IDs, deduplicated.
+func (l *readReceiptPeerLookup) expand(platform, accountID, remoteConversationID string) ([]string, error) {
+	return l.expandWith(platform, accountID, remoteConversationID, l.lookupPeers)
+}
+
+func (r *readReceiptPeerResolver) expand(platform, accountID, remoteConversationID string) ([]string, error) {
+	if r == nil || r.lookup == nil {
+		rid := strings.TrimSpace(remoteConversationID)
+		if rid == "" {
+			return nil, nil
+		}
+		return []string{rid}, nil
+	}
+	return r.lookup.expandWith(platform, accountID, remoteConversationID, r.lookupPeers)
+}
+
+func (l *readReceiptPeerLookup) expandWith(
+	platform, accountID, remoteConversationID string,
+	lookupFn func(platform, accountID, convID string) ([]string, error),
+) ([]string, error) {
 	p := normalizeReadReceiptPlatform(platform)
 	rid := strings.TrimSpace(remoteConversationID)
 	if rid == "" {
-		return nil
+		return nil, nil
 	}
 	out := []string{rid}
 	if l == nil {
-		return out
+		return out, nil
+	}
+	peers, err := lookupFn(p, accountID, rid)
+	if err != nil {
+		return nil, err
 	}
 	seen := map[string]struct{}{rid: {}}
-	var peers []string
-	switch p {
-	case "whatsapp":
-		peers = l.lookupWhatsAppPeers(rid)
-	case "signal":
-		peers = l.lookupSignalPeers(accountID, rid)
-	}
 	for _, peer := range peers {
 		peer = strings.TrimSpace(peer)
 		if peer == "" {
@@ -70,32 +102,132 @@ func (l *readReceiptPeerLookup) expand(platform, accountID, remoteConversationID
 		if _, dup := seen[peer]; dup {
 			continue
 		}
+		reversePeers, err := lookupFn(p, accountID, peer)
+		if err != nil {
+			return nil, err
+		}
+		if !containsPeerConversationID(p, reversePeers, rid) {
+			continue
+		}
 		seen[peer] = struct{}{}
 		out = append(out, peer)
 	}
-	return out
+	return out, nil
 }
 
-func (l *readReceiptPeerLookup) lookupWhatsAppPeers(convID string) []string {
+func containsPeerConversationID(platform string, peers []string, target string) bool {
+	for _, peer := range peers {
+		if samePeerConversationID(platform, peer, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func samePeerConversationID(platform, a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	switch platform {
+	case "whatsapp":
+		ua, sa, oka := parseWAConversationID(a)
+		ub, sb, okb := parseWAConversationID(b)
+		return oka && okb && ua == ub && sa == sb
+	case "signal":
+		return strings.EqualFold(a, b)
+	default:
+		return false
+	}
+}
+
+func (l *readReceiptPeerLookup) lookupPeers(platform, accountID, convID string) ([]string, error) {
+	switch platform {
+	case "whatsapp":
+		return l.lookupWhatsAppPeers(convID)
+	case "signal":
+		var sigContacts map[string]string
+		if l.signalContacts != nil {
+			sigContacts = l.signalContacts()
+		}
+		return l.lookupSignalPeers(accountID, convID, sigContacts)
+	default:
+		return nil, nil
+	}
+}
+
+func (r *readReceiptPeerResolver) lookupPeers(platform, accountID, convID string) ([]string, error) {
+	switch platform {
+	case "whatsapp":
+		return r.lookupWhatsAppPeers(convID)
+	case "signal":
+		if !r.sigContactsLoaded {
+			r.sigContactsLoaded = true
+			if r.lookup.signalContacts != nil {
+				r.sigContacts = r.lookup.signalContacts()
+			}
+		}
+		return r.lookup.lookupSignalPeers(accountID, convID, r.sigContacts)
+	default:
+		return nil, nil
+	}
+}
+
+func (r *readReceiptPeerResolver) lookupWhatsAppPeers(convID string) ([]string, error) {
+	user, server, ok := parseWAConversationID(convID)
+	if !ok || r.lookup.whatsappSessionDBPath == "" {
+		return nil, nil
+	}
+	if !r.waLoaded {
+		r.waLoaded = true
+		r.waLIDToPN, r.waPNToLIDs, r.waErr = whatsapplive.LoadLIDMapFromSessionStore(r.lookup.whatsappSessionDBPath)
+		if r.waErr != nil {
+			r.lookup.logger.Warn().Err(r.waErr).Msg("Failed to look up WhatsApp peer in session store")
+		}
+	}
+	if r.waErr != nil {
+		return nil, r.waErr
+	}
+	switch server {
+	case watypes.HiddenUserServer:
+		if pnJID, exists := r.waLIDToPN[user]; exists {
+			if pn := normalizeWAUserDigits(pnJID.User, watypes.DefaultUserServer); pn != "" {
+				return []string{"whatsapp:" + pn + "@" + watypes.DefaultUserServer}, nil
+			}
+		}
+	case watypes.DefaultUserServer:
+		var peers []string
+		for _, lidJID := range r.waPNToLIDs[user] {
+			if lid := normalizeWAUserDigits(lidJID.User, watypes.HiddenUserServer); lid != "" {
+				peers = append(peers, "whatsapp:"+lid+"@"+watypes.HiddenUserServer)
+			}
+		}
+		return peers, nil
+	}
+	return nil, nil
+}
+
+func (l *readReceiptPeerLookup) lookupWhatsAppPeers(convID string) ([]string, error) {
 	user, server, ok := parseWAConversationID(convID)
 	if !ok || l.whatsappSessionDBPath == "" {
-		return nil
+		return nil, nil
 	}
 	switch server {
 	case watypes.HiddenUserServer:
 		pnJID, err := whatsapplive.LookupPNFromSessionStore(l.whatsappSessionDBPath, user)
 		if err != nil {
 			l.logger.Warn().Err(err).Msg("Failed to look up WhatsApp peer in session store")
-			return nil
+			return nil, err
 		}
 		if pn := normalizeWAUserDigits(pnJID.User, watypes.DefaultUserServer); pn != "" {
-			return []string{"whatsapp:" + pn + "@" + watypes.DefaultUserServer}
+			return []string{"whatsapp:" + pn + "@" + watypes.DefaultUserServer}, nil
 		}
 	case watypes.DefaultUserServer:
 		lidJIDs, err := whatsapplive.LookupLIDsFromSessionStore(l.whatsappSessionDBPath, user)
 		if err != nil {
 			l.logger.Warn().Err(err).Msg("Failed to look up WhatsApp peer in session store")
-			return nil
+			return nil, err
 		}
 		var peers []string
 		for _, lidJID := range lidJIDs {
@@ -103,9 +235,9 @@ func (l *readReceiptPeerLookup) lookupWhatsAppPeers(convID string) []string {
 				peers = append(peers, "whatsapp:"+lid+"@"+watypes.HiddenUserServer)
 			}
 		}
-		return peers
+		return peers, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func parseWAConversationID(convID string) (user string, server string, ok bool) {
@@ -148,17 +280,18 @@ func normalizeWAUserDigits(raw, expectedServer string) string {
 	return trimmed
 }
 
-func (l *readReceiptPeerLookup) lookupSignalPeers(accountID, convID string) []string {
-	var sigContacts map[string]string
-	if l.signalContacts != nil {
-		sigContacts = l.signalContacts()
-	}
+func (l *readReceiptPeerLookup) lookupSignalPeers(accountID, convID string, sigContacts map[string]string) ([]string, error) {
 	var out []string
 	out = append(out, signalPeersFromContacts(convID, sigContacts)...)
 	if l.v2Primary && l.v2 != nil && l.v2.V2Store != nil && strings.TrimSpace(accountID) != "" {
-		out = append(out, signalPeersFromV2Store(l.v2.V2Store, accountID, convID, sigContacts)...)
+		v2Peers, err := signalPeersFromV2Store(l.v2.V2Store, accountID, convID, sigContacts)
+		if err != nil {
+			l.logger.Warn().Err(err).Msg("Failed to look up Signal peer in v2 store")
+			return nil, err
+		}
+		out = append(out, v2Peers...)
 	}
-	return out
+	return out, nil
 }
 
 func signalPeersFromContacts(convID string, contacts map[string]string) []string {
@@ -236,33 +369,42 @@ func signalNumberHasOtherACI(contacts map[string]string, number, aci string) boo
 	return false
 }
 
-func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sigContacts map[string]string) []string {
+func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sigContacts map[string]string) ([]string, error) {
 	if v2Store == nil || strings.TrimSpace(accountID) == "" {
-		return nil
+		return nil, nil
 	}
 	addr, ok := strings.CutPrefix(strings.TrimSpace(remote), "signal:")
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
-		return nil
+		return nil, nil
 	}
 	key, err := v2keys.IdentityKey(accountID, "signal", addr)
 	if err != nil || (key.Kind != "signal_aci" && key.Kind != "e164") {
-		return nil
+		return nil, nil
 	}
 	ident, err := v2Store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
 	if err != nil {
-		return nil
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	srcLink, err := v2Store.GetPersonIdentity(ident.IdentityID)
-	if err != nil || srcLink.Confidence < 1.0 || srcLink.Provenance != sqlite.IdentityProvenanceBridgeAlias {
-		return nil
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if srcLink.Confidence < 1.0 || srcLink.Provenance != sqlite.IdentityProvenanceBridgeAlias {
+		return nil, nil
 	}
 	links, err := v2Store.ListPersonIdentities(srcLink.PersonID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, link := range links {
@@ -270,7 +412,13 @@ func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sig
 			continue
 		}
 		peerIdent, err := v2Store.GetIdentity(link.IdentityID)
-		if err != nil || peerIdent.AccountID != accountID {
+		if err != nil {
+			if errors.Is(err, sqlite.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		if peerIdent.AccountID != accountID {
 			continue
 		}
 		if peerIdent.Kind != sqlite.IdentityKind("signal_aci") && peerIdent.Kind != sqlite.IdentityKind("e164") {
@@ -302,7 +450,7 @@ func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sig
 		out = append(out, "signal:"+canonical)
 	}
 	if len(out) != 1 {
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
 }

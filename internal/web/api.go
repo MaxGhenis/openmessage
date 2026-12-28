@@ -354,6 +354,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return snap, nil
 		}
 		projected := make(map[string]string, len(raw))
+		resolver := peerLookup.newResolver()
 		if opts.V2Primary && opts.V2 != nil && opts.V2.V2Store != nil {
 			accounts, err := opts.V2.V2Store.ListAccounts()
 			if err != nil {
@@ -364,7 +365,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					if platformForV2BridgeKey(acct.BridgeKey) != key.Platform {
 						continue
 					}
-					for _, remoteID := range peerLookup.expand(key.Platform, acct.AccountID, key.RemoteConversationID) {
+					remoteIDs, expandErr := resolver.expand(key.Platform, acct.AccountID, key.RemoteConversationID)
+					if expandErr != nil {
+						remoteIDs = []string{key.RemoteConversationID}
+					}
+					for _, remoteID := range remoteIDs {
 						conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, remoteID)
 						if err != nil {
 							if errors.Is(err, sqlite.ErrNotFound) {
@@ -380,7 +385,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		} else {
 			for key, mode := range raw {
-				for _, remoteID := range peerLookup.expand(key.Platform, "", key.RemoteConversationID) {
+				remoteIDs, expandErr := resolver.expand(key.Platform, "", key.RemoteConversationID)
+				if expandErr != nil {
+					remoteIDs = []string{key.RemoteConversationID}
+				}
+				for _, remoteID := range remoteIDs {
 					projected[remoteID] = mergeReadReceiptMode(projected[remoteID], mode)
 				}
 			}
@@ -3320,7 +3329,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 
 			settingsMu.Lock()
-			var err error
+			var err, peerLookupErr error
 			var globalUpdated, pausedGlobalTemporarily, pausedConvTemporarily bool
 			if req.ReadReceipts.GlobalDefault != nil {
 				before := opts.ReadReceiptSettings.Snapshot()
@@ -3330,9 +3339,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				pausedGlobalTemporarily = err != nil && !*req.ReadReceipts.GlobalDefault && globalSnap.GlobalDefault != before.GlobalDefault
 			}
 			if err == nil && convID != "" {
-				remoteIDs := peerLookup.expand(convPlatform, convAccountID, convRemoteID)
-				err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, remoteIDs, convMode)
-				pausedConvTemporarily = err != nil && convMode == ReadReceiptModeOff
+				remoteIDs, expandErr := peerLookup.expand(convPlatform, convAccountID, convRemoteID)
+				if expandErr != nil {
+					if convMode == ReadReceiptModeOff {
+						peerLookupErr = expandErr
+						err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, []string{convRemoteID}, convMode)
+						pausedConvTemporarily = err != nil
+					} else {
+						err = fmt.Errorf("check linked chats: %w", expandErr)
+					}
+				} else {
+					err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, remoteIDs, convMode)
+					pausedConvTemporarily = err != nil && convMode == ReadReceiptModeOff
+				}
 			}
 			snap, projErr := projectReadReceiptSnapshot()
 			if projErr == nil && (err == nil || globalUpdated || pausedGlobalTemporarily || pausedConvTemporarily) {
@@ -3356,9 +3375,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "load read receipt settings: "+projErr.Error(), http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, map[string]any{
+			resp := map[string]any{
 				"read_receipts": snap,
-			})
+			}
+			if peerLookupErr != nil {
+				resp["warning"] = "Read receipts set to Always off for this chat, but the linked chat couldn't be checked."
+			}
+			writeJSON(w, resp)
 		default:
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		}

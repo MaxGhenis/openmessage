@@ -231,15 +231,22 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, peerLookup *read
 	}
 }
 
-func (d *readReceiptDispatcher) candidateRemoteIDs(platform, accountID, remoteConvID string) []string {
+func (d *readReceiptDispatcher) candidateRemoteIDs(platform, accountID, remoteConvID string) ([]string, error) {
 	if d.peerLookup == nil {
-		return []string{remoteConvID}
+		return []string{remoteConvID}, nil
 	}
 	return d.peerLookup.expand(platform, accountID, remoteConvID)
 }
 
-func (d *readReceiptDispatcher) effectiveEnabled(platform, accountID, remoteConvID string) bool {
-	return d.settings == nil || d.settings.EffectiveEnabledForPeers(platform, d.candidateRemoteIDs(platform, accountID, remoteConvID))
+func (d *readReceiptDispatcher) effectiveEnabled(platform, accountID, remoteConvID string) (bool, error) {
+	if d.settings == nil {
+		return true, nil
+	}
+	candidates, err := d.candidateRemoteIDs(platform, accountID, remoteConvID)
+	if err != nil {
+		return false, err
+	}
+	return d.settings.EffectiveEnabledForPeers(platform, candidates), nil
 }
 
 func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *http.Request) {
@@ -286,9 +293,17 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		})
 		return
 	}
-	if !d.effectiveEnabled(platform, accountID, remoteConvID) {
-		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
-		return
+	var initialCandidates []string
+	if d.settings != nil {
+		initialCandidates, err = d.candidateRemoteIDs(platform, accountID, remoteConvID)
+		if err != nil {
+			httpError(w, "check linked chats: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !d.settings.EffectiveEnabledForPeers(platform, initialCandidates) {
+			writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
+			return
+		}
 	}
 
 	doneIDs := make([]string, 0, len(req.Messages))
@@ -307,8 +322,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	if platform == "sms" {
 		sent := d.googleReceipts.sendWithSettings(ctx, d.googlePhone, remoteConvID, req.Messages, markDone, d.settings)
 		resp := map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs}
-		if sent == 0 && !d.effectiveEnabled(platform, accountID, remoteConvID) {
-			resp["disabled"] = true
+		if sent == 0 {
+			if enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID); peerErr == nil && !enabled {
+				resp["disabled"] = true
+			}
 		}
 		writeJSON(w, resp)
 		return
@@ -370,13 +387,26 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	dispatchCtx := ctx
 	if d.settings != nil {
 		var stopSend context.CancelFunc
-		dispatchCtx, stopSend = d.settings.ContextForConversationSendPeers(ctx, platform, d.candidateRemoteIDs(platform, accountID, remoteConvID))
+		dispatchCtx, stopSend = d.settings.ContextForConversationSendPeers(ctx, platform, initialCandidates)
 		defer stopSend()
 	}
 
 	sentCount := 0
 	for i, batch := range batches {
-		if dispatchCtx.Err() != nil || !d.effectiveEnabled(platform, accountID, remoteConvID) {
+		enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID)
+		if peerErr != nil {
+			for j := i; j < len(batches); j++ {
+				for _, item := range batches[j].items {
+					d.tracker.FinishSend(item.entry, true)
+				}
+			}
+			if sentCount == 0 {
+				httpError(w, "check linked chats: "+peerErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			break
+		}
+		if dispatchCtx.Err() != nil || !enabled {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)
@@ -419,8 +449,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	resp := map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs}
-	if sentCount == 0 && !d.effectiveEnabled(platform, accountID, remoteConvID) {
-		resp["disabled"] = true
+	if sentCount == 0 {
+		if enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID); peerErr == nil && !enabled {
+			resp["disabled"] = true
+		}
 	}
 	writeJSON(w, resp)
 }

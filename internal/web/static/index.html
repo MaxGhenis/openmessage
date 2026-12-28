@@ -11644,7 +11644,9 @@ html[data-theme="light"] .theme-icon-moon {
       }
       applyChangedReadReceiptSettings(snap);
       if (activeConvoId === id) {
-        if (mode === 'on') {
+        if (data && data.warning) {
+          showThreadFeedback(data.warning, 'request', 'error');
+        } else if (mode === 'on') {
           showThreadFeedback('Read receipts set to Always on for this chat.', 'request', 'info');
         } else if (mode === 'off') {
           showThreadFeedback('Read receipts set to Always off for this chat.', 'request', 'info');

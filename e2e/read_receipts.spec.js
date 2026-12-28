@@ -1422,7 +1422,8 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     let seq = 0;
     const sigACI = '11111111-2222-3333-4444-555555555555';
     const sigACIConvo = `signal:${sigACI}`;
-    const sigE164 = '+14155550115';
+    const sigE164 = '+15559876544';
+    const sigE164Convo = `signal:${sigE164}`;
     const waPN = '15559876543';
     const waLID = '999888777666';
     const waPNConvo = `whatsapp:${waPN}@s.whatsapp.net`;
@@ -1490,27 +1491,34 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       });
       expect(linkWA.ok()).toBe(true);
 
-      // Seed split Signal ACI thread + split WhatsApp PN & LID threads.
+      // Seed split Signal E.164 & ACI threads + split WhatsApp PN & LID threads.
+      await postSyntheticMessage(request, {
+        conversation_id: sigE164Convo,
+        body: `Signal PN seed ${now}`,
+        sender_name: 'Split Sig PN',
+        sender_number: sigE164,
+        timestamp_ms: now,
+      });
       await postSyntheticMessage(request, {
         conversation_id: sigACIConvo,
         body: `Signal ACI seed ${now}`,
-        sender_name: 'Taylor Price ACI',
+        sender_name: 'Split Sig ACI',
         sender_number: sigACI,
-        timestamp_ms: now,
+        timestamp_ms: now + 1,
       });
       await postSyntheticMessage(request, {
         conversation_id: waPNConvo,
         body: `WA PN seed ${now}`,
         sender_name: 'Split WA PN',
         sender_number: `+${waPN}`,
-        timestamp_ms: now + 1,
+        timestamp_ms: now + 2,
       });
       await postSyntheticMessage(request, {
         conversation_id: waLIDConvo,
         body: `WA LID seed ${now}`,
         sender_name: 'Split WA LID',
         sender_number: waLID,
-        timestamp_ms: now + 2,
+        timestamp_ms: now + 3,
       });
 
       const captured = await captureReadReceiptRequests(page);
@@ -1518,10 +1526,10 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       for (const pair of [
         {
           platform: 'signal',
-          firstChat: 'Taylor Price',
-          secondChat: 'Taylor Price ACI',
+          firstChat: 'Split Sig PN',
+          secondChat: 'Split Sig ACI',
           secondConvoID: sigACIConvo,
-          secondSenderName: 'Taylor Price ACI',
+          secondSenderName: 'Split Sig ACI',
           secondSenderNumber: sigACI,
         },
         {

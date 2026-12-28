@@ -233,9 +233,11 @@ func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConve
 }
 
 // SetConversationOverrideForPeers updates or clears per-conversation overrides
-// for all normalized keys in remoteConversationIDs in a single transaction. If
-// persisting 'off' fails, an in-memory fail-closed pause is latched for all
-// keys and active sends for them are canceled.
+// in a single transaction, treating remoteConversationIDs[0] as the chosen chat
+// and any remaining entries as linked peer chats:
+//   - 'off': writes 'off' to all keys (and latches failedOff on all keys on error)
+//   - 'on': writes 'on' only to the chosen chat and deletes linked peer rows
+//   - 'default': deletes all keys
 func (s *ReadReceiptSettingsStore) SetConversationOverrideForPeers(platform string, remoteConversationIDs []string, mode string) error {
 	if s == nil {
 		return errors.New("read receipt settings store unavailable")
@@ -246,6 +248,12 @@ func (s *ReadReceiptSettingsStore) SetConversationOverrideForPeers(platform stri
 	p := normalizeReadReceiptPlatform(platform)
 	if p != "" && !supportsPerChatReadReceiptOverridePlatform(p) {
 		return fmt.Errorf("per-chat read receipt overrides are not supported for platform %q", p)
+	}
+	if len(remoteConversationIDs) == 0 {
+		return errors.New("platform and remote_conversation_id are required")
+	}
+	if _, ok := normalizeOverrideKey(platform, remoteConversationIDs[0]); !ok {
+		return errors.New("platform and remote_conversation_id are required")
 	}
 	keys := normalizeOverrideKeys(platform, remoteConversationIDs)
 	if len(keys) == 0 {
@@ -263,8 +271,8 @@ func (s *ReadReceiptSettingsStore) SetConversationOverrideForPeers(platform stri
 		tx, err = s.db.Begin()
 		if err == nil {
 			now := time.Now().UnixMilli()
-			for _, key := range keys {
-				if mode == ReadReceiptModeDefault {
+			for i, key := range keys {
+				if mode == ReadReceiptModeDefault || (mode == ReadReceiptModeOn && i > 0) {
 					_, err = tx.Exec(
 						`DELETE FROM read_receipt_overrides WHERE platform = ? AND remote_conversation_id = ?`,
 						key.Platform,
@@ -302,9 +310,9 @@ func (s *ReadReceiptSettingsStore) SetConversationOverrideForPeers(platform stri
 		return fmt.Errorf("persist conversation read receipt override: %w", err)
 	}
 
-	for _, key := range keys {
+	for i, key := range keys {
 		delete(s.failedOff, key)
-		if mode == ReadReceiptModeDefault {
+		if mode == ReadReceiptModeDefault || (mode == ReadReceiptModeOn && i > 0) {
 			delete(s.overrides, key)
 		} else {
 			s.overrides[key] = mode

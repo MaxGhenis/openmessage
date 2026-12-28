@@ -6405,6 +6405,46 @@ func LookupLIDsFromSessionStore(sessionPath, pnUser string) ([]watypes.JID, erro
 	return lids, nil
 }
 
+// LoadLIDMapFromSessionStore loads all LID <-> phone-number JID mappings from
+// the read-only whatsmeow_lid_map table of sessionPath. Missing session files
+// return empty maps with a nil error.
+func LoadLIDMapFromSessionStore(sessionPath string) (lidToPN map[string]watypes.JID, pnToLIDs map[string][]watypes.JID, err error) {
+	dbh, err := openSessionStoreReadOnly(sessionPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	defer func() { _ = dbh.Close() }()
+
+	rows, err := dbh.Query(`SELECT lid, pn FROM whatsmeow_lid_map`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	lidToPN = make(map[string]watypes.JID)
+	pnToLIDs = make(map[string][]watypes.JID)
+	for rows.Next() {
+		var lid, pn string
+		if err := rows.Scan(&lid, &pn); err != nil {
+			return nil, nil, err
+		}
+		lid = strings.TrimSpace(lid)
+		pn = strings.TrimSpace(pn)
+		if lid == "" || pn == "" {
+			continue
+		}
+		lidToPN[lid] = watypes.NewJID(pn, watypes.DefaultUserServer)
+		pnToLIDs[pn] = append(pnToLIDs[pn], watypes.NewJID(lid, watypes.HiddenUserServer))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return lidToPN, pnToLIDs, nil
+}
+
 func (b *Bridge) lookupPNFromSessionStore(lidUser string) (watypes.JID, error) {
 	return LookupPNFromSessionStore(b.sessionPath, lidUser)
 }

@@ -509,9 +509,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	googleReceipts := web.NewGoogleReadReceipts()
 	googlePhone := &e2eGooglePhone{e2eAdapter: accounts["google-primary"], resume: make(chan struct{}, 1)}
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
-		Auth:                controlAuth,
-		DataDir:             dataDir,
-		Reads:               v2read.New(v2Store),
+		Auth:      controlAuth,
+		DataDir:   dataDir,
+		Reads:     v2read.New(v2Store),
 		V2Primary: true,
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
@@ -708,15 +708,15 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return
 		}
 		var req struct {
-			Body             string `json:"body"`
-			ConversationID   string `json:"conversation_id"`
-			IsFromMe         bool   `json:"is_from_me"`
-			MentionsMe       bool   `json:"mentions_me"`
-			SenderName       string `json:"sender_name"`
-			SenderNumber     string `json:"sender_number"`
-			TimestampMS      int64  `json:"timestamp_ms"`
-			Status           string `json:"status"`
-			HistorySync      bool   `json:"history_sync"`
+			Body               string `json:"body"`
+			ConversationID     string `json:"conversation_id"`
+			IsFromMe           bool   `json:"is_from_me"`
+			MentionsMe         bool   `json:"mentions_me"`
+			SenderName         string `json:"sender_name"`
+			SenderNumber       string `json:"sender_number"`
+			TimestampMS        int64  `json:"timestamp_ms"`
+			Status             string `json:"status"`
+			HistorySync        bool   `json:"history_sync"`
 			MediaMime          string `json:"media_mime"`
 			MediaBase64        string `json:"media_base64"`
 			MediaUnavailable   bool   `json:"media_unavailable"`
@@ -906,24 +906,33 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 				}
 			case "signal":
 				aci := strings.TrimSpace(req.ACI)
-				convID := "signal:" + aci
-				if err := store.DeleteConversation(convID); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-				v2ID := v2keys.DeriveID("conversation", "signal-primary", convID)
-				if _, err := v2DB.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, v2ID); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
+				e164 := strings.TrimSpace(req.E164)
+				for _, convID := range []string{"signal:" + aci, "signal:" + e164} {
+					if convID == "signal:" || (convID == "signal:"+e164 && e164 == "+14155550115") {
+						continue
+					}
+					if err := store.DeleteConversation(convID); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					v2ID := v2keys.DeriveID("conversation", "signal-primary", convID)
+					if _, err := v2DB.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, v2ID); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
 				}
 				if aciKey, err := v2keys.IdentityKey("signal-primary", "signal", aci); err == nil {
 					aciID := v2keys.DeriveID("identity", "signal-primary", aciKey.Kind+"\x1f"+aciKey.Canonical)
 					_, _ = v2DB.Exec(`DELETE FROM person_identities WHERE identity_id = ?`, aciID)
 					_, _ = v2DB.Exec(`DELETE FROM identities WHERE identity_id = ?`, aciID)
 				}
-				if e164Key, err := v2keys.IdentityKey("signal-primary", "signal", req.E164); err == nil {
+				if e164Key, err := v2keys.IdentityKey("signal-primary", "signal", e164); err == nil {
+					e164ID := v2keys.DeriveID("identity", "signal-primary", e164Key.Kind+"\x1f"+e164Key.Canonical)
 					personID := v2keys.DeriveID("person", "signal-primary", e164Key.Canonical)
 					_, _ = v2DB.Exec(`DELETE FROM person_identities WHERE person_id = ? AND provenance = ?`, personID, string(sqlite.IdentityProvenanceBridgeAlias))
+					if e164 != "+14155550115" {
+						_, _ = v2DB.Exec(`DELETE FROM identities WHERE identity_id = ?`, e164ID)
+					}
 					_, _ = v2DB.Exec(`DELETE FROM people WHERE person_id = ? AND display_name = 'Alias Peer'`, personID)
 				}
 			default:
@@ -999,9 +1008,13 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			}
 			aciID := v2keys.DeriveID("identity", "signal-primary", aciKey.Kind+"\x1f"+aciKey.Canonical)
 			e164ID := v2keys.DeriveID("identity", "signal-primary", e164Key.Kind+"\x1f"+e164Key.Canonical)
+			e164DisplayName := "Split Sig PN"
+			if existing, err := v2Store.GetIdentity(e164ID); err == nil && existing.DisplayName != "" {
+				e164DisplayName = existing.DisplayName
+			}
 			for _, id := range []sqlite.Identity{
-				{IdentityID: aciID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(aciKey.Kind), CanonicalValue: aciKey.Canonical, RawValue: req.ACI, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
-				{IdentityID: e164ID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(e164Key.Kind), CanonicalValue: e164Key.Canonical, RawValue: req.E164, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
+				{IdentityID: aciID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(aciKey.Kind), CanonicalValue: aciKey.Canonical, RawValue: req.ACI, DisplayName: "Split Sig ACI", MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
+				{IdentityID: e164ID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(e164Key.Kind), CanonicalValue: e164Key.Canonical, RawValue: req.E164, DisplayName: e164DisplayName, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
 			} {
 				if err := v2Store.UpsertIdentity(id); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1025,7 +1038,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 					return
 				}
 			}
-			if err := ensureSplitConvo("signal", "signal-primary", "signal:"+strings.TrimSpace(req.ACI), "Taylor Price ACI", strings.TrimSpace(req.ACI)); err != nil {
+			e164Trimmed := strings.TrimSpace(req.E164)
+			if existingConv, err := store.GetConversation("signal:" + e164Trimmed); err != nil || existingConv == nil {
+				if err := ensureSplitConvo("signal", "signal-primary", "signal:"+e164Trimmed, "Split Sig PN", e164Trimmed); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if err := ensureSplitConvo("signal", "signal-primary", "signal:"+strings.TrimSpace(req.ACI), "Split Sig ACI", strings.TrimSpace(req.ACI)); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
