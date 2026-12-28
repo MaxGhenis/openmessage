@@ -1427,85 +1427,94 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     const waPNConvo = `whatsapp:${waPN}@s.whatsapp.net`;
     const waLIDConvo = `whatsapp:${waLID}@lid`;
 
-    // Link Signal ACI <-> E.164 and WhatsApp LID <-> PN in backend stores.
-    const linkSig = await request.post('/_e2e/read-receipt-aliases', {
-      data: { platform: 'signal', aci: sigACI, e164: sigE164 },
-    });
-    expect(linkSig.ok()).toBe(true);
-    const linkWA = await request.post('/_e2e/read-receipt-aliases', {
-      data: { platform: 'whatsapp', lid: waLID, pn: waPN },
-    });
-    expect(linkWA.ok()).toBe(true);
+    try {
+      // Link Signal ACI <-> E.164 and WhatsApp LID <-> PN in backend stores.
+      const linkSig = await request.post('/_e2e/read-receipt-aliases', {
+        data: { platform: 'signal', aci: sigACI, e164: sigE164 },
+      });
+      expect(linkSig.ok()).toBe(true);
+      const linkWA = await request.post('/_e2e/read-receipt-aliases', {
+        data: { platform: 'whatsapp', lid: waLID, pn: waPN },
+      });
+      expect(linkWA.ok()).toBe(true);
 
-    // Seed split Signal ACI thread + split WhatsApp PN & LID threads.
-    await postSyntheticMessage(request, {
-      conversation_id: sigACIConvo,
-      body: `Signal ACI seed ${now}`,
-      sender_name: 'Taylor Price ACI',
-      sender_number: sigACI,
-      timestamp_ms: now,
-    });
-    await postSyntheticMessage(request, {
-      conversation_id: waPNConvo,
-      body: `WA PN seed ${now}`,
-      sender_name: 'Split WA PN',
-      sender_number: `+${waPN}`,
-      timestamp_ms: now + 1,
-    });
-    await postSyntheticMessage(request, {
-      conversation_id: waLIDConvo,
-      body: `WA LID seed ${now}`,
-      sender_name: 'Split WA LID',
-      sender_number: waLID,
-      timestamp_ms: now + 2,
-    });
+      // Seed split Signal ACI thread + split WhatsApp PN & LID threads.
+      await postSyntheticMessage(request, {
+        conversation_id: sigACIConvo,
+        body: `Signal ACI seed ${now}`,
+        sender_name: 'Taylor Price ACI',
+        sender_number: sigACI,
+        timestamp_ms: now,
+      });
+      await postSyntheticMessage(request, {
+        conversation_id: waPNConvo,
+        body: `WA PN seed ${now}`,
+        sender_name: 'Split WA PN',
+        sender_number: `+${waPN}`,
+        timestamp_ms: now + 1,
+      });
+      await postSyntheticMessage(request, {
+        conversation_id: waLIDConvo,
+        body: `WA LID seed ${now}`,
+        sender_name: 'Split WA LID',
+        sender_number: waLID,
+        timestamp_ms: now + 2,
+      });
 
-    // Global is OFF: set Taylor Price (E.164) to Always on -> Taylor Price ACI must show Always on & send receipts.
-    await openConversation(page, 'Taylor Price');
-    await page.locator('#chat-header-name').click();
-    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
-    await page.keyboard.press('Escape');
+      // Global is OFF: set Taylor Price (E.164) to Always on -> Taylor Price ACI must show Always on & send receipts.
+      await openConversation(page, 'Taylor Price');
+      await page.locator('#chat-header-name').click();
+      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+      await page.keyboard.press('Escape');
 
-    const captured = await captureReadReceiptRequests(page);
-    await openConversation(page, 'Taylor Price ACI');
-    await page.locator('#chat-header-name').click();
-    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
-    await page.keyboard.press('Escape');
+      const captured = await captureReadReceiptRequests(page);
+      await openConversation(page, 'Taylor Price ACI');
+      await page.locator('#chat-header-name').click();
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+      await page.keyboard.press('Escape');
 
-    const sigACIMsg = await postSyntheticMessage(request, {
-      conversation_id: sigACIConvo,
-      body: `Signal ACI live ${now}`,
-      sender_name: 'Taylor Price ACI',
-      sender_number: sigACI,
-      timestamp_ms: now + 3,
-    });
-    await expect(page.locator('#messages-area')).toContainText(`Signal ACI live ${now}`);
-    await expect.poll(() => askedMessageIDs(captured)).toContain(sigACIMsg.v2_message_id);
+      const sigACIMsg = await postSyntheticMessage(request, {
+        conversation_id: sigACIConvo,
+        body: `Signal ACI live ${now}`,
+        sender_name: 'Taylor Price ACI',
+        sender_number: sigACI,
+        timestamp_ms: now + 3,
+      });
+      await expect(page.locator('#messages-area')).toContainText(`Signal ACI live ${now}`);
+      await expect.poll(() => askedMessageIDs(captured)).toContain(sigACIMsg.v2_message_id);
 
-    // Global is ON: set Split WA PN to Always off -> Split WA LID must show Always off & block receipts.
-    await setLocalReadReceipts(page, true);
-    await request.delete('/_e2e/read-receipts');
-    captured.length = 0;
+      // Global is ON: set Split WA PN to Always off -> Split WA LID must show Always off & block receipts.
+      await setLocalReadReceipts(page, true);
+      await request.delete('/_e2e/read-receipts');
+      captured.length = 0;
 
-    await openConversation(page, 'Split WA PN');
-    await page.locator('#chat-header-name').click();
-    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
-    await page.keyboard.press('Escape');
+      await openConversation(page, 'Split WA PN');
+      await page.locator('#chat-header-name').click();
+      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
+      await page.keyboard.press('Escape');
 
-    await openConversation(page, 'Split WA LID');
-    await page.locator('#chat-header-name').click();
-    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
-    await page.keyboard.press('Escape');
+      await openConversation(page, 'Split WA LID');
+      await page.locator('#chat-header-name').click();
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+      await page.keyboard.press('Escape');
 
-    const waLIDMsg = await postSyntheticMessage(request, {
-      conversation_id: waLIDConvo,
-      body: `WA LID blocked ${now}`,
-      sender_name: 'Split WA LID',
-      sender_number: waLID,
-      timestamp_ms: now + 4,
-    });
-    await expect(page.locator('#messages-area')).toContainText(`WA LID blocked ${now}`);
-    await page.waitForTimeout(250);
-    expect(askedMessageIDs(captured)).not.toContain(waLIDMsg.v2_message_id);
+      const waLIDMsg = await postSyntheticMessage(request, {
+        conversation_id: waLIDConvo,
+        body: `WA LID blocked ${now}`,
+        sender_name: 'Split WA LID',
+        sender_number: waLID,
+        timestamp_ms: now + 4,
+      });
+      await expect(page.locator('#messages-area')).toContainText(`WA LID blocked ${now}`);
+      await page.waitForTimeout(250);
+      expect(askedMessageIDs(captured)).not.toContain(waLIDMsg.v2_message_id);
+    } finally {
+      await request.delete('/_e2e/read-receipt-aliases', {
+        data: { platform: 'signal', aci: sigACI, e164: sigE164 },
+      });
+      await request.delete('/_e2e/read-receipt-aliases', {
+        data: { platform: 'whatsapp', lid: waLID, pn: waPN },
+      });
+    }
   });
 });

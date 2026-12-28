@@ -858,7 +858,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	})
 
 	mux.HandleFunc("/_e2e/read-receipt-aliases", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
+		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
@@ -871,6 +871,68 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			v2DB, err := sql.Open("sqlite", v2StorePath)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer func() { _ = v2DB.Close() }()
+			if _, err := v2DB.Exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			switch strings.ToLower(strings.TrimSpace(req.Platform)) {
+			case "whatsapp":
+				pn := strings.TrimSpace(req.PN)
+				lid := strings.TrimSpace(req.LID)
+				dbPath := filepath.Join(dataDir, "whatsapp-session.db")
+				if sessDB, err := sql.Open("sqlite", dbPath); err == nil {
+					_, _ = sessDB.Exec(`DELETE FROM whatsmeow_lid_map WHERE lid = ? OR pn = ?`, lid, pn)
+					_ = sessDB.Close()
+				}
+				for _, convID := range []string{"whatsapp:" + pn + "@s.whatsapp.net", "whatsapp:" + lid + "@lid"} {
+					if err := store.DeleteConversation(convID); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					v2ID := v2keys.DeriveID("conversation", "whatsapp-primary", convID)
+					if _, err := v2DB.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, v2ID); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+				}
+			case "signal":
+				aci := strings.TrimSpace(req.ACI)
+				convID := "signal:" + aci
+				if err := store.DeleteConversation(convID); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				v2ID := v2keys.DeriveID("conversation", "signal-primary", convID)
+				if _, err := v2DB.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, v2ID); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				if aciKey, err := v2keys.IdentityKey("signal-primary", "signal", aci); err == nil {
+					aciID := v2keys.DeriveID("identity", "signal-primary", aciKey.Kind+"\x1f"+aciKey.Canonical)
+					_, _ = v2DB.Exec(`DELETE FROM person_identities WHERE identity_id = ?`, aciID)
+					_, _ = v2DB.Exec(`DELETE FROM identities WHERE identity_id = ?`, aciID)
+				}
+				if e164Key, err := v2keys.IdentityKey("signal-primary", "signal", req.E164); err == nil {
+					personID := v2keys.DeriveID("person", "signal-primary", e164Key.Canonical)
+					_, _ = v2DB.Exec(`DELETE FROM person_identities WHERE person_id = ? AND provenance = ?`, personID, string(sqlite.IdentityProvenanceBridgeAlias))
+					_, _ = v2DB.Exec(`DELETE FROM people WHERE person_id = ? AND display_name = 'Alias Peer'`, personID)
+				}
+			default:
+				http.Error(w, "unsupported platform", http.StatusBadRequest)
+				return
+			}
+			events.PublishConversations()
+			signalE2EChange()
+			writeJSON(w, map[string]any{"success": true})
 			return
 		}
 		ensureSplitConvo := func(platform, accountID, convID, title, number string) error {
