@@ -1,0 +1,62 @@
+name: Upgrade rehearsal for 0.3.1, publishes nothing (temporary)
+on:
+  push:
+    branches: ['test/om-up031-small']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    name: From ${{ matrix.from }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [v0.3.0, v0.2.9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: The old data folder opens in the new version and back again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ matrix.from }}
+        run: |
+          set -euo pipefail
+          mkdir old && gh release download "$FROM" -p openmessage-linux-amd64.tar.gz -O - | tar -xz -C old
+          CGO_ENABLED=0 go build -o new .
+          export OPENMESSAGES_DATA_DIR="$RUNNER_TEMP/data" OPENMESSAGES_MACOS_NOTIFICATIONS=0 OPENMESSAGES_DISABLE_LOCAL_IMPORT=1; mkdir -p "$OPENMESSAGES_DATA_DIR"
+          web=--web; ready=healthz; [ "$FROM" = v0.2.9 ] && { web=""; ready=api/status; }
+          up() { OPENMESSAGES_PORT=$2 "$1" serve $4 > "$3" 2>&1 < /dev/null & pid=$!; for i in $(seq 1 40); do curl -fs -o /dev/null "http://127.0.0.1:$2/$5" 2>/dev/null && return 0; sleep 1; done; echo "did not start"; tail -30 "$3"; return 1; }
+          down() { kill "$pid"; wait "$pid" || true; }
+          ask() { printf 'Authorization: Bearer %s\n' "$(cat "$OPENMESSAGES_DATA_DIR/control.token")" | curl -fsS -H @- -H 'Content-Type: application/json' "$@"; }
+          up old/openmessage 7101 old.log "$web" "$ready"; down
+          db=$(find "$OPENMESSAGES_DATA_DIR" -name messages.db); sqlite3 "$db" <<'SQL'
+          INSERT INTO conversations(conversation_id,name,last_message_ts,source_platform) VALUES('c1','Mia Torres',1700000300000,'sms'),('signal:+15551234567','David Kim',1700000200000,'signal'),('whatsapp:15550001111@s.whatsapp.net','Priya Shah',1700000100000,'whatsapp');
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms) SELECT 'm'||i,'c1','Mia Torres','hello '||i,1700000000000+i*1000 FROM n;
+          INSERT INTO messages(message_id,conversation_id,sender_name,body,timestamp_ms,is_from_me) VALUES('signal:1700000200000','signal:+15551234567','Me','lunch friday',1700000200000,1);
+          SQL
+          if [ "$FROM" = v0.3.0 ]; then
+            up old/openmessage 7102 old2.log "$web" "$ready"
+            ask -d '{"read_receipts":{"global_default":true}}' http://127.0.0.1:7102/api/settings; echo; down
+          fi
+          u=http://127.0.0.1:7103; up ./new 7103 new.log --web healthz
+          ask "$u/api/conversations" | tee chats.json | head -c 500; echo; for n in 'Mia Torres' 'David Kim' 'Priya Shah'; do grep -q "$n" chats.json; done
+          ask "$u/api/conversations/c1/messages?limit=5" | grep -q 'hello 300'
+          ask "$u/api/search/messages?q=lunch" | grep -q 'lunch friday'
+          ask "$u/api/settings" | tee set.json; echo; [ "$FROM" = v0.3.0 ] && want=true || want=false; [ "$(jq .read_receipts.global_default set.json)" = $want ]
+          ask -d '{"read_receipts":{"conversation_id":"signal:+15551234567","mode":"off"}}' "$u/api/settings" > /dev/null
+          ask -d '{"read_receipts":{"conversation_id":"whatsapp:15550001111@s.whatsapp.net","mode":"on"}}' "$u/api/settings" > /dev/null
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://example.com' -H 'Content-Type: text/plain' -d '{"conversation_id":"c1","message":"x"}' "$u/api/send"); echo "send from a web page: $code"; case "$code" in 401|403) ;; *) exit 1;; esac
+          ask "$u/api/diagnostics" > diag.json; grep -c . diag.json; if grep -E '15551234567|15550001111|David Kim|Priya Shah|Mia Torres' diag.json; then echo "diagnostics name someone"; exit 1; fi
+          down
+          u=http://127.0.0.1:7104; up ./new 7104 new2.log --web healthz
+          ask "$u/api/settings" | tee set.json; echo; [ "$(jq -c '.read_receipts.overrides|to_entries|map(.value)|sort' set.json)" = '["off","on"]' ]; [ "$(jq .read_receipts.global_default set.json)" = $want ]
+          down; [ "$(sqlite3 "$db" 'PRAGMA integrity_check')" = ok ]; [ "$(sqlite3 "$db" 'SELECT COUNT(*) FROM messages')" = 301 ]
+          if grep -hiE '"level":"(error|fatal)"|panic| ERR ' new.log new2.log; then echo "errors in the log"; exit 1; fi
+          if [ "$FROM" = v0.3.0 ]; then
+            up old/openmessage 7105 back.log --web healthz; ask http://127.0.0.1:7105/api/conversations | grep -q 'David Kim'; [ "$(ask http://127.0.0.1:7105/api/settings | jq .read_receipts.global_default)" = true ]; down
+            [ "$(sqlite3 "$db" 'SELECT COUNT(*) FROM messages')" = 301 ]; echo "REHEARSAL OK: 0.3.0 still opens the folder afterwards"
+          fi
+          echo "REHEARSAL OK: upgrade from $FROM keeps all 301 messages and the receipt settings"
