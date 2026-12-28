@@ -147,7 +147,7 @@ async function searchAndSelectOk(panel) {
   await search.fill('raised hand');
   await expect(first).toHaveAttribute('data-emoji', '✋');
   await search.fill('skin tone');
-  await expect(first).toHaveAttribute('data-emoji', '👋');
+  await expect(first).toHaveAttribute('data-emoji', '👋🏻');
   await search.fill('ok');
   await expect(first).toHaveAttribute('data-emoji', '👌');
   await expect(first).toHaveAttribute('data-name', 'ok okay perfect OK hand');
@@ -256,6 +256,62 @@ test('Enter in both pickers uses the matched variant for gender queries and past
   await expect(panel2).not.toHaveClass(/show/);
   await expect.poll(() => reactions.length).toBe(2);
   expect(reactions[1]).toMatchObject({ message_id: messageID, emoji: '🧑🏿', action: 'add' });
+});
+
+test('pasting 👍🏽 updates the tile in both pickers so clicking sends 👍🏽 and clearing restores the chosen variant', async ({ page }) => {
+  await openThread(page);
+  const reactions = [];
+  await page.route('**/api/react', async route => {
+    reactions.push(route.request().postDataJSON());
+    await route.fulfill({ json: { ok: true } });
+  });
+
+  const input = page.locator('#compose-input');
+  await page.locator('#compose-emoji-btn').click();
+  const composeSearch = page.locator('#compose-emoji-search');
+  const composeThumbs = page.locator('#compose-emoji-grid button[data-base="👍"]');
+  await expect(composeThumbs).toHaveAttribute('data-emoji', '👍');
+
+  await composeSearch.fill('👍🏽');
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+  await expect(composeThumbs).toHaveAttribute('data-emoji', '👍🏽');
+  await expect(composeThumbs).toHaveAttribute('title', 'thumbs up: medium skin tone');
+  await expect(composeThumbs).toHaveAccessibleName('thumbs up: medium skin tone');
+  await composeThumbs.click();
+  await expect(input).toHaveValue('👍🏽');
+
+  await composeSearch.fill('');
+  await expect(composeThumbs).toHaveAttribute('data-emoji', '👍');
+  await expect(composeThumbs).toHaveAttribute('title', 'thumbs up');
+  await page.keyboard.press('Escape');
+
+  const messageID = await page.locator('#messages-area .msg').last().getAttribute('data-msg-id');
+  const targetMsg = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
+  const panel = await openReactionPicker(targetMsg);
+  const reactionThumbs = panel.locator('.emoji-grid button[data-base="👍"]');
+  await expect(reactionThumbs).toHaveAttribute('data-emoji', '👍');
+  await panel.locator('.emoji-search input').fill('👍🏽');
+  await expect(panel.locator('.emoji-grid button:visible')).toHaveCount(1);
+  await expect(reactionThumbs).toHaveAttribute('data-emoji', '👍🏽');
+  await expect(reactionThumbs).toHaveAttribute('title', 'thumbs up: medium skin tone');
+  await expect(reactionThumbs).toHaveAccessibleName('thumbs up: medium skin tone');
+  await reactionThumbs.click();
+  await expect(panel).not.toHaveClass(/show/);
+  await expect.poll(() => reactions.length).toBe(1);
+  expect(reactions[0]).toMatchObject({ message_id: messageID, emoji: '👍🏽', action: 'add' });
+  await page.waitForTimeout(500);
+  expect(reactions).toHaveLength(1);
+
+  // When a chosen variant is stored, searching another variant shows it and clearing puts the chosen one back.
+  await page.locator('#compose-emoji-btn').click();
+  await composeThumbs.click({ button: 'right' });
+  await page.locator('#compose-emoji-panel .emoji-variant-popover button[data-emoji="👍🏻"]').click();
+  await expect(input).toHaveValue('👍🏽👍🏻');
+  await composeSearch.fill('👍🏽');
+  await expect(composeThumbs).toHaveAttribute('data-emoji', '👍🏽');
+  await composeSearch.fill('');
+  await expect(composeThumbs).toHaveAttribute('data-emoji', '👍🏻');
+  await expect(composeThumbs).toHaveAttribute('title', 'thumbs up: light skin tone');
 });
 
 test('Enter picks the first match on screen after the list was scrolled', async ({ page }) => {

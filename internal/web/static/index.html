@@ -15091,6 +15091,18 @@ html[data-theme="light"] .theme-icon-moon {
     return { displayEmoji, labelText, searchName, hasVariants };
   }
 
+  function setEmojiTileDisplay(btn, emoji) {
+    if (!btn || !emoji) return;
+    if (btn.dataset.emoji === emoji) return;
+    const label = EMOJI_NAMES.get(emoji) || EN[emoji] || emoji;
+    btn.dataset.emoji = emoji;
+    btn.textContent = emoji;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.style.fontSize = '';
+    delete btn.dataset.fittedWidth;
+  }
+
   function setPreferredEmojiVariant(baseEmoji, chosenEmoji) {
     const variants = EMOJI_VARIANTS[baseEmoji];
     if (!variants || !variants.includes(chosenEmoji)) return;
@@ -15099,15 +15111,9 @@ html[data-theme="light"] .theme-icon-moon {
       prefs[baseEmoji] = chosenEmoji;
       localStorage.setItem(EMOJI_VARIANT_STORAGE_KEY, JSON.stringify(prefs));
     } catch {}
-    const label = EMOJI_NAMES.get(chosenEmoji) || EN[chosenEmoji] || chosenEmoji;
     document.querySelectorAll('.emoji-grid button[data-base]').forEach((btn) => {
       if (btn.dataset.base !== baseEmoji) return;
-      btn.dataset.emoji = chosenEmoji;
-      btn.textContent = chosenEmoji;
-      btn.title = label;
-      btn.setAttribute('aria-label', label);
-      btn.style.fontSize = '';
-      delete btn.dataset.fittedWidth;
+      setEmojiTileDisplay(btn, chosenEmoji);
     });
     fitOpenEmojiGrids();
   }
@@ -15195,7 +15201,7 @@ html[data-theme="light"] .theme-icon-moon {
     let longPressTimer = null;
     let startX = 0;
     let startY = 0;
-    let suppressClickUntil = 0;
+    let suppressPointerClick = false;
     let dragSelectArmed = false;
     let dragBaseEmoji = '';
     let dragOriginX = 0;
@@ -15220,7 +15226,6 @@ html[data-theme="light"] .theme-icon-moon {
     };
     const resetGestureState = () => {
       clearLongPress();
-      suppressClickUntil = 0;
       dragSelectArmed = false;
       hasMovedDuringDrag = false;
       activePointerId = null;
@@ -15245,7 +15250,6 @@ html[data-theme="light"] .theme-icon-moon {
       const baseEmoji = dragBaseEmoji;
       dragSelectArmed = false;
       hasMovedDuringDrag = false;
-      suppressClickUntil = Date.now() + 500;
       const vBtn = wasMoved ? hitVariantButton(e.clientX, e.clientY) : null;
       clearDragHover();
       if (vBtn) {
@@ -15285,6 +15289,7 @@ html[data-theme="light"] .theme-icon-moon {
       });
     }
     panel.addEventListener('pointerdown', (e) => {
+      suppressPointerClick = false;
       if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover')) {
         resetGestureState();
         if (isCompose && isComposeEmojiPrimaryPointer(e)) setComposeEmojiPointerGuard(true);
@@ -15304,7 +15309,7 @@ html[data-theme="light"] .theme-icon-moon {
       window.addEventListener('pointercancel', handlePointerCancel);
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
-        suppressClickUntil = Date.now() + 500;
+        suppressPointerClick = true;
         dragSelectArmed = true;
         dragBaseEmoji = btn.dataset.base || btn.dataset.emoji || '';
         dragOriginX = startX;
@@ -15341,8 +15346,7 @@ html[data-theme="light"] .theme-icon-moon {
     });
     panel.addEventListener('click', (e) => {
       if (e.target && e.target.closest && e.target.closest('.emoji-variant-popover')) return;
-      if (Date.now() < suppressClickUntil) {
-        suppressClickUntil = 0;
+      if (suppressPointerClick && e.detail > 0) {
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -15351,6 +15355,10 @@ html[data-theme="light"] .theme-icon-moon {
     }, true);
     panel.addEventListener('keydown', (e) => {
       const pop = panel.querySelector(':scope > .emoji-variant-popover.show');
+      if (pop && e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        closeEmojiVariantPopover(pop, { restoreFocus: true });
+        return;
+      }
       const vBtn = e.target && e.target.closest ? e.target.closest('.emoji-variant-popover button') : null;
       if (vBtn && pop && pop.contains(vBtn)) {
         const navKeys = ['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Home', 'End'];
@@ -15396,11 +15404,6 @@ html[data-theme="light"] .theme-icon-moon {
         e.stopPropagation();
         resetGestureState();
         openEmojiVariantPopover(panel, tileBtn, onSelect, { focusMenu: true });
-        return;
-      }
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
       }
     });
   }
@@ -18904,24 +18907,6 @@ html[data-theme="light"] .theme-icon-moon {
       emoji.startsWith(rawQuery);
   }
 
-  function resolveSearchMatchEmoji(btn, rawQuery) {
-    const displayEmoji = btn.dataset.emoji || btn.textContent.trim();
-    const baseEmoji = btn.dataset.base || displayEmoji;
-    const raw = String(rawQuery || '').trim();
-    if (!raw) return displayEmoji;
-    if (EMOJI_NAMES.has(raw)) return raw;
-    const variants = EMOJI_VARIANTS[baseEmoji];
-    if (!variants || variants.length < 2) return displayEmoji;
-    const query = raw.toLowerCase();
-    const includeSkinTone = query.includes('skin') || query.includes('tone');
-    if (emojiVariantMatchesQuery(displayEmoji, baseEmoji, raw, query, includeSkinTone)) {
-      return displayEmoji;
-    }
-    return variants.find((v) =>
-      emojiVariantMatchesQuery(v, baseEmoji, raw, query, includeSkinTone)
-    ) || displayEmoji;
-  }
-
   function handleEmojiSearchKeydown(e) {
     if (e.key !== 'Enter' || e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey ||
         e.isComposing || e.keyCode === 229 || !e.currentTarget.value.trim()) return;
@@ -18936,20 +18921,6 @@ html[data-theme="light"] .theme-icon-moon {
     });
     if (!firstMatch) return;
     e.preventDefault();
-    const matchedEmoji = resolveSearchMatchEmoji(firstMatch, e.currentTarget.value);
-    const currentEmoji = firstMatch.dataset.emoji || firstMatch.textContent.trim();
-    if (matchedEmoji && matchedEmoji !== currentEmoji) {
-      if (panel === $composeEmojiPanel) {
-        setComposeEmojiPointerGuard(false);
-        insertComposeEmoji(matchedEmoji);
-        return;
-      }
-      const resolvedId = emojiPanelMessageID(panel || firstMatch, '');
-      if (resolvedId) {
-        sendReaction(resolvedId, matchedEmoji);
-        return;
-      }
-    }
     firstMatch.click();
   }
 
@@ -18961,23 +18932,31 @@ html[data-theme="light"] .theme-icon-moon {
     const query = raw.toLowerCase();
     const isExactEmoji = !!(raw && EMOJI_NAMES.has(raw));
     const includeSkinTone = query.includes('skin') || query.includes('tone');
+    const prefs = loadEmojiVariantPrefs();
     grid.querySelectorAll('button').forEach(btn => {
-      const displayEmoji = btn.dataset.emoji || '';
-      const baseEmoji = btn.dataset.base || displayEmoji;
+      const baseEmoji = btn.dataset.base || btn.dataset.emoji || '';
+      const preferredEmoji = getPreferredEmojiVariant(baseEmoji, prefs);
       const variants = EMOJI_VARIANTS[baseEmoji];
-      let match = !raw;
-      if (!match) {
-        if (isExactEmoji) {
-          match = displayEmoji === raw || baseEmoji === raw ||
-            !!(variants && variants.includes(raw));
-        } else {
-          match = emojiVariantMatchesQuery(displayEmoji, baseEmoji, raw, query, includeSkinTone) ||
-            !!(variants && variants.some((v) =>
-              emojiVariantMatchesQuery(v, baseEmoji, raw, query, includeSkinTone)
-            ));
+      let matchedEmoji = '';
+      if (!raw) {
+        matchedEmoji = preferredEmoji;
+      } else if (isExactEmoji) {
+        if (preferredEmoji === raw || baseEmoji === raw || (variants && variants.includes(raw))) {
+          matchedEmoji = raw;
         }
+      } else if (emojiVariantMatchesQuery(preferredEmoji, baseEmoji, raw, query, includeSkinTone)) {
+        matchedEmoji = preferredEmoji;
+      } else if (variants) {
+        matchedEmoji = variants.find((v) =>
+          emojiVariantMatchesQuery(v, baseEmoji, raw, query, includeSkinTone)
+        ) || '';
       }
-      btn.style.display = match ? '' : 'none';
+      if (matchedEmoji) {
+        setEmojiTileDisplay(btn, matchedEmoji);
+        btn.style.display = '';
+      } else {
+        btn.style.display = 'none';
+      }
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
       let next = label.nextElementSibling;

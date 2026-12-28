@@ -3136,10 +3136,9 @@ test('compose emoji picker fills available width and height without unnecessary 
 });
 
 test('compose and reaction emoji pickers collapse skin-tone/gender variants behind long-press and drag popover', async ({ page }) => {
-  let reactedEmoji = null;
+  const reactions = [];
   await page.route('**/api/react', async (route) => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    reactedEmoji = body.emoji;
+    reactions.push(JSON.parse(route.request().postData() || '{}'));
     await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
   });
 
@@ -3157,14 +3156,17 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(facepalmTile).toHaveClass(/has-variants/);
   await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
 
-  // Gender-specific queries ("woman facepalm") also match the collapsed neutral tile.
-  await composeSearch.fill('woman facepalm');
-  await expect(facepalmTile).toBeVisible();
-  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
-
   // Quick click inserts the default neutral emoji.
   await facepalmTile.click();
   await expect(page.locator('#compose-input')).toHaveValue('🤦');
+
+  // Gender-specific queries ("woman facepalm") match the collapsed tile and display that variant on it.
+  await composeSearch.fill('woman facepalm');
+  await expect(facepalmTile).toBeVisible();
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+  await composeSearch.fill('facepalm');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦');
 
   // Long-press held >= 950ms without dragging opens the 18-variant popover without inserting on release.
   const box = await facepalmTile.boundingBox();
@@ -3184,8 +3186,8 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop).not.toHaveClass(/show/);
   await expect(composePanel).toHaveClass(/show/);
 
-  // Pressing on a tile and releasing outside the panel cleans up gesture state without leaking a click,
-  // and the next press immediately clears suppression instead of ignoring clicks for 500ms.
+  // Pressing on a tile and releasing outside the picker cleans up gesture state without leaking a click,
+  // and clicking another tile straight away works without a new search in between.
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
   await page.waitForTimeout(450);
@@ -3195,14 +3197,30 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(page.locator('#compose-input')).toHaveValue('🤦');
   await page.locator('#compose-emoji-btn').click();
   await expect(composePanel).toHaveClass(/show/);
-  await composeSearch.fill('grinning');
   await page.locator('#compose-emoji-grid button[data-emoji="😀"]').click();
   await expect(page.locator('#compose-input')).toHaveValue('🤦😀');
+
+  // If gesture ends outside without closing the panel (e.g. pointercancel), clicking another visible tile straight away still works.
+  await composeSearch.fill('face');
+  const grinningTile = page.locator('#compose-emoji-grid button[data-emoji="😀"]');
+  await expect(grinningTile).toBeVisible();
+  const facepalmBox = await facepalmTile.boundingBox();
+  expect(facepalmBox).not.toBeNull();
+  await page.mouse.move(facepalmBox.x + facepalmBox.width / 2, facepalmBox.y + facepalmBox.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true })));
+  await page.mouse.up();
+  await expect(composePanel).toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀');
+  await grinningTile.click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀');
   await composeSearch.fill('woman facepalm');
   await facepalmTile.click({ button: 'right' });
   await expect(composeVariantPop).toHaveClass(/show/);
   await composeVariantPop.locator('button[data-emoji="🤦"]').click();
-  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦');
 
   // Closing the picker during a 400ms hold cancels the timer so the menu doesn't open inside the closed picker.
   await composeSearch.fill('facepalm');
@@ -3225,7 +3243,7 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop).toHaveClass(/show/);
   await composeVariantPop.locator('button[data-emoji="🤦🏽‍♂️"]').click();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏽‍♂️');
 
   // Hold-and-drag onto a variant highlights it and selects on release.
@@ -3239,7 +3257,7 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop.locator('button[data-emoji="🤦‍♀️"]')).toHaveClass(/drag-hover/);
   await page.mouse.up();
   await expect(composeVariantPop).not.toHaveClass(/show/);
-  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️🤦‍♀️');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️🤦‍♀️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
 
   // Large variant menus (e.g., 🤼 with 78 variants) allow vertical touch scrolling (`touch-action: pan-y`).
@@ -3272,7 +3290,7 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   await expect(composeVariantPop).toHaveClass(/show/);
   await expect(composeVariantPop.locator('button')).toHaveCount(6);
   await composeVariantPop.locator('button[data-emoji="👍🏽"]').click();
-  await expect(page.locator('#compose-input')).toHaveValue('🤦😀🤦🤦🏽‍♂️🤦‍♀️👍🏽');
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️🤦‍♀️👍🏽');
   await expect(thumbsTile).toHaveAttribute('data-emoji', '👍🏽');
 
   await composeSearch.fill('idk');
@@ -3303,12 +3321,27 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
   const shrugTile = reactionPanel.locator('.emoji-grid button[data-base="🤷"]');
   await expect(shrugTile).toBeVisible();
   await expect(reactionPanel.locator('.emoji-grid button:visible')).toHaveCount(1);
-  await shrugTile.click({ button: 'right' });
+  await reactionPanel.locator('.emoji-grid').evaluate((grid) => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  await shrugTile.hover();
+  const shrugBox = await shrugTile.boundingBox();
+  expect(shrugBox).not.toBeNull();
+  await page.mouse.move(shrugBox.x + shrugBox.width / 2, shrugBox.y + shrugBox.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
   await expect(reactionVariantPop).toHaveClass(/show/);
   await expect(reactionVariantPop.locator('button')).toHaveCount(18);
-  await reactionVariantPop.locator('button[data-emoji="🤷🏾‍♀️"]').click();
+  const shrugWomanBox = await reactionVariantPop.locator('button[data-emoji="🤷🏾‍♀️"]').boundingBox();
+  expect(shrugWomanBox).not.toBeNull();
+  await page.mouse.move(shrugWomanBox.x + shrugWomanBox.width / 2, shrugWomanBox.y + shrugWomanBox.height / 2, { steps: 5 });
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏾‍♀️"]')).toHaveClass(/drag-hover/);
+  await page.mouse.up();
   await expect(reactionPanel).not.toHaveClass(/show/);
-  await expect.poll(() => reactedEmoji).toBe('🤷🏾‍♀️');
+  await expect.poll(() => reactions.length).toBe(1);
+  expect(reactions[0].emoji).toBe('🤷🏾‍♀️');
+  await page.waitForTimeout(500);
+  expect(reactions).toHaveLength(1);
 
   // Selected variants persist in localStorage across reloads.
   await page.reload();
@@ -3372,7 +3405,25 @@ test('emoji variant popover supports keyboard open, arrow navigation, Escape foc
   await expect(page.locator('#compose-input')).toHaveValue('🤦🏻‍♀️');
   await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏻‍♀️');
 
+  // Tab in the open variant menu closes it and advances focus from its tile instead of leaving the menu open behind focus.
+  await composeSearch.fill('');
+  await facepalmTile.focus();
+  await facepalmTile.press('ArrowDown');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toBeFocused();
+
+  // Up/Down on a tile without variants is not swallowed and still navigates conversations as on main.
+  const noVariantTile = page.locator('#compose-emoji-grid button[data-emoji="😀"]');
+  await noVariantTile.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#chat-header-name')).not.toHaveText('Sarah Chen');
+
   // Reaction picker: keyboard open, arrow movement, Escape focus return, and Enter selection.
+  await openConversation(page, 'Sarah Chen');
   const msg = page.locator('#messages-area .msg').last();
   await msg.hover();
   await msg.locator('.action-react').click();
