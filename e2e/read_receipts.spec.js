@@ -1098,6 +1098,49 @@ test('Google burst rule does not claim newer messages sitting below the viewport
 });
 
 test.describe('per-chat read-receipt overrides in contact popover', () => {
+  async function loadWithoutLiveUpdates(page) {
+    await page.addInitScript(() => {
+      const ignoreWhilePaused = event => {
+        if (window.__pauseLiveUpdates) event.stopImmediatePropagation();
+      };
+      window.addEventListener('online', ignoreWhilePaused);
+      window.EventSource = class extends EventSource {
+        constructor(...args) {
+          super(...args);
+          for (const type of ['open', 'error', 'status', 'settings', 'messages', 'conversations', 'drafts']) {
+            this.addEventListener(type, ignoreWhilePaused);
+          }
+        }
+      };
+    });
+    // Startup, stream open and the stream's first status event each fetch status.
+    const startup = [];
+    const trackStatus = req => {
+      if (req.url().endsWith('/api/status')) startup.push(req);
+    };
+    page.on('request', trackStatus);
+    await page.goto('/');
+    await expect.poll(() => startup.length).toBeGreaterThanOrEqual(3);
+    await page.evaluate(() => { window.__pauseLiveUpdates = true; });
+    for (const req of startup) {
+      const response = await req.response();
+      expect(response.ok()).toBe(true);
+      await response.finished();
+    }
+    page.off('request', trackStatus);
+  }
+
+  async function holdSettingsSave(page, button, expected) {
+    let save;
+    await page.route('**/api/settings', route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      save = route;
+    });
+    await button.click();
+    await expect.poll(() => save?.request().postDataJSON().read_receipts).toEqual(expected);
+    return save;
+  }
+
   test('hides control for SMS, navigates with arrows without saving, saves on Enter/Space/click, and overrides global default', async ({ page, request }) => {
     const captured = await captureReadReceiptRequests(page);
     const now = Date.now() + 100000;
@@ -1228,35 +1271,36 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       timestamp_ms: now,
     });
 
-    // Hold /api/read-receipts for cancelMsg in flight so switching to Always off aborts it.
-    let releaseReadReceipt;
-    let readReceiptStarted;
-    const held = new Promise(resolve => { releaseReadReceipt = resolve; });
-    const started = new Promise(resolve => { readReceiptStarted = resolve; });
-    const isCancelReceiptReq = (req) => {
-      if (req.method() !== 'POST' || !req.url().endsWith('/api/read-receipts')) return false;
-      try {
-        return askedMessageIDs([req.postDataJSON()]).includes(cancelMsg.v2_message_id);
-      } catch {
-        return false;
-      }
-    };
-    await page.route('**/api/read-receipts', async (route) => {
-      if (isCancelReceiptReq(route.request())) {
-        readReceiptStarted();
-        await held;
-      }
-      await route.continue().catch(() => {});
+    let receipt;
+    let failure;
+    page.on('requestfailed', req => {
+      if (req === receipt?.request()) failure = req.failure()?.errorText;
     });
-    const aborted = page.waitForEvent('requestfailed', isCancelReceiptReq);
+    await page.route('**/api/read-receipts', route => {
+      const req = route.request();
+      if (req.method() === 'POST' && askedMessageIDs([req.postDataJSON()]).includes(cancelMsg.v2_message_id)) {
+        receipt = route;
+        return;
+      }
+      return route.continue();
+    });
     await openConversation(page, 'Lisa Rodriguez');
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('#messages-area')).toContainText(`In-flight cancel ${now}`);
-    await started;
+    await expect.poll(() => !!receipt).toBe(true);
     await page.locator('#chat-header-name').click();
-    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
-    await aborted;
-    releaseReadReceipt();
+    const off = page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]');
+    expect(failure).toBeUndefined();
+
+    // Neither the save reply nor its settings event may cancel the receipt for us.
+    const save = await holdSettingsSave(page, off, { conversation_id: cancelMsg.conversation_id, mode: 'off' });
+    await expect.poll(() => failure || '').toContain('ERR_ABORTED');
+    await expect(off).toHaveAttribute('aria-disabled', 'true');
+    await receipt.continue().catch(() => {});
+    await save.continue();
+    await expect(off).toHaveAttribute('aria-checked', 'true');
+    await expect(off).toHaveAttribute('aria-disabled', 'false');
+    await page.unroute('**/api/settings');
     await page.unroute('**/api/read-receipts');
 
     // Simulate a 500 from /api/settings when attempting Always on; verify mobile-visible error and that Always off stays selected.
@@ -1337,6 +1381,64 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       .toContain(pendingMsg.source_id);
   });
 
+  test('a failed global pause checks the default chat opened while saving from an Always on chat', async ({ page, request }) => {
+    await setLocalReadReceipts(page, true);
+    await page.clock.install();
+    await page.addInitScript(() => {
+      // Keep layout and focus changes from starting their own checks.
+      window.ResizeObserver = undefined;
+      const stop = event => event.stopImmediatePropagation();
+      window.addEventListener('focus', stop);
+      document.addEventListener('visibilitychange', stop);
+      window.visualViewport?.addEventListener('resize', stop);
+      window.visualViewport?.addEventListener('scroll', stop);
+    });
+    await loadWithoutLiveUpdates(page);
+    // Reserve space so the error cannot resize or scroll the thread.
+    await page.addStyleTag({ content: '#thread-feedback { display: block; height: 48px; }' });
+    const globalButton = page.locator('#read-receipts-btn');
+    await expect(globalButton).toHaveAttribute('aria-pressed', 'true');
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    const on = page.locator('#contact-popover [data-rr-mode="on"]');
+    await on.click();
+    await expect(on).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+
+    const captured = await captureReadReceiptRequests(page);
+    const save = await holdSettingsSave(page, globalButton, { global_default: false });
+    const now = Date.now() + 130000;
+    const msg = await postSyntheticMessage(request, {
+      conversation_id: 'signal:+14155550115',
+      body: `After failed global pause ${now}`,
+      sender_name: 'Taylor Price',
+      sender_number: '+14155550115',
+      timestamp_ms: now,
+    });
+    await openConversation(page, 'Taylor Price');
+    const body = page.locator(`.msg[data-msg-id="${msg.v2_message_id}"] > .msg-body`);
+    await expect(body).toBeInViewport();
+    await page.locator('#chat-header-name').click();
+    await expect(page.locator('#contact-popover [data-rr-mode="default"]')).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+
+    // Drain the bottom scroll frames and the checks queued by opening the chat.
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await page.clock.runFor(200);
+    await expect(body).toBeInViewport();
+    const thread = page.locator('#messages-area');
+    const scrollTop = await thread.evaluate(el => el.scrollTop);
+    expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+
+    await save.fulfill({ status: 500, contentType: 'text/plain', body: 'pause failed' });
+    await expect(page.locator('#thread-feedback')).toHaveText('pause failed');
+    await expect(globalButton).toHaveAttribute('aria-pressed', 'true');
+    // Run the retry timer without giving a new bottom scroll two frames.
+    await page.clock.fastForward(80);
+    await expect.poll(() => askedMessageIDs(captured)).toContain(msg.v2_message_id);
+    expect(await thread.evaluate(el => el.scrollTop)).toBe(scrollTop);
+  });
+
   test('hides control until settings load and suppresses new checks while global pause is pending', async ({ page, request }) => {
     const now = Date.now() + 120000;
     await openConversation(page, 'Lisa Rodriguez');
@@ -1349,33 +1451,36 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     });
     expect(setOffRes.ok()).toBe(true);
 
-    // Strip read_receipts from the first /api/status response so settings have not loaded yet.
-    let stripFirstStatus = true;
-    let releaseSecondStatus;
-    const secondStatusGate = new Promise(resolve => { releaseSecondStatus = resolve; });
+    let statusRequests = 0;
+    let openingPopover = false;
+    let popoverStatus;
     await page.route('**/api/status', async (route) => {
-      if (stripFirstStatus) {
-        stripFirstStatus = false;
-        const res = await route.fetch();
-        const json = await res.json();
-        delete json.read_receipts;
-        await route.fulfill({ response: res, json });
+      statusRequests++;
+      if (openingPopover) {
+        popoverStatus = route;
         return;
       }
-      await secondStatusGate;
-      await route.continue();
+      const res = await route.fetch();
+      const json = await res.json();
+      delete json.read_receipts;
+      await route.fulfill({ response: res, json });
     });
 
-    await page.goto('/');
+    await loadWithoutLiveUpdates(page);
     await openConversation(page, 'Lisa Rodriguez');
+    const startupRequests = statusRequests;
+    openingPopover = true;
     await page.locator('#chat-header-name').click();
     await expect(popover).toBeVisible();
+    await expect.poll(() => statusRequests).toBe(startupRequests + 1);
     await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
 
-    // Once /api/status delivers read_receipts (triggered by opening the popover), the control appears with Always off selected.
-    releaseSecondStatus();
+    await popoverStatus.continue();
+    await expect(popover.locator('.contact-popover-rr')).toBeVisible();
     await expect(popover.locator('.rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+    expect(statusRequests).toBe(startupRequests + 1);
     await page.unroute('**/api/status');
+    await page.evaluate(() => { window.__pauseLiveUpdates = false; });
     await page.keyboard.press('Escape');
 
     // Reset to Default, turn global ON, then hold global OFF in flight and ensure a new message does not send a receipt.
@@ -1387,20 +1492,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await request.delete('/_e2e/read-receipts');
 
     const captured = await captureReadReceiptRequests(page);
-    let releaseGlobalPause;
-    let globalPauseStarted;
-    const globalPauseHeld = new Promise(resolve => { releaseGlobalPause = resolve; });
-    const globalPauseStartedPromise = new Promise(resolve => { globalPauseStarted = resolve; });
-    await page.route('**/api/settings', async (route) => {
-      if (route.request().method() === 'POST') {
-        globalPauseStarted();
-        await globalPauseHeld;
-      }
-      await route.continue();
-    });
-
-    await page.locator('#read-receipts-btn').click();
-    await globalPauseStartedPromise;
+    const pause = await holdSettingsSave(page, page.locator('#read-receipts-btn'), { global_default: false });
     const msgDuringGlobalPause = await postSyntheticMessage(request, {
       conversation_id: 'conv5',
       body: `Pending global pause ${now}`,
@@ -1412,7 +1504,7 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await page.waitForTimeout(200);
     expect(askedMessageIDs(captured)).not.toContain(msgDuringGlobalPause.v2_message_id);
 
-    releaseGlobalPause();
+    await pause.continue();
     await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
     await page.unroute('**/api/settings');
   });
