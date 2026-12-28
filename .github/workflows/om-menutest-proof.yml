@@ -1,0 +1,74 @@
+name: Emoji menu test check (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [main-now, picker-now, main-settled, picker-settled, real-test]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Order of events, 60 times
+        if: matrix.arm != 'real-test'
+        run: |
+          cat > e2e/zz-menu.spec.js <<'EOS'
+          const { test, expect } = require('@playwright/test');
+          test('menu order', async ({ page }) => {
+            await page.goto('/');
+            await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+            await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+            const msg = page.locator('#messages-area .msg').last();
+            await msg.hover();
+            await msg.locator('.action-react').click();
+            await msg.locator('.emoji-picker .emoji-plus').click();
+            const panel = msg.locator('.emoji-full-panel');
+            await expect(panel).toHaveClass(/show/);
+            const grid = panel.locator('.emoji-grid');
+            await grid.evaluate((g) => {
+              window.__log = [];
+              const pop = g.parentElement.querySelector('.emoji-variant-popover');
+              const note = (what) => window.__log.push(what + '@' + Math.round(g.scrollTop));
+              g.addEventListener('scroll', () => note('scroll'));
+              window.addEventListener('contextmenu', () => setTimeout(() => {}, 0), true);
+              window.addEventListener('contextmenu', () => note('rightclick'), true);
+              new MutationObserver(() => note(pop.classList.contains('show') ? 'open' : 'closed')).observe(pop, { attributes: true, attributeFilter: ['class'] });
+            });
+            const tile = panel.locator('.emoji-grid button[data-base="👋"]');
+            if (process.env.SETTLE) {
+              await tile.scrollIntoViewIfNeeded();
+              await grid.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+            }
+            await tile.click({ button: 'right' });
+            await page.waitForTimeout(400);
+            const shown = await panel.locator('.emoji-variant-popover').evaluate((p) => p.classList.contains('show'));
+            console.log('ORDER ' + (shown ? 'stays' : 'gone') + ' ' + (await page.evaluate(() => window.__log.join(' '))));
+          });
+          EOS
+          case "${{ matrix.arm }}" in picker-*) git show bad2e05d335454950cae20c25180c4793c4f6b86:internal/web/static/index.html > internal/web/static/index.html;; esac
+          case "${{ matrix.arm }}" in *-settled) export SETTLE=1;; esac
+          bunx playwright test e2e/zz-menu.spec.js --retries=0 --repeat-each=60 --reporter=line > /tmp/out 2>&1; tail -3 /tmp/out
+          grep -o 'ORDER .*' /tmp/out | sort | uniq -c | sort -rn | head -12
+          echo "PROBE ${{ matrix.arm }} stays=$(grep -c 'ORDER stays' /tmp/out) gone=$(grep -c 'ORDER gone' /tmp/out)"
+      - name: The real test with the wait, on fresh servers
+        if: matrix.arm == 'real-test'
+        run: |
+          for i in $(seq 1 25); do bunx playwright test e2e/ui.spec.js -g 'compose and reaction emoji pickers' --retries=0 --reporter=line > /tmp/o 2>&1 || { tail -40 /tmp/o; echo "PROBE real-test FAILED round $i"; exit 1; }; done; echo "PROBE real-test 25 rounds PASS"
