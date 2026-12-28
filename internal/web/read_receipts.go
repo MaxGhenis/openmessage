@@ -229,8 +229,8 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 	}
 }
 
-func (d *readReceiptDispatcher) globalEnabled() bool {
-	return d.settings == nil || d.settings.GlobalEnabled()
+func (d *readReceiptDispatcher) effectiveEnabled(platform, remoteConvID string) bool {
+	return d.settings == nil || d.settings.EffectiveEnabled(platform, remoteConvID)
 }
 
 func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *http.Request) {
@@ -250,10 +250,6 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 	if len(req.Messages) == 0 {
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": []string{}})
-		return
-	}
-	if !d.globalEnabled() {
-		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
 		return
 	}
 	if len(req.Messages) > maxReadReceiptBatchItems {
@@ -281,6 +277,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		})
 		return
 	}
+	if !d.effectiveEnabled(platform, remoteConvID) {
+		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
+		return
+	}
 
 	doneIDs := make([]string, 0, len(req.Messages))
 	doneSeen := make(map[string]struct{}, len(req.Messages))
@@ -298,7 +298,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	if platform == "sms" {
 		sent := d.googleReceipts.sendWithSettings(ctx, d.googlePhone, remoteConvID, req.Messages, markDone, d.settings)
 		resp := map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs}
-		if sent == 0 && !d.globalEnabled() {
+		if sent == 0 && !d.effectiveEnabled(platform, remoteConvID) {
 			resp["disabled"] = true
 		}
 		writeJSON(w, resp)
@@ -361,13 +361,13 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	dispatchCtx := ctx
 	if d.settings != nil {
 		var stopSend context.CancelFunc
-		dispatchCtx, stopSend = d.settings.ContextForSend(ctx)
+		dispatchCtx, stopSend = d.settings.ContextForConversationSend(ctx, platform, remoteConvID)
 		defer stopSend()
 	}
 
 	sentCount := 0
 	for i, batch := range batches {
-		if dispatchCtx.Err() != nil || !d.globalEnabled() {
+		if dispatchCtx.Err() != nil || !d.effectiveEnabled(platform, remoteConvID) {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)
@@ -410,7 +410,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	resp := map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs}
-	if sentCount == 0 && !d.globalEnabled() {
+	if sentCount == 0 && !d.effectiveEnabled(platform, remoteConvID) {
 		resp["disabled"] = true
 	}
 	writeJSON(w, resp)

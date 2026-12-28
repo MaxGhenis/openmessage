@@ -68,6 +68,14 @@ test.beforeEach(async ({ page, request }) => {
 
 // Every test file shares one server, so leave the setting off for the next.
 test.afterEach(async ({ request }) => {
+  const statusRes = await request.get('/api/status');
+  if (statusRes.ok()) {
+    const status = await statusRes.json();
+    const overrides = (status && status.read_receipts && status.read_receipts.overrides) || {};
+    for (const convoId of Object.keys(overrides)) {
+      await request.post('/api/settings', { data: { read_receipts: { conversation_id: convoId, mode: 'default' } } });
+    }
+  }
   const res = await request.post('/api/settings', { data: { read_receipts: { global_default: false } } });
   expect(res.ok()).toBe(true);
 });
@@ -611,7 +619,7 @@ test('server-persisted global switch syncs across tabs/reloads, ignores stale lo
   // Even if a client sends POST /api/read-receipts directly while paused, the server refuses to send.
   const directRes = await request.post('/api/read-receipts', {
     data: {
-      conversation_id: 'conv5',
+      conversation_id: pausedMsg.conversation_id,
       messages: [{ message_id: pausedMsg.v2_message_id, source_id: pausedMsg.source_id, timestamp_ms: baseTS }],
     },
   });
@@ -1087,4 +1095,325 @@ test('Google burst rule does not claim newer messages sitting below the viewport
   expect(sentIDs).not.toContain(burst[11].source_id);
   expect(sentIDs).not.toContain(burst[10].source_id);
 });
+});
+
+test.describe('per-chat read-receipt overrides in contact popover', () => {
+  test('hides control for SMS, navigates with arrows without saving, saves on Enter/Space/click, and overrides global default', async ({ page, request }) => {
+    const captured = await captureReadReceiptRequests(page);
+    const now = Date.now() + 100000;
+
+    const waMsg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Per-chat WA ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    const sigMsg = await postSyntheticMessage(request, {
+      conversation_id: 'signal:+14155550115',
+      body: `Per-chat Signal ${now}`,
+      sender_name: 'Taylor Price',
+      sender_number: '+14155550115',
+      timestamp_ms: now + 1,
+    });
+
+    // SMS chat (Sarah Chen) must not show the per-chat override control.
+    await page.locator('#chat-header-name').click();
+    const popover = page.locator('#contact-popover');
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    // Global default is off; open Lisa Rodriguez and open #contact-popover.
+    await openConversation(page, 'Lisa Rodriguez');
+    await expect(page.locator('#messages-area')).toContainText(`Per-chat WA ${now}`);
+    await page.locator('#chat-header-name').click();
+    await expect(popover).toBeVisible();
+
+    const defaultBtn = popover.locator('.rr-segmented-btn[data-rr-mode="default"]');
+    const onBtn = popover.locator('.rr-segmented-btn[data-rr-mode="on"]');
+    const offBtn = popover.locator('.rr-segmented-btn[data-rr-mode="off"]');
+    await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
+
+    // Arrow keys only move focus without saving or sending receipts.
+    await defaultBtn.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(onBtn).toBeFocused();
+    await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
+    await expect(onBtn).toHaveAttribute('aria-checked', 'false');
+    await page.keyboard.press('ArrowRight');
+    await expect(offBtn).toBeFocused();
+    await expect(defaultBtn).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('ArrowLeft');
+    await expect(onBtn).toBeFocused();
+    await page.waitForTimeout(200);
+    expect(captured).toHaveLength(0);
+
+    // Pressing Enter saves Always on and sends the visible WhatsApp receipt.
+    await page.keyboard.press('Enter');
+    await expect(onBtn).toHaveAttribute('aria-checked', 'true');
+    await expect
+      .poll(async () => {
+        const list = await (await request.get('/_e2e/read-receipts')).json();
+        return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+      })
+      .toContain(waMsg.source_id);
+
+    // Turning global off while a chat is Always on notes the exception in feedback.
+    await page.keyboard.press('Escape');
+    await setLocalReadReceipts(page, true);
+    await page.locator('#read-receipts-btn').click();
+    await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#thread-feedback')).toContainText('Read receipts paused, except in chats set to Always on.');
+
+    // Reload page: Always on persists for Lisa Rodriguez, while Taylor Price remains paused.
+    const statusLoaded = page.waitForResponse(res => res.url().endsWith('/api/status') && res.ok());
+    await page.reload();
+    await statusLoaded;
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    await expect(popover.locator('.rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+
+    captured.length = 0;
+    await openConversation(page, 'Taylor Price');
+    await expect(page.locator('#messages-area')).toContainText(`Per-chat Signal ${now}`);
+    await page.waitForTimeout(250);
+    expect(askedMessageIDs(captured)).not.toContain(sigMsg.v2_message_id);
+
+    // Turn global default ON, verify sigMsg sends, then set Taylor Price to Always off FIRST.
+    await setLocalReadReceipts(page, true);
+    await expect
+      .poll(async () => {
+        const list = await (await request.get('/_e2e/read-receipts')).json();
+        return list.filter(c => c.platform === 'signal').flatMap(c => c.message_ids);
+      })
+      .toContain(sigMsg.source_id);
+
+    await page.locator('#chat-header-name').click();
+    await expect(popover).toBeVisible();
+    await offBtn.focus();
+    await page.keyboard.press('Space');
+    await expect(offBtn).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+
+    // Now post and display a new Signal message on screen; no receipt may go out.
+    captured.length = 0;
+    const sigMsg2 = await postSyntheticMessage(request, {
+      conversation_id: 'signal:+14155550115',
+      body: `Per-chat Signal blocked ${now}`,
+      sender_name: 'Taylor Price',
+      sender_number: '+14155550115',
+      timestamp_ms: now + 2,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`Per-chat Signal blocked ${now}`);
+    await expect(page.locator(`.msg[data-msg-id="${sigMsg2.v2_message_id}"] > .msg-body`)).toBeInViewport();
+    await page.waitForTimeout(250);
+    expect(askedMessageIDs(captured)).not.toContain(sigMsg2.v2_message_id);
+    const sigReceipts = (await (await request.get('/_e2e/read-receipts')).json())
+      .filter(c => c.platform === 'signal')
+      .flatMap(c => c.message_ids);
+    expect(sigReceipts).not.toContain(sigMsg2.source_id);
+  });
+
+  test('reports failure accurately, keeps selected option, resumes check on failed reset, and aborts in-flight receipt on Always off', async ({ page, request }) => {
+    await setLocalReadReceipts(page, true);
+    const now = Date.now() + 110000;
+
+    const cancelMsg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `In-flight cancel ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+
+    // Hold /api/read-receipts for cancelMsg in flight so switching to Always off aborts it.
+    let releaseReadReceipt;
+    let readReceiptStarted;
+    const held = new Promise(resolve => { releaseReadReceipt = resolve; });
+    const started = new Promise(resolve => { readReceiptStarted = resolve; });
+    const isCancelReceiptReq = (req) => {
+      if (req.method() !== 'POST' || !req.url().endsWith('/api/read-receipts')) return false;
+      try {
+        return askedMessageIDs([req.postDataJSON()]).includes(cancelMsg.v2_message_id);
+      } catch {
+        return false;
+      }
+    };
+    await page.route('**/api/read-receipts', async (route) => {
+      if (isCancelReceiptReq(route.request())) {
+        readReceiptStarted();
+        await held;
+      }
+      await route.continue().catch(() => {});
+    });
+    const aborted = page.waitForEvent('requestfailed', isCancelReceiptReq);
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('#messages-area')).toContainText(`In-flight cancel ${now}`);
+    await started;
+    await page.locator('#chat-header-name').click();
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
+    await aborted;
+    releaseReadReceipt();
+    await page.unroute('**/api/read-receipts');
+
+    // Simulate a 500 from /api/settings when attempting Always on; verify mobile-visible error and that Always off stays selected.
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'db write failed' });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+    const feedback = page.locator('#thread-feedback');
+    await expect(feedback).toHaveClass(/active/);
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    await expect(feedback).toContainText('db write failed');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'false');
+    await page.unroute('**/api/settings');
+
+    // Connection drop after the server saved reports that the server already reflects the setting.
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fetch();
+        await route.abort();
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+    await expect(feedback).toHaveAttribute('data-tone', 'error');
+    await expect(feedback).toContainText('server already reflects');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/settings');
+
+    // With global off and chat Always on, a failed reset to Default must block new messages while pending and resume checking once the reset fails.
+    await page.keyboard.press('Escape');
+    await setLocalReadReceipts(page, false);
+    await request.delete('/_e2e/read-receipts');
+    const captured = await captureReadReceiptRequests(page);
+    await page.locator('#chat-header-name').click();
+    let releaseReset;
+    let resetStarted;
+    const resetHeld = new Promise(resolve => { releaseReset = resolve; });
+    const resetStartedPromise = new Promise(resolve => { resetStarted = resolve; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        resetStarted();
+        await resetHeld;
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'reset failed' });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="default"]').click();
+    await resetStartedPromise;
+    const pendingMsg = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Resume after failed reset ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now + 1,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`Resume after failed reset ${now}`);
+    await page.waitForTimeout(200);
+    expect(askedMessageIDs(captured)).not.toContain(pendingMsg.v2_message_id);
+
+    releaseReset();
+    await expect(feedback).toContainText('reset failed');
+    await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/settings');
+    await page.keyboard.press('Escape');
+    await expect.poll(() => askedMessageIDs(captured)).toContain(pendingMsg.v2_message_id);
+    await expect
+      .poll(async () => {
+        const list = await (await request.get('/_e2e/read-receipts')).json();
+        return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+      })
+      .toContain(pendingMsg.source_id);
+  });
+
+  test('hides control until settings load and suppresses new checks while global pause is pending', async ({ page, request }) => {
+    const now = Date.now() + 120000;
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    const popover = page.locator('#contact-popover');
+    const waConvoId = await popover.locator('.contact-popover-rr').getAttribute('data-rr-convo-id');
+    expect(waConvoId).toBeTruthy();
+    const setOffRes = await request.post('/api/settings', {
+      data: { read_receipts: { conversation_id: waConvoId, mode: 'off' } },
+    });
+    expect(setOffRes.ok()).toBe(true);
+
+    // Strip read_receipts from the first /api/status response so settings have not loaded yet.
+    let stripFirstStatus = true;
+    let releaseSecondStatus;
+    const secondStatusGate = new Promise(resolve => { releaseSecondStatus = resolve; });
+    await page.route('**/api/status', async (route) => {
+      if (stripFirstStatus) {
+        stripFirstStatus = false;
+        const res = await route.fetch();
+        const json = await res.json();
+        delete json.read_receipts;
+        await route.fulfill({ response: res, json });
+        return;
+      }
+      await secondStatusGate;
+      await route.continue();
+    });
+
+    await page.goto('/');
+    await openConversation(page, 'Lisa Rodriguez');
+    await page.locator('#chat-header-name').click();
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('.contact-popover-rr')).toHaveCount(0);
+
+    // Once /api/status delivers read_receipts (triggered by opening the popover), the control appears with Always off selected.
+    releaseSecondStatus();
+    await expect(popover.locator('.rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
+    await page.unroute('**/api/status');
+    await page.keyboard.press('Escape');
+
+    // Reset to Default, turn global ON, then hold global OFF in flight and ensure a new message does not send a receipt.
+    const resetDefaultRes = await request.post('/api/settings', {
+      data: { read_receipts: { conversation_id: waConvoId, mode: 'default' } },
+    });
+    expect(resetDefaultRes.ok()).toBe(true);
+    await setLocalReadReceipts(page, true);
+    await request.delete('/_e2e/read-receipts');
+
+    const captured = await captureReadReceiptRequests(page);
+    let releaseGlobalPause;
+    let globalPauseStarted;
+    const globalPauseHeld = new Promise(resolve => { releaseGlobalPause = resolve; });
+    const globalPauseStartedPromise = new Promise(resolve => { globalPauseStarted = resolve; });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'POST') {
+        globalPauseStarted();
+        await globalPauseHeld;
+      }
+      await route.continue();
+    });
+
+    await page.locator('#read-receipts-btn').click();
+    await globalPauseStartedPromise;
+    const msgDuringGlobalPause = await postSyntheticMessage(request, {
+      conversation_id: 'conv5',
+      body: `Pending global pause ${now}`,
+      sender_name: 'Lisa Rodriguez',
+      sender_number: '+12025550109',
+      timestamp_ms: now,
+    });
+    await expect(page.locator('#messages-area')).toContainText(`Pending global pause ${now}`);
+    await page.waitForTimeout(200);
+    expect(askedMessageIDs(captured)).not.toContain(msgDuringGlobalPause.v2_message_id);
+
+    releaseGlobalPause();
+    await expect(page.locator('#read-receipts-btn')).toHaveAttribute('aria-pressed', 'false');
+    await page.unroute('**/api/settings');
+  });
 });

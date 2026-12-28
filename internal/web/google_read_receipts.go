@@ -103,7 +103,7 @@ func (g *GoogleReadReceipts) send(ctx context.Context, phone GoogleReadPhone, id
 
 func (g *GoogleReadReceipts) sendWithSettings(ctx context.Context, phone GoogleReadPhone, id string, batch []readReceiptClaim, done func(string), settings *ReadReceiptSettingsStore) int {
 	enabled := func() bool {
-		return settings == nil || settings.GlobalEnabled()
+		return settings == nil || settings.EffectiveEnabled("sms", id)
 	}
 	if !enabled() {
 		return 0
@@ -111,7 +111,7 @@ func (g *GoogleReadReceipts) sendWithSettings(ctx context.Context, phone GoogleR
 	waitCtx := ctx
 	if settings != nil {
 		var stopWait context.CancelFunc
-		waitCtx, stopWait = settings.ContextForSend(ctx)
+		waitCtx, stopWait = settings.ContextForConversationSend(ctx, "sms", id)
 		defer stopWait()
 	}
 	if g == nil || phone == nil || g.turn.Acquire(waitCtx, 1) != nil {
@@ -150,11 +150,11 @@ func (g *GoogleReadReceipts) sendWithSettings(ctx context.Context, phone GoogleR
 		return 0
 	}
 
-	// Switching chats cancels the browser request; only global opt-out cancels the phone call.
+	// Switching chats cancels the browser request; only effective opt-out cancels the phone call.
 	phoneCtx := context.WithoutCancel(ctx)
 	if settings != nil {
 		var stopPhone context.CancelFunc
-		phoneCtx, stopPhone = settings.ContextForSend(phoneCtx)
+		phoneCtx, stopPhone = settings.ContextForConversationSend(phoneCtx, "sms", id)
 		defer stopPhone()
 	}
 	list, err := phone.ListReadMessagesWithClient(phoneCtx, s.client, id)
