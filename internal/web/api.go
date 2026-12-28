@@ -284,7 +284,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
-	peerLookup := newReadReceiptPeerLookup(opts.V2, opts.V2Primary, opts.DataDir, opts.SignalContacts)
+	peerLookup := newReadReceiptPeerLookup(opts.V2, opts.V2Primary, opts.DataDir, opts.SignalContacts, logger)
 	receiptDispatcher := newReadReceiptDispatcher(store, opts, peerLookup, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
@@ -3296,7 +3296,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 
-			var convPlatform, convRemoteID string
+			var convPlatform, convAccountID, convRemoteID string
 			convMode := strings.TrimSpace(req.ReadReceipts.Mode)
 			if convID != "" {
 				if convMode != ReadReceiptModeDefault && convMode != ReadReceiptModeOn && convMode != ReadReceiptModeOff {
@@ -3304,7 +3304,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					return
 				}
 				var err error
-				convPlatform, _, convRemoteID, err = receiptDispatcher.loadConversationMeta(r.Context(), convID)
+				convPlatform, convAccountID, convRemoteID, err = receiptDispatcher.loadConversationMeta(r.Context(), convID)
 				if err != nil {
 					if errors.Is(err, sqlite.ErrNotFound) || errors.Is(err, db.ErrMessageNotFound) {
 						httpError(w, "conversation not found", http.StatusNotFound)
@@ -3330,7 +3330,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				pausedGlobalTemporarily = err != nil && !*req.ReadReceipts.GlobalDefault && globalSnap.GlobalDefault != before.GlobalDefault
 			}
 			if err == nil && convID != "" {
-				err = opts.ReadReceiptSettings.SetConversationOverride(convPlatform, convRemoteID, convMode)
+				remoteIDs := peerLookup.expand(convPlatform, convAccountID, convRemoteID)
+				err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, remoteIDs, convMode)
 				pausedConvTemporarily = err != nil && convMode == ReadReceiptModeOff
 			}
 			snap, projErr := projectReadReceiptSnapshot()

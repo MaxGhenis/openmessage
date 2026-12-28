@@ -6316,45 +6316,105 @@ func (b *Bridge) reconcileStoredDirectChats() {
 	}
 }
 
-func (b *Bridge) lookupPNFromSessionStore(lidUser string) (watypes.JID, error) {
-	if strings.TrimSpace(lidUser) == "" || strings.TrimSpace(b.sessionPath) == "" {
+func openSessionStoreReadOnly(sessionPath string) (*sql.DB, error) {
+	trimmedPath := strings.TrimSpace(sessionPath)
+	if trimmedPath == "" {
+		return nil, os.ErrNotExist
+	}
+	if _, err := os.Stat(trimmedPath); err != nil {
+		return nil, err
+	}
+	absPath, err := filepath.Abs(trimmedPath)
+	if err != nil {
+		return nil, err
+	}
+	dbh, err := sql.Open("sqlite", sessionStoreReadOnlyDSN(absPath))
+	if err != nil {
+		return nil, err
+	}
+	dbh.SetMaxOpenConns(1)
+	return dbh, nil
+}
+
+// LookupPNFromSessionStore looks up the phone-number JID associated with lidUser
+// in the read-only whatsmeow_lid_map table of sessionPath.
+func LookupPNFromSessionStore(sessionPath, lidUser string) (watypes.JID, error) {
+	lidUser = strings.TrimSpace(lidUser)
+	if lidUser == "" {
 		return watypes.EmptyJID, nil
 	}
-	dbh, err := sql.Open("sqlite", sessionStoreReadOnlyDSN(b.sessionPath))
+	dbh, err := openSessionStoreReadOnly(sessionPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return watypes.EmptyJID, nil
+		}
 		return watypes.EmptyJID, err
 	}
-	defer dbh.Close()
-	dbh.SetMaxOpenConns(1)
+	defer func() { _ = dbh.Close() }()
 
 	var pn string
 	err = dbh.QueryRow(`SELECT pn FROM whatsmeow_lid_map WHERE lid = ?`, lidUser).Scan(&pn)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return watypes.EmptyJID, nil
 	}
 	if err != nil {
 		return watypes.EmptyJID, err
 	}
-	return watypes.NewJID(strings.TrimSpace(pn), watypes.DefaultUserServer), nil
+	pn = strings.TrimSpace(pn)
+	if pn == "" {
+		return watypes.EmptyJID, nil
+	}
+	return watypes.NewJID(pn, watypes.DefaultUserServer), nil
+}
+
+// LookupLIDsFromSessionStore looks up all LID JIDs associated with pnUser in
+// the read-only whatsmeow_lid_map table of sessionPath.
+func LookupLIDsFromSessionStore(sessionPath, pnUser string) ([]watypes.JID, error) {
+	pnUser = strings.TrimSpace(pnUser)
+	if pnUser == "" {
+		return nil, nil
+	}
+	dbh, err := openSessionStoreReadOnly(sessionPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = dbh.Close() }()
+
+	rows, err := dbh.Query(`SELECT lid FROM whatsmeow_lid_map WHERE pn = ?`, pnUser)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var lids []watypes.JID
+	for rows.Next() {
+		var lid string
+		if err := rows.Scan(&lid); err != nil {
+			return nil, err
+		}
+		if lid = strings.TrimSpace(lid); lid != "" {
+			lids = append(lids, watypes.NewJID(lid, watypes.HiddenUserServer))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return lids, nil
+}
+
+func (b *Bridge) lookupPNFromSessionStore(lidUser string) (watypes.JID, error) {
+	return LookupPNFromSessionStore(b.sessionPath, lidUser)
 }
 
 func (b *Bridge) lookupLIDFromSessionStore(pnUser string) watypes.JID {
-	if strings.TrimSpace(pnUser) == "" || strings.TrimSpace(b.sessionPath) == "" {
+	lids, err := LookupLIDsFromSessionStore(b.sessionPath, pnUser)
+	if err != nil || len(lids) == 0 {
 		return watypes.EmptyJID
 	}
-	dbh, err := sql.Open("sqlite", sessionStoreReadOnlyDSN(b.sessionPath))
-	if err != nil {
-		return watypes.EmptyJID
-	}
-	defer dbh.Close()
-	dbh.SetMaxOpenConns(1)
-
-	var lid string
-	err = dbh.QueryRow(`SELECT lid FROM whatsmeow_lid_map WHERE pn = ?`, pnUser).Scan(&lid)
-	if err != nil {
-		return watypes.EmptyJID
-	}
-	return watypes.NewJID(strings.TrimSpace(lid), watypes.HiddenUserServer)
+	return lids[0]
 }
 
 func (b *Bridge) avatarCacheEntry(key string) (avatarCacheEntry, bool) {

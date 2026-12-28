@@ -1417,8 +1417,9 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     await page.unroute('**/api/settings');
   });
 
-  test('applies overrides across split Signal (ACI <-> E.164) and WhatsApp (LID <-> PN) threads without mutating stored rows', async ({ page, request }) => {
+  test('applies overrides across split Signal (ACI <-> E.164) and WhatsApp (LID <-> PN) threads and updates both from either chat', async ({ page, request }) => {
     const now = Date.now() + 130000;
+    let seq = 0;
     const sigACI = '11111111-2222-3333-4444-555555555555';
     const sigACIConvo = `signal:${sigACI}`;
     const sigE164 = '+14155550115';
@@ -1426,6 +1427,57 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
     const waLID = '999888777666';
     const waPNConvo = `whatsapp:${waPN}@s.whatsapp.net`;
     const waLIDConvo = `whatsapp:${waLID}@lid`;
+
+    const setOverrideInUI = async (chatName, mode) => {
+      const expectedFeedback = {
+        on: 'Read receipts set to Always on for this chat.',
+        off: 'Read receipts set to Always off for this chat.',
+        default: 'Read receipts reset to default for this chat.',
+      };
+      await openConversation(page, chatName);
+      await page.locator('#chat-header-name').click();
+      await page.locator(`#contact-popover .rr-segmented-btn[data-rr-mode="${mode}"]`).click();
+      await expect(page.locator(`#contact-popover .rr-segmented-btn[data-rr-mode="${mode}"]`)).toHaveAttribute('aria-checked', 'true');
+      await expect(page.locator('#thread-feedback')).toContainText(expectedFeedback[mode]);
+      await page.keyboard.press('Escape');
+    };
+
+    const expectPopoverMode = async (chatName, mode) => {
+      await openConversation(page, chatName);
+      await page.locator('#chat-header-name').click();
+      await expect(page.locator(`#contact-popover .rr-segmented-btn[data-rr-mode="${mode}"]`)).toHaveAttribute('aria-checked', 'true');
+      await page.keyboard.press('Escape');
+    };
+
+    const expectReceiptOutcome = async ({ platform, chatName, convoID, senderName, senderNumber, captured, expectSent }) => {
+      seq += 1;
+      await request.delete('/_e2e/read-receipts');
+      captured.length = 0;
+      await openConversation(page, chatName);
+      const body = `${platform} receipt check ${now}-${seq}`;
+      const msg = await postSyntheticMessage(request, {
+        conversation_id: convoID,
+        body,
+        sender_name: senderName,
+        sender_number: senderNumber,
+        timestamp_ms: now + 10 + seq,
+      });
+      await expect(page.locator('#messages-area')).toContainText(body);
+      if (expectSent) {
+        await expect.poll(() => askedMessageIDs(captured)).toContain(msg.v2_message_id);
+        await expect
+          .poll(async () => {
+            const list = await (await request.get('/_e2e/read-receipts')).json();
+            return list.filter(c => c.platform === platform).flatMap(c => c.message_ids);
+          })
+          .toContain(msg.source_id);
+      } else {
+        await page.waitForTimeout(250);
+        expect(askedMessageIDs(captured)).not.toContain(msg.v2_message_id);
+        const list = await (await request.get('/_e2e/read-receipts')).json();
+        expect(list.filter(c => c.platform === platform).flatMap(c => c.message_ids)).not.toContain(msg.source_id);
+      }
+    };
 
     try {
       // Link Signal ACI <-> E.164 and WhatsApp LID <-> PN in backend stores.
@@ -1461,60 +1513,93 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
         timestamp_ms: now + 2,
       });
 
-      // Global is OFF: set Taylor Price (E.164) to Always on -> Taylor Price ACI must show Always on & send receipts.
-      await openConversation(page, 'Taylor Price');
-      await page.locator('#chat-header-name').click();
-      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
-      await page.keyboard.press('Escape');
-
       const captured = await captureReadReceiptRequests(page);
-      await openConversation(page, 'Taylor Price ACI');
-      await page.locator('#chat-header-name').click();
-      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
-      await page.keyboard.press('Escape');
 
-      const sigACIMsg = await postSyntheticMessage(request, {
-        conversation_id: sigACIConvo,
-        body: `Signal ACI live ${now}`,
-        sender_name: 'Taylor Price ACI',
-        sender_number: sigACI,
-        timestamp_ms: now + 3,
-      });
-      await expect(page.locator('#messages-area')).toContainText(`Signal ACI live ${now}`);
-      await expect.poll(() => askedMessageIDs(captured)).toContain(sigACIMsg.v2_message_id);
+      for (const pair of [
+        {
+          platform: 'signal',
+          firstChat: 'Taylor Price',
+          secondChat: 'Taylor Price ACI',
+          secondConvoID: sigACIConvo,
+          secondSenderName: 'Taylor Price ACI',
+          secondSenderNumber: sigACI,
+        },
+        {
+          platform: 'whatsapp',
+          firstChat: 'Split WA PN',
+          secondChat: 'Split WA LID',
+          secondConvoID: waLIDConvo,
+          secondSenderName: 'Split WA LID',
+          secondSenderNumber: waLID,
+        },
+      ]) {
+        // 1. Global OFF, first chat = Always off -> second chat switches off -> on:
+        // feedback shows Always on, both chats show Always on, and receipt goes out.
+        await setLocalReadReceipts(page, false);
+        await setOverrideInUI(pair.firstChat, 'off');
+        await expectPopoverMode(pair.secondChat, 'off');
+        await setOverrideInUI(pair.secondChat, 'on');
+        await expectPopoverMode(pair.firstChat, 'on');
+        await expectReceiptOutcome({
+          platform: pair.platform,
+          chatName: pair.secondChat,
+          convoID: pair.secondConvoID,
+          senderName: pair.secondSenderName,
+          senderNumber: pair.secondSenderNumber,
+          captured,
+          expectSent: true,
+        });
 
-      // Global is ON: set Split WA PN to Always off -> Split WA LID must show Always off & block receipts.
-      await setLocalReadReceipts(page, true);
-      await request.delete('/_e2e/read-receipts');
-      captured.length = 0;
+        // 2. Global OFF -> second chat switches on -> default:
+        // feedback shows reset to default, both chats show Default, and no receipt goes out.
+        await setOverrideInUI(pair.secondChat, 'default');
+        await expectPopoverMode(pair.firstChat, 'default');
+        await expectReceiptOutcome({
+          platform: pair.platform,
+          chatName: pair.secondChat,
+          convoID: pair.secondConvoID,
+          senderName: pair.secondSenderName,
+          senderNumber: pair.secondSenderNumber,
+          captured,
+          expectSent: false,
+        });
 
-      await openConversation(page, 'Split WA PN');
-      await page.locator('#chat-header-name').click();
-      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
-      await page.keyboard.press('Escape');
-
-      await openConversation(page, 'Split WA LID');
-      await page.locator('#chat-header-name').click();
-      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]')).toHaveAttribute('aria-checked', 'true');
-      await page.keyboard.press('Escape');
-
-      const waLIDMsg = await postSyntheticMessage(request, {
-        conversation_id: waLIDConvo,
-        body: `WA LID blocked ${now}`,
-        sender_name: 'Split WA LID',
-        sender_number: waLID,
-        timestamp_ms: now + 4,
-      });
-      await expect(page.locator('#messages-area')).toContainText(`WA LID blocked ${now}`);
-      await page.waitForTimeout(250);
-      expect(askedMessageIDs(captured)).not.toContain(waLIDMsg.v2_message_id);
+        // 3. Global ON, first chat = Always on -> second chat switches on -> off:
+        // feedback shows Always off, both chats show Always off, and no receipt goes out.
+        await setLocalReadReceipts(page, true);
+        await setOverrideInUI(pair.firstChat, 'on');
+        await expectPopoverMode(pair.secondChat, 'on');
+        await setOverrideInUI(pair.secondChat, 'off');
+        await expectPopoverMode(pair.firstChat, 'off');
+        await expectReceiptOutcome({
+          platform: pair.platform,
+          chatName: pair.secondChat,
+          convoID: pair.secondConvoID,
+          senderName: pair.secondSenderName,
+          senderNumber: pair.secondSenderNumber,
+          captured,
+          expectSent: false,
+        });
+      }
     } finally {
-      await request.delete('/_e2e/read-receipt-aliases', {
+      const statusRes = await request.get('/api/status');
+      expect(statusRes.ok()).toBe(true);
+      const status = await statusRes.json();
+      const overrides = (status && status.read_receipts && status.read_receipts.overrides) || {};
+      for (const convoId of Object.keys(overrides)) {
+        const resetRes = await request.post('/api/settings', {
+          data: { read_receipts: { conversation_id: convoId, mode: 'default' } },
+        });
+        expect(resetRes.ok()).toBe(true);
+      }
+      const delSig = await request.delete('/_e2e/read-receipt-aliases', {
         data: { platform: 'signal', aci: sigACI, e164: sigE164 },
       });
-      await request.delete('/_e2e/read-receipt-aliases', {
+      expect(delSig.ok()).toBe(true);
+      const delWA = await request.delete('/_e2e/read-receipt-aliases', {
         data: { platform: 'whatsapp', lid: waLID, pn: waPN },
       });
+      expect(delWA.ok()).toBe(true);
     }
   });
 });

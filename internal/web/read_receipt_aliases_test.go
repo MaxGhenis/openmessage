@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -391,7 +393,7 @@ func TestReadReceiptInFlightSendCanceledWhenPeerTurnsOff(t *testing.T) {
 	// Also verify legacy SignalContacts fallback works without v2Store.
 	lookup := newReadReceiptPeerLookup(nil, false, "", func() map[string]string {
 		return map[string]string{"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee": "+15559998888"}
-	})
+	}, zerolog.Nop())
 	got := lookup.expand("signal", "", "signal:+15559998888")
 	want := []string{"signal:+15559998888", "signal:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
 	if !reflect.DeepEqual(got, want) {
@@ -419,7 +421,7 @@ func TestReadReceiptInFlightSendCanceledWhenPeerTurnsOff(t *testing.T) {
 	liveContacts := map[string]string{oldACI: num1, newACI: num1}
 	ambiguousLookup := newReadReceiptPeerLookup(&V2Options{V2Store: v2Store}, true, "", func() map[string]string {
 		return liveContacts
-	})
+	}, zerolog.Nop())
 	if got := ambiguousLookup.expand("signal", "sig-1", "signal:"+oldACI); !reflect.DeepEqual(got, []string{"signal:" + oldACI}) {
 		t.Fatalf("ambiguous ACI->E164 expanded to %v, want [%s]", got, "signal:"+oldACI)
 	}
@@ -433,5 +435,224 @@ func TestReadReceiptInFlightSendCanceledWhenPeerTurnsOff(t *testing.T) {
 	}
 	if got := ambiguousLookup.expand("signal", "sig-1", "signal:"+num1); !reflect.DeepEqual(got, []string{"signal:" + num1}) {
 		t.Fatalf("stale E164->ACI expanded to %v, want [%s]", got, "signal:"+num1)
+	}
+}
+
+func TestReadReceiptSecondChatOverridesAndFailedOffCoverAllPeers(t *testing.T) {
+	dataDir := t.TempDir()
+	sessDB, err := sql.Open("sqlite", filepath.Join(dataDir, "whatsapp-session.db"))
+	if err != nil {
+		t.Fatalf("open whatsapp-session.db: %v", err)
+	}
+	defer func() { _ = sessDB.Close() }()
+	if _, err := sessDB.Exec(`CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
+		INSERT INTO whatsmeow_lid_map (lid, pn) VALUES ('999000222', '15552223333');`); err != nil {
+		t.Fatalf("seed whatsmeow_lid_map: %v", err)
+	}
+
+	v2Store, err := sqlite.Open(filepath.Join(dataDir, "v2.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = v2Store.Close() }()
+
+	const (
+		pnRemote  = "whatsapp:15552223333@s.whatsapp.net"
+		lidRemote = "whatsapp:999000222@lid"
+		aciRemote = "signal:22222222-3333-4444-5555-666666666666"
+		e164      = "+15554445555"
+		e164Rem   = "signal:" + e164
+	)
+	seedV2ConversationForAliasTest(t, v2Store, "wa-primary", "whatsmeow", "v2-wa-pn", pnRemote)
+	seedV2ConversationForAliasTest(t, v2Store, "wa-primary", "whatsmeow", "v2-wa-lid", lidRemote)
+	seedV2ConversationForAliasTest(t, v2Store, "sig-primary", "signal_cli", "v2-sig-aci", aciRemote)
+	seedV2ConversationForAliasTest(t, v2Store, "sig-primary", "signal_cli", "v2-sig-e164", e164Rem)
+	seedSignalBridgeAliasForTest(t, v2Store, "sig-primary", "person-sig", sqlite.IdentityProvenanceBridgeAlias, "22222222-3333-4444-5555-666666666666", e164)
+
+	settings, err := OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("OpenReadReceiptSettingsStore: %v", err)
+	}
+	defer func() { _ = settings.Close() }()
+
+	tracker := NewReadReceiptTracker()
+	waClient := &struct{ id string }{id: "wa"}
+	sigClient := &struct{ id string }{id: "sig"}
+	var sent []string
+	handler := APIHandlerWithOptions(nil, nil, zerolog.Nop(), nil, APIOptions{
+		DataDir:             dataDir,
+		V2Primary:           true,
+		V2:                  &V2Options{V2Store: v2Store},
+		ReadReceiptSettings: settings,
+		ReadReceiptTracker:  tracker,
+		SendWhatsAppReadReceipt: func(_ context.Context, _ any, conversationID string, _ []string, _ string, _ time.Time) error {
+			sent = append(sent, conversationID)
+			return nil
+		},
+		SendSignalReadReceipt: func(_ context.Context, _ any, conversationID string, _ []signallive.ReadReceiptTarget) error {
+			sent = append(sent, conversationID)
+			return nil
+		},
+	})
+
+	postSettings := func(payload string) int {
+		t.Helper()
+		req := newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(payload))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	getOverrides := func() map[string]string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/settings", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings = %d", rec.Code)
+		}
+		var resp struct {
+			ReadReceipts ReadReceiptSettingsSnapshot `json:"read_receipts"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode /api/settings: %v", err)
+		}
+		return resp.ReadReceipts.Overrides
+	}
+
+	// Pre-populate first chats with 'off', then switch second chats to 'on' via POST /api/settings.
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-pn","mode":"off"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa pn off = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-sig-e164","mode":"off"}}`); code != http.StatusOK {
+		t.Fatalf("POST sig e164 off = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-lid","mode":"on"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa lid on = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-sig-aci","mode":"on"}}`); code != http.StatusOK {
+		t.Fatalf("POST sig aci on = %d", code)
+	}
+	wantAllOn := map[string]string{
+		"v2-wa-pn":    ReadReceiptModeOn,
+		"v2-wa-lid":   ReadReceiptModeOn,
+		"v2-sig-e164": ReadReceiptModeOn,
+		"v2-sig-aci":  ReadReceiptModeOn,
+	}
+	if got := getOverrides(); !reflect.DeepEqual(got, wantAllOn) {
+		t.Fatalf("after second-chat off->on: overrides = %+v, want %+v", got, wantAllOn)
+	}
+
+	// Global is off: receipts send on both second chats because 'on' overwrote both peers.
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform: "whatsapp", RemoteConversationID: lidRemote, RemoteMessageID: "w1",
+		SenderID: "999000222@lid", TimestampMS: 1000, Client: waClient,
+	})
+	tracker.Add(bridge.ReadReceiptCandidate{
+		Platform: "signal", RemoteConversationID: aciRemote, RemoteMessageID: "s1",
+		SenderID: "22222222-3333-4444-5555-666666666666", TimestampMS: 1001, Client: sigClient,
+	})
+	for _, item := range []struct {
+		convID, msgID, srcID string
+		ts                   int64
+	}{
+		{"v2-wa-lid", "m-w1", "w1", 1000},
+		{"v2-sig-aci", "m-s1", "s1", 1001},
+	} {
+		b, _ := json.Marshal(map[string]any{
+			"conversation_id": item.convID,
+			"messages":        []map[string]any{{"message_id": item.msgID, "source_id": item.srcID, "timestamp_ms": item.ts}},
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newLocalAPIRequest(http.MethodPost, "/api/read-receipts", strings.NewReader(string(b))))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/read-receipts(%s) = %d", item.convID, rec.Code)
+		}
+	}
+	if !reflect.DeepEqual(sent, []string{lidRemote, aciRemote}) {
+		t.Fatalf("sent = %v, want [%s %s]", sent, lidRemote, aciRemote)
+	}
+
+	// Second-chat on -> default with global off deletes both peer rows.
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-lid","mode":"default"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa lid default = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-sig-aci","mode":"default"}}`); code != http.StatusOK {
+		t.Fatalf("POST sig aci default = %d", code)
+	}
+	if got := getOverrides(); len(got) != 0 {
+		t.Fatalf("after second-chat on->default: overrides = %+v, want empty", got)
+	}
+	if len(settings.Overrides()) != 0 {
+		t.Fatalf("stored Overrides() = %+v, want empty", settings.Overrides())
+	}
+
+	// Second-chat on -> off writes 'off' to both peers.
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-pn","mode":"on"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa pn on = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-sig-e164","mode":"on"}}`); code != http.StatusOK {
+		t.Fatalf("POST sig e164 on = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-lid","mode":"off"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa lid off = %d", code)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-sig-aci","mode":"off"}}`); code != http.StatusOK {
+		t.Fatalf("POST sig aci off = %d", code)
+	}
+	wantAllOff := map[string]string{
+		"v2-wa-pn":    ReadReceiptModeOff,
+		"v2-wa-lid":   ReadReceiptModeOff,
+		"v2-sig-e164": ReadReceiptModeOff,
+		"v2-sig-aci":  ReadReceiptModeOff,
+	}
+	if got := getOverrides(); !reflect.DeepEqual(got, wantAllOff) {
+		t.Fatalf("after second-chat on->off: overrides = %+v, want %+v", got, wantAllOff)
+	}
+
+	// Reset WA to 'on', close DB so saving 'off' fails: failedOff must latch on BOTH PN and LID keys.
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-pn","mode":"on"}}`); code != http.StatusOK {
+		t.Fatalf("POST wa pn on = %d", code)
+	}
+	pnCtx, cancelPN := settings.ContextForConversationSend(context.Background(), "whatsapp", pnRemote)
+	defer cancelPN()
+	if err := settings.db.Close(); err != nil {
+		t.Fatalf("close settings db: %v", err)
+	}
+	if code := postSettings(`{"read_receipts":{"conversation_id":"v2-wa-lid","mode":"off"}}`); code != http.StatusInternalServerError {
+		t.Fatalf("POST wa lid off on closed db = %d, want 500", code)
+	}
+	if settings.EffectiveEnabled("whatsapp", pnRemote) || settings.EffectiveEnabled("whatsapp", lidRemote) {
+		t.Fatal("expected both WA peers to fail closed after failed 'off' write")
+	}
+	if pnCtx.Err() == nil {
+		t.Fatal("expected active PN send context to be canceled when LID failed-off latched")
+	}
+}
+
+func TestWhatsAppPeerLookupLogsErrorWithoutLeakingID(t *testing.T) {
+	dataDir := t.TempDir()
+	// Create a corrupt whatsapp-session.db so opening/querying fails rather than ErrNotExist.
+	if err := os.WriteFile(filepath.Join(dataDir, "whatsapp-session.db"), []byte("not-a-sqlite-db"), 0o600); err != nil {
+		t.Fatalf("write corrupt session db: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := zerolog.New(&logBuf)
+	lookup := newReadReceiptPeerLookup(nil, false, dataDir, nil, logger)
+
+	const secretPN = "15557778888"
+	const secretLID = "888777666555"
+	if peers := lookup.expand("whatsapp", "", "whatsapp:"+secretPN+"@s.whatsapp.net"); len(peers) != 1 {
+		t.Fatalf("peers = %v, want only input", peers)
+	}
+	if peers := lookup.expand("whatsapp", "", "whatsapp:"+secretLID+"@lid"); len(peers) != 1 {
+		t.Fatalf("peers = %v, want only input", peers)
+	}
+	logged := logBuf.String()
+	if logged == "" {
+		t.Fatal("expected warning log when session db lookup failed")
+	}
+	if bytes.Contains(logBuf.Bytes(), []byte(secretPN)) || bytes.Contains(logBuf.Bytes(), []byte(secretLID)) {
+		t.Fatalf("log output leaked peer identifier: %s", logged)
 	}
 }

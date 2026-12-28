@@ -229,6 +229,14 @@ func (s *ReadReceiptSettingsStore) SetGlobalDefault(enabled bool) (ReadReceiptSe
 // in-memory fail-closed pause is latched for that conversation and active sends
 // for it are canceled.
 func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConversationID, mode string) error {
+	return s.SetConversationOverrideForPeers(platform, []string{remoteConversationID}, mode)
+}
+
+// SetConversationOverrideForPeers updates or clears per-conversation overrides
+// for all normalized keys in remoteConversationIDs in a single transaction. If
+// persisting 'off' fails, an in-memory fail-closed pause is latched for all
+// keys and active sends for them are canceled.
+func (s *ReadReceiptSettingsStore) SetConversationOverrideForPeers(platform string, remoteConversationIDs []string, mode string) error {
 	if s == nil {
 		return errors.New("read receipt settings store unavailable")
 	}
@@ -239,8 +247,8 @@ func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConve
 	if p != "" && !supportsPerChatReadReceiptOverridePlatform(p) {
 		return fmt.Errorf("per-chat read receipt overrides are not supported for platform %q", p)
 	}
-	key, ok := normalizeOverrideKey(platform, remoteConversationID)
-	if !ok {
+	keys := normalizeOverrideKeys(platform, remoteConversationIDs)
+	if len(keys) == 0 {
 		return errors.New("platform and remote_conversation_id are required")
 	}
 
@@ -250,36 +258,57 @@ func (s *ReadReceiptSettingsStore) SetConversationOverride(platform, remoteConve
 	var err error
 	if s.closed || s.db == nil {
 		err = errors.New("read receipt settings store is closed")
-	} else if mode == ReadReceiptModeDefault {
-		_, err = s.db.Exec(
-			`DELETE FROM read_receipt_overrides WHERE platform = ? AND remote_conversation_id = ?`,
-			key.Platform,
-			key.RemoteConversationID,
-		)
 	} else {
-		_, err = s.db.Exec(
-			`INSERT INTO read_receipt_overrides (platform, remote_conversation_id, mode, updated_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(platform, remote_conversation_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at`,
-			key.Platform,
-			key.RemoteConversationID,
-			mode,
-			time.Now().UnixMilli(),
-		)
+		var tx *sql.Tx
+		tx, err = s.db.Begin()
+		if err == nil {
+			now := time.Now().UnixMilli()
+			for _, key := range keys {
+				if mode == ReadReceiptModeDefault {
+					_, err = tx.Exec(
+						`DELETE FROM read_receipt_overrides WHERE platform = ? AND remote_conversation_id = ?`,
+						key.Platform,
+						key.RemoteConversationID,
+					)
+				} else {
+					_, err = tx.Exec(
+						`INSERT INTO read_receipt_overrides (platform, remote_conversation_id, mode, updated_at) VALUES (?, ?, ?, ?)
+						 ON CONFLICT(platform, remote_conversation_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at`,
+						key.Platform,
+						key.RemoteConversationID,
+						mode,
+						now,
+					)
+				}
+				if err != nil {
+					break
+				}
+			}
+			if err != nil {
+				_ = tx.Rollback()
+			} else {
+				err = tx.Commit()
+			}
+		}
 	}
 	if err != nil {
 		if mode == ReadReceiptModeOff {
-			s.failedOff[key] = true
-			s.overrides[key] = ReadReceiptModeOff
+			for _, key := range keys {
+				s.failedOff[key] = true
+				s.overrides[key] = ReadReceiptModeOff
+			}
 			s.cancelDisabledLocked()
 		}
 		return fmt.Errorf("persist conversation read receipt override: %w", err)
 	}
 
-	delete(s.failedOff, key)
-	if mode == ReadReceiptModeDefault {
-		delete(s.overrides, key)
-	} else {
-		s.overrides[key] = mode
+	for _, key := range keys {
+		delete(s.failedOff, key)
+		if mode == ReadReceiptModeDefault {
+			delete(s.overrides, key)
+		} else {
+			s.overrides[key] = mode
+		}
 	}
 	s.cancelDisabledLocked()
 	return nil
@@ -409,9 +438,14 @@ func normalizeOverrideKeys(platform string, remoteConversationIDs []string) []Re
 	if len(remoteConversationIDs) == 0 {
 		return nil
 	}
+	seen := make(map[ReadReceiptOverrideKey]struct{}, len(remoteConversationIDs))
 	var keys []ReadReceiptOverrideKey
 	for _, rid := range remoteConversationIDs {
 		if key, ok := normalizeOverrideKey(platform, rid); ok {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
 	}

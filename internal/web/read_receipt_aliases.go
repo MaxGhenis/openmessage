@@ -1,27 +1,25 @@
 package web
 
 import (
-	"database/sql"
-	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/rs/zerolog"
 	watypes "go.mau.fi/whatsmeow/types"
-	_ "modernc.org/sqlite"
 
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 // readReceiptPeerLookup resolves currently verified same-account peer remote
-// conversation IDs (WhatsApp LID <-> PN JID; Signal ACI <-> E.164) at read time
-// without mutating stored read_receipt_overrides rows.
+// conversation IDs (WhatsApp LID <-> PN JID; Signal ACI <-> E.164).
 type readReceiptPeerLookup struct {
 	v2                    *V2Options
 	v2Primary             bool
 	whatsappSessionDBPath string
 	signalContacts        func() map[string]string
+	logger                zerolog.Logger
 }
 
 func newReadReceiptPeerLookup(
@@ -29,6 +27,7 @@ func newReadReceiptPeerLookup(
 	v2Primary bool,
 	dataDir string,
 	signalContacts func() map[string]string,
+	logger zerolog.Logger,
 ) *readReceiptPeerLookup {
 	sessionPath := ""
 	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
@@ -39,6 +38,7 @@ func newReadReceiptPeerLookup(
 		v2Primary:             v2Primary,
 		whatsappSessionDBPath: sessionPath,
 		signalContacts:        signalContacts,
+		logger:                logger,
 	}
 }
 
@@ -81,55 +81,27 @@ func (l *readReceiptPeerLookup) lookupWhatsAppPeers(convID string) []string {
 	if !ok || l.whatsappSessionDBPath == "" {
 		return nil
 	}
-	if _, err := os.Stat(l.whatsappSessionDBPath); err != nil {
-		return nil
-	}
-	absPath, err := filepath.Abs(l.whatsappSessionDBPath)
-	if err != nil {
-		return nil
-	}
-	normalized := filepath.ToSlash(absPath)
-	if len(normalized) >= 3 && normalized[1] == ':' && normalized[2] == '/' {
-		normalized = "/" + normalized
-	}
-	dsn := (&url.URL{
-		Scheme:   "file",
-		Path:     normalized,
-		RawQuery: "mode=ro&_pragma=busy_timeout(1000)",
-	}).String()
-	conn, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil
-	}
-	conn.SetMaxOpenConns(1)
-	defer func() { _ = conn.Close() }()
-
 	switch server {
 	case watypes.HiddenUserServer:
-		var rawPN string
-		if err := conn.QueryRow(`SELECT pn FROM whatsmeow_lid_map WHERE lid = ?`, user).Scan(&rawPN); err == nil {
-			if pn := normalizeWAUserDigits(rawPN, watypes.DefaultUserServer); pn != "" {
-				return []string{"whatsapp:" + pn + "@" + watypes.DefaultUserServer}
-			}
+		pnJID, err := whatsapplive.LookupPNFromSessionStore(l.whatsappSessionDBPath, user)
+		if err != nil {
+			l.logger.Warn().Err(err).Msg("Failed to look up WhatsApp peer in session store")
+			return nil
+		}
+		if pn := normalizeWAUserDigits(pnJID.User, watypes.DefaultUserServer); pn != "" {
+			return []string{"whatsapp:" + pn + "@" + watypes.DefaultUserServer}
 		}
 	case watypes.DefaultUserServer:
-		rows, err := conn.Query(`SELECT lid FROM whatsmeow_lid_map WHERE pn = ?`, user)
+		lidJIDs, err := whatsapplive.LookupLIDsFromSessionStore(l.whatsappSessionDBPath, user)
 		if err != nil {
+			l.logger.Warn().Err(err).Msg("Failed to look up WhatsApp peer in session store")
 			return nil
 		}
-		defer func() { _ = rows.Close() }()
 		var peers []string
-		for rows.Next() {
-			var rawLID string
-			if err := rows.Scan(&rawLID); err != nil {
-				continue
-			}
-			if lid := normalizeWAUserDigits(rawLID, watypes.HiddenUserServer); lid != "" {
+		for _, lidJID := range lidJIDs {
+			if lid := normalizeWAUserDigits(lidJID.User, watypes.HiddenUserServer); lid != "" {
 				peers = append(peers, "whatsapp:"+lid+"@"+watypes.HiddenUserServer)
 			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil
 		}
 		return peers
 	}
