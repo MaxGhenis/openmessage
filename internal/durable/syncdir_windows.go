@@ -8,7 +8,7 @@ import (
 )
 
 // syncDir does not flush on Windows (see SyncDir); it reports a path that is
-// gone or not a directory, as the Unix open would.
+// gone or not a directory.
 func syncDir(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {

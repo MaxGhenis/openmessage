@@ -22,11 +22,11 @@ func openInstanceLockFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 }
 
-func hardLinkCount(info os.FileInfo) uint64 {
+func instanceLockLinkCount(_ *os.File, info os.FileInfo) (uint64, error) {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		return uint64(stat.Nlink)
+		return uint64(stat.Nlink), nil
 	}
-	return 1
+	return 0, fmt.Errorf("cannot determine link count for %s", info.Name())
 }
 
 func lockFileExclusive(file *os.File) error {

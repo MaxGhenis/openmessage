@@ -605,10 +605,9 @@ func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock,
 	return acquireInstanceLockExcluding(path, record)
 }
 
-// acquireInstanceLockExcluding opens path without following symlinks and
-// refuses to modify it if the opened descriptor is not a regular file, has
-// hard links (Nlink > 1), or shares an inode with any entry in avoidInodes
-// (closing rename/alias TOCTOU windows against live database files).
+// acquireInstanceLockExcluding opens the final path component without following
+// links. Before writing, it checks the opened file type, link count and any
+// protected identities. The containing data directory must be trusted.
 func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidInodes ...os.FileInfo) (*instanceLock, error) {
 	file, err := openInstanceLockFile(path)
 	if err != nil {
@@ -625,7 +624,11 @@ func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidI
 	if !info.Mode().IsRegular() {
 		return closeWithError(fmt.Errorf("instance lock path %s is not a regular file", path))
 	}
-	if links := hardLinkCount(info); links > 1 {
+	links, err := instanceLockLinkCount(file, info)
+	if err != nil {
+		return closeWithError(err)
+	}
+	if links != 1 {
 		return closeWithError(fmt.Errorf("instance lock path %s has %d hard links; refusing to overwrite aliased file", path, links))
 	}
 	for _, avoid := range avoidInodes {
