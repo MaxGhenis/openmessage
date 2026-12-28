@@ -716,21 +716,24 @@ func TestReadReceiptAlwaysOnDoesNotStayOnUnlinkedPeer(t *testing.T) {
 	tracker := NewReadReceiptTracker()
 	client := &struct{ id string }{id: "client"}
 	var sent []string
-	handler := APIHandlerWithOptions(nil, nil, zerolog.Nop(), nil, APIOptions{
-		DataDir:             dataDir,
-		V2Primary:           true,
-		V2:                  &V2Options{V2Store: v2Store},
-		ReadReceiptSettings: settings,
-		ReadReceiptTracker:  tracker,
-		SendWhatsAppReadReceipt: func(_ context.Context, _ any, conversationID string, _ []string, _ string, _ time.Time) error {
-			sent = append(sent, conversationID)
-			return nil
-		},
-		SendSignalReadReceipt: func(_ context.Context, _ any, conversationID string, _ []signallive.ReadReceiptTarget) error {
-			sent = append(sent, conversationID)
-			return nil
-		},
-	})
+	newHandler := func(store *ReadReceiptSettingsStore) http.Handler {
+		return APIHandlerWithOptions(nil, nil, zerolog.Nop(), nil, APIOptions{
+			DataDir:             dataDir,
+			V2Primary:           true,
+			V2:                  &V2Options{V2Store: v2Store},
+			ReadReceiptSettings: store,
+			ReadReceiptTracker:  tracker,
+			SendWhatsAppReadReceipt: func(_ context.Context, _ any, conversationID string, _ []string, _ string, _ time.Time) error {
+				sent = append(sent, conversationID)
+				return nil
+			},
+			SendSignalReadReceipt: func(_ context.Context, _ any, conversationID string, _ []signallive.ReadReceiptTarget) error {
+				sent = append(sent, conversationID)
+				return nil
+			},
+		})
+	}
+	handler := newHandler(settings)
 
 	// Choose Always on on the LID and ACI chats; linked PN/E.164 chats must not get stored rows.
 	for _, convID := range []string{"v2-wa-lid", "v2-sig-aci"} {
@@ -765,6 +768,20 @@ func TestReadReceiptAlwaysOnDoesNotStayOnUnlinkedPeer(t *testing.T) {
 	if _, err := rawV2DB.Exec(`DELETE FROM person_identities WHERE identity_id = ?`, aciID); err != nil {
 		t.Fatalf("delete signal alias link: %v", err)
 	}
+
+	// Reopen the settings store from disk so we verify no linked peer rows were persisted.
+	if err := settings.Close(); err != nil {
+		t.Fatalf("close settings store: %v", err)
+	}
+	reopenedSettings, err := OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("reopen settings store: %v", err)
+	}
+	defer func() { _ = reopenedSettings.Close() }()
+	if got := reopenedSettings.Overrides(); !reflect.DeepEqual(got, wantStored) {
+		t.Fatalf("reopened stored Overrides() = %+v, want %+v", got, wantStored)
+	}
+	handler = newHandler(reopenedSettings)
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/settings", nil)
 	rec := httptest.NewRecorder()
@@ -1011,12 +1028,12 @@ func TestReadReceiptFailedPeerLookupBehavior(t *testing.T) {
 		t.Fatalf("stored Overrides() = %+v, want %+v", got, wantStored)
 	}
 
-	// 3. Always on and Default: change nothing and return error.
+	// 3. Always on and Default: change nothing and return 503.
 	for _, mode := range []string{ReadReceiptModeOn, ReadReceiptModeDefault} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"v2-wa-pn","mode":"`+mode+`"}}`)))
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("POST /api/settings(%s) with failed lookup = %d (%s), want 500", mode, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST /api/settings(%s) with failed lookup = %d (%s), want 503", mode, rec.Code, rec.Body.String())
 		}
 		if got := settings.Overrides(); !reflect.DeepEqual(got, wantStored) {
 			t.Fatalf("after failed %s: stored Overrides() = %+v, want unchanged %+v", mode, got, wantStored)
@@ -1081,7 +1098,37 @@ func TestReadReceiptFailedPeerLookupBehavior(t *testing.T) {
 	}
 	sigOnRec := httptest.NewRecorder()
 	handler.ServeHTTP(sigOnRec, newLocalAPIRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"read_receipts":{"conversation_id":"v2-sig-fail","mode":"on"}}`)))
-	if sigOnRec.Code != http.StatusInternalServerError {
-		t.Fatalf("Signal POST /api/settings(on) = %d, want 500", sigOnRec.Code)
+	if sigOnRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Signal POST /api/settings(on) = %d, want 503", sigOnRec.Code)
+	}
+
+	// 5. Signal GetIdentityByCanonical failure (broken identities table) must also not leak phone number to log or response.
+	identFailDir := t.TempDir()
+	identV2Store, err := sqlite.Open(filepath.Join(identFailDir, "v2.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(identities test): %v", err)
+	}
+	defer func() { _ = identV2Store.Close() }()
+	const sigIdentSecret = "+15559990002"
+	const sigIdentRemote = "signal:" + sigIdentSecret
+	seedV2ConversationForAliasTest(t, identV2Store, "sig-primary", "signal_cli", "v2-sig-ident-fail", sigIdentRemote)
+	rawIdentV2DB, err := sql.Open("sqlite", filepath.Join(identFailDir, "v2.db"))
+	if err != nil {
+		t.Fatalf("open ident v2.db: %v", err)
+	}
+	if _, err := rawIdentV2DB.Exec(`DROP TABLE identities`); err != nil {
+		t.Fatalf("drop identities: %v", err)
+	}
+	_ = rawIdentV2DB.Close()
+
+	var identLog bytes.Buffer
+	identLookup := newReadReceiptPeerLookup(&V2Options{V2Store: identV2Store}, true, "", nil, zerolog.New(&identLog))
+	if peers, expandErr := identLookup.expand("signal", "sig-primary", sigIdentRemote); expandErr == nil || len(peers) != 0 {
+		t.Fatalf("signal expand with broken identities table = %v err=%v, want error", peers, expandErr)
+	} else if strings.Contains(expandErr.Error(), sigIdentSecret) {
+		t.Fatalf("signal expand error leaked %s: %v", sigIdentSecret, expandErr)
+	}
+	if identLog.Len() == 0 || bytes.Contains(identLog.Bytes(), []byte(sigIdentSecret)) {
+		t.Fatalf("signal identities error log = %q, want non-empty log without leaking %s", identLog.String(), sigIdentSecret)
 	}
 }

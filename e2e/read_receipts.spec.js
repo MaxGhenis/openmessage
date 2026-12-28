@@ -1610,4 +1610,163 @@ test.describe('per-chat read-receipt overrides in contact popover', () => {
       expect(delWA.ok()).toBe(true);
     }
   });
+
+  test('pauses all chats while Always off is saving, resumes held-back chats on completion, and keeps linked mode on 503', async ({ page, request }) => {
+    const now = Date.now() + 140000;
+    const waPN = '15559876543';
+    const waLID = '999888777666';
+    const waPNConvo = `whatsapp:${waPN}@s.whatsapp.net`;
+    const waLIDConvo = `whatsapp:${waLID}@lid`;
+
+    try {
+      const linkWA = await request.post('/_e2e/read-receipt-aliases', {
+        data: { platform: 'whatsapp', lid: waLID, pn: waPN },
+      });
+      expect(linkWA.ok()).toBe(true);
+
+      await postSyntheticMessage(request, {
+        conversation_id: waPNConvo,
+        body: `Delayed off WA PN seed ${now}`,
+        sender_name: 'Split WA PN',
+        sender_number: `+${waPN}`,
+        timestamp_ms: now,
+      });
+      await postSyntheticMessage(request, {
+        conversation_id: waLIDConvo,
+        body: `Delayed off WA LID seed ${now}`,
+        sender_name: 'Split WA LID',
+        sender_number: waLID,
+        timestamp_ms: now + 1,
+      });
+
+      // Global OFF; Split WA PN = Always on (inherited by Split WA LID) and unrelated Lisa Rodriguez = Always on.
+      await setLocalReadReceipts(page, false);
+      for (const chatName of ['Split WA PN', 'Lisa Rodriguez']) {
+        await openConversation(page, chatName);
+        await page.locator('#chat-header-name').click();
+        await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+        await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+        await page.keyboard.press('Escape');
+      }
+      await openConversation(page, 'Split WA LID');
+      await page.locator('#chat-header-name').click();
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+      await page.keyboard.press('Escape');
+
+      // Seed unread messages in Split WA LID and Lisa Rodriguez while staying on Split WA PN.
+      await openConversation(page, 'Split WA PN');
+      const lidMsg = await postSyntheticMessage(request, {
+        conversation_id: waLIDConvo,
+        body: `Delayed off linked check ${now}`,
+        sender_name: 'Split WA LID',
+        sender_number: waLID,
+        timestamp_ms: now + 2,
+      });
+      const lisaMsg = await postSyntheticMessage(request, {
+        conversation_id: 'conv5',
+        body: `Delayed off unrelated check ${now}`,
+        sender_name: 'Lisa Rodriguez',
+        sender_number: '+12025550109',
+        timestamp_ms: now + 3,
+      });
+
+      const captured = await captureReadReceiptRequests(page);
+      await request.delete('/_e2e/read-receipts');
+
+      let releaseOffSave;
+      let offSaveStarted;
+      const offSaveHeld = new Promise(resolve => { releaseOffSave = resolve; });
+      const offSaveStartedPromise = new Promise(resolve => { offSaveStarted = resolve; });
+      await page.route('**/api/settings', async (route) => {
+        if (route.request().method() === 'POST') {
+          offSaveStarted();
+          await offSaveHeld;
+        }
+        await route.continue();
+      });
+
+      // Start saving Always off in Split WA PN, then switch to linked Split WA LID before save completes.
+      await page.locator('#chat-header-name').click();
+      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="off"]').click();
+      await offSaveStartedPromise;
+
+      await openConversation(page, 'Split WA LID');
+      await expect(page.locator('#messages-area')).toContainText(`Delayed off linked check ${now}`);
+      await page.waitForTimeout(250);
+      expect(askedMessageIDs(captured)).not.toContain(lidMsg.v2_message_id);
+
+      // Unrelated Always-on chat is also paused while the off save is in flight, then resumes in finally.
+      await openConversation(page, 'Lisa Rodriguez');
+      await expect(page.locator('#messages-area')).toContainText(`Delayed off unrelated check ${now}`);
+      await page.waitForTimeout(250);
+      expect(askedMessageIDs(captured)).not.toContain(lisaMsg.v2_message_id);
+
+      releaseOffSave();
+      await expect.poll(() => askedMessageIDs(captured)).toContain(lisaMsg.v2_message_id);
+      await page.unroute('**/api/settings');
+      await expect
+        .poll(async () => {
+          const list = await (await request.get('/_e2e/read-receipts')).json();
+          return list.filter(c => c.platform === 'whatsapp').flatMap(c => c.message_ids);
+        })
+        .toContain(lisaMsg.source_id);
+
+      await openConversation(page, 'Split WA LID');
+      await page.waitForTimeout(200);
+      expect(askedMessageIDs(captured)).not.toContain(lidMsg.v2_message_id);
+      const waSentAfter = (await (await request.get('/_e2e/read-receipts')).json())
+        .filter(c => c.platform === 'whatsapp')
+        .flatMap(c => c.message_ids);
+      expect(waSentAfter).not.toContain(lidMsg.source_id);
+
+      // Reset Split WA PN to Always on, then verify a 503 lookup failure skips GET /api/settings reload
+      // so linked Split WA LID still shows Always on.
+      await openConversation(page, 'Split WA PN');
+      await page.locator('#chat-header-name').click();
+      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]').click();
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+      await page.keyboard.press('Escape');
+
+      await openConversation(page, 'Split WA LID');
+      await page.locator('#chat-header-name').click();
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+
+      let getSettingsCalls = 0;
+      await page.route('**/api/settings', async (route) => {
+        if (route.request().method() === 'GET') {
+          getSettingsCalls += 1;
+        }
+        if (route.request().method() === 'POST') {
+          await route.fulfill({
+            status: 503,
+            contentType: 'text/plain',
+            body: 'save read receipt settings: check linked chats: database is locked',
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="default"]').click();
+      await expect(page.locator('#thread-feedback')).toContainText('database is locked');
+      expect(getSettingsCalls).toBe(0);
+      await expect(page.locator('#contact-popover .rr-segmented-btn[data-rr-mode="on"]')).toHaveAttribute('aria-checked', 'true');
+      await page.unroute('**/api/settings');
+    } finally {
+      const statusRes = await request.get('/api/status');
+      expect(statusRes.ok()).toBe(true);
+      const status = await statusRes.json();
+      const overrides = (status && status.read_receipts && status.read_receipts.overrides) || {};
+      for (const convoId of Object.keys(overrides)) {
+        const resetRes = await request.post('/api/settings', {
+          data: { read_receipts: { conversation_id: convoId, mode: 'default' } },
+        });
+        expect(resetRes.ok()).toBe(true);
+      }
+      const delWA = await request.delete('/_e2e/read-receipt-aliases', {
+        data: { platform: 'whatsapp', lid: waLID, pn: waPN },
+      });
+      expect(delWA.ok()).toBe(true);
+    }
+  });
 });

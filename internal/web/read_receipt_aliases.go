@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -286,7 +287,7 @@ func (l *readReceiptPeerLookup) lookupSignalPeers(accountID, convID string, sigC
 	if l.v2Primary && l.v2 != nil && l.v2.V2Store != nil && strings.TrimSpace(accountID) != "" {
 		v2Peers, err := signalPeersFromV2Store(l.v2.V2Store, accountID, convID, sigContacts)
 		if err != nil {
-			l.logger.Warn().Err(err).Msg("Failed to look up Signal peer in v2 store")
+			l.logger.Warn().Err(signalV2LookupCause(err)).Msg("Failed to look up Signal peer in v2 store")
 			return nil, err
 		}
 		out = append(out, v2Peers...)
@@ -369,6 +370,13 @@ func signalNumberHasOtherACI(contacts map[string]string, number, aci string) boo
 	return false
 }
 
+func signalV2LookupCause(err error) error {
+	for unwrapped := errors.Unwrap(err); unwrapped != nil; unwrapped = errors.Unwrap(err) {
+		err = unwrapped
+	}
+	return err
+}
+
 func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sigContacts map[string]string) ([]string, error) {
 	if v2Store == nil || strings.TrimSpace(accountID) == "" {
 		return nil, nil
@@ -390,21 +398,21 @@ func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sig
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("query v2 identity: %w", signalV2LookupCause(err))
 	}
 	srcLink, err := v2Store.GetPersonIdentity(ident.IdentityID)
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("query v2 person identity: %w", signalV2LookupCause(err))
 	}
 	if srcLink.Confidence < 1.0 || srcLink.Provenance != sqlite.IdentityProvenanceBridgeAlias {
 		return nil, nil
 	}
 	links, err := v2Store.ListPersonIdentities(srcLink.PersonID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list v2 person identities: %w", signalV2LookupCause(err))
 	}
 	var out []string
 	for _, link := range links {
@@ -416,7 +424,7 @@ func signalPeersFromV2Store(v2Store *sqlite.Store, accountID, remote string, sig
 			if errors.Is(err, sqlite.ErrNotFound) {
 				continue
 			}
-			return nil, err
+			return nil, fmt.Errorf("get v2 peer identity: %w", signalV2LookupCause(err))
 		}
 		if peerIdent.AccountID != accountID {
 			continue

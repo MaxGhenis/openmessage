@@ -3330,7 +3330,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 			settingsMu.Lock()
 			var err, peerLookupErr error
-			var globalUpdated, pausedGlobalTemporarily, pausedConvTemporarily bool
+			var globalUpdated, pausedGlobalTemporarily, pausedConvTemporarily, peerLookupUnchanged bool
 			if req.ReadReceipts.GlobalDefault != nil {
 				before := opts.ReadReceiptSettings.Snapshot()
 				var globalSnap ReadReceiptSettingsSnapshot
@@ -3347,6 +3347,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 						pausedConvTemporarily = err != nil
 					} else {
 						err = fmt.Errorf("check linked chats: %w", expandErr)
+						peerLookupUnchanged = !globalUpdated && !pausedGlobalTemporarily
 					}
 				} else {
 					err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, remoteIDs, convMode)
@@ -3368,7 +3369,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					httpError(w, "Read receipts paused for this chat for now, but saving failed so it may reset after restart: "+err.Error(), http.StatusInternalServerError)
 					return
 				}
-				httpError(w, "save read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				status := http.StatusInternalServerError
+				if peerLookupUnchanged {
+					status = http.StatusServiceUnavailable
+				}
+				httpError(w, "save read receipt settings: "+err.Error(), status)
 				return
 			}
 			if projErr != nil {

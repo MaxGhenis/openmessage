@@ -10377,7 +10377,11 @@ html[data-theme="light"] .theme-icon-moon {
     if (!window.confirm(`Delete "${tab.name}"? Its threads return to Recent.`)) return;
     try {
       const r = await fetch(API + `/api/tabs/${encodeURIComponent(tabId)}`, { method: 'DELETE' });
-      if (!r.ok) throw new Error(await responseError(r));
+      if (!r.ok) {
+        const error = new Error(await responseError(r));
+        error.status = r.status;
+        throw error;
+      }
       customTabs = customTabs.filter(t => t.tab_id !== tabId);
       if (currentTab === tabId) currentTab = '';
       if ($sidebarTabs) {
@@ -11386,8 +11390,7 @@ html[data-theme="light"] .theme-icon-moon {
 
   function isReadReceiptPausePending(convoId = activeConvoId) {
     const id = String(convoId || '').trim();
-    if (id && readReceiptOverridePending.has(id)) {
-      const pendingMode = readReceiptOverridePending.get(id);
+    for (const pendingMode of readReceiptOverridePending.values()) {
       if (pendingMode === 'off' || (pendingMode === 'default' && (readReceiptsEnabled !== true || readReceiptGlobalPausePending))) {
         return true;
       }
@@ -11656,16 +11659,14 @@ html[data-theme="light"] .theme-icon-moon {
       }
     } catch (err) {
       let refreshedFromServer = false;
-      try {
-        const current = await fetchJSON('/api/settings');
-        if (current && current.read_receipts) {
-          applyChangedReadReceiptSettings(current.read_receipts);
-          refreshedFromServer = true;
-        }
-      } catch {}
-      readReceiptOverridePending.delete(id);
-      if (pausedBeforeSave && activeConvoId === id && readReadReceiptsPreference(id)) {
-        scheduleVisibleReadReceiptCheck(80);
+      if (!(err && err.status === 503)) {
+        try {
+          const current = await fetchJSON('/api/settings');
+          if (current && current.read_receipts) {
+            applyChangedReadReceiptSettings(current.read_receipts);
+            refreshedFromServer = true;
+          }
+        } catch {}
       }
       const rawMessage = (err && err.message) || '';
       const isBrowserNetworkErr = /^(failed to fetch|load failed|networkerror)/i.test(rawMessage)
@@ -11683,6 +11684,7 @@ html[data-theme="light"] .theme-icon-moon {
       if ($contactPopover && !$contactPopover.hidden && activeConversation) {
         syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
       }
+      scheduleVisibleReadReceiptCheck(80);
     }
   }
 
@@ -12724,7 +12726,11 @@ html[data-theme="light"] .theme-icon-moon {
       : (externalSignal ? { signal: externalSignal } : undefined);
     try {
       const r = await fetch(API + url, fetchOpts);
-      if (!r.ok) throw new Error(await responseError(r));
+      if (!r.ok) {
+        const error = new Error(await responseError(r));
+        error.status = r.status;
+        throw error;
+      }
       return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
@@ -12760,7 +12766,11 @@ html[data-theme="light"] .theme-icon-moon {
         body: JSON.stringify(body),
         signal: controller?.signal,
       });
-      if (!r.ok) throw new Error(await responseError(r));
+      if (!r.ok) {
+        const error = new Error(await responseError(r));
+        error.status = r.status;
+        throw error;
+      }
       const text = await r.text();
       return text ? JSON.parse(text) : null;
     } catch (err) {
