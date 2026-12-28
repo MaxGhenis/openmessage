@@ -422,3 +422,23 @@ test.describe('offline emoji catalog', () => {
       .some(([emoji, name]) => emoji === '🤦' && name === 'person facepalming'))).toBe(true);
   });
 });
+
+test('a reaction search keeps its matches and the search field on screen in a low window', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 642 });
+  await openThread(page);
+  const panel = await openReactionPicker(page.locator('#messages-area .msg.received').last());
+  const search = panel.locator('.emoji-search input');
+  await expect(search).toBeFocused();
+
+  // toBeInViewport also counts what the thread cuts off.
+  await search.fill('shrug');
+  const shrug = panel.locator('.emoji-grid button[data-base="🤷"]');
+  await expect(panel.locator('.emoji-grid button:visible')).toHaveCount(1);
+  await expect(shrug).toBeInViewport({ ratio: 1 });
+  await expect(search).toBeInViewport({ ratio: 1 });
+
+  // Fewer letters bring back a tall list, which grows upward.
+  await search.fill('s');
+  await expect(search).toBeInViewport({ ratio: 1 });
+  await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport({ ratio: 1 });
+});
