@@ -3308,6 +3308,11 @@ test('compose and reaction emoji pickers collapse skin-tone/gender variants behi
 
   // Scrolling the lazily hydrated reaction .emoji-grid closes an open variant popover.
   const reactionWaveTile = reactionPanel.locator('.emoji-grid button[data-base="👋"]');
+  // Scroll to the tile first and let its scroll event pass, or that event closes the menu again.
+  await reactionWaveTile.scrollIntoViewIfNeeded();
+  await reactionPanel.locator('.emoji-grid').evaluate(() => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
   await reactionWaveTile.click({ button: 'right' });
   const reactionVariantPop = reactionPanel.locator('.emoji-variant-popover');
   await expect(reactionVariantPop).toHaveClass(/show/);
