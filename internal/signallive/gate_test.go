@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,9 @@ func (b *syncBuffer) String() string {
 }
 
 func TestSignalCLIVersionProbeUsesExactCommandAndPrivateTemp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the signal-cli stub is a shell script")
+	}
 	t.Setenv("TMPDIR", t.TempDir())
 	stub := filepath.Join(t.TempDir(), "signal-cli-stub")
 	script := "#!/bin/sh\nprintf '%s|%s|%s' \"$1\" \"$TMPDIR\" \"$SIGNAL_CLI_OPTS\"\nmkdir -p \"$TMPDIR/libsignal-test\"\n"

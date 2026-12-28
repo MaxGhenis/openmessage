@@ -1,0 +1,10 @@
+# Go embeds these files, and their exact bytes matter: each v2 migration's
+# SHA-256 is recorded in the store's ledger and pinned in code, the web UI's
+# inline script is pinned by hash in a test. A checkout with
+# core.autocrlf=true (the Windows default) would otherwise turn them CRLF, so
+# a binary built from it would refuse stores made by any other build.
+internal/storage/sqlite/migrations/*.sql text eol=lf
+internal/web/static/* text=auto eol=lf
+internal/importer/signal_desktop_export.cjs text eol=lf
+# Keep multiline instructions parseable by Docker and local security checks.
+Dockerfile text eol=lf

@@ -552,7 +552,7 @@ func assertFile(t *testing.T, path string, want []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if hasUnixModes && info.Mode().Perm() != 0o600 {
 		t.Fatalf("%s mode %v, want 0600", path, info.Mode().Perm())
 	}
 }
@@ -716,6 +716,9 @@ func TestRunPairStopsBeforeThePhoneWhenTheSessionCannotBeBackedUp(t *testing.T) 
 	if os.Geteuid() == 0 {
 		t.Skip("root reads mode-000 files")
 	}
+	if !hasUnixModes {
+		t.Skip("Windows has no mode 000: Chmod only sets read-only, and the file stays readable")
+	}
 	h := newRunPairHarness(t)
 	sessionPath := filepath.Join(h.dataDir, "session.json")
 	if err := os.WriteFile(sessionPath, []byte(`{"old":true}`), 0o000); err != nil {
@@ -852,6 +855,9 @@ func TestPairSignalContext(t *testing.T) {
 		<-ctx.Done()
 		fmt.Println("canceled")
 		select {} // a wait that ignores the cancel
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("sends SIGTERM to a child; Windows processes take no signals but Kill")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPairSignalContext$")
 	cmd.Env = append(os.Environ(), "OPENMESSAGE_PAIR_SIGNAL_CHILD=1")

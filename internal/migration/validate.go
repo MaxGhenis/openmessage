@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sort"
 
 	"github.com/maxghenis/openmessage/internal/storage/blob"
@@ -66,7 +67,17 @@ func checkpointAndSyncSQLite(ctx context.Context, path string) error {
 	if err := os.Chmod(path, 0o600); err != nil {
 		return err
 	}
-	file, err := os.Open(path)
+	return syncStagedSQLiteFile(path)
+}
+
+func syncStagedSQLiteFile(path string) error {
+	// Only the staged output reaches this point. FlushFileBuffers needs
+	// write access on Windows. Retain the original Unix access mode.
+	flags := os.O_RDONLY
+	if runtime.GOOS == "windows" {
+		flags = os.O_RDWR
+	}
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return err
 	}

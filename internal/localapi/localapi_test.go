@@ -192,6 +192,7 @@ func TestStatusDoesNotRetryAForbiddenOrigin(t *testing.T) {
 func TestCandidateDataDirsOrder(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads this on Windows
 	t.Setenv("OPENMESSAGES_DATA_DIR", "/pinned")
 	got := CandidateDataDirs()
 	want := []string{"/pinned"}

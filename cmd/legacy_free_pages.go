@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"runtime"
 	"runtime/debug"
 	"time"
 
@@ -95,10 +96,14 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 	if stats.AutoVacuum != db.AutoVacuumIncremental {
 		if !r.warned && stats.FreeBytes() >= r.warnFree {
 			r.warned = true
+			message := "the legacy store holds free pages that only a rewrite can return"
+			if runtime.GOOS != "windows" {
+				message += "; quit the app and run `openmessage compact --apply`"
+			}
 			r.logger.Warn().
 				Int64("free_bytes", stats.FreeBytes()).
 				Str("auto_vacuum", stats.AutoVacuum.String()).
-				Msg("the legacy store holds free pages that only a rewrite can return; quit the app and run `openmessage compact --apply`")
+				Msg(message)
 		}
 		return 0, nil
 	}

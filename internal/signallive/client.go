@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -2249,7 +2250,12 @@ var (
 		return file.Write(payload)
 	}
 	walFileTruncate = func(file *os.File, size int64) error {
-		return file.Truncate(size)
+		err := file.Truncate(size)
+		if err != nil && runtime.GOOS == "windows" {
+			// An O_APPEND handle on Windows may append but not truncate.
+			return os.Truncate(file.Name(), size)
+		}
+		return err
 	}
 )
 

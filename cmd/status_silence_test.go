@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -231,6 +232,11 @@ func downDaemon(t *testing.T) *localapi.Client {
 // runs.
 func inZone(t *testing.T, zone string) bool {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// Go on Windows reads the zone from the system, never from TZ, so
+		// the child cannot start in zone.
+		t.Skip("Windows ignores TZ; this test needs time.Local set to " + zone)
+	}
 	if os.Getenv("OPENMESSAGE_STATUS_TZ_CHILD") == zone {
 		want, err := time.LoadLocation(zone)
 		if err != nil {

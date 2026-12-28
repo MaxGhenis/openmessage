@@ -181,8 +181,8 @@ func Version() string {
 }
 
 func RunServe(logger zerolog.Logger, args ...string) error {
-	previousUmask := syscall.Umask(0o077)
-	defer syscall.Umask(previousUmask)
+	previousUmask := setUmask(0o077)
+	defer setUmask(previousUmask)
 
 	opts, err := parseServeOptions(args)
 	if err != nil {

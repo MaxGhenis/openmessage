@@ -12,6 +12,8 @@ import (
 
 	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite"
+
+	"github.com/maxghenis/openmessage/internal/sqlitefile"
 )
 
 type Store struct {
@@ -268,7 +270,7 @@ func sqliteMaintenanceDSN(path string) string {
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rw"}).String()
+	return sqlitefile.URI(path, "mode=rw")
 }
 
 func sqliteMaintenanceDSNFromPath(path string) string {

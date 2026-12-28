@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -181,7 +180,7 @@ func TestAcquireInstanceLockRejectsSymlinkAndSecuresDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat dataDir: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
+	if perm := info.Mode().Perm(); hasUnixModes && perm != 0o700 {
 		t.Fatalf("dataDir perm = %#o, want 0700", perm)
 	}
 }
@@ -733,6 +732,7 @@ func TestRefreshGoogleSessionCookiesNativePath(t *testing.T) {
 }
 
 func TestRefreshGoogleSessionCookiesUsesEnvScript(t *testing.T) {
+	skipShellScriptOnWindows(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "refresh.sh")
 	argsPath := filepath.Join(dir, "args")
@@ -761,6 +761,7 @@ func TestRefreshGoogleSessionCookiesUsesEnvScript(t *testing.T) {
 }
 
 func TestRefreshGoogleSessionCookiesPropagatesSessionPathToScript(t *testing.T) {
+	skipShellScriptOnWindows(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "refresh.sh")
 	envOut := filepath.Join(dir, "session-env")
@@ -801,6 +802,7 @@ func TestRefreshGoogleSessionCookiesPropagatesSessionPathToScript(t *testing.T) 
 }
 
 func TestRefreshGoogleSessionCookiesDistinguishesCancelFromTimeout(t *testing.T) {
+	skipShellScriptOnWindows(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "sleep.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 10\n"), 0o700); err != nil {
@@ -820,6 +822,7 @@ func TestRefreshGoogleSessionCookiesDistinguishesCancelFromTimeout(t *testing.T)
 }
 
 func TestRefreshGoogleSessionCookiesDeadlineAndWaitDelay(t *testing.T) {
+	skipShellScriptOnWindows(t)
 	dir := t.TempDir()
 	script := filepath.Join(dir, "grandchild-pipe.sh")
 	// Spawn a background sleep that inherits stdout/stderr; WaitDelay must close
@@ -852,13 +855,7 @@ func TestPlainServeAnswersMCPOnAPipe(t *testing.T) {
 	defer reader.Close()
 	defer writer.Close()
 	// Node, which runs several MCP clients, gives a child a socket.
-	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, peer := os.NewFile(uintptr(pair[0]), "socket"), os.NewFile(uintptr(pair[1]), "peer")
-	defer socket.Close()
-	defer peer.Close()
+	socket := stdinSocket(t)
 	null, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
@@ -877,6 +874,9 @@ func TestPlainServeAnswersMCPOnAPipe(t *testing.T) {
 		{"MCP over HTTP only", []string{"--mcp-sse"}, reader, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.stdin == nil {
+				t.Skip("Windows has no socket pairs")
+			}
 			opts, err := parseServeOptions(tc.args)
 			if err != nil {
 				t.Fatal(err)

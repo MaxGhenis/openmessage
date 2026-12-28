@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -23,7 +24,13 @@ type ledgerRow struct {
 }
 
 func TestOpenInitializesBlankDatabase(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "store ? #.sqlite3")
+	// '?' and '#' must be escaped in the store's URI. Windows forbids '?'
+	// in file names, so there the name checks the space and '#' only.
+	name := "store ? #.sqlite3"
+	if runtime.GOOS == "windows" {
+		name = "store #.sqlite3"
+	}
+	path := filepath.Join(t.TempDir(), name)
 	store, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open(): %v", err)

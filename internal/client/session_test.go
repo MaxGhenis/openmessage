@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +67,12 @@ func TestLoadSessionNotFound(t *testing.T) {
 // rotated cookies are persisted, so a reader must never observe a partial
 // file and a rewrite must leave no debris or loosened permissions behind.
 func TestSaveSessionRewritesAtomically(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Windows refuses to open or replace session.json for the instant
+		// another handle has it open, so readers and writers that overlap
+		// this tightly see sharing violations that Unix never reports.
+		t.Skip("overlapping reads and renames of one file fail on Windows")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.json")
 

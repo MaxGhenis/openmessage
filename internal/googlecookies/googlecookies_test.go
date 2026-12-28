@@ -736,8 +736,8 @@ func TestUpdateSessionCookiesValidationErrors(t *testing.T) {
 
 func TestResolveChromeProfileBranches(t *testing.T) {
 	t.Run("returns explicit path with separator verbatim", func(t *testing.T) {
-		got := ResolveChromeProfile("/custom/path/Profile 9", "/ignored/Default")
-		if got != "/custom/path/Profile 9" {
+		got := ResolveChromeProfile(filepath.FromSlash("/custom/path/Profile 9"), filepath.FromSlash("/ignored/Default"))
+		if got != filepath.FromSlash("/custom/path/Profile 9") {
 			t.Fatalf("ResolveChromeProfile() = %q, want /custom/path/Profile 9", got)
 		}
 	})
@@ -751,8 +751,8 @@ func TestResolveChromeProfileBranches(t *testing.T) {
 
 	t.Run("uses direct sibling when OPENMESSAGE_CHROME_PROFILE is set", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_CHROME_PROFILE", "/env/Default")
-		got := ResolveChromeProfile("Profile 2", "/env/Default")
-		if got != "/env/Profile 2" {
+		got := ResolveChromeProfile("Profile 2", filepath.FromSlash("/env/Default"))
+		if got != filepath.FromSlash("/env/Profile 2") {
 			t.Fatalf("ResolveChromeProfile() = %q, want /env/Profile 2", got)
 		}
 	})
@@ -761,8 +761,8 @@ func TestResolveChromeProfileBranches(t *testing.T) {
 		t.Setenv("OPENMESSAGE_CHROME_PROFILE", "")
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CONFIG_HOME", "")
-		got := ResolveChromeProfile("Profile 99", "/fallback/Default")
-		if got != "/fallback/Profile 99" {
+		got := ResolveChromeProfile("Profile 99", filepath.FromSlash("/fallback/Default"))
+		if got != filepath.FromSlash("/fallback/Profile 99") {
 			t.Fatalf("ResolveChromeProfile() = %q, want /fallback/Profile 99", got)
 		}
 	})

@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/maxghenis/openmessage/internal/durable"
 )
 
 const (
@@ -329,8 +331,8 @@ func validateExistingBlob(path string, expectedSize int64) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("hash path is not a regular file")
 	}
-	if info.Mode().Perm() != privateFileMode {
-		return fmt.Errorf("hash path mode is %04o, want %04o", info.Mode().Perm(), privateFileMode)
+	if info.Mode().Perm() != reportedPrivateFileMode {
+		return fmt.Errorf("hash path mode is %04o, want %04o", info.Mode().Perm(), reportedPrivateFileMode)
 	}
 	if info.Size() != expectedSize {
 		return fmt.Errorf("hash path size is %d, want %d", info.Size(), expectedSize)
@@ -390,11 +392,8 @@ func copyCapped(ctx context.Context, dst io.Writer, src io.Reader, max int64) (i
 	}
 }
 
+// syncDir makes the directory's entries durable. On Windows it cannot flush
+// a directory and only checks it exists; see durable.SyncDir.
 func syncDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return durable.SyncDir(path)
 }

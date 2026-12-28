@@ -66,6 +66,29 @@ jobs:
         # package at its default 10-minute limit (issue #361).
         run: go test -race -timeout 20m ./...
 
+  go-windows:
+    name: Go Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build OpenMessage
+        run: go build -o "$env:RUNNER_TEMP\openmessage.exe" .
+
+      - name: Vet, including the test files
+        run: go vet ./...
+
+      - name: Run Go test suite
+        run: go test -timeout 20m ./...
+
   e2e:
     name: Web E2E
     # ubuntu-latest moved to 26.04, where Playwright 1.58 refuses to install

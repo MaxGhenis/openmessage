@@ -291,7 +291,13 @@ func TestRunServeMCPClientAdoptsDaemonDataDir(t *testing.T) {
 	if !strings.Contains(logOutput, "adopted the running app's data directory") {
 		t.Fatalf("data dir adoption did not happen:\n%s", logOutput)
 	}
-	if !strings.Contains(logOutput, daemonDataDir) {
+	// The log is JSON, so match the path as JSON escapes it (a Windows
+	// path's backslashes are doubled there).
+	quotedDir, err := json.Marshal(daemonDataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logOutput, string(quotedDir)) {
 		t.Fatalf("adopted dir was not the daemon's:\n%s", logOutput)
 	}
 	// The adopted directory now holds the client's read store.
