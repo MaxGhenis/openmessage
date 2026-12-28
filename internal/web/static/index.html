@@ -22318,6 +22318,10 @@ html[data-theme="light"] .theme-icon-moon {
     const resolvedId = emojiPanelMessageID(panel, messageId);
     const grid = (panel && panel.querySelector('.emoji-grid')) || document.getElementById('emoji-grid-' + resolvedId);
     filterEmojiGrid(grid, event.target.value);
+    // The panel hangs above its message and shrinks from the top, so in a low window
+    // the matches could end up below the thread. Show the list, then the search.
+    if (grid) grid.scrollIntoView({ block: 'nearest' });
+    event.target.parentElement.scrollIntoView({ block: 'nearest' });
   };
 
   // Send reaction from full grid (reads emoji from button text)
