@@ -430,15 +430,16 @@ test('a reaction search keeps its matches and the search field on screen in a lo
   const search = panel.locator('.emoji-search input');
   await expect(search).toBeFocused();
 
-  // toBeInViewport also counts what the thread cuts off.
+  // This also counts what the thread cuts off. Scrolling stops at whole pixels, so allow a sliver.
+  const onScreen = { ratio: 0.95 };
   await search.fill('shrug');
   const shrug = panel.locator('.emoji-grid button[data-base="🤷"]');
   await expect(panel.locator('.emoji-grid button:visible')).toHaveCount(1);
-  await expect(shrug).toBeInViewport({ ratio: 1 });
-  await expect(search).toBeInViewport({ ratio: 1 });
+  await expect(shrug).toBeInViewport(onScreen);
+  await expect(search).toBeInViewport(onScreen);
 
   // Fewer letters bring back a tall list, which grows upward.
   await search.fill('s');
-  await expect(search).toBeInViewport({ ratio: 1 });
-  await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport({ ratio: 1 });
+  await expect(search).toBeInViewport(onScreen);
+  await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport(onScreen);
 });
