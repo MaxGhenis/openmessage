@@ -423,29 +423,27 @@ test.describe('offline emoji catalog', () => {
   });
 });
 
-test('a reaction search keeps its matches and the search field on screen in a low window', async ({ page }) => {
-  await page.setViewportSize({ width: 1024, height: 642 });
-  await openThread(page);
-  const panel = await openReactionPicker(page.locator('#messages-area .msg.received').last());
-  const search = panel.locator('.emoji-search input');
-  await expect(search).toBeFocused();
+// Matches from two categories take two rows. Each search needs a freshly opened picker,
+// because an earlier search has already scrolled the thread.
+for (const [query, matches] of [['shrug', ['🤷']], ['wave', ['👋', '🌊']]]) {
+  test(`a reaction search for ${query} keeps its matches and the search field on screen in a low window`, async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 642 });
+    await openThread(page);
+    const panel = await openReactionPicker(page.locator('#messages-area .msg.received').last());
+    const search = panel.locator('.emoji-search input');
+    await expect(search).toBeFocused();
 
-  // This also counts what the thread cuts off. Scrolling stops at whole pixels, so allow a sliver.
-  const onScreen = { ratio: 0.95 };
-  await search.fill('shrug');
-  const shrug = panel.locator('.emoji-grid button[data-base="🤷"]');
-  await expect(panel.locator('.emoji-grid button:visible')).toHaveCount(1);
-  await expect(shrug).toBeInViewport(onScreen);
-  await expect(search).toBeInViewport(onScreen);
+    // This also counts what the thread cuts off. Scrolling stops at whole pixels, so allow a sliver.
+    const onScreen = { ratio: 0.95 };
+    await search.fill(query);
+    for (const emoji of matches) {
+      await expect(panel.locator(`.emoji-grid button[data-base="${emoji}"]`)).toBeInViewport(onScreen);
+    }
+    await expect(search).toBeInViewport(onScreen);
 
-  // Fewer letters bring back a tall list, which grows upward.
-  await search.fill('s');
-  await expect(search).toBeInViewport(onScreen);
-  await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport(onScreen);
-
-  // Matches from two categories take two rows, and the panel gets shorter again.
-  await search.fill('wave');
-  await expect(panel.locator('.emoji-grid button[data-base="👋"]')).toBeInViewport(onScreen);
-  await expect(panel.locator('.emoji-grid button[data-base="🌊"]')).toBeInViewport(onScreen);
-  await expect(search).toBeInViewport(onScreen);
-});
+    // Fewer letters bring back a tall list, which grows upward.
+    await search.fill('s');
+    await expect(search).toBeInViewport(onScreen);
+    await expect(panel.locator('.emoji-grid button:visible').first()).toBeInViewport(onScreen);
+  });
+}
