@@ -802,6 +802,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		if opts.web {
 			httpHandler = web.APIHandlerWithOptions(a.Store, nil, logger, mcpHTTPHandler, web.APIOptions{
 				Auth:                    controlAuth,
+				DataDir:                 a.DataDir,
 				V2:                      v2Options,
 				V2IngestCounters:        v2IngestCounters,
 				Activity:                freshnessActivity,
@@ -812,6 +813,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				GooglePhone:             googleLifecycle,
 				SendWhatsAppReadReceipt: a.SendWhatsAppReadReceiptWithClient,
 				SendSignalReadReceipt:   a.SendSignalReadReceiptWithClient,
+				SignalContacts:          a.SignalContacts,
 				Reads:                   reads,
 				V2Primary:               v2Primary,
 				Client:                  a.GetClient,

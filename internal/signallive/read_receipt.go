@@ -148,7 +148,10 @@ func (b *Bridge) sendReadReceiptWithDaemon(ctx context.Context, daemon SignalDae
 		if cached, ok := resolvedAuthors[value]; ok {
 			return cached
 		}
-		resolved := b.resolveContactAddress(value)
+		resolved := b.resolveContactAddressAtCapture(value)
+		if resolved == "" {
+			resolved = normalizeSignalAddress(value)
+		}
 		resolvedAuthors[value] = resolved
 		return resolved
 	})
