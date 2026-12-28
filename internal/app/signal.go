@@ -54,6 +54,16 @@ func (a *App) GetSignal() *signallive.Bridge {
 	return a.Signal
 }
 
+// SignalContacts returns a snapshot copy of known Signal ACI -> E.164 mappings
+// when the Signal bridge has been initialized.
+func (a *App) SignalContacts() map[string]string {
+	bridge := a.GetSignal()
+	if bridge == nil {
+		return nil
+	}
+	return bridge.ContactByACI()
+}
+
 func (a *App) SignalStatus() signallive.StatusSnapshot {
 	bridge, err := a.ensureSignal()
 	if err != nil {

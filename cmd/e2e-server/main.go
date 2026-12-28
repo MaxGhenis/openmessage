@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	_ "modernc.org/sqlite"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/bridgeadapters/scripted"
@@ -507,8 +509,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	googleReceipts := web.NewGoogleReadReceipts()
 	googlePhone := &e2eGooglePhone{e2eAdapter: accounts["google-primary"], resume: make(chan struct{}, 1)}
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
-		Auth:      controlAuth,
-		Reads:     v2read.New(v2Store),
+		Auth:                controlAuth,
+		DataDir:             dataDir,
+		Reads:               v2read.New(v2Store),
 		V2Primary: true,
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
@@ -852,6 +855,125 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			"draft_id": req.DraftID,
 			"success":  true,
 		})
+	})
+
+	mux.HandleFunc("/_e2e/read-receipt-aliases", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Platform string `json:"platform"`
+			LID      string `json:"lid"`
+			PN       string `json:"pn"`
+			ACI      string `json:"aci"`
+			E164     string `json:"e164"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ensureSplitConvo := func(platform, accountID, convID, title, number string) error {
+			if err := store.UpsertConversation(&db.Conversation{
+				ConversationID: convID,
+				Name:           title,
+				Participants:   fmt.Sprintf(`[{"name":%q,"number":%q}]`, title, number),
+				LastMessageTS:  time.Now().UnixMilli(),
+				SourcePlatform: platform,
+			}); err != nil {
+				return err
+			}
+			nowMS := time.Now().UnixMilli()
+			v2ID := v2keys.DeriveID("conversation", accountID, convID)
+			return v2Store.UpsertConversation(sqlite.Conversation{
+				ConversationID:       v2ID,
+				AccountID:            accountID,
+				RemoteConversationID: convID,
+				Kind:                 sqlite.ConversationKindDirect,
+				NotificationMode:     sqlite.NotificationModeAll,
+				Title:                title,
+				MetadataJSON:         "{}",
+				LastMessageAtMS:      nowMS,
+				CreatedAtMS:          nowMS,
+				UpdatedAtMS:          nowMS,
+			})
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Platform)) {
+		case "whatsapp":
+			dbPath := filepath.Join(dataDir, "whatsapp-session.db")
+			sessDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer func() { _ = sessDB.Close() }()
+			if _, err := sessDB.Exec(`CREATE TABLE IF NOT EXISTS whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
+				INSERT OR REPLACE INTO whatsmeow_lid_map (lid, pn) VALUES (?, ?)`,
+				strings.TrimSpace(req.LID), strings.TrimSpace(req.PN)); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			pn := strings.TrimSpace(req.PN)
+			lid := strings.TrimSpace(req.LID)
+			if err := ensureSplitConvo("whatsapp", "whatsapp-primary", "whatsapp:"+pn+"@s.whatsapp.net", "Split WA PN", "+"+pn); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if err := ensureSplitConvo("whatsapp", "whatsapp-primary", "whatsapp:"+lid+"@lid", "Split WA LID", lid); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		case "signal":
+			nowMS := time.Now().UnixMilli()
+			aciKey, err := v2keys.IdentityKey("signal-primary", "signal", req.ACI)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			e164Key, err := v2keys.IdentityKey("signal-primary", "signal", req.E164)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			aciID := v2keys.DeriveID("identity", "signal-primary", aciKey.Kind+"\x1f"+aciKey.Canonical)
+			e164ID := v2keys.DeriveID("identity", "signal-primary", e164Key.Kind+"\x1f"+e164Key.Canonical)
+			for _, id := range []sqlite.Identity{
+				{IdentityID: aciID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(aciKey.Kind), CanonicalValue: aciKey.Canonical, RawValue: req.ACI, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
+				{IdentityID: e164ID, AccountID: "signal-primary", Kind: sqlite.IdentityKind(e164Key.Kind), CanonicalValue: e164Key.Canonical, RawValue: req.E164, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
+			} {
+				if err := v2Store.UpsertIdentity(id); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			personID := v2keys.DeriveID("person", "signal-primary", e164Key.Canonical)
+			if err := v2Store.CreatePerson(sqlite.Person{PersonID: personID, DisplayName: "Alias Peer", CreatedAtMS: nowMS, UpdatedAtMS: nowMS}); err != nil && !errors.Is(err, sqlite.ErrConstraintViolation) {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			for _, id := range []string{aciID, e164ID} {
+				if err := v2Store.LinkIdentityToPerson(sqlite.PersonIdentity{
+					IdentityID: id,
+					PersonID:   personID,
+					Provenance: sqlite.IdentityProvenanceBridgeAlias,
+					Confidence: 1.0,
+					LinkedAtMS: nowMS,
+				}); err != nil && !errors.Is(err, sqlite.ErrDuplicateIdentityLink) {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if err := ensureSplitConvo("signal", "signal-primary", "signal:"+strings.TrimSpace(req.ACI), "Taylor Price ACI", strings.TrimSpace(req.ACI)); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		default:
+			http.Error(w, "unsupported platform", http.StatusBadRequest)
+			return
+		}
+		events.PublishConversations()
+		signalE2EChange()
+		writeJSON(w, map[string]any{"success": true})
 	})
 
 	mux.HandleFunc("/_e2e/typing", func(w http.ResponseWriter, r *http.Request) {

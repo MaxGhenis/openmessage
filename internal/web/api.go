@@ -186,12 +186,14 @@ type APIOptions struct {
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
 
+	DataDir                 string
 	ReadReceiptSettings     *ReadReceiptSettingsStore
 	ReadReceiptTracker      *ReadReceiptTracker
 	GoogleReadReceipts      *GoogleReadReceipts
 	GooglePhone             GoogleReadPhone
 	SendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	SendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
+	SignalContacts          func() map[string]string
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -282,7 +284,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
-	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
+	peerLookup := newReadReceiptPeerLookup(opts.V2, opts.V2Primary, opts.DataDir, opts.SignalContacts)
+	receiptDispatcher := newReadReceiptDispatcher(store, opts, peerLookup, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -361,21 +364,25 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					if platformForV2BridgeKey(acct.BridgeKey) != key.Platform {
 						continue
 					}
-					conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, key.RemoteConversationID)
-					if err != nil {
-						if errors.Is(err, sqlite.ErrNotFound) {
-							continue
+					for _, remoteID := range peerLookup.expand(key.Platform, acct.AccountID, key.RemoteConversationID) {
+						conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, remoteID)
+						if err != nil {
+							if errors.Is(err, sqlite.ErrNotFound) {
+								continue
+							}
+							return ReadReceiptSettingsSnapshot{}, err
 						}
-						return ReadReceiptSettingsSnapshot{}, err
-					}
-					if conv.ConversationID != "" {
-						projected[conv.ConversationID] = mode
+						if conv.ConversationID != "" {
+							projected[conv.ConversationID] = mergeReadReceiptMode(projected[conv.ConversationID], mode)
+						}
 					}
 				}
 			}
 		} else {
 			for key, mode := range raw {
-				projected[key.RemoteConversationID] = mode
+				for _, remoteID := range peerLookup.expand(key.Platform, "", key.RemoteConversationID) {
+					projected[remoteID] = mergeReadReceiptMode(projected[remoteID], mode)
+				}
 			}
 		}
 		if len(projected) > 0 {
@@ -3297,7 +3304,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					return
 				}
 				var err error
-				convPlatform, convRemoteID, err = receiptDispatcher.loadConversationMeta(r.Context(), convID)
+				convPlatform, _, convRemoteID, err = receiptDispatcher.loadConversationMeta(r.Context(), convID)
 				if err != nil {
 					if errors.Is(err, sqlite.ErrNotFound) || errors.Is(err, db.ErrMessageNotFound) {
 						httpError(w, "conversation not found", http.StatusNotFound)

@@ -3625,6 +3625,23 @@ func (b *Bridge) applyContactsOutput(output []byte) {
 	b.mu.Unlock()
 }
 
+// ContactByACI returns a snapshot copy of known Signal ACI -> E.164 mappings.
+func (b *Bridge) ContactByACI() map[string]string {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if len(b.contactByACI) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(b.contactByACI))
+	for aci, num := range b.contactByACI {
+		out[aci] = num
+	}
+	return out
+}
+
 func (b *Bridge) firstStoredAccount() string {
 	path := filepath.Join(b.configDir, "data", "accounts.json")
 	raw, err := os.ReadFile(path)
