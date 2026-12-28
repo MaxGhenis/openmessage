@@ -1,0 +1,56 @@
+name: Read receipt test proof (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: Changed tests, 20 times on fresh servers
+        if: matrix.arm == 'new-tests-repeated'
+        run: |
+          for i in 1 2 3 4; do bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --repeat-each=5 --reporter=line || exit 1; done
+          echo "PROBE repeat=20 PASS"
+      - name: Every broken version must fail at its own line
+        if: matrix.arm == 'broken-versions'
+        run: |
+          bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          check() {
+            git checkout -q HEAD -- internal
+            echo "$3" | base64 -d | git apply || { echo "PROBE $1 NOT APPLIED"; bad=1; return; }
+            if bunx playwright test e2e/read_receipts.spec.js -g 'per-chat read-receipt overrides in contact popover' --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $1 MISSED"; bad=1; return; fi
+            sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out > /tmp/plain
+            at=$(grep -oE '^ *> *[0-9]+ \|' /tmp/plain | grep -oE '[0-9]+' | sort -un | tr '\n' ' ')
+            if [ "$at" = "$2 " ]; then echo "PROBE $1 caught at line $2"; else echo "PROBE $1 failed ELSEWHERE: lines $at, expected $2"; bad=1; fi
+            grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)' /tmp/plain | cut -c1-160 | head -8
+          }
+          check cancel-before-save 1297 ZGlmZiAtLWdpdCBhL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbCBiL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbAotLS0gYS9pbnRlcm5hbC93ZWIvc3RhdGljL2luZGV4Lmh0bWwKKysrIGIvaW50ZXJuYWwvd2ViL3N0YXRpYy9pbmRleC5odG1sCkBAIC0xMTYyOCw3ICsxMTYyOCw2IEBACiAgICAgY29uc3QgbmV4dEVmZmVjdGl2ZSA9IG1vZGUgPT09ICdvbicgPyB0cnVlIDogKG1vZGUgPT09ICdvZmYnID8gZmFsc2UgOiByZWFkUmVjZWlwdHNFbmFibGVkID09PSB0cnVlKTsKICAgICBjb25zdCBwYXVzZWRCZWZvcmVTYXZlID0gIW5leHRFZmZlY3RpdmUgJiYgYWN0aXZlQ29udm9JZCA9PT0gaWQ7CiAgICAgaWYgKHBhdXNlZEJlZm9yZVNhdmUpIHsKLSAgICAgIHBhdXNlUmVhZFJlY2VpcHRzSW5UYWIoKTsKICAgICB9CiAgICAgcmVhZFJlY2VpcHRPdmVycmlkZVBlbmRpbmcuc2V0KGlkLCBtb2RlKTsKICAgICBpZiAoJGNvbnRhY3RQb3BvdmVyICYmICEkY29udGFjdFBvcG92ZXIuaGlkZGVuICYmIGFjdGl2ZUNvbnZlcnNhdGlvbikgewo=
+          check failed-global-pause 1438 ZGlmZiAtLWdpdCBhL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbCBiL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbAotLS0gYS9pbnRlcm5hbC93ZWIvc3RhdGljL2luZGV4Lmh0bWwKKysrIGIvaW50ZXJuYWwvd2ViL3N0YXRpYy9pbmRleC5odG1sCkBAIC0xMTYwMiw3ICsxMTYwMiw2IEBACiAgICAgICB9IGNhdGNoIHt9CiAgICAgICByZWFkUmVjZWlwdEdsb2JhbFBhdXNlUGVuZGluZyA9IGZhbHNlOwogICAgICAgaWYgKCFuZXh0RW5hYmxlZCAmJiByZWFkUmVhZFJlY2VpcHRzUHJlZmVyZW5jZShhY3RpdmVDb252b0lkKSkgewotICAgICAgICBzY2hlZHVsZVZpc2libGVSZWFkUmVjZWlwdENoZWNrKDgwKTsKICAgICAgIH0KICAgICAgIHN5bmNSZWFkUmVjZWlwdHNCdXR0b24oKTsKICAgICAgIGNvbnN0IHJhd01lc3NhZ2UgPSAoZXJyICYmIGVyci5tZXNzYWdlKSB8fCAnJzsK
+          check popover-status 1475 ZGlmZiAtLWdpdCBhL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbCBiL2ludGVybmFsL3dlYi9zdGF0aWMvaW5kZXguaHRtbAotLS0gYS9pbnRlcm5hbC93ZWIvc3RhdGljL2luZGV4Lmh0bWwKKysrIGIvaW50ZXJuYWwvd2ViL3N0YXRpYy9pbmRleC5odG1sCkBAIC0xMDA4Nyw3ICsxMDA4Nyw2IEBACiAgICAgICBjbG9zZU1lc3NhZ2VBbmRDb21wb3NlUG9wb3ZlcnMoKTsKICAgICAgIHJlbmRlckNvbnRhY3RQb3BvdmVyKCk7CiAgICAgICBpZiAoIXJlYWRSZWNlaXB0U2V0dGluZ3NMb2FkZWQpIHsKLSAgICAgICAgY2hlY2tTdGF0dXMoKTsKICAgICAgIH0KICAgICB9IGVsc2UgewogICAgICAgY2xvc2VDb250YWN0UG9wb3ZlcigpOwo=
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
