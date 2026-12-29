@@ -1,0 +1,89 @@
+name: The open-chat unread tests can fail (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: Proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: All Go packages pass
+        run: go vet ./... && go test ./...
+      - name: The browser tests pass three times, each on a fresh server
+        run: |
+          for i in 1 2 3; do
+            npx playwright test e2e/seen-unread.spec.js --retries=0 --reporter=line || exit 1
+          done
+      - name: Each rule taken out makes its own test fail
+        run: |
+          cat > /tmp/list <<'LIST'
+          go~./internal/web~TestMarkReadUpToOnLegacyPrimary$~internal/db/conversations.go~/NOT LIKE 'OUTGOING_FAILED%'/d
+          go~./internal/web~TestMarkReadUpToOnLegacyPrimaryLeavesV2CursorAlone~internal/web/api.go~s/ \&\& !opts\.V2Primary \&\& req\.UpToMS == nil {/ \&\& !opts.V2Primary {/
+          go~./internal/signallive~TestHandleDataMessageStoresTheMessageBeforeItCounts~internal/signallive/client.go~s/b\.setSignalAttachment(msg, existingMsg, env\.DataMessage\.Attachments)/if err := b.store.UpsertConversation(convo); err != nil { return err }; &/
+          web~e2e/seen-unread.spec.js~with the older store the page sends nothing while you are away~internal/web/static/index.html~s/const onScreenMS = threadIsOnScreen() ? newestTimeOnScreen() : 0;/const onScreenMS = newestTimeOnScreen();/
+          web~e2e/seen-unread.spec.js~with the older store the page sends nothing while you are away~internal/web/static/index.html~s/seen\.upToMS = state\.v2Primary ? /seen.upToMS = true ? /
+          web~e2e/seen-unread.spec.js~with the older store the page sends only what shows now~internal/web/static/index.html~s/seen\.upToMS = state\.v2Primary ? /seen.upToMS = true ? /
+          web~e2e/seen-unread.spec.js~with the older store a message stays unread until it has downloaded~internal/web/static/index.html~s/const waiting = state\.v2Primary ? -1 : /const waiting = true ? -1 : /
+          web~e2e/seen-unread.spec.js~with the older store the page sends up_to_ms when a message is seen~internal/web/static/index.html~s/if (state\.v2Primary === null || !activeConversation) return;/if (state.v2Primary !== true || !activeConversation) return;/
+          web~e2e/seen-unread.spec.js~though you scroll up and leave~internal/web/static/index.html~s/seen\.upToMS = state\.v2Primary ? /seen.upToMS = false ? /
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r kind where what file script; do
+            [ -n "$kind" ] || continue
+            n=$((n+1)); name="$n $what"
+            cp "$file" /tmp/kept
+            printf '%s\n' "$script" > /tmp/script.sed
+            sed -i -f /tmp/script.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $name: the edit changed nothing"; bad=1; continue; fi
+            if [ "$kind" = go ]; then set -- go test "$where" -run "$what" -count=1; else set -- npx playwright test "$where" --retries=0 --reporter=line --grep "$what"; fi
+            rc=0; timeout 300 "$@" > out.txt 2>&1 < /dev/null || rc=$?
+            if [ $rc = 0 ]; then
+              echo "PROOF FAILED: $name: the test passes without the rule"; tail -20 out.txt; bad=1
+            elif [ $rc = 124 ] || grep -qE 'build failed|syntax error|SyntaxError|No tests found|no tests to run|Timed out waiting .* from config.webServer' out.txt; then
+              echo "PROOF BROKEN: $name: it didn't build, start or finish"; tail -40 out.txt; bad=1
+            else
+              echo "PROOF OK: $name"; grep -E 'Error:|Expected|Received|--- FAIL|_test.go:[0-9]+:' out.txt | head -8 || true
+            fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+  whole:
+    name: Whole browser suite
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: The whole browser suite
+        run: npx playwright test --reporter=line
