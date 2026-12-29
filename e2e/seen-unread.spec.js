@@ -586,7 +586,7 @@ test('pausing receipts leaves the count to clear and sends no receipt', async ({
   expect(await sentReceipts(request)).toEqual([]);
 });
 
-test('with the older store the page does not ask to clear part of a count', async ({ page, request }) => {
+test('with the older store the page sends up_to_ms when a message is seen', async ({ page, request }) => {
   await page.route('**/api/status', async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...(await response.json()), v2_primary: false } });
@@ -594,8 +594,10 @@ test('with the older store the page does not ask to clear part of a count', asyn
   await page.reload();
   await openChat(page, lisa);
   const marks = recordMarks(page);
-  const { id } = await receive(request, lisa);
+  const { id, at } = await receive(request, lisa);
   await expect(message(page, id)).toBeInViewport();
-  await expectStaysUnread(page, request, lisa);
-  expect(times(marks)).toEqual([]);
+  await expect.poll(() => times(marks)).toContain(at);
+  await expectCleared(page, request, lisa);
+  expect(Math.max(...times(marks))).toBe(at);
+  expect(await sentReceipts(request)).toEqual([]);
 });

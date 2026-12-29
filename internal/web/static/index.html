@@ -14608,7 +14608,7 @@ html[data-theme="light"] .theme-icon-moon {
   // empties the thread first, so every message drawn belongs to the open chat. A message
   // can be seen before the list counts it, so the count holds back only the request.
   async function markSeenMessagesRead() {
-    if (state.v2Primary !== true || !activeConversation) return;
+    if (state.v2Primary === null || !activeConversation) return;
     const seen = seenInChat;
     if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
     if (!(activeConversation.UnreadCount > 0) || seen.busy || seen.upToMS <= seen.sentMS) return;
