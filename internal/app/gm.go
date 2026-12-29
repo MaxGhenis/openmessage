@@ -46,6 +46,10 @@ const ErrNotConnected = "not connected to Google Messages"
 // in ContactNumber structs used for conversation lookups and message sending.
 const ContactNumberMysteriousInt = 7
 
+// GroupContactNumberMysteriousInt matches the upstream mautrix-gmessages
+// CreateGroup request value used when creating or looking up group chats.
+const GroupContactNumberMysteriousInt = 2
+
 // NewContactNumbers builds a ContactNumber slice from phone number strings,
 // suitable for GetOrCreateConversation requests.
 func NewContactNumbers(phones []string) []*gmproto.ContactNumber {
@@ -58,6 +62,61 @@ func NewContactNumbers(phones []string) []*gmproto.ContactNumber {
 		}
 	}
 	return numbers
+}
+
+// NewGroupContactNumbers builds a ContactNumber slice for group
+// GetOrCreateConversation requests using GroupContactNumberMysteriousInt (2).
+func NewGroupContactNumbers(phones []string) []*gmproto.ContactNumber {
+	numbers := make([]*gmproto.ContactNumber, len(phones))
+	for i, phone := range phones {
+		numbers[i] = &gmproto.ContactNumber{
+			MysteriousInt: GroupContactNumberMysteriousInt,
+			Number:        phone,
+			Number2:       phone,
+		}
+	}
+	return numbers
+}
+
+type groupConversationCreator interface {
+	GetOrCreateConversation(ctx context.Context, req *gmproto.GetOrCreateConversationRequest) (*gmproto.GetOrCreateConversationResponse, error)
+}
+
+// GetOrCreateGoogleGroupConversation fetches or creates a Google Messages group
+// conversation. When all participants support RCS, Google Messages responds
+// with Status_CREATE_RCS and a nil conversation, expecting a second call with
+// CreateRCSGroup=true (matching mautrix-gmessages CreateGroup).
+func GetOrCreateGoogleGroupConversation(ctx context.Context, gm groupConversationCreator, phones []string, groupName string) (*gmproto.GetOrCreateConversationResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := &gmproto.GetOrCreateConversationRequest{
+		Numbers: NewGroupContactNumbers(phones),
+	}
+	if groupName != "" {
+		req.RCSGroupName = &groupName
+	}
+	resp, err := gm.GetOrCreateConversation(ctx, req)
+	if err != nil {
+		return resp, err
+	}
+	if resp.GetStatus() == gmproto.GetOrCreateConversationResponse_CREATE_RCS {
+		if req.RCSGroupName == nil {
+			empty := ""
+			req.RCSGroupName = &empty
+		}
+		createRCS := true
+		req.CreateRCSGroup = &createRCS
+		resp, err = gm.GetOrCreateConversation(ctx, req)
+	}
+	return resp, err
+}
+
+// IsTransientGoogleSendFailure reports whether status is a transient phone
+// rejection (FAILURE_2 or FAILURE_3) that mautrix-gmessages retries with backoff.
+func IsTransientGoogleSendFailure(status gmproto.SendMessageResponse_Status) bool {
+	return status == gmproto.SendMessageResponse_FAILURE_2 ||
+		status == gmproto.SendMessageResponse_FAILURE_3
 }
 
 // ExtractSIMAndParticipant finds the current user's participant ID and SIM

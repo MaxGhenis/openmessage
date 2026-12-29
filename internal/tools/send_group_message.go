@@ -21,9 +21,7 @@ var getOrCreateGoogleGroupConversationV2 = func(a *app.App, phones []string) (*g
 	if cli == nil {
 		return nil, fmt.Errorf(app.ErrNotConnected)
 	}
-	response, err := cli.GM.GetOrCreateConversation(context.Background(), &gmproto.GetOrCreateConversationRequest{
-		Numbers: app.NewContactNumbers(phones),
-	})
+	response, err := app.GetOrCreateGoogleGroupConversation(context.Background(), cli.GM, phones, "")
 	if err != nil {
 		return nil, err
 	}
@@ -31,12 +29,7 @@ var getOrCreateGoogleGroupConversationV2 = func(a *app.App, phones []string) (*g
 }
 
 var getOrCreateGoogleGroupConversationLegacy = func(ctx context.Context, cli *client.Client, phones []string) (*gmproto.GetOrCreateConversationResponse, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return cli.GM.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
-		Numbers: app.NewContactNumbers(phones),
-	})
+	return app.GetOrCreateGoogleGroupConversation(ctx, cli.GM, phones, "")
 }
 
 var sendGoogleGroupMessageLegacy = func(ctx context.Context, cli *client.Client, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
@@ -45,6 +38,8 @@ var sendGoogleGroupMessageLegacy = func(ctx context.Context, cli *client.Client,
 	}
 	return cli.GM.SendMessage(ctx, payload)
 }
+
+var groupSendRetryBackoff = []time.Duration{3 * time.Second, 6 * time.Second}
 
 func sendGroupMessageTool(v2Enabled ...bool) mcp.Tool {
 	description := "Send a text message to a group conversation (MMS group). Creates the group if it doesn't exist."
@@ -171,9 +166,33 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
 
+		// Persist the resolved/created group conversation locally before sending
+		// (matching the 1:1 send path) so it remains discoverable even if the
+		// initial send fails and is retried via send_to_conversation.
+		if _, err := upsertGoogleConversation(a, conv); err != nil {
+			return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+		}
+
+		participantID, sim := app.ExtractSIMAndParticipant(conv)
 		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conv.GetConversationID(), "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-			payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)
-			return sendGoogleGroupMessageLegacy(ctx, cli, payload)
+			payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", participantID, sim, wireTmpID)
+			sendResp, sendErr := sendGoogleGroupMessageLegacy(ctx, cli, payload)
+			for _, wait := range groupSendRetryBackoff {
+				if sendErr != nil || !app.IsTransientGoogleSendFailure(sendResp.GetStatus()) {
+					break
+				}
+				if wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return nil, ctx.Err()
+					case <-timer.C:
+					}
+				}
+				sendResp, sendErr = sendGoogleGroupMessageLegacy(ctx, cli, payload)
+			}
+			return sendResp, sendErr
 		})
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
