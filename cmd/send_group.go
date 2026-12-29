@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -33,24 +34,33 @@ func runLegacySendGroup(logger zerolog.Logger, phones []string, message string) 
 		return fmt.Errorf("client not connected")
 	}
 
-	convResp, err := cli.GM.GetOrCreateConversation(context.Background(), &gmproto.GetOrCreateConversationRequest{
-		Numbers: app.NewContactNumbers(phones),
-	})
+	convResp, err := app.GetOrCreateGoogleGroupConversation(context.Background(), cli.GM, phones, "")
 	if err != nil {
 		a.HandleGoogleAuthExpiredError(err)
 		return fmt.Errorf("get/create group conversation: %w", err)
 	}
 
 	conv := convResp.GetConversation()
-	if conv == nil {
-		return fmt.Errorf("no conversation returned")
+	if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+		return fmt.Errorf("no conversation returned (status: %s)", convResp.GetStatus().String())
 	}
 
-	payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, app.NewGoogleWireTmpID())
-	_, err = cli.GM.SendMessage(context.Background(), payload)
+	participantID, sim := app.ExtractSIMAndParticipant(conv)
+	payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", participantID, sim, app.NewGoogleWireTmpID())
+	resp, err := cli.GM.SendMessage(context.Background(), payload)
+	for _, wait := range []time.Duration{3 * time.Second, 6 * time.Second} {
+		if err != nil || !app.IsTransientGoogleSendFailure(resp.GetStatus()) {
+			break
+		}
+		time.Sleep(wait)
+		resp, err = cli.GM.SendMessage(context.Background(), payload)
+	}
 	if err != nil {
 		a.HandleGoogleAuthExpiredError(err)
 		return fmt.Errorf("send: %w", err)
+	}
+	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		return fmt.Errorf("%s", app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding()))
 	}
 
 	logger.Info().
