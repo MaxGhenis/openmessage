@@ -68,6 +68,25 @@ func (s *Store) UpsertMessage(m *Message) error {
 	return tx.Commit()
 }
 
+// UpsertConversationAndMessage stores a message together with the count that
+// includes it. Marking the chat read can't come between the two, and after an
+// error neither is stored, so another try counts the message.
+func (s *Store) UpsertConversationAndMessage(c *Conversation, m *Message) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := upsertConversation(tx, c); err != nil {
+		return err
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpsertArchivedMessage stores a copy read from another app's archive. The
 // archive can add a mention of you to a stored message but never remove one:
 // the live connection may have seen a mention that the archive didn't record,

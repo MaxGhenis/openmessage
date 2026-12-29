@@ -99,12 +99,16 @@ func ParseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return upsertConversation(s.db, c)
+}
+
+func upsertConversation(exec sqlExecer, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
+	_, err := exec.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
@@ -371,9 +375,14 @@ func (s *Store) MarkConversationRead(id string) error {
 	return err
 }
 
-// MarkConversationReadUpTo clears unread_count when no non-tombstone incoming
-// message in the conversation is newer than upToMS (and for Google chats, when
-// last_message_ts is not ahead of every stored message).
+// MarkConversationReadUpTo clears unread_count for a user who has read the chat up
+// to upToMS. Nothing puts the count back, so it stays when a message could be
+// unseen: one that is newer or still downloading, or
+//   - for Google, one that a snapshot announced (last_message_ts) and the phone
+//     hasn't sent yet. A send that the phone hasn't confirmed doesn't show that it has.
+//   - for Signal, one that came late, with an earlier time than one already stored.
+//
+// Notices don't count as messages.
 func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 	_, err := s.db.Exec(`
 		UPDATE conversations SET unread_count = 0
@@ -382,7 +391,7 @@ func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 		    SELECT 1 FROM messages
 		    WHERE messages.conversation_id = conversations.conversation_id
 		      AND is_from_me = 0
-		      AND timestamp_ms > ?
+		      AND (timestamp_ms > ? OR (body = '' AND media_id = '' AND status LIKE '%DOWNLOADING%'))
 		      AND COALESCE(status, '') NOT LIKE 'TOMBSTONE_%'
 		      AND COALESCE(status, '') NOT LIKE 'MESSAGE_STATUS_TOMBSTONE_%'
 		  )
@@ -393,6 +402,20 @@ func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 		      SELECT 1 FROM messages
 		      WHERE messages.conversation_id = conversations.conversation_id
 		        AND timestamp_ms >= conversations.last_message_ts
+		        AND (is_from_me = 0 OR status IN ('OUTGOING_SENT', 'OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_DISPLAYED', 'OUTGOING_READ'))
+		    )
+		  )
+		  AND (
+		    source_platform <> 'signal'
+		    OR NOT EXISTS (
+		      SELECT 1 FROM messages
+		      WHERE messages.conversation_id = conversations.conversation_id
+		        AND is_from_me = 0
+		        AND messages.rowid > (
+		          SELECT newest.rowid FROM messages AS newest
+		          WHERE newest.conversation_id = conversations.conversation_id AND newest.is_from_me = 0
+		          ORDER BY newest.timestamp_ms DESC, newest.rowid LIMIT 1
+		        )
 		    )
 		  )
 	`, id, upToMS, upToMS)

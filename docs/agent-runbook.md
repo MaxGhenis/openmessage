@@ -604,9 +604,10 @@ v2-primary daemon:
   hidden, stays counted until you see it or reply. Neither post sends a read receipt,
   whatever that setting is. The cursor is a time, so a message that arrives later
   with the same time counts as read too; WhatsApp's times are whole seconds. On
-  the legacy store, `up_to_ms` clears `unread_count` only when no non-tombstone
-  incoming message is newer than `up_to_ms`, leaving the count intact otherwise
-  since it stores one count for the whole chat.
+  the legacy store, which has one stored count for the whole chat, `up_to_ms`
+  clears it only when no message could be unseen (`MarkConversationReadUpTo` in
+  `internal/db/conversations.go` has the rules), and leaves the v2 cursor alone.
+  Otherwise the count stays until you open the chat again.
   Google and WhatsApp also move the cursor when you read a chat on the
   phone: Google to the newest message its snapshot shows, WhatsApp to the newest
   stored message its receipt names. A receipt that names no stored message moves

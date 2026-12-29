@@ -3183,18 +3183,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		// The legacy mirror is the legacy-primary dual-write seam, like the
 		// /api/v1 send split on V2Primary. On v2-primary the line above wrote v2.
-		if opts.V2 != nil && !opts.V2Primary {
-			cursorMS := time.Now().UnixMilli()
-			if req.UpToMS != nil {
-				cursorMS = *req.UpToMS
-			}
-			if cursorMS > 0 {
-				if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, cursorMS); err != nil {
-					logger.Warn().
-						Err(err).
-						Str("conv_id", req.ConversationID).
-						Msg("Failed to mirror legacy read cursor into v2 store")
-				}
+		// A chat's first cursor at an old up_to_ms would count its history as unread.
+		if opts.V2 != nil && !opts.V2Primary && req.UpToMS == nil {
+			nowMS := time.Now().UnixMilli()
+			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {
+				logger.Warn().
+					Err(err).
+					Str("conv_id", req.ConversationID).
+					Msg("Failed to mirror legacy read cursor into v2 store")
 			}
 		}
 		publishConversations()

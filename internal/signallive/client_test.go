@@ -3,6 +3,7 @@ package signallive
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3909,5 +3910,72 @@ func TestHandleSentMessageClearsUnreadOnlyWhenAtLeastAsNewAsConversation(t *test
 	}
 	if receiptCandidates != 0 {
 		t.Fatalf("OnReadReceiptCandidate calls = %d, want 0 (local unread clearing must not emit read receipts)", receiptCandidates)
+	}
+}
+
+// If either write fails, neither stays, so Signal's next try counts the message.
+func TestHandleDataMessageStoresAMessageWithItsCount(t *testing.T) {
+	for name, trigger := range map[string]string{
+		"the message can't be stored": `BEFORE INSERT ON messages`,
+		"the count can't be stored":   `BEFORE UPDATE OF unread_count ON conversations`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := db.New(path)
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			defer store.Close()
+			const account = "+15551230000"
+			const peer = "+15551234567"
+			alerts := 0
+			b := &Bridge{
+				account: account, connected: true, configDir: t.TempDir(), store: store, logger: zerolog.Nop(),
+				callbacks: Callbacks{OnIncomingMessage: func(*db.Message) { alerts++ }},
+			}
+			receive := func(at int64) error {
+				return b.handleDataMessage(account, &signalEnvelope{
+					Source:      peer,
+					Timestamp:   at,
+					DataMessage: &signalDataMessage{Timestamp: at, Message: "hello"},
+				})
+			}
+			wantStored := func(messages int) {
+				t.Helper()
+				convo, err := store.GetConversation("signal:" + peer)
+				if err != nil || convo.UnreadCount != messages || alerts != messages {
+					t.Fatalf("conversation = %+v, %v, with %d alerts; want %d unread and as many alerts", convo, err, alerts, messages)
+				}
+				stored, err := store.GetMessagesByConversation("signal:"+peer, 10)
+				if err != nil || len(stored) != messages {
+					t.Fatalf("stored messages = %d, %v; want %d", len(stored), err, messages)
+				}
+			}
+			if err := receive(1000); err != nil {
+				t.Fatalf("first message: %v", err)
+			}
+			wantStored(1)
+
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(`CREATE TRIGGER broken ` + trigger + ` BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(2000); err == nil {
+				t.Fatal("a failed write returned no error")
+			}
+			wantStored(1)
+
+			if _, err := raw.Exec(`DROP TRIGGER broken`); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(2000); err != nil {
+				t.Fatalf("next try: %v", err)
+			}
+			wantStored(2)
+		})
 	}
 }

@@ -497,6 +497,58 @@ func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 			upToMS:     1000,
 			wantUnread: 0,
 		},
+		"stays unread when a failed Google send is newer than an announced message": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "not sent", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_FAILED:FAILURE_2", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"stays unread when an unconfirmed Google send is newer than an announced message": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "on its way", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_SENDING", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"stays unread while a message before the last one seen is downloading": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "", IsFromMe: false, TimestampMS: 2000, Status: "INCOMING_AUTO_DOWNLOADING", SourcePlatform: "sms"},
+				{MessageID: "m3", ConversationID: "c1", Body: "seen too", IsFromMe: false, TimestampMS: 3000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     3000,
+			wantUnread: 3,
+		},
+		"stays unread when a Signal message came late with an earlier time": {
+			sourcePlatform: "signal",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 3000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m2", ConversationID: "c1", Body: "late", IsFromMe: false, TimestampMS: 2000, Status: "received", SourcePlatform: "signal"},
+			},
+			upToMS:     3000,
+			wantUnread: 3,
+		},
+		"clears when a newer Signal message follows one that came late": {
+			sourcePlatform: "signal",
+			lastMessageTS:  4000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 3000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m2", ConversationID: "c1", Body: "late", IsFromMe: false, TimestampMS: 2000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m3", ConversationID: "c1", Body: "newest", IsFromMe: false, TimestampMS: 4000, Status: "received", SourcePlatform: "signal"},
+			},
+			upToMS:     4000,
+			wantUnread: 0,
+		},
 		"clears after Signal edit moves last_message_ts past message": {
 			sourcePlatform: "signal",
 			lastMessageTS:  5000,
