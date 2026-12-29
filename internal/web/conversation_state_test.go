@@ -497,6 +497,16 @@ func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 			upToMS:     1000,
 			wantUnread: 0,
 		},
+		"stays unread when a failed Google send is newer than an announced message": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m3", ConversationID: "c1", Body: "not sent", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_FAILED:FAILURE_2", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
 		"clears after Signal edit moves last_message_ts past message": {
 			sourcePlatform: "signal",
 			lastMessageTS:  5000,

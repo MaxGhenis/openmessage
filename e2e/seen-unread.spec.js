@@ -586,12 +586,16 @@ test('pausing receipts leaves the count to clear and sends no receipt', async ({
   expect(await sentReceipts(request)).toEqual([]);
 });
 
-test('with the older store the page sends up_to_ms when a message is seen', async ({ page, request }) => {
+async function useOlderStore(page) {
   await page.route('**/api/status', async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...(await response.json()), v2_primary: false } });
   });
   await page.reload();
+}
+
+test('with the older store the page sends up_to_ms when a message is seen', async ({ page, request }) => {
+  await useOlderStore(page);
   await openChat(page, lisa);
   const marks = recordMarks(page);
   const { id, at } = await receive(request, lisa);
@@ -600,4 +604,62 @@ test('with the older store the page sends up_to_ms when a message is seen', asyn
   await expectCleared(page, request, lisa);
   expect(Math.max(...times(marks))).toBe(at);
   expect(await sentReceipts(request)).toEqual([]);
+});
+
+test('with the older store the page sends nothing while you are away', async ({ page, request }) => {
+  await useOlderStore(page);
+  await openChat(page, lisa);
+  const marks = recordMarks(page);
+  await setFocus(page, false);
+  const { id, at } = await receive(request, lisa);
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, lisa);
+  expect(times(marks)).toEqual([]);
+  await setFocus(page, true);
+  await expect.poll(() => times(marks)).toContain(at);
+  await expectCleared(page, request, lisa);
+});
+
+test('with the older store the page sends only what shows now', async ({ page, request }) => {
+  const first = await receive(request, lisa, { body: tall });
+  const second = await receive(request, lisa, { body: tall });
+  await useOlderStore(page);
+  await openChat(page, lisa);
+  await expectCleared(page, request, lisa);
+  const marks = recordMarks(page);
+  await scrollTopTo(page, first.id, 0);
+  await expect(message(page, second.id)).not.toBeInViewport();
+  await receive(request, lisa);
+  await expectStaysUnread(page, request, lisa);
+  expect(Math.max(0, ...times(marks))).toBeLessThan(second.at);
+});
+
+test('with the older store a message stays unread until it has downloaded', async ({ page, request }) => {
+  await useOlderStore(page);
+  const at = await nextTime(request, david);
+  let downloading = true;
+  await page.route(url => /^\/api\/conversations\/[^/]+\/messages$/.test(url.pathname), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    await route.fulfill({
+      response,
+      json: messages.map(item => (downloading && item.TimestampMS === at ? { ...item, Body: '', Status: 'INCOMING_AUTO_DOWNLOADING' } : item)),
+    });
+  });
+  await openChat(page, david);
+  const marks = recordMarks(page);
+  const { id } = await receive(request, david, { timestamp_ms: at });
+  await expect(message(page, id)).toContainText('hasn’t downloaded yet');
+  await expect(message(page, id)).toBeInViewport();
+  await expectStaysUnread(page, request, david);
+  // A later message on screen doesn't count for it either.
+  const later = await receive(request, david);
+  await expect(message(page, later.id)).toBeInViewport();
+  await expectStaysUnread(page, request, david, 2);
+  expect(Math.max(0, ...times(marks))).toBeLessThan(at);
+
+  downloading = false;
+  await receive(request, david);
+  await expect(message(page, id)).toContainText(`Seen check ${at}`);
+  await expectCleared(page, request, david);
 });

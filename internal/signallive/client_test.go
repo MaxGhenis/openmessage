@@ -3,6 +3,7 @@ package signallive
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3909,5 +3910,53 @@ func TestHandleSentMessageClearsUnreadOnlyWhenAtLeastAsNewAsConversation(t *test
 	}
 	if receiptCandidates != 0 {
 		t.Fatalf("OnReadReceiptCandidate calls = %d, want 0 (local unread clearing must not emit read receipts)", receiptCandidates)
+	}
+}
+
+// Marking a chat read clears its count unless a later message is stored, so the
+// count must not go up before the message is there.
+func TestHandleDataMessageStoresTheMessageBeforeItCounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(path)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+	const account = "+15551230000"
+	const peer = "+15551234567"
+	b := &Bridge{account: account, connected: true, configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+	receive := func(at int64) error {
+		return b.handleDataMessage(account, &signalEnvelope{
+			Source:      peer,
+			Timestamp:   at,
+			DataMessage: &signalDataMessage{Timestamp: at, Message: "hello"},
+		})
+	}
+	if err := receive(1000); err != nil {
+		t.Fatalf("first message: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`
+		CREATE TRIGGER counted_too_early BEFORE UPDATE OF unread_count ON conversations
+		WHEN NEW.unread_count > OLD.unread_count AND NOT EXISTS (
+			SELECT 1 FROM messages
+			WHERE conversation_id = NEW.conversation_id AND timestamp_ms = NEW.last_message_ts
+		)
+		BEGIN SELECT RAISE(ABORT, 'counted before it was stored'); END
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := receive(2000); err != nil {
+		t.Fatalf("second message: %v", err)
+	}
+	convo, err := store.GetConversation("signal:" + peer)
+	if err != nil || convo.UnreadCount != 2 || convo.LastMessageTS != 2000 {
+		t.Fatalf("conversation = %+v, %v; want 2 unread at 2000", convo, err)
 	}
 }

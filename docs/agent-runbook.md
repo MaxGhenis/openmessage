@@ -606,7 +606,10 @@ v2-primary daemon:
   with the same time counts as read too; WhatsApp's times are whole seconds. On
   the legacy store, `up_to_ms` clears `unread_count` only when no non-tombstone
   incoming message is newer than `up_to_ms`, leaving the count intact otherwise
-  since it stores one count for the whole chat.
+  since it stores one count for the whole chat. It can't count a message again, so
+  there the page posts only what shows at that moment, nothing while the window is
+  hidden, and no time past a message that's still downloading. The v2 cursor then
+  moves only when you open a chat.
   Google and WhatsApp also move the cursor when you read a chat on the
   phone: Google to the newest message its snapshot shows, WhatsApp to the newest
   stored message its receipt names. A receipt that names no stored message moves

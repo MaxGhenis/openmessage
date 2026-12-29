@@ -2947,9 +2947,6 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 			convo.Participants = participants
 		}
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
-		return err
-	}
 
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -2970,6 +2967,11 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 	}
 	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
 	if err := b.store.UpsertMessage(msg); err != nil {
+		return err
+	}
+	// The count goes up last. Marking the chat read in between would clear it for
+	// a message that isn't stored yet.
+	if err := b.store.UpsertConversation(convo); err != nil {
 		return err
 	}
 	// The alert shows the text of an edit that came first.

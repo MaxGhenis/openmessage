@@ -14130,12 +14130,20 @@ html[data-theme="light"] .theme-icon-moon {
     return height * uncovered >= Math.min(r.height, viewRect.bottom - viewRect.top) / 2;
   }
 
+  // Only while there's nothing to show, so a new status can't redraw a playing video.
+  function isStillDownloading(message) {
+    return !message?.Body && !message?.MediaID && /DOWNLOADING/.test(message?.Status || '');
+  }
+
   function newestTimeOnScreen() {
     const viewRect = visibleThreadRect();
     if (!viewRect) return 0;
     const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
     const timeOf = msgEl => Number(msgEl?._renderedMessage?.TimestampMS || 0);
-    const lowest = nodes.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect));
+    let lowest = nodes.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect));
+    // The older store can't count a message again when its content arrives, so stop before it.
+    const waiting = state.v2Primary ? -1 : nodes.findIndex(msgEl => isStillDownloading(msgEl._renderedMessage));
+    if (waiting >= 0) lowest = Math.min(lowest, waiting - 1);
     const ms = timeOf(nodes[lowest]);
     // WhatsApp times are whole seconds. Leave out a time that the next message down shares.
     return ms && timeOf(nodes[lowest + 1]) === ms ? ms - 1 : ms;
@@ -14153,7 +14161,10 @@ html[data-theme="light"] .theme-icon-moon {
   async function markSeenMessagesRead() {
     if (state.v2Primary === null || !activeConversation) return;
     const seen = seenInChat;
-    if (threadIsOnScreen()) seen.upToMS = Math.max(seen.upToMS, newestTimeOnScreen());
+    const onScreenMS = threadIsOnScreen() ? newestTimeOnScreen() : 0;
+    // The older store has only the count. A time seen earlier could clear it for a
+    // message that came late, with an earlier time, so there only what shows now counts.
+    seen.upToMS = state.v2Primary ? Math.max(seen.upToMS, onScreenMS) : onScreenMS;
     if (!(activeConversation.UnreadCount > 0) || seen.busy || seen.upToMS <= seen.sentMS) return;
     seen.busy = true;
     const upToMS = seen.upToMS;
@@ -15089,8 +15100,7 @@ html[data-theme="light"] .theme-icon-moon {
       transcript,
       transcriptModel,
       body: (message && message.Body) || '',
-      // Only while there's nothing to show, so a new status can't redraw a playing video.
-      downloading: !isFromMe && !message?.Body && !message?.MediaID && /DOWNLOADING/.test(message?.Status || ''),
+      downloading: !isFromMe && isStillDownloading(message),
       platform: sourcePlatformOf(message),
       showMixedSourceChips: !!context.showMixedSourceChips,
       isGroup: !!activeConvoIsGroup,

@@ -373,7 +373,8 @@ func (s *Store) MarkConversationRead(id string) error {
 
 // MarkConversationReadUpTo clears unread_count when no non-tombstone incoming
 // message in the conversation is newer than upToMS (and for Google chats, when
-// last_message_ts is not ahead of every stored message).
+// last_message_ts is not ahead of every stored message). A failed send moves
+// last_message_ts too, so it doesn't show that an announced message arrived.
 func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 	_, err := s.db.Exec(`
 		UPDATE conversations SET unread_count = 0
@@ -393,6 +394,7 @@ func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 		      SELECT 1 FROM messages
 		      WHERE messages.conversation_id = conversations.conversation_id
 		        AND timestamp_ms >= conversations.last_message_ts
+		        AND COALESCE(status, '') NOT LIKE 'OUTGOING_FAILED%'
 		    )
 		  )
 	`, id, upToMS, upToMS)
