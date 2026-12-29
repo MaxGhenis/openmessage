@@ -455,10 +455,11 @@ func TestMarkReadUpToOnV2Primary(t *testing.T) {
 
 func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 	for name, tc := range map[string]struct {
-		lastMessageTS int64
-		messages      []*db.Message
-		upToMS        int64
-		wantUnread    int
+		sourcePlatform string
+		lastMessageTS  int64
+		messages       []*db.Message
+		upToMS         int64
+		wantUnread     int
 	}{
 		"clears when up_to_ms reaches newest incoming message": {
 			lastMessageTS: 1000,
@@ -477,8 +478,28 @@ func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 			upToMS:     1000,
 			wantUnread: 3,
 		},
+		"stays unread when Google snapshot last_message_ts is newer than stored messages": {
+			sourcePlatform: "sms",
+			lastMessageTS:  2000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"clears when Google chat newest message is outgoing reply from phone": {
+			sourcePlatform: "sms",
+			lastMessageTS:  2000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "incoming", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "reply from phone", IsFromMe: true, TimestampMS: 2000, Status: "OUTGOING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 0,
+		},
 		"clears after Signal edit moves last_message_ts past message": {
-			lastMessageTS: 5000,
+			sourcePlatform: "signal",
+			lastMessageTS:  5000,
 			messages: []*db.Message{
 				{MessageID: "signal:1000", ConversationID: "c1", Body: "edited", IsFromMe: false, TimestampMS: 1000, Edited: true, Status: "received", SourcePlatform: "signal"},
 			},
@@ -507,6 +528,7 @@ func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 				Name:           "a",
 				LastMessageTS:  tc.lastMessageTS,
 				UnreadCount:    3,
+				SourcePlatform: tc.sourcePlatform,
 			}); err != nil {
 				t.Fatal(err)
 			}
