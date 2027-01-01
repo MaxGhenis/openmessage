@@ -1138,8 +1138,8 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 
 // StoreGoogleLiveMessageAndReconcile behaves like StoreGoogleMessageAndReconcile
 // and, when isLive is true, also marks the conversation unread (at least 1) if
-// a newly inserted, incoming, content-bearing, non-tombstone message advances
-// or matches the conversation's latest recency.
+// a newly inserted, incoming, content-bearing, non-tombstone message strictly
+// advances the conversation's latest recency.
 func (s *Store) StoreGoogleLiveMessageAndReconcile(m *Message, wireTmpID string, advanceRecency, isLive bool) (*GoogleReconcileResult, error) {
 	res := &GoogleReconcileResult{}
 	if m == nil {
@@ -1607,7 +1607,7 @@ func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmp
 	if state.SavedReplay {
 		return &GoogleReconcileResult{SavedReplay: true}, nil
 	}
-	newlyInserted := !state.Existed || (beforeMsg != nil && beforeMsg.ConversationID != mToStore.ConversationID)
+	newlyInserted := !state.Existed || (beforeMsg != nil && beforeMsg.ConversationID != mToStore.ConversationID && beforeMsg.TimestampMS != mToStore.TimestampMS)
 	if advanceRecency {
 		if isLive && newlyInserted && shouldMarkLiveGoogleIncomingUnread(mToStore) {
 			if err := advanceConversationRecencyAndMarkUnreadTx(tx, mToStore); err != nil {

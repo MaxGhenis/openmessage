@@ -165,14 +165,15 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 		t.Fatalf("non-live message marked c1 unread: %+v", c)
 	}
 
-	// Same-millisecond genuinely new live incoming message must mark unread=1.
+	// Same-millisecond live incoming message must leave existing unread_count untouched
+	// (e.g. phone's Unread=false snapshot for T arrived before the message at T).
 	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
 		MessageID: "m-same-ms", ConversationID: "c1", Body: "new at same ms", TimestampMS: 6000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
 	}, "", true, true); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 1 {
-		t.Fatalf("same-ms new live message UnreadCount = %d, want 1", c.UnreadCount)
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("same-ms live message changed UnreadCount = %d, want 0", c.UnreadCount)
 	}
 
 	// Existing UnreadCount > 1 must be preserved (MAX(unread_count, 1)).
@@ -211,5 +212,22 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 	}
 	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
 		t.Fatalf("reused ID replay resurrected unread: %+v", c)
+	}
+
+	// Same message (same ID, text, and timestamp) arriving under another conversation
+	// is not a reused ID and must not mark the other conversation unread.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "701", ConversationID: "c2", Body: "already read in c2", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sameMsgOtherConv := &Message{
+		MessageID: "701", ConversationID: "c1", Body: "already read in c2", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(sameMsgOtherConv, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("same message under another conversation marked c1 unread: %+v", c)
 	}
 }

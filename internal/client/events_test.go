@@ -1388,6 +1388,37 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("phone-read snapshot before same-ts live message stays read", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		const tsMS int64 = 1798756047318
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  tsMS - 5000,
+			UnreadCount:    1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+		h.Handle(mkConv(convID, tsMS, false))
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 0 || convo.LastMessageTS != tsMS {
+			t.Fatalf("after phone-read snapshot then same-ts message: UnreadCount=%d LastMessageTS=%d, want 0/%d", convo.UnreadCount, convo.LastMessageTS, tsMS)
+		}
+	})
+
 	t.Run("local mark read blocks stale snapshot, old replay, and duplicate replay", func(t *testing.T) {
 		store, err := db.New(":memory:")
 		if err != nil {

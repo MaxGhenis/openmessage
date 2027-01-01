@@ -47,7 +47,7 @@ func advanceConversationRecencyTx(tx *sql.Tx, m *Message) error {
 
 // advanceConversationRecencyAndMarkUnreadTx advances conversation recency like
 // advanceConversationRecencyTx and ensures unread_count is at least 1 when a
-// live, newly inserted incoming content message advances or matches the
+// live, newly inserted incoming content message strictly advances the
 // conversation's latest timestamp.
 func advanceConversationRecencyAndMarkUnreadTx(tx *sql.Tx, m *Message) error {
 	if !shouldMarkLiveGoogleIncomingUnread(m) {
@@ -56,7 +56,7 @@ func advanceConversationRecencyAndMarkUnreadTx(tx *sql.Tx, m *Message) error {
 	_, err := tx.Exec(`
 		UPDATE conversations
 		SET unread_count = CASE
-				WHEN last_message_ts <= ? THEN MAX(unread_count, 1)
+				WHEN last_message_ts < ? THEN MAX(unread_count, 1)
 				ELSE unread_count
 			END,
 			last_message_ts = CASE
