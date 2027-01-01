@@ -1450,13 +1450,16 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 		h.Handle(mkIncoming(convID, "18842-old-newid", "Recovered gap msg", tsMS+1000, true, gmproto.MessageStatusType_INCOMING_COMPLETE))
 		// Duplicate live replay of already-stored message at same timestamp must stay read.
 		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		// Replay of already-stored read message in the same chat with same ID and later timestamp
+		// must advance last_message_ts while keeping UnreadCount at 0.
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS+2000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
 
 		convo, err := store.GetConversation(convID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if convo.UnreadCount != 0 {
-			t.Fatalf("after stale snapshot and replays: UnreadCount=%d, want 0", convo.UnreadCount)
+		if convo.UnreadCount != 0 || convo.LastMessageTS != tsMS+2000 {
+			t.Fatalf("after stale snapshot and replays: UnreadCount=%d LastMessageTS=%d, want 0/%d", convo.UnreadCount, convo.LastMessageTS, tsMS+2000)
 		}
 	})
 

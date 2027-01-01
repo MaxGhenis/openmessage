@@ -1607,7 +1607,7 @@ func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmp
 	if state.SavedReplay {
 		return &GoogleReconcileResult{SavedReplay: true}, nil
 	}
-	newlyInserted := !state.Existed || (beforeMsg != nil && beforeMsg.ConversationID != mToStore.ConversationID && beforeMsg.TimestampMS != mToStore.TimestampMS)
+	newlyInserted := !state.Existed || (beforeMsg != nil && beforeMsg.ConversationID != mToStore.ConversationID && beforeMsg.TimestampMS != mToStore.TimestampMS && beforeMsg.Body != mToStore.Body)
 	if advanceRecency {
 		if isLive && newlyInserted && shouldMarkLiveGoogleIncomingUnread(mToStore) {
 			if err := advanceConversationRecencyAndMarkUnreadTx(tx, mToStore); err != nil {

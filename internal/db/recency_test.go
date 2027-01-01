@@ -214,6 +214,18 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 		t.Fatalf("reused ID replay resurrected unread: %+v", c)
 	}
 
+	// Replaying a read message in the same chat with the same ID and a later time
+	// must advance last_message_ts without marking the chat unread.
+	reusedLater := &Message{
+		MessageID: "700", ConversationID: "c1", Body: "fresh in c1", TimestampMS: 7500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(reusedLater, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 7500 {
+		t.Fatalf("same-chat later replay: c1 = %+v, want UnreadCount=0 TS=7500", c)
+	}
+
 	// Same message (same ID, text, and timestamp) arriving under another conversation
 	// is not a reused ID and must not mark the other conversation unread.
 	if err := store.UpsertMessage(&Message{
@@ -229,5 +241,22 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 	}
 	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
 		t.Fatalf("same message under another conversation marked c1 unread: %+v", c)
+	}
+
+	// Same text with a corrected/later timestamp arriving under another conversation
+	// is still treated as the same moved message and must stay read.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "702", ConversationID: "c2", Body: "already read in c2 (702)", TimestampMS: 8500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sameBodyLaterOtherConv := &Message{
+		MessageID: "702", ConversationID: "c1", Body: "already read in c2 (702)", TimestampMS: 9000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(sameBodyLaterOtherConv, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("same text with later timestamp under another conversation marked c1 unread: %+v", c)
 	}
 }
