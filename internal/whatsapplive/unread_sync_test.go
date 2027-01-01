@@ -1436,3 +1436,76 @@ func TestRandomWhatsAppUnreadInvariants(t *testing.T) {
 		assertWhatsAppUnreadInvariants(t, rawDB, step, action)
 	}
 }
+
+func TestRedeliveredMediaSupersedesLatePlaceholderAndReconcilesUnread(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ownJID := watypes.NewJID("15550000100", watypes.DefaultUserServer)
+	b := &Bridge{
+		store:  store,
+		client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}},
+	}
+
+	peer := watypes.NewJID("15558880003", watypes.DefaultUserServer)
+	convID := waConversationID(peer)
+	ts := time.UnixMilli(1700000050000)
+
+	sendMedia := func() {
+		b.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "audio-msg-1",
+				Timestamp:     ts,
+			},
+			Message: &waE2E.Message{
+				AudioMessage: &waE2E.AudioMessage{
+					Mimetype:      strPtr("audio/ogg"),
+					URL:           strPtr("https://cdn.example.test/audio-msg-1"),
+					DirectPath:    strPtr("/mms/audio-msg-1"),
+					MediaKey:      []byte{0x01, 0x02},
+					FileEncSHA256: []byte{0x03, 0x04},
+					FileSHA256:    []byte{0x05, 0x06},
+					FileLength:    uint64Ptr(9),
+				},
+			},
+		})
+	}
+
+	// 1. Audio message M arrives with its media. Count is 1.
+	sendMedia()
+	convo, err := store.GetConversation(convID)
+	if err != nil || convo == nil || convo.UnreadCount != 1 {
+		t.Fatalf("after step 1 UnreadCount = %+v (%v), want 1", convo, err)
+	}
+
+	// 2. Placeholder P arrives in the same chat with text "[Audio]" and same time. Count is 2.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "audio-ph-1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{Conversation: strPtr("[Audio]")},
+	})
+	convo, err = store.GetConversation(convID)
+	if err != nil || convo == nil || convo.UnreadCount != 2 {
+		t.Fatalf("after step 2 UnreadCount = %+v (%v), want 2", convo, err)
+	}
+
+	// 3. M arrives again. P is removed and UnreadCount must reconcile to 1.
+	sendMedia()
+	if ph, err := store.GetMessageByID("whatsapp:audio-ph-1"); err != nil || ph != nil {
+		t.Fatalf("expected placeholder P to be removed, got %+v (%v)", ph, err)
+	}
+	if m, err := store.GetMessageByID("whatsapp:audio-msg-1"); err != nil || m == nil || m.MediaID == "" {
+		t.Fatalf("expected media message M to remain, got %+v (%v)", m, err)
+	}
+	convo, err = store.GetConversation(convID)
+	if err != nil || convo == nil || convo.UnreadCount != 1 {
+		t.Fatalf("after step 3 UnreadCount = %+v (%v), want 1", convo, err)
+	}
+}
