@@ -702,6 +702,13 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 	}
 	defer tx.Rollback()
 
+	if err := s.storeWhatsAppEchoAndDeliveryEvidenceTx(tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) storeWhatsAppEchoAndDeliveryEvidenceTx(tx *sql.Tx, m *Message) error {
 	toStore := *m
 	if toStore.IsFromMe {
 		var existingStatus string
@@ -742,7 +749,7 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidence(m *Message) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // RecordConfirmedSend stores a send that the v2 outbox has confirmed. The
@@ -1261,7 +1268,7 @@ func (s *Store) ListLegacyWhatsAppMediaPlaceholders(limit int) ([]*Message, erro
 	return scanMessages(rows)
 }
 
-func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID string) (*Message, error) {
+func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID, excludeMessageID string, isFromMe bool) (*Message, error) {
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
@@ -1271,9 +1278,11 @@ func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, ti
 			AND body = ?
 			AND IFNULL(media_id, '') = ''
 			AND IFNULL(source_id, '') <> ?
+			AND message_id <> ?
+			AND is_from_me = ?
 		ORDER BY message_id ASC
 		LIMIT 2
-	`, conversationID, timestampMS, strings.TrimSpace(body), strings.TrimSpace(sourceID))
+	`, conversationID, timestampMS, strings.TrimSpace(body), strings.TrimSpace(sourceID), strings.TrimSpace(excludeMessageID), isFromMe)
 	if err != nil {
 		return nil, err
 	}
@@ -1395,6 +1404,13 @@ func (s *Store) deleteMessageByID(messageID string, cleanOldSearch bool) error {
 	}
 	defer tx.Rollback()
 
+	if err := s.deleteMessageByIDTx(tx, messageID, cleanOldSearch); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) deleteMessageByIDTx(tx *sql.Tx, messageID string, cleanOldSearch bool) error {
 	if _, err := s.deleteMessagesTx(tx, cleanOldSearch, `message_id = ?`, messageID); err != nil {
 		return err
 	}
@@ -1413,7 +1429,7 @@ func (s *Store) deleteMessageByID(messageID string, cleanOldSearch bool) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // cleanOldSearchTable removes text that no message has any more from v0.2.9's
