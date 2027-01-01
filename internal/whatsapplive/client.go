@@ -3490,7 +3490,7 @@ func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID wa
 
 	var placeholderID string
 	if msg.MediaID != "" {
-		placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID, msg.MessageID)
+		placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID, msg.MessageID, msg.IsFromMe)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
 		} else if placeholder != nil {

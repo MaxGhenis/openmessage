@@ -62,44 +62,68 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 	}
 	defer tx.Rollback()
 
-	var previousConversationID string
-	err = tx.QueryRow(`SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&previousConversationID)
+	var alreadyExists int
+	err = tx.QueryRow(`SELECT 1 FROM messages WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&alreadyExists)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	alreadyExists := err == nil
-
-	var tombstoned int
-	err = tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	isTombstoned := err == nil
+	msgExists := err == nil
 
 	if err := s.storeWhatsAppEchoAndDeliveryEvidenceTx(tx, m); err != nil {
 		return err
 	}
+	if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+		return err
+	}
 
-	nowMS := time.Now().UnixMilli()
-	if !m.IsFromMe && !alreadyExists {
+	if err := s.applyWhatsAppUnreadOnStoreTx(tx, m, msgExists, countUnread, replacingPlaceholderID); err != nil {
+		s.logger.Error().
+			Err(err).
+			Str("message_id", m.MessageID).
+			Str("conversation_id", m.ConversationID).
+			Msg("Failed to update WhatsApp unread state; keeping stored message")
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) applyWhatsAppUnreadOnStoreTx(tx *sql.Tx, m *Message, msgExists, countUnread bool, replacingPlaceholderID string) error {
+	if _, err := tx.Exec(`SAVEPOINT whatsapp_unread_sync`); err != nil {
+		return err
+	}
+	rollback := func(err error) error {
+		_, _ = tx.Exec(`ROLLBACK TO SAVEPOINT whatsapp_unread_sync`)
+		_, _ = tx.Exec(`RELEASE SAVEPOINT whatsapp_unread_sync`)
+		return err
+	}
+
+	if !m.IsFromMe && !msgExists {
+		var tombstoned int
+		err := tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return rollback(err)
+		}
+		isTombstoned := err == nil
+
 		resEarly, err := tx.Exec(`DELETE FROM whatsapp_read_state WHERE message_id = ? AND unread = 0`, m.MessageID)
 		if err != nil {
-			return err
+			return rollback(err)
 		}
 		earlyReadRows, err := resEarly.RowsAffected()
 		if err != nil {
-			return err
+			return rollback(err)
 		}
 		hadEarlyRead := earlyReadRows > 0
 
+		nowMS := time.Now().UnixMilli()
 		if replacingPlaceholderID != "" {
 			resPH, err := tx.Exec(`DELETE FROM whatsapp_read_state WHERE message_id = ? AND unread = 1`, replacingPlaceholderID)
 			if err != nil {
-				return err
+				return rollback(err)
 			}
 			phUnreadRows, err := resPH.RowsAffected()
 			if err != nil {
-				return err
+				return rollback(err)
 			}
 			if phUnreadRows > 0 && !hadEarlyRead && !isTombstoned {
 				if _, err := tx.Exec(`
@@ -107,7 +131,7 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 					VALUES (?, 1, ?)
 					ON CONFLICT(message_id) DO NOTHING
 				`, m.MessageID, nowMS); err != nil {
-					return err
+					return rollback(err)
 				}
 			}
 		} else if countUnread && !hadEarlyRead && !isTombstoned {
@@ -116,30 +140,24 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 				VALUES (?, 1, ?)
 				ON CONFLICT(message_id) DO NOTHING
 			`, m.MessageID, nowMS); err != nil {
-				return err
+				return rollback(err)
 			}
 		}
 	}
 
-	if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
-		return err
-	}
 	if _, err := reconcileConversationUnreadCountTx(tx, m.ConversationID); err != nil {
-		return err
+		return rollback(err)
 	}
-	if previousConversationID != "" && previousConversationID != m.ConversationID {
-		if _, err := reconcileConversationUnreadCountTx(tx, previousConversationID); err != nil {
-			return err
-		}
+	if _, err := tx.Exec(`RELEASE SAVEPOINT whatsapp_unread_sync`); err != nil {
+		return rollback(err)
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // ApplyWhatsAppSelfReadReceipt removes whatsapp_read_state rows for stored
 // messages, records unread=0 markers for messages that have not arrived yet,
-// prunes expired unread=0 rows, and clamps each involved conversation's
-// unread_count to at most its remaining unread=1 rows.
+// prunes expired unread=0 rows, and reconciles each involved conversation's
+// unread_count to its remaining unread=1 rows.
 func (s *Store) ApplyWhatsAppSelfReadReceipt(messageIDs []string) (bool, error) {
 	uniqueIDs := dedupeNonEmptyStrings(messageIDs)
 	if len(uniqueIDs) == 0 {

@@ -936,6 +936,25 @@ func (s *Store) migrate() error {
 			DELETE FROM whatsapp_read_state
 			WHERE message_id = OLD.message_id;
 		END;
+		CREATE TRIGGER IF NOT EXISTS trg_messages_whatsapp_read_state_move
+		AFTER UPDATE OF conversation_id ON messages
+		WHEN OLD.conversation_id <> NEW.conversation_id
+		  AND EXISTS (
+			SELECT 1 FROM whatsapp_read_state rs
+			WHERE rs.message_id = NEW.message_id
+			  AND rs.unread = 1
+		  )
+		BEGIN
+			UPDATE conversations
+			SET unread_count = (
+				SELECT COUNT(*)
+				FROM whatsapp_read_state rs
+				JOIN messages m ON m.message_id = rs.message_id
+				WHERE m.conversation_id = conversations.conversation_id
+				  AND rs.unread = 1
+			)
+			WHERE conversation_id IN (OLD.conversation_id, NEW.conversation_id);
+		END;
 	`); err != nil {
 		return err
 	}

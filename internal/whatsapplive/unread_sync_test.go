@@ -1,15 +1,19 @@
 package whatsapplive
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
 
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
@@ -1507,5 +1511,120 @@ func TestRedeliveredMediaSupersedesLatePlaceholderAndReconcilesUnread(t *testing
 	convo, err = store.GetConversation(convID)
 	if err != nil || convo == nil || convo.UnreadCount != 1 {
 		t.Fatalf("after step 3 UnreadCount = %+v (%v), want 1", convo, err)
+	}
+}
+
+func TestUnreadStateErrorRollsBackSavepointAndKeepsMessage(t *testing.T) {
+	b, store, dbPath, _, _ := newUnreadSyncTestBridgeWithPath(t)
+	var logs bytes.Buffer
+	store.SetLogger(zerolog.New(&logs))
+
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	if _, err := rawDB.Exec(`
+		CREATE TRIGGER block_unread_insert BEFORE INSERT ON whatsapp_read_state
+		WHEN NEW.message_id = 'whatsapp:savepoint-kept'
+		BEGIN
+			SELECT RAISE(ABORT, 'blocked unread insert');
+		END
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	peer := watypes.NewJID("15558880077", watypes.DefaultUserServer)
+	convID := waConversationID(peer)
+	ts := time.UnixMilli(1700000900000)
+
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "savepoint-kept",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{Conversation: strPtr("kept despite unread error")},
+	})
+
+	msg, err := store.GetMessageByID("whatsapp:savepoint-kept")
+	if err != nil || msg == nil {
+		t.Fatalf("expected message to be stored despite unread error, got %+v (%v)", msg, err)
+	}
+	convo, err := store.GetConversation(convID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation: %+v (%v)", convo, err)
+	}
+	if convo.LastMessageTS != ts.UnixMilli() {
+		t.Fatalf("LastMessageTS = %d, want %d", convo.LastMessageTS, ts.UnixMilli())
+	}
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount = %d, want 0 after savepoint rollback", convo.UnreadCount)
+	}
+	var readStateCount int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:savepoint-kept'`).Scan(&readStateCount); err != nil {
+		t.Fatalf("query whatsapp_read_state: %v", err)
+	}
+	if readStateCount != 0 {
+		t.Fatalf("whatsapp_read_state rows = %d, want 0", readStateCount)
+	}
+	if !strings.Contains(logs.String(), "Failed to update WhatsApp unread state") {
+		t.Fatalf("expected error log from savepoint rollback, got %q", logs.String())
+	}
+}
+
+func TestPlaceholderAliasMatchesSameSideOnly(t *testing.T) {
+	b, store, _, _, _ := newUnreadSyncTestBridgeWithPath(t)
+	peer := watypes.NewJID("15558880088", watypes.DefaultUserServer)
+	own := *b.client.Store.ID
+	convID := waConversationID(peer)
+	ts := time.UnixMilli(1700000910000)
+
+	// Outgoing text "❤️" at timestamp T.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+			ID:            "self-heart-1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{Conversation: strPtr("❤️")},
+	})
+
+	// Incoming photo with caption "❤️" at the same timestamp T.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer, IsFromMe: false},
+			ID:            "peer-photo-heart-1",
+			Timestamp:     ts,
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:       strPtr("❤️"),
+				Mimetype:      strPtr("image/jpeg"),
+				URL:           strPtr("https://cdn.example.test/peer-photo-heart-1"),
+				DirectPath:    strPtr("/mms/peer-photo-heart-1"),
+				MediaKey:      []byte{0x01, 0x02},
+				FileEncSHA256: []byte{0x03, 0x04},
+				FileSHA256:    []byte{0x05, 0x06},
+				FileLength:    uint64Ptr(9),
+			},
+		},
+	})
+
+	selfMsg, err := store.GetMessageByID("whatsapp:self-heart-1")
+	if err != nil || selfMsg == nil {
+		t.Fatalf("expected outgoing text message to be preserved, got %+v (%v)", selfMsg, err)
+	}
+	peerPhoto, err := store.GetMessageByID("whatsapp:peer-photo-heart-1")
+	if err != nil || peerPhoto == nil || peerPhoto.MediaID == "" {
+		t.Fatalf("expected incoming photo to be stored with media, got %+v (%v)", peerPhoto, err)
+	}
+	convo, err := store.GetConversation(convID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation: %+v (%v)", convo, err)
+	}
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount = %d, want 1", convo.UnreadCount)
 	}
 }

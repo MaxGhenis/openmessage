@@ -1268,7 +1268,7 @@ func (s *Store) ListLegacyWhatsAppMediaPlaceholders(limit int) ([]*Message, erro
 	return scanMessages(rows)
 }
 
-func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID, excludeMessageID string) (*Message, error) {
+func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID, excludeMessageID string, isFromMe bool) (*Message, error) {
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
@@ -1279,9 +1279,10 @@ func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, ti
 			AND IFNULL(media_id, '') = ''
 			AND IFNULL(source_id, '') <> ?
 			AND message_id <> ?
+			AND is_from_me = ?
 		ORDER BY message_id ASC
 		LIMIT 2
-	`, conversationID, timestampMS, strings.TrimSpace(body), strings.TrimSpace(sourceID), strings.TrimSpace(excludeMessageID))
+	`, conversationID, timestampMS, strings.TrimSpace(body), strings.TrimSpace(sourceID), strings.TrimSpace(excludeMessageID), isFromMe)
 	if err != nil {
 		return nil, err
 	}

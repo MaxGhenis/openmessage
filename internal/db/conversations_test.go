@@ -934,3 +934,55 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
 	}
 }
+
+func TestUpsertMessageMoveReconcilesBothChatsUnread(t *testing.T) {
+	store := newTestStore(t)
+	srcConv := "whatsapp:14695550199@s.whatsapp.net"
+	dstConv := "whatsapp:99887766@lid"
+
+	for _, c := range []*Conversation{
+		{ConversationID: srcConv, Name: "Phone Chat", SourcePlatform: "whatsapp"},
+		{ConversationID: dstConv, Name: "LID Chat", SourcePlatform: "whatsapp"},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", c.ConversationID, err)
+		}
+	}
+
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&Message{
+		MessageID:      "whatsapp:move-msg-1",
+		ConversationID: srcConv,
+		Body:           "hello from phone jid",
+		TimestampMS:    5000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "move-msg-1",
+	}, true, ""); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidenceWithUnread: %v", err)
+	}
+
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "whatsapp:move-msg-1",
+		ConversationID: dstConv,
+		Body:           "hello from phone jid",
+		TimestampMS:    5000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "move-msg-1",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(move): %v", err)
+	}
+
+	srcAfter, err := store.GetConversation(srcConv)
+	if err != nil {
+		t.Fatalf("GetConversation(src): %v", err)
+	}
+	dstAfter, err := store.GetConversation(dstConv)
+	if err != nil {
+		t.Fatalf("GetConversation(dst): %v", err)
+	}
+	if srcAfter.UnreadCount != 0 {
+		t.Fatalf("src UnreadCount = %d, want 0", srcAfter.UnreadCount)
+	}
+	if dstAfter.UnreadCount != 1 {
+		t.Fatalf("dst UnreadCount = %d, want 1", dstAfter.UnreadCount)
+	}
+}
