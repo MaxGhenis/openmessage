@@ -1,0 +1,62 @@
+name: WhatsApp unread rows, many random orders (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  seeds:
+    name: Random orders
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: The random test with 60 seeds
+        run: |
+          f=internal/whatsapplive/unread_sync_test.go
+          grep -q 'rand.NewSource(20270101)' $f
+          sed -i 's/func TestRandomWhatsAppUnreadInvariants(t \*testing.T) {/func TestRandomWhatsAppUnreadInvariants(t *testing.T) {\n\tfor seed := int64(1); seed <= 60; seed++ {\n\t\tt.Run(fmt.Sprint(seed), func(t *testing.T) { randomWhatsAppUnread(t, seed) })\n\t}\n}\n\nfunc randomWhatsAppUnread(t *testing.T, seed int64) {/; s/rand.NewSource(20270101)/rand.NewSource(seed)/' $f
+          git diff --stat
+          go test ./internal/whatsapplive -run 'TestRandomWhatsAppUnreadInvariants' -count=1 -v | grep -vE '^=== ' > out.txt; rc=${PIPESTATUS[0]}
+          grep -cE -- '--- PASS: TestRandomWhatsAppUnreadInvariants/' out.txt || true
+          grep -E 'FAIL|step [0-9]+' out.txt | head -20 || true
+          exit $rc
+        shell: bash
+  rules:
+    name: Each rule taken out fails
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: Each rule taken out makes a test fail
+        run: |
+          W=./internal/whatsapplive; D=./internal/db; I=./internal/importer
+          cat > /tmp/list <<'LIST'
+          ./internal/whatsapplive~internal/db/whatsapp_unread.go~s/SET unread_count = (SELECT cnt FROM remaining)/SET unread_count = MIN(unread_count, (SELECT cnt FROM remaining))/
+          ./internal/db~internal/db/conversations.go~s/if _, err := reconcileConversationUnreadCountTx(tx, targetID); err != nil {/if false {/
+          ./internal/whatsapplive~internal/db/db.go~s/WHERE message_id = OLD\.message_id;/WHERE message_id = OLD.message_id AND 0;/
+          ./internal/whatsapplive~internal/db/db.go~s/WHEN NEW\.unread_count = 0 AND OLD\.unread_count <> 0/WHEN 0/
+          ./internal/whatsapplive~internal/db/whatsapp_unread.go~s/isTombstoned := err == nil/isTombstoned := err == nil \&\& false/
+          ./internal/whatsapplive~internal/db/whatsapp_unread.go~s/if previousConversationID != "" \&\& previousConversationID != m\.ConversationID {/if false {/
+          ./internal/whatsapplive~internal/db/whatsapp_unread.go~s/hadEarlyRead := earlyReadRows > 0/hadEarlyRead := earlyReadRows > 1000/
+          ./internal/whatsapplive~internal/db/messages.go~s/AND message_id <> ?$/AND ? IS NOT NULL/
+          ./internal/whatsapplive~internal/whatsapplive/client.go~s/if _, _, err := b\.store\.DeleteWhatsAppMessage(placeholderID); err != nil {/if err := b.store.DeleteMessageByID(placeholderID); err != nil {/
+          ./internal/importer~internal/importer/whatsapp_native.go~s/store\.SaveConversationMetadata(/store.UpsertConversation(/
+          LIST
+          bad=0; n=0
+          while IFS='~' read -r where file script; do
+            [ -n "$where" ] || continue
+            n=$((n+1)); cp "$file" /tmp/kept; printf '%s\n' "$script" > /tmp/s.sed; sed -i -f /tmp/s.sed "$file"
+            if cmp -s "$file" /tmp/kept; then echo "PROOF BROKEN: $n: the edit changed nothing: $script"; bad=1; continue; fi
+            rc=0; go test "$where" -run 'Unread|ReadSelf|EarlyRead|Revok|Placeholder|MarkConversationRead|MergeConversationIDs|Import|LiveInbound|HistorySync|Outgoing' -count=1 > out.txt 2>&1 || rc=$?
+            if [ $rc = 0 ]; then echo "NOT CAUGHT: $n: $script"; bad=1
+            elif grep -qE 'build failed|syntax error|no tests to run' out.txt; then echo "PROOF BROKEN: $n"; tail -20 out.txt; bad=1
+            else echo "CAUGHT: $n: $script"; grep -E -- '--- FAIL|_test.go:[0-9]+:' out.txt | head -3; fi
+            cp /tmp/kept "$file"
+          done < /tmp/list
+          echo "$n rules tried"; exit $bad
+        shell: bash
