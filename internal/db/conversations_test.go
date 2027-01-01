@@ -456,15 +456,25 @@ func TestMergeConversationIDs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed canonical conversation: %v", err)
 	}
-	if err := store.UpsertMessage(&Message{
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&Message{
 		MessageID:      "whatsapp:m1",
 		ConversationID: "whatsapp:raw@lid",
 		Body:           "hello",
 		TimestampMS:    3000,
 		SourcePlatform: "whatsapp",
 		SourceID:       "m1",
-	}); err != nil {
-		t.Fatalf("seed raw message: %v", err)
+	}, true, ""); err != nil {
+		t.Fatalf("seed raw message 1: %v", err)
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&Message{
+		MessageID:      "whatsapp:m2",
+		ConversationID: "whatsapp:raw@lid",
+		Body:           "second unread",
+		TimestampMS:    2999,
+		SourcePlatform: "whatsapp",
+		SourceID:       "m2",
+	}, true, ""); err != nil {
+		t.Fatalf("seed raw message 2: %v", err)
 	}
 	if err := store.UpsertDraft(&Draft{
 		DraftID:        "d1",
@@ -503,7 +513,7 @@ func TestMergeConversationIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMessagesByConversation(): %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].ConversationID != "whatsapp:14695550142@s.whatsapp.net" {
+	if len(msgs) != 2 || msgs[0].ConversationID != "whatsapp:14695550142@s.whatsapp.net" || msgs[1].ConversationID != "whatsapp:14695550142@s.whatsapp.net" {
 		t.Fatalf("messages after merge = %#v", msgs)
 	}
 	drafts, err := store.ListDrafts("whatsapp:14695550142@s.whatsapp.net")
@@ -512,6 +522,76 @@ func TestMergeConversationIDs(t *testing.T) {
 	}
 	if len(drafts) != 1 || drafts[0].ConversationID != "whatsapp:14695550142@s.whatsapp.net" {
 		t.Fatalf("drafts after merge = %#v", drafts)
+	}
+
+	// Merging two WhatsApp chats that each have 1 unread message sums to 2 (not max=1).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "whatsapp:each-src@lid",
+		Name:           "Each Src",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed each-src: %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "whatsapp:each-dst@s.whatsapp.net",
+		Name:           "Each Dst",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed each-dst: %v", err)
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&Message{
+		MessageID:      "whatsapp:each-1",
+		ConversationID: "whatsapp:each-src@lid",
+		Body:           "one",
+		TimestampMS:    4000,
+		SourcePlatform: "whatsapp",
+	}, true, ""); err != nil {
+		t.Fatalf("seed each-1: %v", err)
+	}
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&Message{
+		MessageID:      "whatsapp:each-2",
+		ConversationID: "whatsapp:each-dst@s.whatsapp.net",
+		Body:           "two",
+		TimestampMS:    4001,
+		SourcePlatform: "whatsapp",
+	}, true, ""); err != nil {
+		t.Fatalf("seed each-2: %v", err)
+	}
+	if err := store.MergeConversationIDs("whatsapp:each-src@lid", "whatsapp:each-dst@s.whatsapp.net"); err != nil {
+		t.Fatalf("MergeConversationIDs(each): %v", err)
+	}
+	eachMerged, err := store.GetConversation("whatsapp:each-dst@s.whatsapp.net")
+	if err != nil {
+		t.Fatalf("GetConversation(each-dst): %v", err)
+	}
+	if eachMerged.UnreadCount != 2 {
+		t.Fatalf("eachMerged.UnreadCount = %d, want 2", eachMerged.UnreadCount)
+	}
+
+	// Non-WhatsApp merges keep max(source.UnreadCount, target.UnreadCount).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "sms-src",
+		UnreadCount:    2,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed sms-src: %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "sms-dst",
+		UnreadCount:    1,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed sms-dst: %v", err)
+	}
+	if err := store.MergeConversationIDs("sms-src", "sms-dst"); err != nil {
+		t.Fatalf("MergeConversationIDs(sms): %v", err)
+	}
+	smsMerged, err := store.GetConversation("sms-dst")
+	if err != nil {
+		t.Fatalf("GetConversation(sms-dst): %v", err)
+	}
+	if smsMerged.UnreadCount != 2 {
+		t.Fatalf("smsMerged.UnreadCount = %d, want 2", smsMerged.UnreadCount)
 	}
 }
 

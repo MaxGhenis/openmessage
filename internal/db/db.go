@@ -930,6 +930,12 @@ func (s *Store) migrate() error {
 				  AND m.conversation_id = NEW.conversation_id
 			);
 		END;
+		CREATE TRIGGER IF NOT EXISTS trg_messages_whatsapp_read_state_delete
+		AFTER DELETE ON messages
+		BEGIN
+			DELETE FROM whatsapp_read_state
+			WHERE message_id = OLD.message_id;
+		END;
 	`); err != nil {
 		return err
 	}

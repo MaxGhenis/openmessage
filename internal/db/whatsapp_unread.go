@@ -20,6 +20,9 @@ func pruneExpiredWhatsAppReadStateExec(exec sqlExecer, nowMS int64) error {
 }
 
 func reconcileConversationUnreadCountTx(tx *sql.Tx, conversationID string) (bool, error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return false, nil
+	}
 	res, err := tx.Exec(`
 		WITH remaining AS (
 			SELECT COUNT(*) AS cnt
@@ -29,9 +32,9 @@ func reconcileConversationUnreadCountTx(tx *sql.Tx, conversationID string) (bool
 			  AND rs.unread = 1
 		)
 		UPDATE conversations
-		SET unread_count = MIN(unread_count, (SELECT cnt FROM remaining))
+		SET unread_count = (SELECT cnt FROM remaining)
 		WHERE conversation_id = ?
-		  AND unread_count > (SELECT cnt FROM remaining)
+		  AND unread_count <> (SELECT cnt FROM remaining)
 	`, conversationID, conversationID)
 	if err != nil {
 		return false, err
@@ -44,10 +47,11 @@ func reconcileConversationUnreadCountTx(tx *sql.Tx, conversationID string) (bool
 }
 
 // StoreWhatsAppEchoAndDeliveryEvidenceWithUnread atomically stores an incoming
-// or self-echo WhatsApp message, updates whatsapp_read_state and unread_count
-// (skipping messages that were already stored or already have an early read
-// marker, and transferring any unread marker from a superseded placeholder),
-// and bumps last_message_ts in the same SQLite transaction.
+// or self-echo WhatsApp message, updates whatsapp_read_state (skipping messages
+// that were already stored, tombstoned as deleted, or already have an early
+// read marker, and transferring any unread marker from a superseded
+// placeholder), reconciles unread_count for all involved chats, and bumps
+// last_message_ts in the same SQLite transaction.
 func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, countUnread bool, replacingPlaceholderID string) error {
 	if m == nil {
 		return nil
@@ -58,19 +62,25 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 	}
 	defer tx.Rollback()
 
-	var existed int
-	err = tx.QueryRow(`SELECT 1 FROM messages WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&existed)
+	var previousConversationID string
+	err = tx.QueryRow(`SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&previousConversationID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	alreadyExists := err == nil
+
+	var tombstoned int
+	err = tx.QueryRow(`SELECT 1 FROM deleted_message_tombstones WHERE message_id = ? LIMIT 1`, m.MessageID).Scan(&tombstoned)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	isTombstoned := err == nil
 
 	if err := s.storeWhatsAppEchoAndDeliveryEvidenceTx(tx, m); err != nil {
 		return err
 	}
 
 	nowMS := time.Now().UnixMilli()
-	shouldIncrement := false
 	if !m.IsFromMe && !alreadyExists {
 		resEarly, err := tx.Exec(`DELETE FROM whatsapp_read_state WHERE message_id = ? AND unread = 0`, m.MessageID)
 		if err != nil {
@@ -91,22 +101,16 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 			if err != nil {
 				return err
 			}
-			if phUnreadRows > 0 {
-				if hadEarlyRead {
-					if _, err := reconcileConversationUnreadCountTx(tx, m.ConversationID); err != nil {
-						return err
-					}
-				} else {
-					if _, err := tx.Exec(`
-						INSERT INTO whatsapp_read_state (message_id, unread, at_ms)
-						VALUES (?, 1, ?)
-						ON CONFLICT(message_id) DO NOTHING
-					`, m.MessageID, nowMS); err != nil {
-						return err
-					}
+			if phUnreadRows > 0 && !hadEarlyRead && !isTombstoned {
+				if _, err := tx.Exec(`
+					INSERT INTO whatsapp_read_state (message_id, unread, at_ms)
+					VALUES (?, 1, ?)
+					ON CONFLICT(message_id) DO NOTHING
+				`, m.MessageID, nowMS); err != nil {
+					return err
 				}
 			}
-		} else if countUnread && !hadEarlyRead {
+		} else if countUnread && !hadEarlyRead && !isTombstoned {
 			if _, err := tx.Exec(`
 				INSERT INTO whatsapp_read_state (message_id, unread, at_ms)
 				VALUES (?, 1, ?)
@@ -114,24 +118,17 @@ func (s *Store) StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(m *Message, count
 			`, m.MessageID, nowMS); err != nil {
 				return err
 			}
-			shouldIncrement = true
 		}
 	}
 
-	if shouldIncrement {
-		if _, err := tx.Exec(`
-			UPDATE conversations
-			SET unread_count = unread_count + 1,
-				last_message_ts = CASE
-					WHEN last_message_ts < ? THEN ?
-					ELSE last_message_ts
-				END
-			WHERE conversation_id = ?
-		`, m.TimestampMS, m.TimestampMS, m.ConversationID); err != nil {
-			return err
-		}
-	} else {
-		if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+	if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+		return err
+	}
+	if _, err := reconcileConversationUnreadCountTx(tx, m.ConversationID); err != nil {
+		return err
+	}
+	if previousConversationID != "" && previousConversationID != m.ConversationID {
+		if _, err := reconcileConversationUnreadCountTx(tx, previousConversationID); err != nil {
 			return err
 		}
 	}

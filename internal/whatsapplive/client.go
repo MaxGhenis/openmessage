@@ -3504,7 +3504,7 @@ func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID wa
 	}
 
 	if placeholderID != "" {
-		if err := b.store.DeleteMessageByID(placeholderID); err != nil {
+		if _, _, err := b.store.DeleteWhatsAppMessage(placeholderID); err != nil {
 			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholderID).Msg("Failed to delete superseded WhatsApp placeholder")
 		}
 	}
@@ -3946,7 +3946,7 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 		if convo.Participants == "" {
 			convo.Participants = "[]"
 		}
-		if err := b.saveConversationMetadataLocked(convo, existing != nil, lastTS); err != nil {
+		if err := b.store.SaveConversationMetadata(convo); err != nil {
 			return nil, false, err
 		}
 		needsEnrich := chatJID.Server == watypes.GroupServer && (existing == nil || b.needsGroupEnrichment(chatJID, convo))
@@ -3969,26 +3969,10 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 	}}); err == nil && participants != "" {
 		convo.Participants = participants
 	}
-	if err := b.saveConversationMetadataLocked(convo, existing != nil, lastTS); err != nil {
+	if err := b.store.SaveConversationMetadata(convo); err != nil {
 		return nil, false, err
 	}
 	return convo, false, nil
-}
-
-func (b *Bridge) saveConversationMetadataLocked(convo *db.Conversation, existed bool, lastTS int64) error {
-	if !existed {
-		inserted, err := b.store.InsertConversationIfAbsent(convo)
-		if err != nil {
-			return err
-		}
-		if inserted {
-			return nil
-		}
-	}
-	if err := b.store.UpdateConversationMetadata(convo.ConversationID, convo.Name, convo.IsGroup, convo.Participants, convo.SourcePlatform); err != nil {
-		return err
-	}
-	return b.store.BumpConversationTimestamp(convo.ConversationID, lastTS)
 }
 
 func (b *Bridge) canStartAsyncGroupEnrich() bool {

@@ -3,6 +3,8 @@ package whatsapplive
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"math/rand"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -23,9 +25,10 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
-func newUnreadSyncTestBridge(t *testing.T) (*Bridge, *db.Store, *atomic.Int32, *atomic.Int32) {
+func newUnreadSyncTestBridgeWithPath(t *testing.T) (*Bridge, *db.Store, string, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
-	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
 	}
@@ -38,7 +41,8 @@ func newUnreadSyncTestBridge(t *testing.T) (*Bridge, *db.Store, *atomic.Int32, *
 		store: store,
 		client: &whatsmeow.Client{
 			Store: &wastore.Device{
-				ID: &ownJID,
+				ID:   &ownJID,
+				LIDs: &wastore.NoopStore{},
 			},
 		},
 		callbacks: Callbacks{
@@ -46,7 +50,12 @@ func newUnreadSyncTestBridge(t *testing.T) (*Bridge, *db.Store, *atomic.Int32, *
 			OnMessagesChange:      func(string) { msgChanges.Add(1) },
 		},
 	}
-	return b, store, &convChanges, &msgChanges
+	return b, store, dbPath, &convChanges, &msgChanges
+}
+
+func newUnreadSyncTestBridge(t *testing.T) (*Bridge, *db.Store, *atomic.Int32, *atomic.Int32) {
+	b, store, _, convChanges, msgChanges := newUnreadSyncTestBridgeWithPath(t)
+	return b, store, convChanges, msgChanges
 }
 
 func TestLiveInboundMessagesIncrementDeduplicateAndSkipStatusNewsletters(t *testing.T) {
@@ -643,7 +652,12 @@ func TestEarlyReadSurvivesReopenAndPrunesAfter30Days(t *testing.T) {
 }
 
 func TestMarkConversationReadOnPageThenSameSecondMessage(t *testing.T) {
-	b, store, _, _ := newUnreadSyncTestBridge(t)
+	b, store, dbPath, _, _ := newUnreadSyncTestBridgeWithPath(t)
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
 	peer := watypes.NewJID("15557770001", watypes.DefaultUserServer)
 	convID := waConversationID(peer)
 
@@ -661,6 +675,13 @@ func TestMarkConversationReadOnPageThenSameSecondMessage(t *testing.T) {
 	convo, _ := store.GetConversation(convID)
 	if convo.UnreadCount != 0 {
 		t.Fatalf("UnreadCount after MarkConversationRead = %d, want 0", convo.UnreadCount)
+	}
+	var readStateRows int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:page-m1'`).Scan(&readStateRows); err != nil {
+		t.Fatalf("query whatsapp_read_state: %v", err)
+	}
+	if readStateRows != 0 {
+		t.Fatalf("whatsapp_read_state rows for page-m1 after MarkConversationRead = %d, want 0", readStateRows)
 	}
 
 	// Second message arrives in the same second after reading on the page.
@@ -1006,5 +1027,412 @@ func TestRevokeUnreadMessageLowersCount(t *testing.T) {
 	convo, _ = store.GetConversation(convID)
 	if convo.UnreadCount != 0 {
 		t.Fatalf("UnreadCount after revoking last unread message = %d, want 0", convo.UnreadCount)
+	}
+}
+
+func TestRevokedMessageTombstonePreventsLateUnreadAndCrossChatDelivery(t *testing.T) {
+	b, store, dbPath, _, _ := newUnreadSyncTestBridgeWithPath(t)
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	peerA := watypes.NewJID("15557000001", watypes.DefaultUserServer)
+	peerB := watypes.NewJID("15557000002", watypes.DefaultUserServer)
+	convA := waConversationID(peerA)
+	convB := waConversationID(peerB)
+
+	// Case 1: Revoke arrives before the message itself; late copy is stored as
+	// main does, but must not be marked unread.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peerA, Sender: peerA},
+			ID:            "revoke-before-arrival",
+			Timestamp:     time.UnixMilli(1700000010000),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peerA.String()), ID: proto.String("late-tombstoned-1")},
+			},
+		},
+	})
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peerA, Sender: peerA},
+			ID:            "late-tombstoned-1",
+			Timestamp:     time.UnixMilli(1700000010500),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("ghost")},
+	})
+	if stored, err := store.GetMessageByID("whatsapp:late-tombstoned-1"); err != nil || stored == nil {
+		t.Fatalf("expected late tombstoned message to be stored like main, got %+v (%v)", stored, err)
+	}
+	convoA, _ := store.GetConversation(convA)
+	if convoA.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after tombstoned late arrival = %d, want 0", convoA.UnreadCount)
+	}
+
+	// Case 2: Unread message arrives under convA, then arrives again under convB.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peerA, Sender: peerA},
+			ID:            "cross-chat-1",
+			Timestamp:     time.UnixMilli(1700000011000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("moved chat")},
+	})
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peerB, Sender: peerB},
+			ID:            "cross-chat-seed-b",
+			Timestamp:     time.UnixMilli(1700000011500),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("seed b")},
+	})
+	if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&db.Message{
+		MessageID:      "whatsapp:cross-chat-1",
+		ConversationID: convB,
+		Body:           "moved chat",
+		TimestampMS:    1700000011000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "cross-chat-1",
+	}, true, ""); err != nil {
+		t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(cross-chat): %v", err)
+	}
+	convoA, _ = store.GetConversation(convA)
+	convoB, _ := store.GetConversation(convB)
+	if convoA.UnreadCount != 0 || convoB.UnreadCount != 2 {
+		t.Fatalf("cross-chat unread counts = (%d, %d), want (0, 2)", convoA.UnreadCount, convoB.UnreadCount)
+	}
+
+	// Case 3: Leaving a group deletes its whatsapp_read_state rows via trigger.
+	groupJID := watypes.NewJID("120363000000009999", watypes.GroupServer)
+	groupConvID := waConversationID(groupJID)
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: groupJID, Sender: peerA, IsGroup: true},
+			ID:            "group-leave-msg-1",
+			Timestamp:     time.UnixMilli(1700000012000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("hi group")},
+	})
+	ownJID := watypes.NewJID("15550000100", watypes.DefaultUserServer)
+	b.handleGroupInfo(&waevents.GroupInfo{
+		JID:   groupJID,
+		Leave: []watypes.JID{ownJID},
+	})
+	if _, err := store.GetConversation(groupConvID); err == nil {
+		t.Fatalf("expected left group %s to be deleted", groupConvID)
+	}
+	var orphanUnread int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:group-leave-msg-1'`).Scan(&orphanUnread); err != nil {
+		t.Fatalf("query orphan read state: %v", err)
+	}
+	if orphanUnread != 0 {
+		t.Fatalf("orphan read state count after leaving group = %d, want 0", orphanUnread)
+	}
+}
+
+func assertWhatsAppUnreadInvariants(t *testing.T, rawDB *sql.DB, step int, action string) {
+	t.Helper()
+	rows, err := rawDB.Query(`
+		SELECT c.conversation_id,
+		       c.unread_count,
+		       (
+		           SELECT COUNT(*)
+		           FROM whatsapp_read_state rs
+		           JOIN messages m ON m.message_id = rs.message_id
+		           WHERE m.conversation_id = c.conversation_id
+		             AND rs.unread = 1
+		       ) AS row_cnt
+		FROM conversations c
+		WHERE c.source_platform = 'whatsapp' OR c.conversation_id LIKE 'whatsapp:%'
+	`)
+	if err != nil {
+		t.Fatalf("step %d (%s): query conversation counts: %v", step, action, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var convID string
+		var unreadCount, rowCnt int
+		if err := rows.Scan(&convID, &unreadCount, &rowCnt); err != nil {
+			t.Fatalf("step %d (%s): scan conversation count: %v", step, action, err)
+		}
+		if unreadCount != rowCnt {
+			t.Fatalf("step %d (%s): chat %s unread_count=%d != row_cnt=%d", step, action, convID, unreadCount, rowCnt)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("step %d (%s): iterate conversation counts: %v", step, action, err)
+	}
+
+	var orphanUnread int
+	if err := rawDB.QueryRow(`
+		SELECT COUNT(*)
+		FROM whatsapp_read_state rs
+		WHERE rs.unread = 1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM messages m WHERE m.message_id = rs.message_id
+		  )
+	`).Scan(&orphanUnread); err != nil {
+		t.Fatalf("step %d (%s): query orphan unread rows: %v", step, action, err)
+	}
+	if orphanUnread != 0 {
+		t.Fatalf("step %d (%s): found %d unread=1 rows without a message", step, action, orphanUnread)
+	}
+}
+
+func TestRandomWhatsAppUnreadInvariants(t *testing.T) {
+	b, store, dbPath, _, _ := newUnreadSyncTestBridgeWithPath(t)
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	rng := rand.New(rand.NewSource(20270101))
+	ownJID := watypes.NewJID("15550000100", watypes.DefaultUserServer)
+	senderPeer := watypes.NewJID("15559000001", watypes.DefaultUserServer)
+
+	dmChats := []watypes.JID{
+		watypes.NewJID("15551110001", watypes.DefaultUserServer),
+		watypes.NewJID("15551110002", watypes.DefaultUserServer),
+		watypes.NewJID("15551110003", watypes.DefaultUserServer),
+		watypes.NewJID("99000000001", watypes.HiddenUserServer),
+		watypes.NewJID("99000000002", watypes.HiddenUserServer),
+	}
+	activeChats := append([]watypes.JID(nil), dmChats...)
+	nextGroupNum := 1
+	activeGroups := []watypes.JID{
+		watypes.NewJID("120363000000000001", watypes.GroupServer),
+		watypes.NewJID("120363000000000002", watypes.GroupServer),
+	}
+	activeChats = append(activeChats, activeGroups...)
+
+	type trackedMsg struct {
+		id      string
+		chatJID watypes.JID
+		ts      int64
+		body    string
+	}
+	var knownMsgs []trackedMsg
+	var pendingIDs []string
+	var blockedPlaceholderIDs []string
+	nextMsgSeq := 1
+	baseTS := int64(1700000100000)
+
+	pickChat := func() watypes.JID {
+		return activeChats[rng.Intn(len(activeChats))]
+	}
+	pickMsgID := func() string {
+		if len(knownMsgs) > 0 && (len(pendingIDs) == 0 || rng.Intn(4) != 0) {
+			return knownMsgs[rng.Intn(len(knownMsgs))].id
+		}
+		if len(pendingIDs) > 0 && rng.Intn(2) == 0 {
+			return pendingIDs[rng.Intn(len(pendingIDs))]
+		}
+		id := fmt.Sprintf("rnd-early-%d", nextMsgSeq)
+		nextMsgSeq++
+		pendingIDs = append(pendingIDs, id)
+		return id
+	}
+
+	const totalSteps = 400
+	for step := 1; step <= totalSteps; step++ {
+		ts := baseTS + int64(step*100)
+		var action string
+
+		switch rng.Intn(7) {
+		case 0: // New message (incoming, placeholder+media, outgoing, or history sync)
+			chat := pickChat()
+			var id string
+			if len(pendingIDs) > 0 && rng.Intn(3) == 0 {
+				idx := rng.Intn(len(pendingIDs))
+				id = pendingIDs[idx]
+				pendingIDs = append(pendingIDs[:idx], pendingIDs[idx+1:]...)
+			} else {
+				id = fmt.Sprintf("rnd-m-%d", nextMsgSeq)
+				nextMsgSeq++
+			}
+			isFromMe := rng.Intn(5) == 0
+			isHistory := !isFromMe && rng.Intn(6) == 0
+			isPlaceholder := !isFromMe && !isHistory && rng.Intn(5) == 0
+			body := fmt.Sprintf("msg %s", id)
+			if isPlaceholder {
+				body = "[Audio]"
+			}
+			src := watypes.MessageSource{Chat: chat, Sender: chat, IsFromMe: isFromMe, IsGroup: chat.Server == watypes.GroupServer}
+			if src.IsGroup && !isFromMe {
+				src.Sender = senderPeer
+			}
+			evt := &waevents.Message{
+				Info: watypes.MessageInfo{
+					MessageSource: src,
+					ID:            watypes.MessageID(id),
+					Timestamp:     time.UnixMilli(ts),
+				},
+				Message: &waE2E.Message{Conversation: strPtr(body)},
+			}
+			if isHistory {
+				b.handleMessageWithoutIngress(evt)
+				action = "new-history-msg"
+			} else {
+				b.handleMessage(evt)
+				action = "new-msg"
+			}
+			if isPlaceholder && rng.Intn(3) == 0 && len(blockedPlaceholderIDs) < 3 {
+				trigName := fmt.Sprintf("block_ph_%d", step)
+				if _, err := rawDB.Exec(fmt.Sprintf(`
+					CREATE TRIGGER %s BEFORE DELETE ON messages
+					WHEN OLD.message_id = 'whatsapp:%s'
+					BEGIN
+						SELECT RAISE(ABORT, 'blocked');
+					END
+				`, trigName, id)); err == nil {
+					blockedPlaceholderIDs = append(blockedPlaceholderIDs, id)
+				}
+			}
+			if isPlaceholder && rng.Intn(2) == 0 {
+				mediaID := fmt.Sprintf("rnd-media-%d", nextMsgSeq)
+				nextMsgSeq++
+				b.handleMessage(&waevents.Message{
+					Info: watypes.MessageInfo{
+						MessageSource: src,
+						ID:            watypes.MessageID(mediaID),
+						Timestamp:     time.UnixMilli(ts),
+					},
+					Message: &waE2E.Message{
+						AudioMessage: &waE2E.AudioMessage{
+							Mimetype:      strPtr("audio/ogg"),
+							URL:           strPtr("https://cdn.example.test/" + mediaID),
+							DirectPath:    strPtr("/mms/" + mediaID),
+							MediaKey:      []byte{0x01, 0x02},
+							FileEncSHA256: []byte{0x03, 0x04},
+							FileSHA256:    []byte{0x05, 0x06},
+							FileLength:    uint64Ptr(9),
+						},
+					},
+				})
+				knownMsgs = append(knownMsgs, trackedMsg{id: mediaID, chatJID: chat, ts: ts, body: "[Audio]"})
+				action = "new-media-replacing-ph"
+			}
+			knownMsgs = append(knownMsgs, trackedMsg{id: id, chatJID: chat, ts: ts, body: body})
+
+		case 1: // Same message again (same chat or different chat ID)
+			if len(knownMsgs) == 0 {
+				action = "dup-noop"
+				break
+			}
+			km := knownMsgs[rng.Intn(len(knownMsgs))]
+			targetChat := km.chatJID
+			if rng.Intn(3) == 0 {
+				targetChat = pickChat()
+			}
+			src := watypes.MessageSource{Chat: targetChat, Sender: targetChat, IsGroup: targetChat.Server == watypes.GroupServer}
+			if src.IsGroup {
+				src.Sender = senderPeer
+			}
+			b.handleMessage(&waevents.Message{
+				Info: watypes.MessageInfo{
+					MessageSource: src,
+					ID:            watypes.MessageID(km.id),
+					Timestamp:     time.UnixMilli(km.ts),
+				},
+				Message: &waE2E.Message{Conversation: strPtr(km.body)},
+			})
+			action = "dup-msg"
+
+		case 2: // Receipt (self-read for 1..3 IDs)
+			count := 1 + rng.Intn(3)
+			ids := make([]watypes.MessageID, 0, count)
+			for range count {
+				ids = append(ids, watypes.MessageID(pickMsgID()))
+			}
+			chat := pickChat()
+			rtype := watypes.ReceiptTypeReadSelf
+			isFromMe := false
+			if rng.Intn(2) == 0 {
+				rtype = watypes.ReceiptTypeRead
+				isFromMe = true
+			}
+			b.handleReceipt(&waevents.Receipt{
+				MessageSource: watypes.MessageSource{Chat: chat, Sender: chat, IsFromMe: isFromMe},
+				MessageIDs:    ids,
+				Timestamp:     time.UnixMilli(ts),
+				Type:          rtype,
+			})
+			action = "receipt"
+
+		case 3: // Deleted message (revoke)
+			targetID := pickMsgID()
+			chat := pickChat()
+			b.handleMessage(&waevents.Message{
+				Info: watypes.MessageInfo{
+					MessageSource: watypes.MessageSource{Chat: chat, Sender: chat, IsGroup: chat.Server == watypes.GroupServer},
+					ID:            watypes.MessageID(fmt.Sprintf("rnd-rev-%d", nextMsgSeq)),
+					Timestamp:     time.UnixMilli(ts),
+				},
+				Message: &waE2E.Message{
+					ProtocolMessage: &waE2E.ProtocolMessage{
+						Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+						Key:  &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), ID: proto.String(targetID)},
+					},
+				},
+			})
+			nextMsgSeq++
+			action = "delete-msg"
+
+		case 4: // Read on page
+			chat := pickChat()
+			if err := store.MarkConversationRead(waConversationID(chat)); err != nil {
+				t.Fatalf("step %d MarkConversationRead: %v", step, err)
+			}
+			action = "read-on-page"
+
+		case 5: // Merge two chats
+			if len(activeChats) < 2 {
+				action = "merge-noop"
+				break
+			}
+			i := rng.Intn(len(activeChats))
+			j := rng.Intn(len(activeChats))
+			if i == j {
+				j = (i + 1) % len(activeChats)
+			}
+			srcID := waConversationID(activeChats[i])
+			dstID := waConversationID(activeChats[j])
+			if err := store.MergeConversationIDs(srcID, dstID); err != nil {
+				t.Fatalf("step %d MergeConversationIDs: %v", step, err)
+			}
+			action = "merge-chats"
+
+		case 6: // Group left
+			if len(activeGroups) == 0 {
+				nextGroupNum++
+				g := watypes.NewJID(fmt.Sprintf("12036300000000%04d", nextGroupNum), watypes.GroupServer)
+				activeGroups = append(activeGroups, g)
+				activeChats = append(activeChats, g)
+				action = "spawn-group"
+				break
+			}
+			gIdx := rng.Intn(len(activeGroups))
+			g := activeGroups[gIdx]
+			b.handleGroupInfo(&waevents.GroupInfo{
+				JID:   g,
+				Leave: []watypes.JID{ownJID},
+			})
+			activeGroups = append(activeGroups[:gIdx], activeGroups[gIdx+1:]...)
+			for k := range activeChats {
+				if activeChats[k] == g {
+					activeChats = append(activeChats[:k], activeChats[k+1:]...)
+					break
+				}
+			}
+			action = "leave-group"
+		}
+
+		assertWhatsAppUnreadInvariants(t, rawDB, step, action)
 	}
 }

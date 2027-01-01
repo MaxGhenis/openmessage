@@ -209,6 +209,34 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	return bumpConversationTimestampExec(s.db, id, ts)
 }
 
+// SaveConversationMetadata inserts c when no row with the same conversation_id
+// exists, or updates its display metadata and advances last_message_ts without
+// overwriting unread_count or local preferences.
+func (s *Store) SaveConversationMetadata(c *Conversation) error {
+	if c == nil {
+		return nil
+	}
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
+	_, err := s.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		ON CONFLICT(conversation_id) DO UPDATE SET
+			name = excluded.name,
+			is_group = excluded.is_group,
+			participants = excluded.participants,
+			source_platform = excluded.source_platform,
+			last_message_ts = CASE
+				WHEN conversations.last_message_ts < excluded.last_message_ts THEN excluded.last_message_ts
+				ELSE conversations.last_message_ts
+			END
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
+	return err
+}
+
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 	Query(query string, args ...any) (*sql.Rows, error)
@@ -298,6 +326,11 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 			merged_at_ms = excluded.merged_at_ms
 	`, sourceID, targetID, nowMS); err != nil {
 		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(merged.SourcePlatform), "whatsapp") || strings.HasPrefix(targetID, "whatsapp:") {
+		if _, err := reconcileConversationUnreadCountTx(tx, targetID); err != nil {
+			return err
+		}
 	}
 
 	return tx.Commit()
