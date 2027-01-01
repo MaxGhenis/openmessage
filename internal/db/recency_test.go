@@ -259,4 +259,47 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
 		t.Fatalf("same text with later timestamp under another conversation marked c1 unread: %+v", c)
 	}
+
+	// Reused ID in chat B at a later time (8000) must not cause an older message
+	// from chat A (7000) replayed with a slightly later timestamp (7500) to mark
+	// chat A unread again, while still advancing chat A's last_message_ts to 7500.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "cA",
+		Name:           "Chat A",
+		LastMessageTS:  7000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed cA: %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "cB",
+		Name:           "Chat B",
+		LastMessageTS:  1000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed cB: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "703", ConversationID: "cA", Body: "msg in A", TimestampMS: 7000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "703", ConversationID: "cB", Body: "msg in B", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("cB"); c.UnreadCount != 1 || c.LastMessageTS != 8000 {
+		t.Fatalf("reused ID in cB: cB = %+v, want UnreadCount=1 TS=8000", c)
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "703", ConversationID: "cA", Body: "msg in A", TimestampMS: 7500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("cA"); c.UnreadCount != 0 || c.LastMessageTS != 7500 {
+		t.Fatalf("replayed older message in cA after reuse in cB: cA = %+v, want UnreadCount=0 TS=7500", c)
+	}
 }
