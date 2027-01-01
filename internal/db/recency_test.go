@@ -122,3 +122,94 @@ func TestRepairContentlessRecency(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c1",
+		Name:           "Alice",
+		LastMessageTS:  5000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed c1: %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c2",
+		Name:           "Bob",
+		LastMessageTS:  1000,
+		UnreadCount:    2,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed c2: %v", err)
+	}
+
+	// Older incoming live message must not mark unread.
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-older", ConversationID: "c1", Body: "old", TimestampMS: 4000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 5000 {
+		t.Fatalf("older live message mutated c1: %+v", c)
+	}
+
+	// Non-live (backfill / StoreGoogleMessageAndReconcile) must not mark unread even at newer TS.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "m-backfill", ConversationID: "c1", Body: "backfill", TimestampMS: 6000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 6000 {
+		t.Fatalf("non-live message marked c1 unread: %+v", c)
+	}
+
+	// Same-millisecond genuinely new live incoming message must mark unread=1.
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-same-ms", ConversationID: "c1", Body: "new at same ms", TimestampMS: 6000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 1 {
+		t.Fatalf("same-ms new live message UnreadCount = %d, want 1", c.UnreadCount)
+	}
+
+	// Existing UnreadCount > 1 must be preserved (MAX(unread_count, 1)).
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-c2", ConversationID: "c2", Body: "another", TimestampMS: 2000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c2"); c.UnreadCount != 2 || c.LastMessageTS != 2000 {
+		t.Fatalf("c2 UnreadCount/TS = %d/%d, want 2/2000", c.UnreadCount, c.LastMessageTS)
+	}
+
+	// Reused numeric Google MessageID across conversations must mark the target conversation unread on first live delivery, not on replay.
+	if err := store.MarkConversationRead("c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "700", ConversationID: "c2", Body: "old in c2", TimestampMS: 1500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reused := &Message{
+		MessageID: "700", ConversationID: "c1", Body: "fresh in c1", TimestampMS: 7000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(reused, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 1 || c.LastMessageTS != 7000 {
+		t.Fatalf("reused ID across conversations: c1 = %+v, want UnreadCount=1 TS=7000", c)
+	}
+	if err := store.MarkConversationRead("c1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(reused, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("reused ID replay resurrected unread: %+v", c)
+	}
+}
