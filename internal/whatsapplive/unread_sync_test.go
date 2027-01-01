@@ -2,7 +2,7 @@ package whatsapplive
 
 import (
 	"context"
-	"fmt"
+	"database/sql"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -13,7 +13,6 @@ import (
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
-	waSyncAction "go.mau.fi/whatsmeow/proto/waSyncAction"
 	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	wastore "go.mau.fi/whatsmeow/store"
 	watypes "go.mau.fi/whatsmeow/types"
@@ -436,13 +435,13 @@ func TestHandleReceiptReadSelfLowersCountSameSecondAndPendingBeforeMessage(t *te
 	}
 	b.handleReceipt(&waevents.Receipt{
 		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
-		MessageIDs:    []watypes.MessageID{"same-sec-1", "same-sec-2"},
+		MessageIDs:    []watypes.MessageID{"same-sec-2"},
 		Timestamp:     time.UnixMilli(1700000011000),
 		Type:          watypes.ReceiptTypeReadSelf,
 	})
 	convo, _ = store.GetConversation(convID)
 	if convo.UnreadCount != 0 {
-		t.Fatalf("UnreadCount after ReadSelf(both same-sec) = %d, want 0", convo.UnreadCount)
+		t.Fatalf("UnreadCount after sequential ReadSelf(same-sec-2) = %d, want 0", convo.UnreadCount)
 	}
 
 	// ReceiptTypePlayedSelf and public self ReceiptTypeRead lower UnreadCount to 0.
@@ -521,6 +520,19 @@ func TestHandleReceiptReadSelfLowersCountSameSecondAndPendingBeforeMessage(t *te
 		t.Fatalf("expected late-m6 to be stored, got %+v (%v)", storedLate, err)
 	}
 
+	// Re-delivering the same receipt for late-m6 after late-m6 is stored must
+	// leave m5 unread (UnreadCount == 1).
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+		MessageIDs:    []watypes.MessageID{"late-m6"},
+		Timestamp:     time.UnixMilli(1700000015500),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after repeated ReadSelf(late-m6) = %d, want 1 (m5 still unread)", convo.UnreadCount)
+	}
+
 	// Empty MessageIDs is ignored without touching UnreadCount.
 	b.handleReceipt(&waevents.Receipt{
 		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
@@ -533,142 +545,334 @@ func TestHandleReceiptReadSelfLowersCountSameSecondAndPendingBeforeMessage(t *te
 	}
 }
 
-func TestPendingSelfReadCacheIsBounded(t *testing.T) {
-	b, _, _, _ := newUnreadSyncTestBridge(t)
-	for i := range maxPendingSelfReadIDs + 25 {
-		b.recordPendingSelfRead(fmt.Sprintf("whatsapp:pre-%d", i))
+func TestEarlyReadSurvivesReopenAndPrunesAfter30Days(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store1, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(1): %v", err)
 	}
-	if len(b.pendingSelfReadIDs) != maxPendingSelfReadIDs || len(b.pendingSelfReadOrder) != maxPendingSelfReadIDs {
-		t.Fatalf("pending cache size = (%d, %d), want %d", len(b.pendingSelfReadIDs), len(b.pendingSelfReadOrder), maxPendingSelfReadIDs)
+	ownJID := watypes.NewJID("15550000100", watypes.DefaultUserServer)
+	b1 := &Bridge{
+		store:  store1,
+		client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}},
 	}
-	if b.consumePendingSelfRead("whatsapp:pre-0") {
-		t.Fatalf("expected oldest pre-read ID to be evicted")
+
+	peer := watypes.NewJID("15554440001", watypes.DefaultUserServer)
+	convID := waConversationID(peer)
+
+	// One unread message already in the chat, plus an early read receipt for a
+	// message that hasn't arrived before restart.
+	b1.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "still-unread-before-restart",
+			Timestamp:     time.UnixMilli(1700000001000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("unread")},
+	})
+	b1.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+		MessageIDs:    []watypes.MessageID{"early-across-restart"},
+		Timestamp:     time.UnixMilli(1700000002000),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
+	if err := store1.Close(); err != nil {
+		t.Fatalf("store1.Close(): %v", err)
 	}
-	if !b.consumePendingSelfRead(fmt.Sprintf("whatsapp:pre-%d", maxPendingSelfReadIDs+24)) {
-		t.Fatalf("expected newest pre-read ID to remain present")
+
+	// Seed an expired (>30d) unread=0 row and a fresh unread=0 row, then reopen
+	// the store to verify expired unread=0 cleanup preserves active state.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	staleMS := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+	freshMS := time.Now().Add(-1 * time.Hour).UnixMilli()
+	if _, err := rawDB.Exec(`
+		INSERT INTO whatsapp_read_state (message_id, unread, at_ms) VALUES
+			('whatsapp:expired-pre-read', 0, ?),
+			('whatsapp:fresh-pre-read', 0, ?)
+	`, staleMS, freshMS); err != nil {
+		t.Fatalf("seed whatsapp_read_state: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE whatsapp_read_state SET at_ms = ? WHERE message_id = 'whatsapp:still-unread-before-restart'`, staleMS); err != nil {
+		t.Fatalf("backdate unread=1 row: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store2, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(2): %v", err)
+	}
+	defer store2.Close()
+	b2 := &Bridge{
+		store:  store2,
+		client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}},
+	}
+
+	// Early read must survive the restart and prevent counting when the message arrives.
+	b2.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "early-across-restart",
+			Timestamp:     time.UnixMilli(1700000002000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("arrived after restart")},
+	})
+	convo, err := store2.GetConversation(convID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation: %+v (%v)", convo, err)
+	}
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after early-read arrival post-restart = %d, want 1", convo.UnreadCount)
+	}
+
+	// Verify 30-day pruning removed expired unread=0 while preserving fresh unread=0 and old unread=1.
+	rawDB2, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open(2): %v", err)
+	}
+	defer rawDB2.Close()
+	var expiredCount, freshCount, unreadCount int
+	_ = rawDB2.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:expired-pre-read'`).Scan(&expiredCount)
+	_ = rawDB2.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:fresh-pre-read'`).Scan(&freshCount)
+	_ = rawDB2.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE message_id = 'whatsapp:still-unread-before-restart' AND unread = 1`).Scan(&unreadCount)
+	if expiredCount != 0 || freshCount != 1 || unreadCount != 1 {
+		t.Fatalf("read state counts (expired=%d, fresh=%d, unread=%d), want (0, 1, 1)", expiredCount, freshCount, unreadCount)
 	}
 }
 
-func TestHandleMarkChatAsReadUsesMessageRangeOnly(t *testing.T) {
-	b, store, convChanges, _ := newUnreadSyncTestBridge(t)
-	lid := watypes.NewJID("134149377675278", watypes.HiddenUserServer)
-	pn := watypes.NewJID("15554440001", watypes.DefaultUserServer)
-	b.client.Store.LIDs = &testLIDStore{
-		NoopStore: wastore.NoopStore{},
-		lidToPN:   map[string]watypes.JID{lid.String(): pn},
+func TestMarkConversationReadOnPageThenSameSecondMessage(t *testing.T) {
+	b, store, _, _ := newUnreadSyncTestBridge(t)
+	peer := watypes.NewJID("15557770001", watypes.DefaultUserServer)
+	convID := waConversationID(peer)
+
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "page-m1",
+			Timestamp:     time.UnixMilli(1700000020000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("read on page")},
+	})
+	if err := store.MarkConversationRead(convID); err != nil {
+		t.Fatalf("MarkConversationRead: %v", err)
 	}
-	convID := waConversationID(pn)
-
-	// Two messages in the same second: mark-1 and mark-2 at 1700000010s.
-	b.handleMessage(&waevents.Message{
-		Info: watypes.MessageInfo{
-			MessageSource: watypes.MessageSource{Chat: pn, Sender: pn},
-			ID:            "mark-1",
-			Timestamp:     time.UnixMilli(1700000010000),
-		},
-		Message: &waE2E.Message{Conversation: strPtr("hello 1")},
-	})
-	b.handleMessage(&waevents.Message{
-		Info: watypes.MessageInfo{
-			MessageSource: watypes.MessageSource{Chat: pn, Sender: pn},
-			ID:            "mark-2",
-			Timestamp:     time.UnixMilli(1700000010000),
-		},
-		Message: &waE2E.Message{Conversation: strPtr("hello 2")},
-	})
-
-	// MarkChatAsRead without a MessageRange must be ignored.
-	b.applyEvent(&waevents.MarkChatAsRead{
-		JID:       pn,
-		Timestamp: time.UnixMilli(1700000012000),
-		Action:    &waSyncAction.MarkChatAsReadAction{Read: boolPtr(true)},
-	})
 	convo, _ := store.GetConversation(convID)
-	if convo.UnreadCount != 2 {
-		t.Fatalf("UnreadCount after range-less MarkChatAsRead = %d, want 2", convo.UnreadCount)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after MarkConversationRead = %d, want 0", convo.UnreadCount)
 	}
 
-	// Older MessageRange (covering only up to 1700000005s < 1700000010s) leaves 2.
-	b.applyEvent(&waevents.MarkChatAsRead{
-		JID:       pn,
-		Timestamp: time.UnixMilli(1700000012000),
-		Action: &waSyncAction.MarkChatAsReadAction{
-			Read: boolPtr(true),
-			MessageRange: &waSyncAction.SyncActionMessageRange{
-				LastMessageTimestamp: proto.Int64(1700000005),
-			},
+	// Second message arrives in the same second after reading on the page.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "page-m2",
+			Timestamp:     time.UnixMilli(1700000020000),
 		},
-	})
-	convo, _ = store.GetConversation(convID)
-	if convo.UnreadCount != 2 {
-		t.Fatalf("UnreadCount after older MessageRange MarkChatAsRead = %d, want 2", convo.UnreadCount)
-	}
-
-	// MessageRange covering only mark-1 at 1700000010s lowers UnreadCount from 2 to 1.
-	b.applyEvent(&waevents.MarkChatAsRead{
-		JID:       lid,
-		Timestamp: time.UnixMilli(1700000010000),
-		Action: &waSyncAction.MarkChatAsReadAction{
-			Read: boolPtr(true),
-			MessageRange: &waSyncAction.SyncActionMessageRange{
-				LastMessageTimestamp: proto.Int64(1700000010),
-				Messages: []*waSyncAction.SyncActionMessage{{
-					Key:       &waCommon.MessageKey{RemoteJID: proto.String(pn.String()), ID: proto.String("mark-1")},
-					Timestamp: proto.Int64(1700000010),
-				}},
-			},
-		},
+		Message: &waE2E.Message{Conversation: strPtr("arrived right after")},
 	})
 	convo, _ = store.GetConversation(convID)
 	if convo.UnreadCount != 1 {
-		t.Fatalf("UnreadCount after partial same-second MarkChatAsRead = %d, want 1", convo.UnreadCount)
+		t.Fatalf("UnreadCount after same-second message = %d, want 1", convo.UnreadCount)
 	}
 
-	// MessageRange covering both keys lowers UnreadCount to 0 and fires callback.
-	prevChanges := convChanges.Load()
-	b.applyEvent(&waevents.MarkChatAsRead{
-		JID:          lid,
-		FromFullSync: true,
-		Timestamp:    time.UnixMilli(1700000010000),
-		Action: &waSyncAction.MarkChatAsReadAction{
-			Read: boolPtr(true),
-			MessageRange: &waSyncAction.SyncActionMessageRange{
-				LastMessageTimestamp: proto.Int64(1700000010),
-				Messages: []*waSyncAction.SyncActionMessage{
-					{
-						Key:       &waCommon.MessageKey{RemoteJID: proto.String(pn.String()), ID: proto.String("mark-1")},
-						Timestamp: proto.Int64(1700000010),
-					},
-					{
-						Key:       &waCommon.MessageKey{RemoteJID: proto.String(pn.String()), ID: proto.String("mark-2")},
-						Timestamp: proto.Int64(1700000010),
-					},
-				},
-			},
-		},
+	// A receipt for page-m1 must not clear page-m2.
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+		MessageIDs:    []watypes.MessageID{"page-m1"},
+		Timestamp:     time.UnixMilli(1700000021000),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after ReadSelf(page-m1) = %d, want 1", convo.UnreadCount)
+	}
+
+	// A receipt for page-m2 lowers UnreadCount to 0.
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+		MessageIDs:    []watypes.MessageID{"page-m2"},
+		Timestamp:     time.UnixMilli(1700000022000),
+		Type:          watypes.ReceiptTypeReadSelf,
 	})
 	convo, _ = store.GetConversation(convID)
 	if convo.UnreadCount != 0 {
-		t.Fatalf("UnreadCount after full MarkChatAsRead = %d, want 0", convo.UnreadCount)
+		t.Fatalf("UnreadCount after ReadSelf(page-m2) = %d, want 0", convo.UnreadCount)
 	}
-	if convChanges.Load() <= prevChanges {
-		t.Fatalf("expected OnConversationsChange to fire on MarkChatAsRead(read=true)")
+}
+
+func TestPlaceholderOwnIDWithoutSourceIDAndBlockedPlaceholderDelete(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ownJID := watypes.NewJID("15550000100", watypes.DefaultUserServer)
+	b := &Bridge{
+		store:  store,
+		client: &whatsmeow.Client{Store: &wastore.Device{ID: &ownJID}},
 	}
 
-	// Mark-unread (read=false) is ignored and leaves UnreadCount = 0.
-	b.applyEvent(&waevents.MarkChatAsRead{
-		JID:       pn,
-		Timestamp: time.UnixMilli(1700000011000),
-		Action: &waSyncAction.MarkChatAsReadAction{
-			Read: boolPtr(false),
-			MessageRange: &waSyncAction.SyncActionMessageRange{
-				LastMessageTimestamp: proto.Int64(1700000010),
+	peer := watypes.NewJID("15558880001", watypes.DefaultUserServer)
+	convID := waConversationID(peer)
+
+	// Case 1: Placeholder has the message's own ID and no source_id.
+	// Store it via handleMessage so it is counted once, then clear source_id.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "own-ph-1",
+			Timestamp:     time.UnixMilli(1700000030000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("[Audio]")},
+	})
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.Exec(`UPDATE messages SET source_id = '' WHERE message_id = 'whatsapp:own-ph-1'`); err != nil {
+		t.Fatalf("clear source_id: %v", err)
+	}
+
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "own-ph-1",
+			Timestamp:     time.UnixMilli(1700000030000),
+		},
+		Message: &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				Mimetype:      strPtr("audio/ogg"),
+				URL:           strPtr("https://cdn.example.test/own-ph-1"),
+				DirectPath:    strPtr("/mms/own-ph-1"),
+				MediaKey:      []byte{0x01, 0x02},
+				FileEncSHA256: []byte{0x03, 0x04},
+				FileSHA256:    []byte{0x05, 0x06},
+				FileLength:    uint64Ptr(9),
 			},
 		},
 	})
-	convo, _ = store.GetConversation(convID)
-	if convo.UnreadCount != 0 {
-		t.Fatalf("UnreadCount after MarkChatAsRead(read=false) = %d, want 0", convo.UnreadCount)
+	filled, err := store.GetMessageByID("whatsapp:own-ph-1")
+	if err != nil || filled == nil || filled.MediaID == "" || filled.SourceID != "own-ph-1" {
+		t.Fatalf("expected own-ph-1 to stay and be filled in, got %+v (%v)", filled, err)
+	}
+	convo, _ := store.GetConversation(convID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after own-ID placeholder fill = %d, want 1", convo.UnreadCount)
+	}
+
+	// Case 2: Distinct placeholder that fails to delete must not roll back the
+	// repaired media message or double-count unread_count.
+	peer2 := watypes.NewJID("15558880002", watypes.DefaultUserServer)
+	convID2 := waConversationID(peer2)
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer2, Sender: peer2},
+			ID:            "old-ph-blocked",
+			Timestamp:     time.UnixMilli(1700000040000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("[Audio]")},
+	})
+	if _, err := rawDB.Exec(`
+		CREATE TRIGGER block_placeholder_delete BEFORE DELETE ON messages
+		WHEN OLD.message_id = 'whatsapp:old-ph-blocked'
+		BEGIN
+			SELECT RAISE(ABORT, 'blocked');
+		END
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer2, Sender: peer2},
+			ID:            "new-media-kept",
+			Timestamp:     time.UnixMilli(1700000040000),
+		},
+		Message: &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				Mimetype:      strPtr("audio/ogg"),
+				URL:           strPtr("https://cdn.example.test/new-media-kept"),
+				DirectPath:    strPtr("/mms/new-media-kept"),
+				MediaKey:      []byte{0x01, 0x02},
+				FileEncSHA256: []byte{0x03, 0x04},
+				FileSHA256:    []byte{0x05, 0x06},
+				FileLength:    uint64Ptr(9),
+			},
+		},
+	})
+
+	kept, err := store.GetMessageByID("whatsapp:new-media-kept")
+	if err != nil || kept == nil || kept.MediaID == "" {
+		t.Fatalf("expected new-media-kept to be stored despite blocked delete, got %+v (%v)", kept, err)
+	}
+	if oldPH, err := store.GetMessageByID("whatsapp:old-ph-blocked"); err != nil || oldPH == nil {
+		t.Fatalf("expected old-ph-blocked to remain when trigger blocks delete, got %+v (%v)", oldPH, err)
+	}
+	convo2, _ := store.GetConversation(convID2)
+	if convo2.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after blocked placeholder replacement = %d, want 1", convo2.UnreadCount)
+	}
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer2, Sender: peer2},
+		MessageIDs:    []watypes.MessageID{"new-media-kept"},
+		Timestamp:     time.UnixMilli(1700000041000),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
+	convo2, _ = store.GetConversation(convID2)
+	if convo2.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after reading new-media-kept = %d, want 0", convo2.UnreadCount)
+	}
+
+	// Case 3: Distinct unread placeholder that is deleted normally transfers its
+	// unread mark to the replacement media message without double-counting.
+	peer3 := watypes.NewJID("15558880003", watypes.DefaultUserServer)
+	convID3 := waConversationID(peer3)
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer3, Sender: peer3},
+			ID:            "old-ph-ok",
+			Timestamp:     time.UnixMilli(1700000050000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("[Audio]")},
+	})
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer3, Sender: peer3},
+			ID:            "new-media-ok",
+			Timestamp:     time.UnixMilli(1700000050000),
+		},
+		Message: &waE2E.Message{
+			AudioMessage: &waE2E.AudioMessage{
+				Mimetype:      strPtr("audio/ogg"),
+				URL:           strPtr("https://cdn.example.test/new-media-ok"),
+				DirectPath:    strPtr("/mms/new-media-ok"),
+				MediaKey:      []byte{0x01, 0x02},
+				FileEncSHA256: []byte{0x03, 0x04},
+				FileSHA256:    []byte{0x05, 0x06},
+				FileLength:    uint64Ptr(9),
+			},
+		},
+	})
+	if oldPH, err := store.GetMessageByID("whatsapp:old-ph-ok"); err != nil || oldPH != nil {
+		t.Fatalf("expected old-ph-ok to be deleted, got %+v (%v)", oldPH, err)
+	}
+	convo3, _ := store.GetConversation(convID3)
+	if convo3.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after normal placeholder replacement = %d, want 1", convo3.UnreadCount)
+	}
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer3, Sender: peer3},
+		MessageIDs:    []watypes.MessageID{"new-media-ok"},
+		Timestamp:     time.UnixMilli(1700000051000),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
+	convo3, _ = store.GetConversation(convID3)
+	if convo3.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after reading new-media-ok = %d, want 0", convo3.UnreadCount)
 	}
 }
 
@@ -708,7 +912,22 @@ func TestRevokeUnreadMessageLowersCount(t *testing.T) {
 		},
 		Message: &waE2E.Message{Conversation: strPtr("unread 2")},
 	})
-	// Also seed an outgoing message that will later be revoked.
+	// Also seed a newer already-read incoming message and an outgoing message
+	// that will later be revoked.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "rev-newer-read",
+			Timestamp:     time.UnixMilli(1700000003500),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("newer read")},
+	})
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+		MessageIDs:    []watypes.MessageID{"rev-newer-read"},
+		Timestamp:     time.UnixMilli(1700000003600),
+		Type:          watypes.ReceiptTypeReadSelf,
+	})
 	b.handleMessage(&waevents.Message{
 		Info: watypes.MessageInfo{
 			MessageSource: watypes.MessageSource{Chat: peer, IsFromMe: true},
@@ -738,11 +957,16 @@ func TestRevokeUnreadMessageLowersCount(t *testing.T) {
 		})
 	}
 
-	// Revoking the already-read older message leaves UnreadCount = 2.
+	// Revoking the already-read older and newer messages leaves UnreadCount = 2.
 	revoke(false, "rev-old-read", 1700000005000)
 	convo, _ = store.GetConversation(convID)
 	if convo.UnreadCount != 2 {
-		t.Fatalf("UnreadCount after revoking already-read message = %d, want 2", convo.UnreadCount)
+		t.Fatalf("UnreadCount after revoking already-read older message = %d, want 2", convo.UnreadCount)
+	}
+	revoke(false, "rev-newer-read", 1700000005500)
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 2 {
+		t.Fatalf("UnreadCount after revoking already-read newer message = %d, want 2", convo.UnreadCount)
 	}
 
 	// Revoking an outgoing message leaves UnreadCount = 2.

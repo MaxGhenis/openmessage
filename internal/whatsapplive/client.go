@@ -26,7 +26,6 @@ import (
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
-	waSyncAction "go.mau.fi/whatsmeow/proto/waSyncAction"
 	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	watypes "go.mau.fi/whatsmeow/types"
@@ -574,9 +573,6 @@ type Bridge struct {
 	recentlyLeftGroups           map[string]time.Time
 	KeepLeftGroups               bool // leaving a group deletes nothing from store
 	convWriteMu                  sync.Mutex
-	pendingSelfReadMu            sync.Mutex
-	pendingSelfReadIDs           map[string]struct{}
-	pendingSelfReadOrder         []string
 	groupReconcileMu             sync.Mutex
 	groupSyncTasksMu             sync.Mutex
 	groupSyncTasks               map[chan struct{}]struct{}
@@ -3067,8 +3063,6 @@ func (b *Bridge) applyEventWithSource(source *whatsmeow.Client, raw any) bool {
 		b.handleUndecryptableMessageWithSource(source, evt)
 	case *waevents.Receipt:
 		b.handleReceipt(evt)
-	case *waevents.MarkChatAsRead:
-		b.handleMarkChatAsRead(evt)
 	case *waevents.ChatPresence:
 		b.handleChatPresence(evt)
 	case *waevents.GroupInfo:
@@ -3173,7 +3167,7 @@ func (b *Bridge) handleProtocolMessage(evt *waevents.Message) bool {
 			return false
 		}
 		targetID := "whatsapp:" + key.GetID()
-		convID, unreadChanged, err := b.store.DeleteWhatsAppMessageAndAdjustUnread(targetID)
+		convID, unreadChanged, err := b.store.DeleteWhatsAppMessage(targetID)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("target_msg_id", targetID).Msg("Failed to delete revoked WhatsApp message")
 		}
@@ -3475,8 +3469,6 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 	return nil
 }
 
-const maxPendingSelfReadIDs = 4096
-
 func shouldCountWhatsAppUnread(chatJID watypes.JID) bool {
 	if chatJID.IsEmpty() {
 		return false
@@ -3489,53 +3481,6 @@ func shouldCountWhatsAppUnread(chatJID watypes.JID) bool {
 	}
 }
 
-func (b *Bridge) recordPendingSelfRead(msgID string) {
-	if b == nil || msgID == "" {
-		return
-	}
-	b.pendingSelfReadMu.Lock()
-	defer b.pendingSelfReadMu.Unlock()
-	if b.pendingSelfReadIDs == nil {
-		b.pendingSelfReadIDs = make(map[string]struct{})
-	}
-	if _, exists := b.pendingSelfReadIDs[msgID]; exists {
-		return
-	}
-	for len(b.pendingSelfReadOrder) >= maxPendingSelfReadIDs {
-		oldest := b.pendingSelfReadOrder[0]
-		b.pendingSelfReadOrder = b.pendingSelfReadOrder[1:]
-		delete(b.pendingSelfReadIDs, oldest)
-	}
-	b.pendingSelfReadIDs[msgID] = struct{}{}
-	b.pendingSelfReadOrder = append(b.pendingSelfReadOrder, msgID)
-}
-
-func (b *Bridge) consumePendingSelfRead(msgID string) bool {
-	if b == nil || msgID == "" {
-		return false
-	}
-	b.pendingSelfReadMu.Lock()
-	defer b.pendingSelfReadMu.Unlock()
-	if len(b.pendingSelfReadIDs) == 0 {
-		return false
-	}
-	if _, ok := b.pendingSelfReadIDs[msgID]; !ok {
-		return false
-	}
-	delete(b.pendingSelfReadIDs, msgID)
-	return true
-}
-
-func (b *Bridge) recordPendingSelfReadOrReload(msgID string) *db.Message {
-	b.convWriteMu.Lock()
-	defer b.convWriteMu.Unlock()
-	if msg, err := b.store.GetMessageByID(msgID); err == nil && msg != nil {
-		return msg
-	}
-	b.recordPendingSelfRead(msgID)
-	return nil
-}
-
 func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID watypes.JID, fromHistorySync bool) error {
 	if b == nil || b.store == nil || msg == nil {
 		return nil
@@ -3543,11 +3488,27 @@ func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID wa
 	b.convWriteMu.Lock()
 	defer b.convWriteMu.Unlock()
 
-	countUnread := !fromHistorySync && !msg.IsFromMe && shouldCountWhatsAppUnread(chatJID)
-	if b.consumePendingSelfRead(msg.MessageID) {
-		countUnread = false
+	var placeholderID string
+	if msg.MediaID != "" {
+		placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID, msg.MessageID)
+		if err != nil {
+			b.logger.Debug().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
+		} else if placeholder != nil {
+			placeholderID = placeholder.MessageID
+		}
 	}
-	return b.store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(msg, countUnread)
+
+	countUnread := !fromHistorySync && !msg.IsFromMe && shouldCountWhatsAppUnread(chatJID)
+	if err := b.store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(msg, countUnread, placeholderID); err != nil {
+		return err
+	}
+
+	if placeholderID != "" {
+		if err := b.store.DeleteMessageByID(placeholderID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholderID).Msg("Failed to delete superseded WhatsApp placeholder")
+		}
+	}
+	return nil
 }
 
 func (b *Bridge) handleReactionMessage(evt *waevents.Message) bool {
@@ -3604,10 +3565,13 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 	recordEvidence := evt.Type != watypes.ReceiptTypeReadSelf && evt.Type != watypes.ReceiptTypePlayedSelf
 
 	updatedConversations := map[string]struct{}{}
-	maxSelfReadTS := map[string]int64{}
 	allMsgIDs := make([]string, 0, len(evt.MessageIDs))
 	for _, id := range evt.MessageIDs {
-		msgID := "whatsapp:" + string(id)
+		trimmed := strings.TrimSpace(string(id))
+		if trimmed == "" {
+			continue
+		}
+		msgID := "whatsapp:" + trimmed
 		allMsgIDs = append(allMsgIDs, msgID)
 		if recordEvidence {
 			if err := b.store.RecordOutgoingDeliveryEvidence(msgID, msgID, nextStatus); err != nil {
@@ -3619,20 +3583,7 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 			b.logger.Warn().Err(err).Str("msg_id", msgID).Msg("Failed to load WhatsApp message for receipt")
 			continue
 		}
-		if msg == nil {
-			if isSelfRead {
-				msg = b.recordPendingSelfReadOrReload(msgID)
-			}
-			if msg == nil {
-				continue
-			}
-		}
-		if !msg.IsFromMe {
-			if isSelfRead {
-				if prev := maxSelfReadTS[msg.ConversationID]; msg.TimestampMS > prev {
-					maxSelfReadTS[msg.ConversationID] = msg.TimestampMS
-				}
-			}
+		if msg == nil || !msg.IsFromMe {
 			continue
 		}
 		if !shouldUpgradeStatus(msg.Status, nextStatus) {
@@ -3648,15 +3599,11 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 
 	conversationsChanged := false
 	if isSelfRead {
-		for convID, maxTS := range maxSelfReadTS {
-			lowered, err := b.store.LowerConversationUnreadCount(convID, maxTS, allMsgIDs)
-			if err != nil {
-				b.logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to lower WhatsApp unread count from self read receipt")
-				continue
-			}
-			if lowered {
-				conversationsChanged = true
-			}
+		lowered, err := b.store.ApplyWhatsAppSelfReadReceipt(allMsgIDs)
+		if err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to apply WhatsApp self read receipt")
+		} else {
+			conversationsChanged = lowered
 		}
 	}
 
@@ -3685,78 +3632,6 @@ func (b *Bridge) isSelfReadReceipt(evt *waevents.Receipt) bool {
 	default:
 		return false
 	}
-}
-
-func (b *Bridge) handleMarkChatAsRead(evt *waevents.MarkChatAsRead) {
-	if b == nil || b.store == nil || evt == nil || evt.JID.IsEmpty() || evt.Action == nil {
-		return
-	}
-	if !evt.Action.GetRead() {
-		return
-	}
-	msgRange := evt.Action.GetMessageRange()
-	if msgRange == nil {
-		return
-	}
-	rangeTSMS := markChatAsReadRangeTimestampMS(msgRange)
-	if rangeTSMS <= 0 {
-		return
-	}
-	chatJID := b.normalizeConversationJID(evt.JID)
-	conversationID := waConversationID(chatJID)
-	if chatJID.Server == watypes.GroupServer && b.shouldSuppressLeftGroup(conversationID) {
-		return
-	}
-	if resolved, err := b.store.ResolveMergedConversationID(conversationID); err == nil && resolved != "" {
-		conversationID = resolved
-	}
-	lowered, err := b.store.LowerConversationUnreadCount(conversationID, rangeTSMS, markChatAsReadRangeMessageIDs(msgRange))
-	if err != nil {
-		b.logger.Warn().Err(err).Str("conv_id", conversationID).Msg("Failed to lower WhatsApp unread count on MarkChatAsRead")
-		return
-	}
-	if lowered && b.callbacks.OnConversationsChange != nil {
-		b.callbacks.OnConversationsChange()
-	}
-}
-
-func markChatAsReadRangeTimestampMS(r *waSyncAction.SyncActionMessageRange) int64 {
-	if r == nil {
-		return 0
-	}
-	ts := r.GetLastMessageTimestamp()
-	for _, m := range r.GetMessages() {
-		if m != nil && m.GetTimestamp() > ts {
-			ts = m.GetTimestamp()
-		}
-	}
-	return normalizeWhatsAppProtoTimestampMS(ts)
-}
-
-func markChatAsReadRangeMessageIDs(r *waSyncAction.SyncActionMessageRange) []string {
-	if r == nil {
-		return nil
-	}
-	var ids []string
-	for _, m := range r.GetMessages() {
-		if m == nil || m.GetKey() == nil {
-			continue
-		}
-		if id := strings.TrimSpace(m.GetKey().GetID()); id != "" {
-			ids = append(ids, "whatsapp:"+id)
-		}
-	}
-	return ids
-}
-
-func normalizeWhatsAppProtoTimestampMS(ts int64) int64 {
-	if ts <= 0 {
-		return 0
-	}
-	if ts < 1_000_000_000_000 {
-		return ts * 1000
-	}
-	return ts
 }
 
 func receiptStatus(receiptType watypes.ReceiptType) (string, bool) {
@@ -3951,7 +3826,6 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 		if b.applyHistorySyncConversationMetadata(rawID, rawName, rawDisplayName, true) {
 			anyMetadataChanged = true
 		}
-
 		hadParsedMessage := false
 		for _, item := range conversation.GetMessages() {
 			webMsg := item.GetMessage()
