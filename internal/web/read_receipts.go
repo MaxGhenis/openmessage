@@ -206,6 +206,7 @@ type readReceiptDispatcher struct {
 	v2                      *V2Options
 	v2Primary               bool
 	settings                *ReadReceiptSettingsStore
+	peerLookup              *readReceiptPeerLookup
 	tracker                 *ReadReceiptTracker
 	googleReceipts          *GoogleReadReceipts
 	googlePhone             GoogleReadPhone
@@ -214,12 +215,13 @@ type readReceiptDispatcher struct {
 	sendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
 }
 
-func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.Logger) *readReceiptDispatcher {
+func newReadReceiptDispatcher(store *db.Store, opts APIOptions, peerLookup *readReceiptPeerLookup, logger zerolog.Logger) *readReceiptDispatcher {
 	return &readReceiptDispatcher{
 		store:                   store,
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
 		settings:                opts.ReadReceiptSettings,
+		peerLookup:              peerLookup,
 		tracker:                 opts.ReadReceiptTracker,
 		googleReceipts:          opts.GoogleReadReceipts,
 		googlePhone:             opts.GooglePhone,
@@ -229,8 +231,22 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 	}
 }
 
-func (d *readReceiptDispatcher) globalEnabled() bool {
-	return d.settings == nil || d.settings.GlobalEnabled()
+func (d *readReceiptDispatcher) candidateRemoteIDs(platform, accountID, remoteConvID string) ([]string, error) {
+	if d.peerLookup == nil {
+		return []string{remoteConvID}, nil
+	}
+	return d.peerLookup.expand(platform, accountID, remoteConvID)
+}
+
+func (d *readReceiptDispatcher) effectiveEnabled(platform, accountID, remoteConvID string) (bool, error) {
+	if d.settings == nil {
+		return true, nil
+	}
+	candidates, err := d.candidateRemoteIDs(platform, accountID, remoteConvID)
+	if err != nil {
+		return false, err
+	}
+	return d.settings.EffectiveEnabledForPeers(platform, candidates), nil
 }
 
 func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *http.Request) {
@@ -252,10 +268,6 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 		writeJSON(w, map[string]any{"status": "ok", "sent": 0, "done_ids": []string{}})
 		return
 	}
-	if !d.globalEnabled() {
-		writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
-		return
-	}
 	if len(req.Messages) > maxReadReceiptBatchItems {
 		req.Messages = req.Messages[:maxReadReceiptBatchItems]
 	}
@@ -263,7 +275,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	ctx, cancel := context.WithTimeout(r.Context(), outboundReadReceiptTimeout)
 	defer cancel()
 
-	platform, remoteConvID, err := d.loadConversationMeta(ctx, req.ConversationID)
+	platform, accountID, remoteConvID, err := d.loadConversationMeta(ctx, req.ConversationID)
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) || errors.Is(err, db.ErrMessageNotFound) {
 			httpError(w, "conversation not found", http.StatusNotFound)
@@ -280,6 +292,18 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 			"done_ids":         []string{},
 		})
 		return
+	}
+	var initialCandidates []string
+	if d.settings != nil {
+		initialCandidates, err = d.candidateRemoteIDs(platform, accountID, remoteConvID)
+		if err != nil {
+			httpError(w, "check linked chats: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !d.settings.EffectiveEnabledForPeers(platform, initialCandidates) {
+			writeJSON(w, map[string]any{"status": "ok", "disabled": true, "sent": 0, "done_ids": []string{}})
+			return
+		}
 	}
 
 	doneIDs := make([]string, 0, len(req.Messages))
@@ -298,8 +322,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	if platform == "sms" {
 		sent := d.googleReceipts.sendWithSettings(ctx, d.googlePhone, remoteConvID, req.Messages, markDone, d.settings)
 		resp := map[string]any{"status": "ok", "sent": sent, "done_ids": doneIDs}
-		if sent == 0 && !d.globalEnabled() {
-			resp["disabled"] = true
+		if sent == 0 {
+			if enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID); peerErr == nil && !enabled {
+				resp["disabled"] = true
+			}
 		}
 		writeJSON(w, resp)
 		return
@@ -361,13 +387,26 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	dispatchCtx := ctx
 	if d.settings != nil {
 		var stopSend context.CancelFunc
-		dispatchCtx, stopSend = d.settings.ContextForSend(ctx)
+		dispatchCtx, stopSend = d.settings.ContextForConversationSendPeers(ctx, platform, initialCandidates)
 		defer stopSend()
 	}
 
 	sentCount := 0
 	for i, batch := range batches {
-		if dispatchCtx.Err() != nil || !d.globalEnabled() {
+		enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID)
+		if peerErr != nil {
+			for j := i; j < len(batches); j++ {
+				for _, item := range batches[j].items {
+					d.tracker.FinishSend(item.entry, true)
+				}
+			}
+			if sentCount == 0 {
+				httpError(w, "check linked chats: "+peerErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			break
+		}
+		if dispatchCtx.Err() != nil || !enabled {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)
@@ -410,8 +449,10 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 
 	resp := map[string]any{"status": "ok", "sent": sentCount, "done_ids": doneIDs}
-	if sentCount == 0 && !d.globalEnabled() {
-		resp["disabled"] = true
+	if sentCount == 0 {
+		if enabled, peerErr := d.effectiveEnabled(platform, accountID, remoteConvID); peerErr == nil && !enabled {
+			resp["disabled"] = true
+		}
 	}
 	writeJSON(w, resp)
 }
@@ -430,29 +471,29 @@ func sameReadReceiptClient(a, b any) bool {
 func (d *readReceiptDispatcher) loadConversationMeta(
 	_ context.Context,
 	conversationID string,
-) (platform string, remoteConversationID string, err error) {
+) (platform string, accountID string, remoteConversationID string, err error) {
 	if d.v2Primary && d.v2 != nil && d.v2.V2Store != nil {
 		conv, err := d.v2.V2Store.GetConversation(conversationID)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		account, err := d.v2.V2Store.GetAccount(conv.AccountID)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
-		return platformForV2BridgeKey(account.BridgeKey), conv.RemoteConversationID, nil
+		return platformForV2BridgeKey(account.BridgeKey), conv.AccountID, conv.RemoteConversationID, nil
 	}
 	if d.store == nil {
-		return "", "", errors.New("conversation store unavailable")
+		return "", "", "", errors.New("conversation store unavailable")
 	}
 	conv, err := d.store.GetConversation(conversationID)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if conv == nil {
-		return "", "", db.ErrMessageNotFound
+		return "", "", "", db.ErrMessageNotFound
 	}
-	return strings.ToLower(strings.TrimSpace(conv.SourcePlatform)), conv.ConversationID, nil
+	return strings.ToLower(strings.TrimSpace(conv.SourcePlatform)), "", conv.ConversationID, nil
 }
 
 func platformForV2BridgeKey(bridgeKey string) string {

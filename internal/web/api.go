@@ -186,12 +186,14 @@ type APIOptions struct {
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
 
+	DataDir                 string
 	ReadReceiptSettings     *ReadReceiptSettingsStore
 	ReadReceiptTracker      *ReadReceiptTracker
 	GoogleReadReceipts      *GoogleReadReceipts
 	GooglePhone             GoogleReadPhone
 	SendWhatsAppReadReceipt func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	SendSignalReadReceipt   func(ctx context.Context, client any, conversationID string, targets []signallive.ReadReceiptTarget) error
+	SignalContacts          func() map[string]string
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -282,7 +284,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		state = v2ConversationState{v2: opts.V2, reads: reads, tabs: store}
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
-	receiptDispatcher := newReadReceiptDispatcher(store, opts, logger)
+	peerLookup := newReadReceiptPeerLookup(opts.V2, opts.V2Primary, opts.DataDir, opts.SignalContacts, logger)
+	receiptDispatcher := newReadReceiptDispatcher(store, opts, peerLookup, logger)
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -341,6 +344,61 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 	}
 	var settingsMu sync.Mutex
+	projectReadReceiptSnapshot := func() (ReadReceiptSettingsSnapshot, error) {
+		if opts.ReadReceiptSettings == nil {
+			return ReadReceiptSettingsSnapshot{}, nil
+		}
+		snap := opts.ReadReceiptSettings.Snapshot()
+		raw := opts.ReadReceiptSettings.Overrides()
+		if len(raw) == 0 {
+			return snap, nil
+		}
+		projected := make(map[string]string, len(raw))
+		resolver := peerLookup.newResolver()
+		if opts.V2Primary && opts.V2 != nil && opts.V2.V2Store != nil {
+			accounts, err := opts.V2.V2Store.ListAccounts()
+			if err != nil {
+				return ReadReceiptSettingsSnapshot{}, err
+			}
+			for key, mode := range raw {
+				for _, acct := range accounts {
+					if platformForV2BridgeKey(acct.BridgeKey) != key.Platform {
+						continue
+					}
+					remoteIDs, expandErr := resolver.expand(key.Platform, acct.AccountID, key.RemoteConversationID)
+					if expandErr != nil {
+						remoteIDs = []string{key.RemoteConversationID}
+					}
+					for _, remoteID := range remoteIDs {
+						conv, err := opts.V2.V2Store.GetConversationByRemote(acct.AccountID, remoteID)
+						if err != nil {
+							if errors.Is(err, sqlite.ErrNotFound) {
+								continue
+							}
+							return ReadReceiptSettingsSnapshot{}, err
+						}
+						if conv.ConversationID != "" {
+							projected[conv.ConversationID] = mergeReadReceiptMode(projected[conv.ConversationID], mode)
+						}
+					}
+				}
+			}
+		} else {
+			for key, mode := range raw {
+				remoteIDs, expandErr := resolver.expand(key.Platform, "", key.RemoteConversationID)
+				if expandErr != nil {
+					remoteIDs = []string{key.RemoteConversationID}
+				}
+				for _, remoteID := range remoteIDs {
+					projected[remoteID] = mergeReadReceiptMode(projected[remoteID], mode)
+				}
+			}
+		}
+		if len(projected) > 0 {
+			snap.Overrides = projected
+		}
+		return snap, nil
+	}
 	publishSettings := func(snap ReadReceiptSettingsSnapshot) {
 		if opts.Events != nil {
 			opts.Events.PublishSettings(snap)
@@ -503,7 +561,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
-		payload["read_receipts"] = opts.ReadReceiptSettings.Snapshot()
+		if snap, err := projectReadReceiptSnapshot(); err == nil {
+			payload["read_receipts"] = snap
+		}
 		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
 		hasWhatsAppMediaSender := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || opts.SendWhatsAppMediaContextWithID != nil
 		canSendWhatsAppMedia := hasWhatsAppMediaSender || (opts.V2 != nil && opts.V2Primary)
@@ -574,12 +634,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return payload
 	}
-	diagnosticsPayload := func() map[string]any {
+	diagnosticsPayload := func() (map[string]any, error) {
 		now := time.Now()
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 
 		payload := statusPayload(currentConnected())
+		if snap, ok := payload["read_receipts"].(ReadReceiptSettingsSnapshot); ok {
+			// Diagnostics may be copied into public bug reports, so omit per-chat
+			// override keys (which can contain chat IDs or phone numbers).
+			payload["read_receipts"] = ReadReceiptSettingsSnapshot{
+				GlobalDefault: snap.GlobalDefault,
+			}
+		}
 		payload["schema_version"] = 1
 		payload["generated_at"] = now.UnixMilli()
 		payload["generated_at_iso"] = now.UTC().Format(time.RFC3339Nano)
@@ -630,7 +697,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		payload["conversation_counts"] = convCounts
 		payload["message_counts"] = msgCounts
 		payload["latest_message_ts"] = latestByPlatform
-		return payload
+		return redactDiagnostics(payload)
 	}
 	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string) (string, error) {
 		resolvedID, err := store.RecordOutgoingMessageForWireTmpID(message, wireTmpID, deleteDraftID)
@@ -3202,8 +3269,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			snap, err := projectReadReceiptSnapshot()
+			if err != nil {
+				httpError(w, "load read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			writeJSON(w, map[string]any{
-				"read_receipts": opts.ReadReceiptSettings.Snapshot(),
+				"read_receipts": snap,
 			})
 		case http.MethodPost:
 			if opts.ReadReceiptSettings == nil {
@@ -3212,36 +3284,107 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			var req struct {
 				ReadReceipts *struct {
-					GlobalDefault *bool `json:"global_default"`
+					GlobalDefault  *bool  `json:"global_default"`
+					ConversationID string `json:"conversation_id"`
+					Mode           string `json:"mode"`
 				} `json:"read_receipts"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if req.ReadReceipts == nil || req.ReadReceipts.GlobalDefault == nil {
-				httpError(w, "read_receipts.global_default is required", http.StatusBadRequest)
+			if req.ReadReceipts == nil {
+				httpError(w, "read_receipts is required", http.StatusBadRequest)
 				return
 			}
+			convID := strings.TrimSpace(req.ReadReceipts.ConversationID)
+			if req.ReadReceipts.GlobalDefault == nil && convID == "" {
+				httpError(w, "read_receipts.global_default or read_receipts.conversation_id is required", http.StatusBadRequest)
+				return
+			}
+
+			var convPlatform, convAccountID, convRemoteID string
+			convMode := strings.TrimSpace(req.ReadReceipts.Mode)
+			if convID != "" {
+				if convMode != ReadReceiptModeDefault && convMode != ReadReceiptModeOn && convMode != ReadReceiptModeOff {
+					httpError(w, "read_receipts.mode must be 'default', 'on', or 'off'", http.StatusBadRequest)
+					return
+				}
+				var err error
+				convPlatform, convAccountID, convRemoteID, err = receiptDispatcher.loadConversationMeta(r.Context(), convID)
+				if err != nil {
+					if errors.Is(err, sqlite.ErrNotFound) || errors.Is(err, db.ErrMessageNotFound) {
+						httpError(w, "conversation not found", http.StatusNotFound)
+						return
+					}
+					httpError(w, "load conversation: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				if convPlatform != "whatsapp" && convPlatform != "signal" {
+					httpError(w, "per-chat read receipt overrides are not supported for this platform", http.StatusBadRequest)
+					return
+				}
+			}
+
 			settingsMu.Lock()
-			before := opts.ReadReceiptSettings.Snapshot()
-			snap, err := opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault)
-			pausedTemporarily := err != nil && !*req.ReadReceipts.GlobalDefault && snap.GlobalDefault != before.GlobalDefault
-			if err == nil || pausedTemporarily {
+			var err, peerLookupErr error
+			var globalUpdated, pausedGlobalTemporarily, pausedConvTemporarily, peerLookupUnchanged bool
+			if req.ReadReceipts.GlobalDefault != nil {
+				before := opts.ReadReceiptSettings.Snapshot()
+				var globalSnap ReadReceiptSettingsSnapshot
+				globalSnap, err = opts.ReadReceiptSettings.SetGlobalDefault(*req.ReadReceipts.GlobalDefault)
+				globalUpdated = err == nil
+				pausedGlobalTemporarily = err != nil && !*req.ReadReceipts.GlobalDefault && globalSnap.GlobalDefault != before.GlobalDefault
+			}
+			if err == nil && convID != "" {
+				remoteIDs, expandErr := peerLookup.expand(convPlatform, convAccountID, convRemoteID)
+				if expandErr != nil {
+					if convMode == ReadReceiptModeOff {
+						peerLookupErr = expandErr
+						err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, []string{convRemoteID}, convMode)
+						pausedConvTemporarily = err != nil
+					} else {
+						err = fmt.Errorf("check linked chats: %w", expandErr)
+						peerLookupUnchanged = !globalUpdated && !pausedGlobalTemporarily
+					}
+				} else {
+					err = opts.ReadReceiptSettings.SetConversationOverrideForPeers(convPlatform, remoteIDs, convMode)
+					pausedConvTemporarily = err != nil && convMode == ReadReceiptModeOff
+				}
+			}
+			snap, projErr := projectReadReceiptSnapshot()
+			if projErr == nil && (err == nil || globalUpdated || pausedGlobalTemporarily || pausedConvTemporarily) {
 				publishSettings(snap)
 			}
 			settingsMu.Unlock()
+
 			if err != nil {
-				if pausedTemporarily {
+				if pausedGlobalTemporarily {
 					httpError(w, "Read receipts paused for now, but saving failed so they may turn back on after restart: "+err.Error(), http.StatusInternalServerError)
 					return
 				}
-				httpError(w, "save read receipt settings: "+err.Error(), http.StatusInternalServerError)
+				if pausedConvTemporarily {
+					httpError(w, "Read receipts paused for this chat for now, but saving failed so it may reset after restart: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
+				status := http.StatusInternalServerError
+				if peerLookupUnchanged {
+					status = http.StatusServiceUnavailable
+				}
+				httpError(w, "save read receipt settings: "+err.Error(), status)
 				return
 			}
-			writeJSON(w, map[string]any{
+			if projErr != nil {
+				httpError(w, "load read receipt settings: "+projErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			resp := map[string]any{
 				"read_receipts": snap,
-			})
+			}
+			if peerLookupErr != nil {
+				resp["warning"] = "Read receipts set to Always off for this chat, but the linked chat couldn't be checked."
+			}
+			writeJSON(w, resp)
 		default:
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -3650,7 +3793,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	})
 
 	mux.HandleFunc("/api/diagnostics", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, diagnosticsPayload())
+		payload, err := diagnosticsPayload()
+		if err != nil {
+			httpError(w, "could not prepare diagnostics", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, payload)
 	})
 
 	mux.HandleFunc("/api/google/reconnect", func(w http.ResponseWriter, r *http.Request) {

@@ -261,3 +261,62 @@ func TestHandleDaemonReceiveBatchRecordsReadReceiptCandidateOnlyForLiveText(t *t
 		}
 	}
 }
+
+func TestSendReadReceiptWithDaemonUsesCachedContactsWithoutRefreshing(t *testing.T) {
+	const (
+		account    = "+15551230000"
+		cachedACI  = "11111111-1111-1111-1111-111111111111"
+		cachedE164 = "+15551110001"
+		unknownACI = "22222222-2222-2222-2222-222222222222"
+	)
+
+	var recipients []string
+	var listContactsCalls int
+	daemon := newRPCFuncDaemon(func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		switch method {
+		case "listContacts":
+			listContactsCalls++
+			return json.RawMessage(`[{"number":"+15559998888","uuid":"` + unknownACI + `"}]`), nil
+		case "sendReceipt":
+			if recipient, _ := params["recipient"].(string); recipient != "" {
+				recipients = append(recipients, recipient)
+			}
+			return json.RawMessage(`{}`), nil
+		default:
+			t.Fatalf("unexpected RPC method %q", method)
+			return nil, nil
+		}
+	})
+
+	b := &Bridge{
+		account:   account,
+		connected: true,
+		daemon:    daemon,
+		logger:    zerolog.Nop(),
+		contactByACI: map[string]string{
+			cachedACI: cachedE164,
+		},
+	}
+
+	if err := b.SendReadReceiptWithDaemon(context.Background(), daemon, "signal:"+cachedACI, []ReadReceiptTarget{{
+		RemoteID: v2keys.SignalIncomingSourceID("signal:"+cachedACI, cachedACI, 1700000001000),
+		AuthorID: cachedACI,
+		SentAt:   time.UnixMilli(1700000001000),
+	}}); err != nil {
+		t.Fatalf("SendReadReceiptWithDaemon(cachedACI) error = %v", err)
+	}
+	if err := b.SendReadReceiptWithDaemon(context.Background(), daemon, "signal:"+unknownACI, []ReadReceiptTarget{{
+		RemoteID: v2keys.SignalIncomingSourceID("signal:"+unknownACI, unknownACI, 1700000002000),
+		AuthorID: unknownACI,
+		SentAt:   time.UnixMilli(1700000002000),
+	}}); err != nil {
+		t.Fatalf("SendReadReceiptWithDaemon(unknownACI) error = %v", err)
+	}
+
+	if listContactsCalls != 0 {
+		t.Fatalf("listContactsCalls = %d, want 0 (read receipts must not refresh contacts after permission check)", listContactsCalls)
+	}
+	if !reflect.DeepEqual(recipients, []string{cachedE164, unknownACI}) {
+		t.Fatalf("recipients = %v, want [%s %s]", recipients, cachedE164, unknownACI)
+	}
+}

@@ -1249,3 +1249,280 @@ func TestHandleMessage_ReconcilesContentlessOutgoingStatusAndDropsEmptyStubs(t *
 		t.Fatalf("unrelated empty stub should be skipped, got (%+v, %v)", m, err)
 	}
 }
+
+func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
+	mkIncoming := func(convID, msgID, body string, tsMS int64, isOld bool, status gmproto.MessageStatusType) *libgm.WrappedMessage {
+		var info []*gmproto.MessageInfo
+		if body != "" {
+			info = []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+			}}
+		}
+		return &libgm.WrappedMessage{
+			IsOld: isOld,
+			Message: &gmproto.Message{
+				MessageID:      msgID,
+				ConversationID: convID,
+				Timestamp:      tsMS * 1000,
+				SenderParticipant: &gmproto.Participant{
+					IsMe:     false,
+					FullName: "Lisa Marino",
+					ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+				},
+				MessageStatus: &gmproto.MessageStatus{Status: status},
+				MessageInfo:   info,
+			},
+		}
+	}
+	mkConv := func(convID string, tsMS int64, unread bool) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       convID,
+			Name:                 "Lisa Marino",
+			LastMessageTimestamp: tsMS * 1000,
+			Unread:               unread,
+			Participants: []*gmproto.Participant{{
+				FullName: "Lisa Marino",
+				ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+			}},
+		}
+	}
+
+	t.Run("message before unread conversation snapshot keeps unread=1", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		const tsMS int64 = 1798756047318
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  tsMS - 5000,
+			UnreadCount:    0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		convChanges := 0
+		h := &EventHandler{
+			Store:                 store,
+			Logger:                zerolog.Nop(),
+			OnConversationsChange: func() { convChanges++ },
+		}
+
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 1 || convo.LastMessageTS != tsMS {
+			t.Fatalf("after message: UnreadCount=%d LastMessageTS=%d, want 1/%d", convo.UnreadCount, convo.LastMessageTS, tsMS)
+		}
+		if convChanges != 1 {
+			t.Fatalf("OnConversationsChange count after message = %d, want 1", convChanges)
+		}
+
+		h.Handle(mkConv(convID, tsMS, true))
+		convo, err = store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 1 || convo.LastMessageTS != tsMS {
+			t.Fatalf("after conversation snapshot: UnreadCount=%d LastMessageTS=%d, want 1/%d", convo.UnreadCount, convo.LastMessageTS, tsMS)
+		}
+	})
+
+	t.Run("message before new conversation creation preserves snapshot unread=1", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "new-conv-1"
+		const tsMS int64 = 1798756047500
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+		h.Handle(mkIncoming(convID, "18843", "Hello!", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		h.Handle(mkConv(convID, tsMS, true))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 1 || convo.LastMessageTS != tsMS {
+			t.Fatalf("new conversation: UnreadCount=%d LastMessageTS=%d, want 1/%d", convo.UnreadCount, convo.LastMessageTS, tsMS)
+		}
+	})
+
+	t.Run("message followed by phone-read snapshot clears unread=0", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		const tsMS int64 = 1798756047318
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  tsMS - 5000,
+			UnreadCount:    0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		h.Handle(mkConv(convID, tsMS, false))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 0 {
+			t.Fatalf("after phone-read snapshot: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+
+	t.Run("phone-read snapshot before same-ts live message stays read", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		const tsMS int64 = 1798756047318
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  tsMS - 5000,
+			UnreadCount:    1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+		h.Handle(mkConv(convID, tsMS, false))
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 0 || convo.LastMessageTS != tsMS {
+			t.Fatalf("after phone-read snapshot then same-ts message: UnreadCount=%d LastMessageTS=%d, want 0/%d", convo.UnreadCount, convo.LastMessageTS, tsMS)
+		}
+	})
+
+	t.Run("local mark read blocks stale snapshot, old replay, and duplicate replay", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		const tsMS int64 = 1798756047318
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  tsMS - 5000,
+			UnreadCount:    0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		if err := store.MarkConversationRead(convID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stale unread conversation snapshot at same timestamp must stay read.
+		h.Handle(mkConv(convID, tsMS, true))
+		// Replayed message with IsOld=true (same or new ID) must stay read.
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, true, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		h.Handle(mkIncoming(convID, "18842-old-newid", "Recovered gap msg", tsMS+1000, true, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		// Duplicate live replay of already-stored message at same timestamp must stay read.
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		// Replay of already-stored read message in the same chat with same ID and later timestamp
+		// must advance last_message_ts while keeping UnreadCount at 0.
+		h.Handle(mkIncoming(convID, "18842", "On my way", tsMS+2000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 0 || convo.LastMessageTS != tsMS+2000 {
+			t.Fatalf("after stale snapshot and replays: UnreadCount=%d LastMessageTS=%d, want 0/%d", convo.UnreadCount, convo.LastMessageTS, tsMS+2000)
+		}
+	})
+
+	t.Run("outgoing messages, protocol notices, empty stubs, and tapbacks do not mark unread", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		const convID = "423"
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			LastMessageTS:  1000,
+			UnreadCount:    0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "orig-1",
+			ConversationID: convID,
+			Body:           "see you at 5",
+			IsFromMe:       true,
+			TimestampMS:    1000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+		// Outgoing live message
+		h.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "out-1",
+				ConversationID: convID,
+				Timestamp:      2000 * 1000,
+				SenderParticipant: &gmproto.Participant{
+					IsMe:     true,
+					FullName: "Me",
+					ID:       &gmproto.SmallInfo{Number: "+15550001111"},
+				},
+				MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "sent from phone"}},
+				}},
+			},
+		})
+		// Protocol notice tombstones (both TOMBSTONE_* and MESSAGE_STATUS_TOMBSTONE_*)
+		h.Handle(mkIncoming(convID, "tomb-1", "Switched to RCS", 3000, false, gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS))
+		h.Handle(mkIncoming(convID, "tomb-2", "Switched to Text", 4000, false, gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT))
+		// Empty stub
+		h.Handle(mkIncoming(convID, "stub-1", "", 5000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+		// Tapback-only message
+		h.Handle(mkIncoming(convID, "tap-1", `Loved "see you at 5"`, 6000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
+
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convo.UnreadCount != 0 {
+			t.Fatalf("after non-unread events: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+}

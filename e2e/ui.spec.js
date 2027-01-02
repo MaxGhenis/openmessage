@@ -3135,6 +3135,336 @@ test('compose emoji picker fills available width and height without unnecessary 
   await expect.poll(() => reactedEmoji).toBe('🇵🇾');
 });
 
+test('compose and reaction emoji pickers collapse skin-tone/gender variants behind long-press and drag popover', async ({ page }) => {
+  const reactions = [];
+  await page.route('**/api/react', async (route) => {
+    reactions.push(JSON.parse(route.request().postData() || '{}'));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-emoji-btn').click();
+  const composePanel = page.locator('#compose-emoji-panel');
+  const composeSearch = page.locator('#compose-emoji-search');
+  await expect(composePanel).toHaveClass(/show/);
+
+  // Searching "facepalm" collapses all 18 gender + skin-tone variants into one grid tile.
+  await composeSearch.fill('facepalm');
+  const facepalmTile = page.locator('#compose-emoji-grid button[data-base="🤦"]');
+  await expect(facepalmTile).toBeVisible();
+  await expect(facepalmTile).toHaveClass(/has-variants/);
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+
+  // Quick click inserts the default neutral emoji.
+  await facepalmTile.click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦');
+
+  // Gender-specific queries ("woman facepalm") match the collapsed tile and display that variant on it.
+  await composeSearch.fill('woman facepalm');
+  await expect(facepalmTile).toBeVisible();
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+  await composeSearch.fill('facepalm');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦');
+
+  // Long-press held >= 950ms without dragging opens the 18-variant popover without inserting on release.
+  const box = await facepalmTile.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(950);
+  const composeVariantPop = composePanel.locator('.emoji-variant-popover');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button')).toHaveCount(18);
+  await page.mouse.up();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦');
+  await expect(composeVariantPop).toHaveClass(/show/);
+
+  // Escape closes only the variant popover, keeping the emoji drawer open.
+  await page.keyboard.press('Escape');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(composePanel).toHaveClass(/show/);
+
+  // Pressing on a tile and releasing outside the picker cleans up gesture state without leaking a click,
+  // and clicking another tile straight away works without a new search in between.
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦');
+  await page.locator('#compose-emoji-btn').click();
+  await expect(composePanel).toHaveClass(/show/);
+  await page.locator('#compose-emoji-grid button[data-emoji="😀"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀');
+
+  // If gesture ends outside without closing the panel (e.g. pointercancel), clicking another visible tile straight away still works.
+  await composeSearch.fill('face');
+  const grinningTile = page.locator('#compose-emoji-grid button[data-emoji="😀"]');
+  await expect(grinningTile).toBeVisible();
+  const facepalmBox = await facepalmTile.boundingBox();
+  expect(facepalmBox).not.toBeNull();
+  await page.mouse.move(facepalmBox.x + facepalmBox.width / 2, facepalmBox.y + facepalmBox.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true })));
+  await page.mouse.up();
+  await expect(composePanel).toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀');
+  await grinningTile.click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀');
+  await composeSearch.fill('woman facepalm');
+  await facepalmTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await composeVariantPop.locator('button[data-emoji="🤦"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦');
+
+  // Closing the picker during a 400ms hold cancels the timer so the menu doesn't open inside the closed picker.
+  await composeSearch.fill('facepalm');
+  const box2 = await facepalmTile.boundingBox();
+  expect(box2).not.toBeNull();
+  await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('Escape');
+  await expect(composePanel).not.toHaveClass(/show/);
+  await page.waitForTimeout(400);
+  await page.mouse.up();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await page.locator('#compose-emoji-btn').click();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await composeSearch.fill('facepalm');
+
+  // Right-click opens the variant popover; selecting a skin-tone + gender variant (🤦🏽‍♂️) inserts it and updates the tile.
+  await facepalmTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await composeVariantPop.locator('button[data-emoji="🤦🏽‍♂️"]').click();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏽‍♂️');
+
+  // Hold-and-drag onto a variant highlights it and selects on release.
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(composeVariantPop).toHaveClass(/show/);
+  const womanBox = await composeVariantPop.locator('button[data-emoji="🤦‍♀️"]').boundingBox();
+  expect(womanBox).not.toBeNull();
+  await page.mouse.move(womanBox.x + womanBox.width / 2, womanBox.y + womanBox.height / 2, { steps: 5 });
+  await expect(composeVariantPop.locator('button[data-emoji="🤦‍♀️"]')).toHaveClass(/drag-hover/);
+  await page.mouse.up();
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️🤦‍♀️');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦‍♀️');
+
+  // Large variant menus (e.g., 🤼 with 78 variants) allow vertical touch scrolling (`touch-action: pan-y`).
+  await composeSearch.fill('wrestling');
+  const wrestlingTile = page.locator('#compose-emoji-grid button[data-base="🤼"]');
+  await wrestlingTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button')).toHaveCount(78);
+  const popScrollInfo = await composeVariantPop.evaluate((pop) => {
+    pop.scrollTop = 60;
+    return {
+      touchAction: getComputedStyle(pop).touchAction,
+      scrollHeight: pop.scrollHeight,
+      clientHeight: pop.clientHeight,
+      scrollTop: pop.scrollTop,
+    };
+  });
+  expect(popScrollInfo.touchAction).toBe('pan-y');
+  expect(popScrollInfo.scrollHeight).toBeGreaterThan(popScrollInfo.clientHeight);
+  expect(popScrollInfo.scrollTop).toBeGreaterThan(0);
+  await page.keyboard.press('Escape');
+
+  // Skin-tone-only emojis (e.g., 👍 in Gestures) also collapse their 6 skin tones behind one tile.
+  await composeSearch.fill('thumbs up');
+  const thumbsTile = page.locator('#compose-emoji-grid button[data-base="👍"]');
+  await expect(thumbsTile).toBeVisible();
+  await expect(thumbsTile).toHaveClass(/has-variants/);
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+  await thumbsTile.click({ button: 'right' });
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button')).toHaveCount(6);
+  await composeVariantPop.locator('button[data-emoji="👍🏽"]').click();
+  await expect(page.locator('#compose-input')).toHaveValue('🤦😀😀🤦🤦🏽‍♂️🤦‍♀️👍🏽');
+  await expect(thumbsTile).toHaveAttribute('data-emoji', '👍🏽');
+
+  await composeSearch.fill('idk');
+  await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toBeVisible();
+  await composeSearch.fill('woman bowing');
+  await expect(page.locator('#compose-emoji-grid button[data-base="🙇"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button:visible')).toHaveCount(1);
+
+  const msg = page.locator('#messages-area .msg').last();
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const reactionPanel = msg.locator('.emoji-full-panel');
+  await expect(reactionPanel).toHaveClass(/show/);
+
+  // Scrolling the lazily hydrated reaction .emoji-grid closes an open variant popover.
+  const reactionWaveTile = reactionPanel.locator('.emoji-grid button[data-base="👋"]');
+  // Scroll to the tile first and let its scroll event pass, or that event closes the menu again.
+  await reactionWaveTile.scrollIntoViewIfNeeded();
+  await reactionPanel.locator('.emoji-grid').evaluate(() => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  await reactionWaveTile.click({ button: 'right' });
+  const reactionVariantPop = reactionPanel.locator('.emoji-variant-popover');
+  await expect(reactionVariantPop).toHaveClass(/show/);
+  await reactionPanel.locator('.emoji-grid').evaluate((grid) => {
+    grid.scrollTop = 120;
+    grid.dispatchEvent(new Event('scroll'));
+  });
+  await expect(reactionVariantPop).not.toHaveClass(/show/);
+
+  await reactionPanel.locator('.emoji-search input').fill('shrug');
+  const shrugTile = reactionPanel.locator('.emoji-grid button[data-base="🤷"]');
+  await expect(shrugTile).toBeVisible();
+  await expect(reactionPanel.locator('.emoji-grid button:visible')).toHaveCount(1);
+  await reactionPanel.locator('.emoji-grid').evaluate((grid) => new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  await shrugTile.hover();
+  const shrugBox = await shrugTile.boundingBox();
+  expect(shrugBox).not.toBeNull();
+  await page.mouse.move(shrugBox.x + shrugBox.width / 2, shrugBox.y + shrugBox.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(450);
+  await expect(reactionVariantPop).toHaveClass(/show/);
+  await expect(reactionVariantPop.locator('button')).toHaveCount(18);
+  const shrugWomanBox = await reactionVariantPop.locator('button[data-emoji="🤷🏾‍♀️"]').boundingBox();
+  expect(shrugWomanBox).not.toBeNull();
+  await page.mouse.move(shrugWomanBox.x + shrugWomanBox.width / 2, shrugWomanBox.y + shrugWomanBox.height / 2, { steps: 5 });
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏾‍♀️"]')).toHaveClass(/drag-hover/);
+  await page.mouse.up();
+  await expect(reactionPanel).not.toHaveClass(/show/);
+  await expect.poll(() => reactions.length).toBe(1);
+  expect(reactions[0].emoji).toBe('🤷🏾‍♀️');
+  await page.waitForTimeout(500);
+  expect(reactions).toHaveLength(1);
+
+  // Selected variants persist in localStorage across reloads.
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-grid button[data-base="👍"]')).toHaveAttribute('data-emoji', '👍🏽');
+  await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toHaveAttribute('data-emoji', '🤷🏾‍♀️');
+});
+
+test('emoji variant popover supports keyboard open, arrow navigation, Escape focus return, and Enter selection', async ({ page }) => {
+  let reactedEmoji = null;
+  await page.route('**/api/react', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    reactedEmoji = body.emoji;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+
+  // Compose picker: Tab to tile, ArrowDown opens menu, arrows navigate grid, Escape returns focus to tile.
+  await page.locator('#compose-emoji-btn').click();
+  const composePanel = page.locator('#compose-emoji-panel');
+  const composeSearch = page.locator('#compose-emoji-search');
+  await composeSearch.fill('facepalm');
+  const facepalmTile = page.locator('#compose-emoji-grid button[data-base="🤦"]');
+  await expect(facepalmTile).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await composeSearch.press('Tab');
+  await expect(facepalmTile).toBeFocused();
+
+  await facepalmTile.press('ArrowDown');
+  const composeVariantPop = composePanel.locator('.emoji-variant-popover');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'true');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦"]')).toBeFocused();
+
+  await page.keyboard.press('ArrowRight');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻"]')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♂️"]')).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦‍♂️"]')).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦"]')).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(composePanel).toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(facepalmTile).toBeFocused();
+
+  // Reopen via Shift+F10, move to a variant, and select with Enter.
+  await facepalmTile.press('Shift+F10');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowRight');
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('🤦🏻‍♀️');
+  await expect(facepalmTile).toHaveAttribute('data-emoji', '🤦🏻‍♀️');
+
+  // Tab in the open variant menu closes it and advances focus from its tile instead of leaving the menu open behind focus.
+  await composeSearch.fill('');
+  await facepalmTile.focus();
+  await facepalmTile.press('ArrowDown');
+  await expect(composeVariantPop).toHaveClass(/show/);
+  await expect(composeVariantPop.locator('button[data-emoji="🤦🏻‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(composeVariantPop).not.toHaveClass(/show/);
+  await expect(facepalmTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#compose-emoji-grid button[data-base="🤷"]')).toBeFocused();
+
+  // Up/Down on a tile without variants is not swallowed and still navigates conversations as on main.
+  const noVariantTile = page.locator('#compose-emoji-grid button[data-emoji="😀"]');
+  await noVariantTile.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#chat-header-name')).not.toHaveText('Sarah Chen');
+
+  // Reaction picker: keyboard open, arrow movement, Escape focus return, and Enter selection.
+  await openConversation(page, 'Sarah Chen');
+  const msg = page.locator('#messages-area .msg').last();
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const reactionPanel = msg.locator('.emoji-full-panel');
+  const reactionSearch = reactionPanel.locator('.emoji-search input');
+  await reactionSearch.fill('shrug');
+  const shrugTile = reactionPanel.locator('.emoji-grid button[data-base="🤷"]');
+  await reactionSearch.press('Tab');
+  await expect(shrugTile).toBeFocused();
+
+  await shrugTile.press('ArrowDown');
+  const reactionVariantPop = reactionPanel.locator('.emoji-variant-popover');
+  await expect(reactionVariantPop).toHaveClass(/show/);
+  await expect(shrugTile).toHaveAttribute('aria-expanded', 'true');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷"]')).toBeFocused();
+
+  await page.keyboard.press('ArrowRight');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏻"]')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(reactionVariantPop).not.toHaveClass(/show/);
+  await expect(reactionPanel).toHaveClass(/show/);
+  await expect(shrugTile).toHaveAttribute('aria-expanded', 'false');
+  await expect(shrugTile).toBeFocused();
+
+  await shrugTile.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(reactionVariantPop.locator('button[data-emoji="🤷🏼‍♀️"]')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(reactionPanel).not.toHaveClass(/show/);
+  await expect.poll(() => reactedEmoji).toBe('🤷🏼‍♀️');
+});
+
 test('GIF picker keeps room for a full row of tiles in a short pane with a wrapped header', async ({ page }) => {
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
