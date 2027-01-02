@@ -3167,11 +3167,18 @@ func (b *Bridge) handleProtocolMessage(evt *waevents.Message) bool {
 			return false
 		}
 		targetID := "whatsapp:" + key.GetID()
-		if err := b.store.DeleteMessageByID(targetID); err != nil {
+		convID, unreadChanged, err := b.store.DeleteWhatsAppMessage(targetID)
+		if err != nil {
 			b.logger.Debug().Err(err).Str("target_msg_id", targetID).Msg("Failed to delete revoked WhatsApp message")
 		}
+		if convID == "" {
+			convID = waConversationID(b.normalizeConversationJID(evt.Info.Chat))
+		}
 		if b.callbacks.OnMessagesChange != nil {
-			b.callbacks.OnMessagesChange(waConversationID(b.normalizeConversationJID(evt.Info.Chat)))
+			b.callbacks.OnMessagesChange(convID)
+		}
+		if unreadChanged && b.callbacks.OnConversationsChange != nil {
+			b.callbacks.OnConversationsChange()
 		}
 		return true
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
@@ -3356,12 +3363,20 @@ func (b *Bridge) legacyTook(dedupeKey string, now time.Time) {
 	b.legacyAhead[dedupeKey] = now
 }
 
+type legacyMessageOptions struct {
+	deferGroupEnrich bool
+	fromHistorySync  bool
+}
+
 func (b *Bridge) handleMessageWithoutIngress(evt *waevents.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
-	_ = b.handleLegacyMessageWithOptions(evt, chatJID, true)
+	_ = b.handleLegacyMessageWithOptions(evt, chatJID, legacyMessageOptions{
+		deferGroupEnrich: true,
+		fromHistorySync:  true,
+	})
 }
 
 // handleLegacyMessage writes one message event to the legacy store. It returns
@@ -3369,10 +3384,10 @@ func (b *Bridge) handleMessageWithoutIngress(evt *waevents.Message) {
 // purpose (reactions, protocol messages, unsupported or empty bodies) return
 // nil.
 func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID) error {
-	return b.handleLegacyMessageWithOptions(evt, chatJID, false)
+	return b.handleLegacyMessageWithOptions(evt, chatJID, legacyMessageOptions{})
 }
 
-func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, deferGroupEnrich bool) error {
+func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, opts legacyMessageOptions) error {
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
@@ -3410,7 +3425,7 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		return nil
 	}
 
-	conv, err := b.upsertConversationForMessageWithOptions(evt, deferGroupEnrich)
+	conv, err := b.upsertConversationForMessageWithOptions(evt, opts.deferGroupEnrich)
 	if err != nil {
 		b.logger.Warn().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to upsert WhatsApp conversation")
 	}
@@ -3436,23 +3451,11 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		msg.MimeType = mimeType
 	}
 
-	if err := b.store.StoreWhatsAppEchoAndDeliveryEvidence(msg); err != nil {
+	if err := b.storeWhatsAppMessageAndUpdateUnread(msg, chatJID, opts.fromHistorySync); err != nil {
 		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
 		return err
 	}
-	if msg.MediaID != "" {
-		if placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID); err != nil {
-			b.logger.Debug().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
-		} else if placeholder != nil {
-			if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
-				b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded WhatsApp placeholder")
-			}
-		}
-	}
 	b.clearUnavailableRepairRequestsForSource(msg.SourceID)
-	if err := b.store.BumpConversationTimestamp(msg.ConversationID, msg.TimestampMS); err != nil {
-		b.logger.Warn().Err(err).Str("conv_id", msg.ConversationID).Msg("Failed to update WhatsApp conversation timestamp")
-	}
 
 	if !msg.IsFromMe && isRecentMessage(evt.Info.Timestamp) && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
@@ -3462,6 +3465,48 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 	}
 	if b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
+	}
+	return nil
+}
+
+func shouldCountWhatsAppUnread(chatJID watypes.JID) bool {
+	if chatJID.IsEmpty() {
+		return false
+	}
+	switch chatJID.Server {
+	case watypes.BroadcastServer, watypes.NewsletterServer:
+		return false
+	default:
+		return true
+	}
+}
+
+func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID watypes.JID, fromHistorySync bool) error {
+	if b == nil || b.store == nil || msg == nil {
+		return nil
+	}
+	b.convWriteMu.Lock()
+	defer b.convWriteMu.Unlock()
+
+	var placeholderID string
+	if msg.MediaID != "" {
+		placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID, msg.MessageID, msg.IsFromMe)
+		if err != nil {
+			b.logger.Debug().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
+		} else if placeholder != nil {
+			placeholderID = placeholder.MessageID
+		}
+	}
+
+	countUnread := !fromHistorySync && !msg.IsFromMe && shouldCountWhatsAppUnread(chatJID)
+	if err := b.store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(msg, countUnread, placeholderID); err != nil {
+		return err
+	}
+
+	if placeholderID != "" {
+		if _, _, err := b.store.DeleteWhatsAppMessage(placeholderID); err != nil {
+			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholderID).Msg("Failed to delete superseded WhatsApp placeholder")
+		}
 	}
 	return nil
 }
@@ -3509,16 +3554,26 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 		return
 	}
 	b.captureReceiptIngress(evt)
+	if b.store == nil {
+		return
+	}
 	nextStatus, ok := receiptStatus(evt.Type)
 	if !ok {
 		return
 	}
+	isSelfRead := b.isSelfReadReceipt(evt)
 	recordEvidence := evt.Type != watypes.ReceiptTypeReadSelf && evt.Type != watypes.ReceiptTypePlayedSelf
 
 	updatedConversations := map[string]struct{}{}
+	allMsgIDs := make([]string, 0, len(evt.MessageIDs))
 	for _, id := range evt.MessageIDs {
-		msgID := "whatsapp:" + string(id)
-		if recordEvidence && b.store != nil {
+		trimmed := strings.TrimSpace(string(id))
+		if trimmed == "" {
+			continue
+		}
+		msgID := "whatsapp:" + trimmed
+		allMsgIDs = append(allMsgIDs, msgID)
+		if recordEvidence {
 			if err := b.store.RecordOutgoingDeliveryEvidence(msgID, msgID, nextStatus); err != nil {
 				b.logger.Warn().Err(err).Str("msg_id", msgID).Str("status", nextStatus).Msg("Failed to record WhatsApp receipt delivery evidence")
 			}
@@ -3542,7 +3597,17 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 		updatedConversations[msg.ConversationID] = struct{}{}
 	}
 
-	if len(updatedConversations) == 0 {
+	conversationsChanged := false
+	if isSelfRead {
+		lowered, err := b.store.ApplyWhatsAppSelfReadReceipt(allMsgIDs)
+		if err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to apply WhatsApp self read receipt")
+		} else {
+			conversationsChanged = lowered
+		}
+	}
+
+	if len(updatedConversations) == 0 && !conversationsChanged {
 		return
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3552,6 +3617,20 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 	}
 	if b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
+	}
+}
+
+func (b *Bridge) isSelfReadReceipt(evt *waevents.Receipt) bool {
+	if evt == nil {
+		return false
+	}
+	switch evt.Type {
+	case watypes.ReceiptTypeReadSelf, watypes.ReceiptTypePlayedSelf:
+		return true
+	case watypes.ReceiptTypeRead, watypes.ReceiptTypePlayed:
+		return evt.IsFromMe || (!evt.Sender.IsEmpty() && b.matchesAnyJID(b.ownIdentityJIDs(), evt.Sender))
+	default:
+		return false
 	}
 }
 
@@ -3867,7 +3946,7 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 		if convo.Participants == "" {
 			convo.Participants = "[]"
 		}
-		if err := b.store.UpsertConversation(convo); err != nil {
+		if err := b.store.SaveConversationMetadata(convo); err != nil {
 			return nil, false, err
 		}
 		needsEnrich := chatJID.Server == watypes.GroupServer && (existing == nil || b.needsGroupEnrichment(chatJID, convo))
@@ -3890,7 +3969,7 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 	}}); err == nil && participants != "" {
 		convo.Participants = participants
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
+	if err := b.store.SaveConversationMetadata(convo); err != nil {
 		return nil, false, err
 	}
 	return convo, false, nil

@@ -356,3 +356,130 @@ func TestLoadChatsRealSubjectNotOverwritten(t *testing.T) {
 		t.Errorf("real group subject was overwritten: got %q, want %q", got, "2023-2024 Reunion")
 	}
 }
+
+func TestWhatsAppNativeImportPreservesUnreadCountAndReadState(t *testing.T) {
+	root := t.TempDir()
+	waDBPath := filepath.Join(root, "ChatStorage.sqlite")
+	waDB, err := sql.Open("sqlite", waDBPath)
+	if err != nil {
+		t.Fatalf("open whatsapp db: %v", err)
+	}
+	defer waDB.Close()
+
+	if _, err := waDB.Exec(`
+		CREATE TABLE ZWACHATSESSION (
+			Z_PK INTEGER PRIMARY KEY,
+			ZCONTACTJID VARCHAR,
+			ZPARTNERNAME VARCHAR,
+			ZLASTMESSAGEDATE REAL,
+			ZREMOVED INTEGER
+		);
+		CREATE TABLE ZWAGROUPMEMBER (
+			Z_PK INTEGER PRIMARY KEY,
+			ZCHATSESSION INTEGER,
+			ZMEMBERJID VARCHAR,
+			ZCONTACTNAME VARCHAR
+		);
+		CREATE TABLE ZWAMESSAGE (
+			Z_PK INTEGER PRIMARY KEY,
+			ZSTANZAID VARCHAR,
+			ZTEXT VARCHAR,
+			ZMESSAGEDATE REAL,
+			ZISFROMME INTEGER,
+			ZFROMJID VARCHAR,
+			ZPUSHNAME VARCHAR,
+			ZCHATSESSION INTEGER,
+			ZMEDIAITEM INTEGER
+		);
+		CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, ZMEDIALOCALPATH VARCHAR);
+		INSERT INTO ZWACHATSESSION VALUES (1, '15551234567@s.whatsapp.net', 'Alice Updated', 100, 0);
+		INSERT INTO ZWAMESSAGE VALUES (1, 'imported-old-1', 'old message', 100, 0, '15551234567@s.whatsapp.net', 'Alice Updated', 1, NULL);
+	`); err != nil {
+		t.Fatalf("seed whatsapp db: %v", err)
+	}
+
+	storePath := filepath.Join(root, "messages.db")
+	store, err := db.New(storePath)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const convID = "whatsapp:15551234567@s.whatsapp.net"
+	if err := store.SaveConversationMetadata(&db.Conversation{
+		ConversationID: convID,
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15551234567"}]`,
+		LastMessageTS:  2000000000000,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("SaveConversationMetadata: %v", err)
+	}
+	if err := store.SetConversationFavorite(convID, true); err != nil {
+		t.Fatalf("SetConversationFavorite: %v", err)
+	}
+	if err := store.SetConversationNotificationMode(convID, db.NotificationModeMuted); err != nil {
+		t.Fatalf("SetConversationNotificationMode: %v", err)
+	}
+	for i, id := range []string{"whatsapp:live-unread-1", "whatsapp:live-unread-2"} {
+		if err := store.StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(&db.Message{
+			MessageID:      id,
+			ConversationID: convID,
+			Body:           "unread",
+			TimestampMS:    2000000000000 + int64(i),
+			SourcePlatform: "whatsapp",
+		}, true, ""); err != nil {
+			t.Fatalf("StoreWhatsAppEchoAndDeliveryEvidenceWithUnread(%s): %v", id, err)
+		}
+	}
+
+	result, err := (&WhatsAppNative{DBPath: waDBPath, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	if result.ConversationsCreated != 1 || result.MessagesImported != 1 {
+		t.Fatalf("unexpected import result: %+v", result)
+	}
+
+	convo, err := store.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if convo.UnreadCount != 2 {
+		t.Fatalf("UnreadCount after import = %d, want 2", convo.UnreadCount)
+	}
+	if convo.LastMessageTS != 2000000000001 {
+		t.Fatalf("LastMessageTS after import = %d, want 2000000000001", convo.LastMessageTS)
+	}
+	if !convo.IsFavorite || convo.NotificationMode != db.NotificationModeMuted {
+		t.Fatalf("local preferences clobbered: favorite=%v notification_mode=%q", convo.IsFavorite, convo.NotificationMode)
+	}
+	if convo.Name != "Alice Updated" {
+		t.Fatalf("Name after import = %q, want %q", convo.Name, "Alice Updated")
+	}
+
+	rawDB, err := sql.Open("sqlite", "file:"+storePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+	var unreadRows int
+	if err := rawDB.QueryRow(`SELECT COUNT(*) FROM whatsapp_read_state WHERE unread = 1`).Scan(&unreadRows); err != nil {
+		t.Fatalf("query whatsapp_read_state: %v", err)
+	}
+	if unreadRows != 2 {
+		t.Fatalf("whatsapp_read_state unread=1 rows after import = %d, want 2", unreadRows)
+	}
+
+	changed, err := store.ApplyWhatsAppSelfReadReceipt([]string{"whatsapp:live-unread-1", "whatsapp:live-unread-2"})
+	if err != nil {
+		t.Fatalf("ApplyWhatsAppSelfReadReceipt: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected ApplyWhatsAppSelfReadReceipt to report changed")
+	}
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after reading imported chat = %d, want 0", convo.UnreadCount)
+	}
+}

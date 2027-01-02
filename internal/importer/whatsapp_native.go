@@ -98,7 +98,7 @@ func (w *WhatsAppNative) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		convID := "whatsapp:" + chat.jid
 
 		participants, _ := json.Marshal(chat.participants)
-		if err := store.UpsertConversation(&db.Conversation{
+		if err := store.SaveConversationMetadata(&db.Conversation{
 			ConversationID: convID,
 			Name:           chat.name,
 			IsGroup:        chat.isGroup,
