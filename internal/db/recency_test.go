@@ -185,121 +185,46 @@ func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
 	if c, _ := store.GetConversation("c2"); c.UnreadCount != 2 || c.LastMessageTS != 2000 {
 		t.Fatalf("c2 UnreadCount/TS = %d/%d, want 2/2000", c.UnreadCount, c.LastMessageTS)
 	}
+}
 
-	// Reused numeric Google MessageID across conversations must mark the target conversation unread on first live delivery, not on replay.
-	if err := store.MarkConversationRead("c1"); err != nil {
-		t.Fatal(err)
+// A phone numbers its messages itself, so after a change of phone two chats can
+// hold different messages with one number. Whichever of them comes again, and
+// with whatever time, a chat that was read stays read and still moves up.
+func TestStoreGoogleLiveMessageAndReconcile_KnownNumberKeepsReadState(t *testing.T) {
+	store := newTestStore(t)
+	for _, id := range []string{"cA", "cB"} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: id, Name: id, LastMessageTS: 1000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
 	}
-	if err := store.UpsertMessage(&Message{
-		MessageID: "700", ConversationID: "c2", Body: "old in c2", TimestampMS: 1500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reused := &Message{
-		MessageID: "700", ConversationID: "c1", Body: "fresh in c1", TimestampMS: 7000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(reused, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 1 || c.LastMessageTS != 7000 {
-		t.Fatalf("reused ID across conversations: c1 = %+v, want UnreadCount=1 TS=7000", c)
-	}
-	if err := store.MarkConversationRead("c1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(reused, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
-		t.Fatalf("reused ID replay resurrected unread: %+v", c)
-	}
-
-	// Replaying a read message in the same chat with the same ID and a later time
-	// must advance last_message_ts without marking the chat unread.
-	reusedLater := &Message{
-		MessageID: "700", ConversationID: "c1", Body: "fresh in c1", TimestampMS: 7500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(reusedLater, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 7500 {
-		t.Fatalf("same-chat later replay: c1 = %+v, want UnreadCount=0 TS=7500", c)
-	}
-
-	// Same message (same ID, text, and timestamp) arriving under another conversation
-	// is not a reused ID and must not mark the other conversation unread.
-	if err := store.UpsertMessage(&Message{
-		MessageID: "701", ConversationID: "c2", Body: "already read in c2", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sameMsgOtherConv := &Message{
-		MessageID: "701", ConversationID: "c1", Body: "already read in c2", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(sameMsgOtherConv, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
-		t.Fatalf("same message under another conversation marked c1 unread: %+v", c)
-	}
-
-	// Same text with a corrected/later timestamp arriving under another conversation
-	// is still treated as the same moved message and must stay read.
-	if err := store.UpsertMessage(&Message{
-		MessageID: "702", ConversationID: "c2", Body: "already read in c2 (702)", TimestampMS: 8500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sameBodyLaterOtherConv := &Message{
-		MessageID: "702", ConversationID: "c1", Body: "already read in c2 (702)", TimestampMS: 9000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(sameBodyLaterOtherConv, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
-		t.Fatalf("same text with later timestamp under another conversation marked c1 unread: %+v", c)
-	}
-
-	// Reused ID in chat B at a later time (8000) must not cause an older message
-	// from chat A (7000) replayed with a slightly later timestamp (7500) to mark
-	// chat A unread again, while still advancing chat A's last_message_ts to 7500.
-	if err := store.UpsertConversation(&Conversation{
-		ConversationID: "cA",
-		Name:           "Chat A",
-		LastMessageTS:  7000,
-		UnreadCount:    0,
-		SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("seed cA: %v", err)
-	}
-	if err := store.UpsertConversation(&Conversation{
-		ConversationID: "cB",
-		Name:           "Chat B",
-		LastMessageTS:  1000,
-		UnreadCount:    0,
-		SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatalf("seed cB: %v", err)
-	}
-	if err := store.UpsertMessage(&Message{
-		MessageID: "703", ConversationID: "cA", Body: "msg in A", TimestampMS: 7000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
-		MessageID: "703", ConversationID: "cB", Body: "msg in B", TimestampMS: 8000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("cB"); c.UnreadCount != 1 || c.LastMessageTS != 8000 {
-		t.Fatalf("reused ID in cB: cB = %+v, want UnreadCount=1 TS=8000", c)
-	}
-	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
-		MessageID: "703", ConversationID: "cA", Body: "msg in A", TimestampMS: 7500, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
-	}, "", true, true); err != nil {
-		t.Fatal(err)
-	}
-	if c, _ := store.GetConversation("cA"); c.UnreadCount != 0 || c.LastMessageTS != 7500 {
-		t.Fatalf("replayed older message in cA after reuse in cB: cA = %+v, want UnreadCount=0 TS=7500", c)
+	for i, step := range []struct {
+		chat, body string
+		ts         int64
+		want       int
+	}{
+		{"cA", "msg in A", 7000, 1}, // new number
+		{"cB", "msg in B", 8000, 0}, // another phone's message with that number
+		{"cA", "msg in A", 7500, 0}, // A's comes again, and B's moves to a saved copy
+		{"cB", "msg in B", 8500, 0}, // B's comes again, and no saved copy has this time
+		{"cB", "msg in B", 9000, 0}, // and once more in the same chat
+		{"cA", "msg in B", 9500, 0}, // the same text under another chat
+	} {
+		if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+			MessageID: "703", ConversationID: step.chat, Body: step.body, TimestampMS: step.ts, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+		}, "", true, true); err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		c, err := store.GetConversation(step.chat)
+		if err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		if c.UnreadCount != step.want || c.LastMessageTS != step.ts {
+			t.Fatalf("step %d: %s has UnreadCount=%d LastMessageTS=%d, want %d/%d", i+1, step.chat, c.UnreadCount, c.LastMessageTS, step.want, step.ts)
+		}
+		if err := store.MarkConversationRead(step.chat); err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
 	}
 }

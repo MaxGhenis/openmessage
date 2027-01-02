@@ -1607,9 +1607,11 @@ func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmp
 	if state.SavedReplay {
 		return &GoogleReconcileResult{SavedReplay: true}, nil
 	}
-	newlyInserted := !state.Existed || (beforeMsg != nil && beforeMsg.ConversationID != mToStore.ConversationID && beforeMsg.TimestampMS < mToStore.TimestampMS && beforeMsg.Body != mToStore.Body)
 	if advanceRecency {
-		if isLive && newlyInserted && shouldMarkLiveGoogleIncomingUnread(mToStore) {
+		// A number that the store already holds never marks the chat unread. After a
+		// change of phone it can belong to another message, but nothing here tells a
+		// new message from an old one that comes again with a corrected time.
+		if isLive && !state.Existed && shouldMarkLiveGoogleIncomingUnread(mToStore) {
 			if err := advanceConversationRecencyAndMarkUnreadTx(tx, mToStore); err != nil {
 				return nil, err
 			}
