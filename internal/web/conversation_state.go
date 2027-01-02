@@ -19,6 +19,7 @@ type conversationState interface {
 	SetConversationsTab(ids []string, tab string) error
 	DeleteTab(tabID string) error
 	MarkConversationRead(id string) error
+	MarkConversationReadUpTo(id string, upToMS int64) error
 }
 
 // v2ConversationState writes a chat's state only to the v2 store. The list of

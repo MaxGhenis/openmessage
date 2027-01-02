@@ -2947,9 +2947,6 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 			convo.Participants = participants
 		}
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
-		return err
-	}
 
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -2969,7 +2966,7 @@ func (b *Bridge) handleDataMessageWithDaemon(account string, env *signalEnvelope
 		msg.MentionsMe = existingMsg.MentionsMe // the edited text's, like the text
 	}
 	b.setSignalAttachment(msg, existingMsg, env.DataMessage.Attachments)
-	if err := b.store.UpsertMessage(msg); err != nil {
+	if err := b.store.UpsertConversationAndMessage(convo, msg); err != nil {
 		return err
 	}
 	// The alert shows the text of an edit that came first.
@@ -3095,9 +3092,13 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope) error {
 	}
 	if existing != nil {
 		*convo = *existing
-		convo.LastMessageTS = maxInt64(existing.LastMessageTS, maxInt64(messageTimestamp, timestamp))
+		sentTS := maxInt64(messageTimestamp, timestamp)
+		convo.LastMessageTS = maxInt64(existing.LastMessageTS, sentTS)
 		convo.IsGroup = groupID != ""
 		convo.SourcePlatform = "signal"
+		if sentTS >= existing.LastMessageTS {
+			convo.UnreadCount = 0
+		}
 	}
 	if convo.IsGroup {
 		if groupTitle != "" {

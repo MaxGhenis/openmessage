@@ -703,6 +703,12 @@ func (s *Store) migrate() error {
 		conversation_id TEXT NOT NULL,
 		stanza_id TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS whatsapp_read_state (
+		message_id TEXT PRIMARY KEY,
+		unread INTEGER NOT NULL DEFAULT 0,
+		at_ms INTEGER NOT NULL DEFAULT 0
+	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -909,6 +915,50 @@ func (s *Store) migrate() error {
 	// rows it removes. A failed cleanup rolls back whole; it never blocks
 	// opening the store.
 	s.dedupeSignalMessages()
+
+	if _, err := s.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_whatsapp_read_state_unread_at ON whatsapp_read_state(unread, at_ms);
+		CREATE TRIGGER IF NOT EXISTS trg_conversations_whatsapp_read_state_clear
+		AFTER UPDATE OF unread_count ON conversations
+		WHEN NEW.unread_count = 0 AND OLD.unread_count <> 0
+		BEGIN
+			DELETE FROM whatsapp_read_state
+			WHERE unread = 1
+			  AND EXISTS (
+				SELECT 1 FROM messages m
+				WHERE m.message_id = whatsapp_read_state.message_id
+				  AND m.conversation_id = NEW.conversation_id
+			);
+		END;
+		CREATE TRIGGER IF NOT EXISTS trg_messages_whatsapp_read_state_delete
+		AFTER DELETE ON messages
+		BEGIN
+			DELETE FROM whatsapp_read_state
+			WHERE message_id = OLD.message_id;
+		END;
+		CREATE TRIGGER IF NOT EXISTS trg_messages_whatsapp_read_state_move
+		AFTER UPDATE OF conversation_id ON messages
+		WHEN OLD.conversation_id <> NEW.conversation_id
+		  AND EXISTS (
+			SELECT 1 FROM whatsapp_read_state rs
+			WHERE rs.message_id = NEW.message_id
+			  AND rs.unread = 1
+		  )
+		BEGIN
+			UPDATE conversations
+			SET unread_count = (
+				SELECT COUNT(*)
+				FROM whatsapp_read_state rs
+				JOIN messages m ON m.message_id = rs.message_id
+				WHERE m.conversation_id = conversations.conversation_id
+				  AND rs.unread = 1
+			)
+			WHERE conversation_id IN (OLD.conversation_id, NEW.conversation_id);
+		END;
+	`); err != nil {
+		return err
+	}
+	_ = s.pruneExpiredWhatsAppReadState()
 
 	return nil
 }

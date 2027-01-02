@@ -19,6 +19,21 @@ func MessageHasContent(m *Message) bool {
 		strings.TrimSpace(m.Reactions) != ""
 }
 
+// IsTombstoneStatus reports whether a message status identifies a system/protocol
+// notice (e.g. TOMBSTONE_* or MESSAGE_STATUS_TOMBSTONE_*) rather than user content.
+func IsTombstoneStatus(status string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(status))
+	return strings.HasPrefix(upper, "TOMBSTONE_") ||
+		strings.HasPrefix(upper, "MESSAGE_STATUS_TOMBSTONE_")
+}
+
+func shouldMarkLiveGoogleIncomingUnread(m *Message) bool {
+	if m == nil || m.IsFromMe || strings.TrimSpace(m.ConversationID) == "" || m.TimestampMS <= 0 {
+		return false
+	}
+	return MessageHasContent(m) && !IsTombstoneStatus(m.Status)
+}
+
 // AdvanceConversationRecency raises a conversation's last_message_ts to the
 // message's timestamp, but only when the message carries real content (see
 // MessageHasContent) and only ever forwards in time. Contentless messages are
@@ -28,6 +43,29 @@ func advanceConversationRecencyTx(tx *sql.Tx, m *Message) error {
 		return nil
 	}
 	return bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS)
+}
+
+// advanceConversationRecencyAndMarkUnreadTx advances conversation recency like
+// advanceConversationRecencyTx and ensures unread_count is at least 1 when a
+// live, newly inserted incoming content message strictly advances the
+// conversation's latest timestamp.
+func advanceConversationRecencyAndMarkUnreadTx(tx *sql.Tx, m *Message) error {
+	if !shouldMarkLiveGoogleIncomingUnread(m) {
+		return advanceConversationRecencyTx(tx, m)
+	}
+	_, err := tx.Exec(`
+		UPDATE conversations
+		SET unread_count = CASE
+				WHEN last_message_ts < ? THEN MAX(unread_count, 1)
+				ELSE unread_count
+			END,
+			last_message_ts = CASE
+				WHEN last_message_ts < ? THEN ?
+				ELSE last_message_ts
+			END
+		WHERE conversation_id = ?
+	`, m.TimestampMS, m.TimestampMS, m.TimestampMS, m.ConversationID)
+	return err
 }
 
 func (s *Store) AdvanceConversationRecency(m *Message) error {

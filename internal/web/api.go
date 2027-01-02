@@ -3227,7 +3227,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
-			// UpToMS leaves later messages unread. Only v2 can clear part of a count.
+			// UpToMS leaves later messages unread.
 			UpToMS *int64 `json:"up_to_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -3241,11 +3241,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		var err error
 		if req.UpToMS == nil {
 			err = state.MarkConversationRead(req.ConversationID)
-		} else if v2, ok := state.(v2ConversationState); ok {
-			err = v2.MarkConversationReadUpTo(req.ConversationID, *req.UpToMS)
 		} else {
-			httpError(w, "up_to_ms needs the newer message store", http.StatusConflict)
-			return
+			err = state.MarkConversationReadUpTo(req.ConversationID, *req.UpToMS)
 		}
 		if err != nil {
 			conversationStateError(w, "mark read", err, 500)
@@ -3253,7 +3250,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		// The legacy mirror is the legacy-primary dual-write seam, like the
 		// /api/v1 send split on V2Primary. On v2-primary the line above wrote v2.
-		if opts.V2 != nil && !opts.V2Primary {
+		// A chat's first cursor at an old up_to_ms would count its history as unread.
+		if opts.V2 != nil && !opts.V2Primary && req.UpToMS == nil {
 			nowMS := time.Now().UnixMilli()
 			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {
 				logger.Warn().

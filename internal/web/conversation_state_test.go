@@ -453,33 +453,164 @@ func TestMarkReadUpToOnV2Primary(t *testing.T) {
 	}
 }
 
-// The older store has one count for the whole chat, so it refuses to clear a part.
-func TestMarkReadUpToNeedsV2(t *testing.T) {
-	legacy, err := db.New(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = legacy.Close() })
-	if err := legacy.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "a", UnreadCount: 3}); err != nil {
-		t.Fatal(err)
-	}
-	broker := NewEventBroker()
-	subscription, events := broker.Subscribe()
-	t.Cleanup(func() { broker.Unsubscribe(subscription) })
-	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{Events: broker})
+func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sourcePlatform string
+		lastMessageTS  int64
+		messages       []*db.Message
+		upToMS         int64
+		wantUnread     int
+	}{
+		"clears when up_to_ms reaches newest incoming message": {
+			lastMessageTS: 1000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "hello", IsFromMe: false, TimestampMS: 1000, Status: "received"},
+			},
+			upToMS:     1000,
+			wantUnread: 0,
+		},
+		"stays unread when a newer incoming message is stored": {
+			lastMessageTS: 2000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "received"},
+				{MessageID: "m2", ConversationID: "c1", Body: "unseen", IsFromMe: false, TimestampMS: 2000, Status: "received"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"stays unread when Google snapshot last_message_ts is newer than stored messages": {
+			sourcePlatform: "sms",
+			lastMessageTS:  2000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"clears when Google chat newest message is outgoing reply from phone": {
+			sourcePlatform: "sms",
+			lastMessageTS:  2000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "incoming", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "reply from phone", IsFromMe: true, TimestampMS: 2000, Status: "OUTGOING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 0,
+		},
+		"stays unread when a failed Google send is newer than an announced message": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "not sent", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_FAILED:FAILURE_2", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"stays unread when an unconfirmed Google send is newer than an announced message": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "on its way", IsFromMe: true, TimestampMS: 3000, Status: "OUTGOING_SENDING", SourcePlatform: "sms"},
+			},
+			upToMS:     1000,
+			wantUnread: 3,
+		},
+		"stays unread while a message before the last one seen is downloading": {
+			sourcePlatform: "sms",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+				{MessageID: "m2", ConversationID: "c1", Body: "", IsFromMe: false, TimestampMS: 2000, Status: "INCOMING_AUTO_DOWNLOADING", SourcePlatform: "sms"},
+				{MessageID: "m3", ConversationID: "c1", Body: "seen too", IsFromMe: false, TimestampMS: 3000, Status: "INCOMING_COMPLETE", SourcePlatform: "sms"},
+			},
+			upToMS:     3000,
+			wantUnread: 3,
+		},
+		"stays unread when a Signal message came late with an earlier time": {
+			sourcePlatform: "signal",
+			lastMessageTS:  3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 3000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m2", ConversationID: "c1", Body: "late", IsFromMe: false, TimestampMS: 2000, Status: "received", SourcePlatform: "signal"},
+			},
+			upToMS:     3000,
+			wantUnread: 3,
+		},
+		"clears when a newer Signal message follows one that came late": {
+			sourcePlatform: "signal",
+			lastMessageTS:  4000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "seen", IsFromMe: false, TimestampMS: 3000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m2", ConversationID: "c1", Body: "late", IsFromMe: false, TimestampMS: 2000, Status: "received", SourcePlatform: "signal"},
+				{MessageID: "m3", ConversationID: "c1", Body: "newest", IsFromMe: false, TimestampMS: 4000, Status: "received", SourcePlatform: "signal"},
+			},
+			upToMS:     4000,
+			wantUnread: 0,
+		},
+		"clears after Signal edit moves last_message_ts past message": {
+			sourcePlatform: "signal",
+			lastMessageTS:  5000,
+			messages: []*db.Message{
+				{MessageID: "signal:1000", ConversationID: "c1", Body: "edited", IsFromMe: false, TimestampMS: 1000, Edited: true, Status: "received", SourcePlatform: "signal"},
+			},
+			upToMS:     1000,
+			wantUnread: 0,
+		},
+		"clears when only newer incoming rows are tombstone notices": {
+			lastMessageTS: 3000,
+			messages: []*db.Message{
+				{MessageID: "m1", ConversationID: "c1", Body: "hello", IsFromMe: false, TimestampMS: 1000, Status: "INCOMING_COMPLETE"},
+				{MessageID: "m2", ConversationID: "c1", Body: "Switched to RCS", IsFromMe: false, TimestampMS: 2000, Status: "TOMBSTONE_PROTOCOL_SWITCH_TO_RCS"},
+				{MessageID: "m3", ConversationID: "c1", Body: "Switched to Text", IsFromMe: false, TimestampMS: 3000, Status: "MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT"},
+			},
+			upToMS:     1000,
+			wantUnread: 0,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			legacy, err := db.New(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = legacy.Close() })
+			if err := legacy.UpsertConversation(&db.Conversation{
+				ConversationID: "c1",
+				Name:           "a",
+				LastMessageTS:  tc.lastMessageTS,
+				UnreadCount:    3,
+				SourcePlatform: tc.sourcePlatform,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range tc.messages {
+				if err := legacy.UpsertMessage(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			broker := NewEventBroker()
+			subscription, events := broker.Subscribe()
+			t.Cleanup(func() { broker.Unsubscribe(subscription) })
+			handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{Events: broker})
 
-	code, answer := postJSONTo(t, handler, "/api/mark-read", `{"conversation_id":"c1","up_to_ms":1000}`)
+			code, answer := postJSONTo(t, handler, "/api/mark-read", fmt.Sprintf(`{"conversation_id":"c1","up_to_ms":%d}`, tc.upToMS))
 
-	if code != http.StatusConflict {
-		t.Fatalf("answer = %d %v, want 409", code, answer)
-	}
-	conversation, err := legacy.GetConversation("c1")
-	if err != nil || conversation.UnreadCount != 3 {
-		t.Fatalf("conversation = %+v, %v; want 3 unread", conversation, err)
-	}
-	select {
-	case event := <-events:
-		t.Fatalf("event = %+v, want none", event)
-	case <-time.After(100 * time.Millisecond):
+			if code != http.StatusOK {
+				t.Fatalf("answer = %d %v, want 200", code, answer)
+			}
+			conversation, err := legacy.GetConversation("c1")
+			if err != nil || conversation.UnreadCount != tc.wantUnread {
+				t.Fatalf("conversation = %+v, %v; want %d unread", conversation, err, tc.wantUnread)
+			}
+			select {
+			case event := <-events:
+				if event.Type != EventTypeConversations {
+					t.Fatalf("event = %+v, want conversations", event)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatal("no conversations event was published")
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package signallive
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	ombridge "github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -3786,5 +3788,194 @@ func TestBridgeSendReactionTargetsZeroTimeIncomingRowAsOnMain(t *testing.T) {
 	}
 	if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, wantParams) {
 		t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, wantParams)
+	}
+}
+
+func TestHandleSentMessageClearsUnreadOnlyWhenAtLeastAsNewAsConversation(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const account = "+15551230000"
+	const peer = "+15551234567"
+	const conversationID = "signal:" + peer
+
+	receiptCandidates := 0
+	b := &Bridge{
+		account:   account,
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+		callbacks: Callbacks{
+			OnReadReceiptCandidate: func(ombridge.ReadReceiptCandidate) {
+				receiptCandidates++
+			},
+		},
+	}
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		LastMessageTS:  2000,
+		UnreadCount:    2,
+		SourcePlatform: "signal",
+		Participants:   "[]",
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	// Out-of-order / history-synced older sent message must preserve unread_count.
+	if err := b.handleSentMessage(account, &signalEnvelope{
+		Source:    account,
+		Timestamp: 1500,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   1500,
+				Destination: peer,
+				Message:     "older synced reply",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleSentMessage(older): %v", err)
+	}
+	convo, err := store.GetConversation(conversationID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation(after older): %+v, %v", convo, err)
+	}
+	if convo.UnreadCount != 2 {
+		t.Fatalf("UnreadCount after older sent sync = %d, want preserved 2", convo.UnreadCount)
+	}
+	if convo.LastMessageTS != 2000 {
+		t.Fatalf("LastMessageTS after older sent sync = %d, want preserved 2000", convo.LastMessageTS)
+	}
+
+	// Same-timestamp sent-message sync clears unread_count.
+	if err := b.handleSentMessage(account, &signalEnvelope{
+		Source:    account,
+		Timestamp: 2000,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   2000,
+				Destination: peer,
+				Message:     "same-ms reply",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleSentMessage(same-ms): %v", err)
+	}
+	convo, err = store.GetConversation(conversationID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation(after same-ms): %+v, %v", convo, err)
+	}
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after same-ms sent sync = %d, want 0", convo.UnreadCount)
+	}
+
+	// Newer incoming message bumps UnreadCount back up; newer linked-device sent sync clears it.
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Friend",
+		LastMessageTS:  3000,
+		UnreadCount:    1,
+		SourcePlatform: "signal",
+		Participants:   "[]",
+	}); err != nil {
+		t.Fatalf("re-seed unread conversation: %v", err)
+	}
+	if err := b.handleSentMessage(account, &signalEnvelope{
+		Source:    account,
+		Timestamp: 3500,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   3500,
+				Destination: peer,
+				Message:     "reply from phone",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleSentMessage(newer): %v", err)
+	}
+	convo, err = store.GetConversation(conversationID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation(after newer): %+v, %v", convo, err)
+	}
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after newer sent sync = %d, want 0", convo.UnreadCount)
+	}
+	if convo.LastMessageTS != 3500 {
+		t.Fatalf("LastMessageTS after newer sent sync = %d, want 3500", convo.LastMessageTS)
+	}
+	if receiptCandidates != 0 {
+		t.Fatalf("OnReadReceiptCandidate calls = %d, want 0 (local unread clearing must not emit read receipts)", receiptCandidates)
+	}
+}
+
+// If either write fails, neither stays, so Signal's next try counts the message.
+func TestHandleDataMessageStoresAMessageWithItsCount(t *testing.T) {
+	for name, trigger := range map[string]string{
+		"the message can't be stored": `BEFORE INSERT ON messages`,
+		"the count can't be stored":   `BEFORE UPDATE OF unread_count ON conversations`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := db.New(path)
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			defer store.Close()
+			const account = "+15551230000"
+			const peer = "+15551234567"
+			alerts := 0
+			b := &Bridge{
+				account: account, connected: true, configDir: t.TempDir(), store: store, logger: zerolog.Nop(),
+				callbacks: Callbacks{OnIncomingMessage: func(*db.Message) { alerts++ }},
+			}
+			receive := func(at int64) error {
+				return b.handleDataMessage(account, &signalEnvelope{
+					Source:      peer,
+					Timestamp:   at,
+					DataMessage: &signalDataMessage{Timestamp: at, Message: "hello"},
+				})
+			}
+			wantStored := func(messages int) {
+				t.Helper()
+				convo, err := store.GetConversation("signal:" + peer)
+				if err != nil || convo.UnreadCount != messages || alerts != messages {
+					t.Fatalf("conversation = %+v, %v, with %d alerts; want %d unread and as many alerts", convo, err, alerts, messages)
+				}
+				stored, err := store.GetMessagesByConversation("signal:"+peer, 10)
+				if err != nil || len(stored) != messages {
+					t.Fatalf("stored messages = %d, %v; want %d", len(stored), err, messages)
+				}
+			}
+			if err := receive(1000); err != nil {
+				t.Fatalf("first message: %v", err)
+			}
+			wantStored(1)
+
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(`CREATE TRIGGER broken ` + trigger + ` BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(2000); err == nil {
+				t.Fatal("a failed write returned no error")
+			}
+			wantStored(1)
+
+			if _, err := raw.Exec(`DROP TRIGGER broken`); err != nil {
+				t.Fatal(err)
+			}
+			if err := receive(2000); err != nil {
+				t.Fatalf("next try: %v", err)
+			}
+			wantStored(2)
+		})
 	}
 }

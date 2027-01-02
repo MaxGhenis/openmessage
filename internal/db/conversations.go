@@ -99,12 +99,16 @@ func ParseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return upsertConversation(s.db, c)
+}
+
+func upsertConversation(exec sqlExecer, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
+	_, err := exec.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
@@ -209,6 +213,34 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	return bumpConversationTimestampExec(s.db, id, ts)
 }
 
+// SaveConversationMetadata inserts c when no row with the same conversation_id
+// exists, or updates its display metadata and advances last_message_ts without
+// overwriting unread_count or local preferences.
+func (s *Store) SaveConversationMetadata(c *Conversation) error {
+	if c == nil {
+		return nil
+	}
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
+	_, err := s.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		ON CONFLICT(conversation_id) DO UPDATE SET
+			name = excluded.name,
+			is_group = excluded.is_group,
+			participants = excluded.participants,
+			source_platform = excluded.source_platform,
+			last_message_ts = CASE
+				WHEN conversations.last_message_ts < excluded.last_message_ts THEN excluded.last_message_ts
+				ELSE conversations.last_message_ts
+			END
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
+	return err
+}
+
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 	Query(query string, args ...any) (*sql.Rows, error)
@@ -299,6 +331,11 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	`, sourceID, targetID, nowMS); err != nil {
 		return err
 	}
+	if strings.EqualFold(strings.TrimSpace(merged.SourcePlatform), "whatsapp") || strings.HasPrefix(targetID, "whatsapp:") {
+		if _, err := reconcileConversationUnreadCountTx(tx, targetID); err != nil {
+			return err
+		}
+	}
 
 	return tx.Commit()
 }
@@ -368,6 +405,53 @@ func (s *Store) DeleteConversation(id string) error {
 
 func (s *Store) MarkConversationRead(id string) error {
 	_, err := s.db.Exec(`UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?`, id)
+	return err
+}
+
+// MarkConversationReadUpTo clears unread_count for a user who has read the chat up
+// to upToMS. Nothing puts the count back, so it stays when a message could be
+// unseen: one that is newer or still downloading, or
+//   - for Google, one that a snapshot announced (last_message_ts) and the phone
+//     hasn't sent yet. A send that the phone hasn't confirmed doesn't show that it has.
+//   - for Signal, one that came late, with an earlier time than one already stored.
+//
+// Notices don't count as messages.
+func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
+	_, err := s.db.Exec(`
+		UPDATE conversations SET unread_count = 0
+		WHERE conversation_id = ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM messages
+		    WHERE messages.conversation_id = conversations.conversation_id
+		      AND is_from_me = 0
+		      AND (timestamp_ms > ? OR (body = '' AND media_id = '' AND status LIKE '%DOWNLOADING%'))
+		      AND COALESCE(status, '') NOT LIKE 'TOMBSTONE_%'
+		      AND COALESCE(status, '') NOT LIKE 'MESSAGE_STATUS_TOMBSTONE_%'
+		  )
+		  AND (
+		    source_platform <> 'sms'
+		    OR last_message_ts <= ?
+		    OR EXISTS (
+		      SELECT 1 FROM messages
+		      WHERE messages.conversation_id = conversations.conversation_id
+		        AND timestamp_ms >= conversations.last_message_ts
+		        AND (is_from_me = 0 OR status IN ('OUTGOING_SENT', 'OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_DISPLAYED', 'OUTGOING_READ'))
+		    )
+		  )
+		  AND (
+		    source_platform <> 'signal'
+		    OR NOT EXISTS (
+		      SELECT 1 FROM messages
+		      WHERE messages.conversation_id = conversations.conversation_id
+		        AND is_from_me = 0
+		        AND messages.rowid > (
+		          SELECT newest.rowid FROM messages AS newest
+		          WHERE newest.conversation_id = conversations.conversation_id AND newest.is_from_me = 0
+		          ORDER BY newest.timestamp_ms DESC, newest.rowid LIMIT 1
+		        )
+		    )
+		  )
+	`, id, upToMS, upToMS)
 	return err
 }
 
@@ -691,15 +775,31 @@ func maybeNotificationModeArg(hasMode bool, mode string) string {
 // Live-transport handlers that compute unread deltas themselves (WhatsApp,
 // Signal) should keep using UpsertConversation directly.
 func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
-	existing, err := s.GetConversation(c.ConversationID)
-	if err == nil && existing != nil {
-		snapshotTS := c.LastMessageTS
+	if c == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	snap := *c
+	existing, err := getConversationTx(tx, snap.ConversationID)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		snapshotTS := snap.LastMessageTS
 		if snapshotTS < existing.LastMessageTS {
-			c.LastMessageTS = existing.LastMessageTS
+			snap.LastMessageTS = existing.LastMessageTS
 		}
-		if c.UnreadCount > 0 && existing.UnreadCount == 0 && snapshotTS <= existing.LastMessageTS {
-			c.UnreadCount = 0
+		if snap.UnreadCount > 0 && existing.UnreadCount == 0 && snapshotTS <= existing.LastMessageTS {
+			snap.UnreadCount = 0
 		}
 	}
-	return s.UpsertConversation(c)
+	if err := upsertConversationTx(tx, &snap); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

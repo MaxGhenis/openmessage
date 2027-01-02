@@ -218,7 +218,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	replay, candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true)
+	replay, candidates, err := storeGoogleDelivery(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true, !evt.IsOld)
 	if err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
@@ -258,15 +258,15 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 // the same SQLite transaction. It reports replays of saved copies so callers
 // can skip notifications for them.
 func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (savedReplay bool, err error) {
-	savedReplay, _, err = storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency)
+	savedReplay, _, err = storeGoogleDelivery(store, logger, wireTmpID, dbMsg, advanceRecency, false)
 	return savedReplay, err
 }
 
-func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency bool) (bool, []*db.Message, error) {
+func storeGoogleDelivery(store *db.Store, logger zerolog.Logger, wireTmpID string, dbMsg *db.Message, advanceRecency, isLive bool) (bool, []*db.Message, error) {
 	if store == nil || dbMsg == nil {
 		return false, nil, nil
 	}
-	res, err := store.StoreGoogleMessageAndReconcile(dbMsg, wireTmpID, advanceRecency)
+	res, err := store.StoreGoogleLiveMessageAndReconcile(dbMsg, wireTmpID, advanceRecency, isLive)
 	if err != nil {
 		return false, nil, err
 	}
