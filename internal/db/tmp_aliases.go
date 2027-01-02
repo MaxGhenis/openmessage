@@ -1133,6 +1133,14 @@ func (s *Store) ResolveAndDeleteTmpPlaceholder(wireTmpID, canonicalMessageID str
 // conversation recency, and reconciles any matching Google tmp_ placeholder
 // within the same SQLite transaction.
 func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, advanceRecency bool) (*GoogleReconcileResult, error) {
+	return s.StoreGoogleLiveMessageAndReconcile(m, wireTmpID, advanceRecency, false)
+}
+
+// StoreGoogleLiveMessageAndReconcile behaves like StoreGoogleMessageAndReconcile
+// and, when isLive is true, also marks the conversation unread (at least 1) if
+// a newly inserted, incoming, content-bearing, non-tombstone message strictly
+// advances the conversation's latest recency.
+func (s *Store) StoreGoogleLiveMessageAndReconcile(m *Message, wireTmpID string, advanceRecency, isLive bool) (*GoogleReconcileResult, error) {
 	res := &GoogleReconcileResult{}
 	if m == nil {
 		return res, nil
@@ -1144,7 +1152,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	}
 	defer tx.Rollback()
 
-	res, err = s.storeGoogleMessageAndReconcileTx(tx, m, wireTmpID, advanceRecency)
+	res, err = s.storeGoogleMessageAndReconcileTx(tx, m, wireTmpID, advanceRecency, isLive)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,7 +1451,7 @@ func loadMessageWithSeqTx(tx *sql.Tx, messageID string) (*Message, int64, error)
 	return msg, ingestSeq, nil
 }
 
-func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmpID string, advanceRecency bool) (*GoogleReconcileResult, error) {
+func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmpID string, advanceRecency, isLive bool) (*GoogleReconcileResult, error) {
 	res := &GoogleReconcileResult{}
 	if googleTextForSavedID(m) {
 		_, _, saved, err := storedMessageBodyAndRowIDTx(tx, savedMessageID(m))
@@ -1600,7 +1608,14 @@ func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmp
 		return &GoogleReconcileResult{SavedReplay: true}, nil
 	}
 	if advanceRecency {
-		if err := advanceConversationRecencyTx(tx, mToStore); err != nil {
+		// A number that the store already holds never marks the chat unread. After a
+		// change of phone it can belong to another message, but nothing here tells a
+		// new message from an old one that comes again with a corrected time.
+		if isLive && !state.Existed && shouldMarkLiveGoogleIncomingUnread(mToStore) {
+			if err := advanceConversationRecencyAndMarkUnreadTx(tx, mToStore); err != nil {
+				return nil, err
+			}
+		} else if err := advanceConversationRecencyTx(tx, mToStore); err != nil {
 			return nil, err
 		}
 	}

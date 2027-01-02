@@ -122,3 +122,109 @@ func TestRepairContentlessRecency(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreGoogleLiveMessageAndReconcile_UnreadEdgeCases(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c1",
+		Name:           "Alice",
+		LastMessageTS:  5000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed c1: %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c2",
+		Name:           "Bob",
+		LastMessageTS:  1000,
+		UnreadCount:    2,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed c2: %v", err)
+	}
+
+	// Older incoming live message must not mark unread.
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-older", ConversationID: "c1", Body: "old", TimestampMS: 4000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 5000 {
+		t.Fatalf("older live message mutated c1: %+v", c)
+	}
+
+	// Non-live (backfill / StoreGoogleMessageAndReconcile) must not mark unread even at newer TS.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "m-backfill", ConversationID: "c1", Body: "backfill", TimestampMS: 6000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 || c.LastMessageTS != 6000 {
+		t.Fatalf("non-live message marked c1 unread: %+v", c)
+	}
+
+	// Same-millisecond live incoming message must leave existing unread_count untouched
+	// (e.g. phone's Unread=false snapshot for T arrived before the message at T).
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-same-ms", ConversationID: "c1", Body: "new at same ms", TimestampMS: 6000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("same-ms live message changed UnreadCount = %d, want 0", c.UnreadCount)
+	}
+
+	// Existing UnreadCount > 1 must be preserved (MAX(unread_count, 1)).
+	if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+		MessageID: "m-c2", ConversationID: "c2", Body: "another", TimestampMS: 2000, IsFromMe: false, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := store.GetConversation("c2"); c.UnreadCount != 2 || c.LastMessageTS != 2000 {
+		t.Fatalf("c2 UnreadCount/TS = %d/%d, want 2/2000", c.UnreadCount, c.LastMessageTS)
+	}
+}
+
+// A phone numbers its messages itself, so after a change of phone two chats can
+// hold different messages with one number. Whichever of them comes again, and
+// with whatever time, a chat that was read stays read and still moves up.
+func TestStoreGoogleLiveMessageAndReconcile_KnownNumberKeepsReadState(t *testing.T) {
+	store := newTestStore(t)
+	for _, id := range []string{"cA", "cB"} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: id, Name: id, LastMessageTS: 1000, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	for i, step := range []struct {
+		chat, body string
+		ts         int64
+		want       int
+	}{
+		{"cA", "msg in A", 7000, 1}, // new number
+		{"cB", "msg in B", 8000, 0}, // another phone's message with that number
+		{"cA", "msg in A", 7500, 0}, // A's comes again, and B's moves to a saved copy
+		{"cB", "msg in B", 8500, 0}, // B's comes again, and no saved copy has this time
+		{"cB", "msg in B", 9000, 0}, // and once more in the same chat
+		{"cA", "msg in B", 9500, 0}, // the same text under another chat
+	} {
+		if _, err := store.StoreGoogleLiveMessageAndReconcile(&Message{
+			MessageID: "703", ConversationID: step.chat, Body: step.body, TimestampMS: step.ts, Status: "INCOMING_COMPLETE", SourcePlatform: "sms",
+		}, "", true, true); err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		c, err := store.GetConversation(step.chat)
+		if err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		if c.UnreadCount != step.want || c.LastMessageTS != step.ts {
+			t.Fatalf("step %d: %s has UnreadCount=%d LastMessageTS=%d, want %d/%d", i+1, step.chat, c.UnreadCount, c.LastMessageTS, step.want, step.ts)
+		}
+		if err := store.MarkConversationRead(step.chat); err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+	}
+}
