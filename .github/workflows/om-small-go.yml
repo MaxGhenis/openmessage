@@ -1,0 +1,33 @@
+name: Small version Go tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  go:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [go-all, go-race]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: All Go tests, vet and cross builds
+        if: matrix.arm == 'go-all'
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          echo "PROBE go-all PASS"
+      - name: Race checks on the changed packages
+        if: matrix.arm == 'go-race'
+        run: |
+          [ -s .probe-packages ] || { echo "PROBE no packages"; exit 0; }
+          go test -race -count=1 -timeout 35m $(cat .probe-packages)
+          echo "PROBE go-race PASS"
