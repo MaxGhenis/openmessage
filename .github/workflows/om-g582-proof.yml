@@ -1,0 +1,46 @@
+name: Google 582 proof (temporary)
+on:
+  push:
+    branches: ['test/om-g582-small']
+permissions:
+  contents: read
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: Everything
+        run: test -z "$(gofmt -l internal/db/tmp_aliases.go internal/db/recency_test.go)" && go vet ./... && go test -count=1 ./... && echo "PROBE all PASS"
+  race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: Race
+        run: go test -race -count=3 -run 'LiveIncoming|StoreGoogleLive|Snapshot' ./internal/db ./internal/client && echo "PROBE race PASS"
+  broken:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: Broken versions
+        run: |
+          F=internal/db/tmp_aliases.go; cp $F /tmp/good.go; bad=0
+          try() {
+            cmp -s $F /tmp/good.go && { echo "PROBE $1 NOT CHANGED"; bad=1; return; }
+            go vet ./internal/db >/dev/null 2>/tmp/vet || { echo "PROBE $1 DOES NOT BUILD"; cat /tmp/vet; bad=1; cp /tmp/good.go $F; return; }
+            if go test -count=1 -run "$2" ./internal/db >/tmp/out 2>&1; then echo "PROBE $1 MISSED"; bad=1; else echo "PROBE $1 caught: $(grep -m1 -E 'step [0-9]|recency_test.go' /tmp/out)"; fi
+            cp /tmp/good.go $F
+          }
+          K=StoreGoogleLiveMessageAndReconcile_KnownNumber
+          sed -i 's/isLive \&\& !state.Existed \&\&/isLive \&\& (!state.Existed || (beforeMsg != nil \&\& beforeMsg.ConversationID != mToStore.ConversationID \&\& beforeMsg.TimestampMS < mToStore.TimestampMS \&\& beforeMsg.Body != mToStore.Body)) \&\&/' $F; try old-condition $K
+          sed -i 's/isLive \&\& !state.Existed \&\&/isLive \&\&/' $F; try every-message $K
+          sed -i 's/isLive \&\& !state.Existed \&\&/isLive \&\& (!state.Existed || (beforeMsg != nil \&\& beforeMsg.Body == mToStore.Body)) \&\&/' $F; try same-text $K
+          exit $bad
